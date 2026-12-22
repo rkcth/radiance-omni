@@ -1235,6 +1235,105 @@ class TestStreamingErrorHandlingAndHttpHardening(unittest.TestCase):
             srv_pt.server_close()
             up.close()
 
+    def test_07_reasoning_effort_and_reasoning_forwarded_single_and_multi_round(self) -> None:
+        turn = {"n": 0}
+        mode = {"multi": False}
+
+        def responder(payload: Dict[str, Any], hdrs: Dict[str, str]) -> Tuple[int, str, bytes]:
+            turn["n"] += 1
+            if mode["multi"] and turn["n"] == 1:
+                return _json_resp({
+                    "id": "re-1",
+                    "object": "chat.completion",
+                    "choices": [{
+                        "index": 0,
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [{
+                                "id": "re_tc_1",
+                                "type": "function",
+                                "function": {"name": "omni_math", "arguments": '{"expr": "13*17"}'},
+                            }],
+                        },
+                    }],
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70},
+                })
+            return _json_resp({
+                "id": f"re-{turn['n']}",
+                "object": "chat.completion",
+                "choices": [{
+                    "index": 0,
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "221"},
+                }],
+                "usage": {"prompt_tokens": 60, "completion_tokens": 10, "total_tokens": 70},
+            })
+
+        up = _MockUpstreamServer(responder)
+        srv, proxy_url, _ = _start_proxy(up.url)
+        try:
+            # 1. Single-turn omni_5_scoped_v3 preserves top-level reasoning_effort & reasoning
+            code1, _, body1 = _http_post_raw(
+                f"{proxy_url}/v1/chat/completions",
+                json.dumps({
+                    "model": "museglimmer",
+                    "messages": [{"role": "user", "content": "Solve cleanly"}],
+                    "reasoning_effort": "high",
+                    "reasoning": {"effort": "high", "max_tokens": 4096},
+                    "enable_thinking": False,
+                }).encode("utf-8"),
+            )
+            self.assertEqual(code1, 200)
+            self.assertEqual(json.loads(body1.decode("utf-8"))["choices"][0]["message"]["content"], "221")
+            self.assertEqual(len(up.received_payloads), 1)
+            self.assertEqual(up.received_payloads[0]["reasoning_effort"], "high")
+            self.assertEqual(up.received_payloads[0]["reasoning"], {"effort": "high", "max_tokens": 4096})
+            self.assertIs(up.received_payloads[0]["enable_thinking"], False)
+
+            # 2. Multi-round omni_* tool call preserves reasoning_effort & reasoning on EVERY round
+            up.received_payloads.clear()
+            turn["n"] = 0
+            mode["multi"] = True
+            code2, _, body2 = _http_post_raw(
+                f"{proxy_url}/v1/chat/completions",
+                json.dumps({
+                    "model": "nemochonk",
+                    "messages": [{"role": "user", "content": "Compute 13*17"}],
+                    "reasoning_effort": "high",
+                    "reasoning": {"effort": "high"},
+                    "stream": True,
+                }).encode("utf-8"),
+            )
+            self.assertEqual(code2, 200)
+            events, saw_done = _parse_sse_events(body2)
+            self.assertTrue(saw_done)
+            self.assertEqual("".join(e["choices"][0]["delta"].get("content", "") for e in events), "221")
+            self.assertEqual(len(up.received_payloads), 2)
+            for idx, sent in enumerate(up.received_payloads):
+                self.assertEqual(sent.get("reasoning_effort"), "high", f"round {idx} dropped reasoning_effort")
+                self.assertEqual(sent.get("reasoning"), {"effort": "high"}, f"round {idx} dropped reasoning")
+
+            # 3. Explicit null reasoning_effort is omitted cleanly
+            up.received_payloads.clear()
+            turn["n"] = 0
+            mode["multi"] = False
+            code3, _, _ = _http_post_raw(
+                f"{proxy_url}/v1/chat/completions",
+                json.dumps({
+                    "model": "qwen4",
+                    "messages": [{"role": "user", "content": "Plain"}],
+                    "reasoning_effort": None,
+                }).encode("utf-8"),
+            )
+            self.assertEqual(code3, 200)
+            self.assertNotIn("reasoning_effort", up.received_payloads[0])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            up.close()
+
 
 if __name__ == "__main__":
     _disable_coredumps()

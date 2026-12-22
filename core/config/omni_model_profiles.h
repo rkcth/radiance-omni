@@ -8,9 +8,11 @@
  * meta.name tokens -- NEVER by host filesystem paths!).
  *
  * Strictly enforces:
- *   1. Verified-Only i8 KV Promotion: kv_cache_dtype="i8" is ONLY active when
- *      kv_test_status == KvTestStatus::VerifiedI8 (backed by True-BF16 KLD + long-context
- *      NIAH verification). KV-sensitive models (e.g. Inkling-2) are explicitly pinned to
+ *   1. Verified-Only KV Promotion: kv_cache_dtype="i8" is ONLY active when
+ *      kv_test_status == KvTestStatus::VerifiedI8, and kv_cache_dtype="fp8" is ONLY active
+ *      when kv_test_status == KvTestStatus::VerifiedFp8 and the loaded plugin advertises
+ *      kv_fp8_ok (each backed by empirical KLD + long-context RULER/NIAH + disjoint dev
+ *      verification). KV-sensitive models (e.g. Inkling-2) are explicitly pinned to
  *      lossless "bf16" (PinnedBf16Sensitive); all untested/unknown models safely default
  *      to lossless "bf16" (UntestedSafeBf16).
  *   2. Exact 4-tier sampling precedence:
@@ -39,7 +41,8 @@ namespace rad::omni {
 enum class KvTestStatus : uint8_t {
     UntestedSafeBf16    = 0,  /* "untested-safe-bf16"    -- untested on True-BF16 KLD; safe bf16 */
     PinnedBf16Sensitive = 1,  /* "pinned-bf16-sensitive" -- empirically KV-quant sensitive; bf16 */
-    VerifiedI8          = 2,  /* "verified-i8"           -- empirically KLD + NIAH verified for i8 */
+    VerifiedI8          = 2,  /* "verified-i8"           -- empirically KLD + NIAH/RULER verified for i8 */
+    VerifiedFp8         = 3,  /* "verified-fp8"          -- empirically RULER + dev verified for native E4M3 fp8 */
 };
 
 const char* kv_test_status_name(KvTestStatus s);
@@ -58,8 +61,9 @@ struct ModelSamplingDefaults {
 };
 
 enum class ModelDraftPolicy : uint8_t {
-    None      = 0,  /* no model-specific draft auto-policy */
-    Qwen4Auto = 1,  /* DFlash2 -> d=7 adaptive (draft-depth-load=off); serial MTP -> d=2 + suffix:6 */
+    None            = 0,  /* no model-specific draft auto-policy */
+    Qwen4Auto       = 1,  /* DFlash2 -> d=7 adaptive (draft-depth-load=off); serial MTP -> d=2 + suffix:6 */
+    MuseBlockVerify = 2,  /* DFlash2 -> lossless draft-coupling=on + draft-verify=block */
 };
 
 struct ModelDefaultProfile {
@@ -69,7 +73,7 @@ struct ModelDefaultProfile {
     std::vector<std::string> match_tokens;      /* non-path lowercase name-token fallbacks */
 
     /* Empirically verified KV cache policy */
-    std::optional<std::string> kv_cache_dtype;  /* "i8" ONLY for VerifiedI8; "bf16" for PinnedBf16Sensitive; nullopt -> safe bf16 */
+    std::optional<std::string> kv_cache_dtype;  /* "i8" for VerifiedI8; "fp8" for VerifiedFp8; "bf16" for PinnedBf16Sensitive; nullopt -> safe bf16 */
     KvTestStatus               kv_test_status = KvTestStatus::UntestedSafeBf16;
     std::string                kv_evidence;
 

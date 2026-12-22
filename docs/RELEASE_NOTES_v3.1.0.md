@@ -172,7 +172,8 @@
   - Real upstream 4xx + `Retry-After` forwarding via `UpstreamHttpError` (5xx → 502) with CR/LF & latin-1 header sanitization.
   - Lone-surrogate-safe UTF-8 JSON encoding + non-standard `NaN`/`Infinity` rejection.
   - Strict RFC 9112 HTTP/1.1 `Transfer-Encoding: chunked` / `Content-Length` / trailer framing, chunk-count & bytearray memory bounds, and element-type validation.
-  - Verified by `tests/test_omni_tool_proxy.py` and `tools/radiance_coproc_mcp/test_radiance_coproc_mcp.py` under `python3 -W error::ResourceWarning`.
+  - Full top-level reasoning control forwarding (`reasoning_effort`, `reasoning`, `enable_thinking`, `thinking`, `reasoning_format`, and thinking budget fields) in `omni_tool_proxy.py` + per-round deep-copied `extra_body` in `openai_tool_loop.py`, preserving client reasoning effort across single-turn and multi-round `omni_*` tool calls (streaming and non-streaming).
+  - Verified by `tests/test_omni_tool_proxy.py` (`15/15` PASS) and `tools/radiance_coproc_mcp/test_radiance_coproc_mcp.py` (`32/32` PASS) under `python3 -W error::ResourceWarning`.
 
 ### 5.4 Pre-Release Coding-KB Refresh (17 Coding Packs + 2 Provenance Fixes)
 
@@ -204,6 +205,18 @@
     - Pauses `Engine::issue_ahead()` cleanly whenever a loop intervention arms, resets state on slot free / turn boundary / thinking exit, logs concise `RAD_INFO` soft-exit events, and exports Prometheus counters `radiance:think_loop_triggers_total` and `radiance:think_loop_exits_total`.
   - Verified by `tests/think_loop_breaker_test.cpp` + `think_exit_effort_muse_test` + `hats_omni_test` + `config_test` + `omni_defaults_test` + `cvec_test` under GCC ASan+UBSan+LSan (`detect_leaks=1`, 0 leaks, 0 warnings).
 
+### 5.7 Empirically-Verified `v3.1.0` Per-Model Profiles (`Muse Glimmer 1.5` & `NemoChonk`) (`OMNI-ONLY — DO NOT UPSTREAM`)
+
+- **`museglimmer-1.5` (`arch: museglimmer` / `museglimmer_ktq` — `core/config/omni_model_profiles.{h,cpp}`, `core/config/omni_auto_defaults.cpp`):**
+  - Promoted to `KvTestStatus::VerifiedI8` (`kv_cache_dtype = "i8"`) — backed by empirical proof: `27/27 (100%)` synthetic RULER (`32K/64K/128K`), `0.0006–0.0016` Top-20 KL (`99.55%` Top-1 @ 32K), `26/30` vs `25/30` Disjoint Dev, `2.2×` capacity (`6.6 KiB/tok`), `+38.8%` @ 64K decode.
+  - Official sampling defaults: `T=1.0`, `top_p=1.0`, `min_p=0.005` (with exact 4-tier per-request precedence).
+  - Auto-enables lossless `--draft-coupling on` + `--draft-verify block` (`ModelDraftPolicy::MuseBlockVerify`) when a DFlash2 drafter is present with `1 <= effective_n_spec <= RAD_MTP_COUPLE_MAX_ROUNDS (15)` and device coupled ops (`dflash_couple_propose` + `mtp_couple_verify`) — backed by `+15.0%` lossless speedup (`+17.5%` code, `4.172` tok/step across `N=1,324`, `0` leaks). Strictly respects explicit `--draft-coupling` / `--draft-verify` / `--draft-depth adaptive` / `--grammar-jump-forward on` / `--draft-suffix on` / `tree_pays` / `--no-omni-defaults` / `--deterministic` / KLD / calib / capture.
+- **`nemochonk` (`arch: mistrallarge5` / `nemochonk_ktq` — `KvTestStatus::VerifiedFp8`):**
+  - Added `KvTestStatus::VerifiedFp8` (`"verified-fp8"`) in `omni_model_profiles.{h,cpp}` and `resolve_kv_cache_policy()`, gated on `ctx.probe.kv_fp8_ok != 0` (safe lossless `bf16` fallback when a plugin does not advertise `kv_fp8_ok`, without advertising unsupported `fp8` or firing `i8` VRAM advisories).
+  - Promoted `nemochonk` to `kv_cache_dtype = "fp8"` — backed by empirical proof: `18/18 (100%)` synthetic RULER (`32K/64K/128K`) vs `17/18` `bf16`, `20/20 (100%)` Disjoint Dev, `100%` Top-1 @ 1K, matching checkpoint native `dsa.fp8_kv_cache = 1`.
+  - Official sampling defaults: `T=1.0`, `top_p=1.0`, `min_p=0.005`; strictly reverts to `bf16` under `--no-omni-defaults`, `--deterministic`, KLD/calib/capture, or explicit `--kv-cache-dtype bf16`; never matched via loose `model_name` token fallback.
+  - Verified by `tests/omni_defaults_test.cpp` (13 suites / 1,221+ checks) + `config_test` + `think_loop_breaker_test` + `think_exit_effort_muse_test` + `omni_cli_launch_test` + `hats_omni_test` + `hats_route_sampling_test` under GCC ASan+UBSan+LSan (`detect_leaks=1`, 0 fails, 0 leaks) with unanimous R2 dual clean-context approval (Gemini Neon XHigh + Amazon Ergo 1.0, `0 P0, 0 P1`).
+
 ---
 
 ## 6. Upstream Items Intentionally Skipped or Rejected (`DANGER` / Regressions)
@@ -224,7 +237,7 @@
 | **GCC 15.2 Release CTests** | Host Linux (`RAD_WITH_HIP=OFF`, `RAD_WITH_CUDA=OFF`) | **25/25 PASS** (`abi_layout_test` ABI `52u`, `chatparse_muse_test`, `think_close_parser_test`, `think_exit_effort_muse_test`, `hats_omni_test`, `hats_route_sampling_test`, `cvec_test`, `omni_defaults_test`, `config_test`, `server_test`, `sched_test`, `place_test`, `shipped_plugins_test`, `museglimmer_test`, `mistrallarge5_test`, and all 5 KTQ arch+claim suites) |
 | **GCC 15.2 Release `bw_selftest --cpu-dry-run`** | `bw_schema_probe.so` + `libref.so` | **384/384 PASS** (`0` failed, 100% op coverage) |
 | **GCC 15.2 ASan+UBSan+LSan (`detect_leaks=1`)** | `RelWithDebInfo` + `-fsanitize=address,undefined` | **25/25 CTests PASS (0 errors, 0 leaks)** + **`bw_selftest --cpu-dry-run` 384/384 PASS (0 leaks)** |
-| **Python Proxy & MCP Tests (`-W error::ResourceWarning`)** | `tests/test_omni_tool_proxy.py` + `tools/radiance_coproc_mcp/test_radiance_coproc_mcp.py` | **14/14 + 32/32 PASS** (`0` failures, `0` warnings; verified `--client-tools-exclusive` absent and `omni_*` tools coexist alongside caller tools) |
+| **Python Proxy & MCP Tests (`-W error::ResourceWarning`)** | `tests/test_omni_tool_proxy.py` + `tools/radiance_coproc_mcp/test_radiance_coproc_mcp.py` | **15/15 + 32/32 PASS** (`0` failures, `0` warnings; verified `--client-tools-exclusive` absent, `omni_*` tools coexist alongside caller tools, and top-level `reasoning_effort` / `reasoning` forwarded across single-turn & multi-round tool calls) |
 | **Real NVIDIA Blackwell `nvcc -arch=sm_120`** | `nvidia/cuda:12.8.1-devel-ubuntu24.04` (`nvcc 12.8.93`) | **PASS** — `libbw.so` (`target=sm_120, schemas=180, kernels=228`); non-vacuous `ptxas -v`: **`0` spill stores / `0` spill loads across all 122 entry kernels** in `bw_ktqi.cu`, `bw_ktqi_moe.cu`, `bw_ple_vision.cu`, `bw_ar.cu` |
 | **Blackwell `bw_selftest` + 5-way `rad-schemas` + `declare_matrix_test`** | Real `nvcc` `libbw.so` | `bw_selftest --cpu-dry-run` **384/384 PASS**; 5-way `rad-schemas` (`libref + libavx + spechub + bw_schema_probe + real libbw.so`): **408 shared ops, `0` disagree**; `RAD_DECLARE_MATRIX_ONLY=libbw declare_matrix_test`: **106/106 checks PASS, `0` device holes** |
 | **Unified Release HIP `gfx1201` Runtime** | `radiance-pr-abc-toolchain:20261117` (Clang 24 / ROCm 7.16, CPU-only) | Full stripped runtime installed cleanly (**`744M`** `< 900 MB`: all CLI binaries, 5 KTQ plugins, `libr4d.so`, `ktqi.so`, `ktqquant.so`, `radiance-omni-proxy`, `radiance-coproc-mcp`, 86 domain offline KBs / 87 skillpack manifests) |

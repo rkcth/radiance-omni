@@ -919,7 +919,7 @@ def run_with_omni_tools(
                         # Per-turn tool-capable admission cap preserves `reserve_floor` for synthesis
                         cur_max_tokens = max(1, rem_tokens - reserve_floor)
 
-            cur_extra_body = dict(extra_body) if extra_body else None
+            cur_extra_body = copy.deepcopy(extra_body) if extra_body else None
 
             if legacy_loop_compat:
                 cur_tool_choice = tool_choice

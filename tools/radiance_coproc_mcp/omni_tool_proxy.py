@@ -22,7 +22,8 @@ Strictly enforces:
     `mode=passthrough` relays SSE live line-by-line, while multi-round `omni_*` mode completes
     internal tool rounds before emitting the final SSE `chat.completion.chunk` stream so internal
     tool calls never leak to clients.
-  - Pass-through of `X-Radiance-Skillpacks` / `Authorization` headers and sampling fields.
+  - Pass-through of `X-Radiance-Skillpacks` / `Authorization` headers, sampling fields,
+    and reasoning controls (`reasoning_effort`, `reasoning`, `enable_thinking`, `thinking`, etc.).
   - Thread-safe warm `CoprocBackend` worker pool for concurrent suites (`c=8`).
 """
 
@@ -875,6 +876,15 @@ def make_handler(
                 "frequency_penalty",
                 "repetition_penalty",
                 "preserve_thinking",
+                "reasoning_effort",
+                "reasoning",
+                "enable_thinking",
+                "thinking",
+                "reasoning_format",
+                "thinking_token_budget",
+                "thinking_budget",
+                "thinking_budget_tokens",
+                "reasoning_budget_tokens",
                 "stop",
                 "chat_template_kwargs",
             ):

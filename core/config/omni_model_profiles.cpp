@@ -17,6 +17,7 @@ const char* kv_test_status_name(KvTestStatus s) {
         case KvTestStatus::UntestedSafeBf16:    return "untested-safe-bf16";
         case KvTestStatus::PinnedBf16Sensitive: return "pinned-bf16-sensitive";
         case KvTestStatus::VerifiedI8:          return "verified-i8";
+        case KvTestStatus::VerifiedFp8:         return "verified-fp8";
     }
     return "untested-safe-bf16";
 }
@@ -224,6 +225,46 @@ const std::vector<ModelDefaultProfile>& model_default_profiles() {
             ModelDraftPolicy::None,
             "",
         },
+
+        /* 8. Muse Glimmer 1.5 (`museglimmer` / `museglimmer_ktq`):
+         *    - Empirically verified i8 KV cache: 27/27 (100%) synthetic RULER (32K/64K/128K),
+         *      0.0006-0.0016 Top-20 KL (99.55% Top-1 @ 32K), 26/30 vs 25/30 Disjoint Dev,
+         *      2.2x capacity (6.6 KiB/tok), +38.8% @ 64K decode.
+         *    - Official sampling default: T=1.0, top_p=1.0, min_p=0.005.
+         *    - DFlash2 block drafter -> lossless draft-coupling=on + draft-verify=block
+         *      (+15.0% overall / +17.5% code, 4.172 tok/step across N=1,324, 0 leaks). */
+        ModelDefaultProfile{
+            "museglimmer-1.5",
+            "Muse Glimmer 1.5",
+            { "museglimmer", "museglimmer_ktq" },
+            { "museglimmer", "museglimmer15" },
+            std::string("i8"),
+            KvTestStatus::VerifiedI8,
+            "27/27 (100%) synthetic RULER (32K/64K/128K), 0.0006-0.0016 Top-20 KL (99.55% Top-1 @ 32K), 26/30 vs 25/30 Disjoint Dev, 2.2x capacity (6.6 KiB/tok), +38.8% @ 64K decode",
+            ModelSamplingDefaults{ 1.0f, 1.0f, std::nullopt, 0.005f, std::nullopt },
+            "Muse Glimmer 1.5 official sampling default (T=1.0, top_p=1.0, min_p=0.005)",
+            ModelDraftPolicy::MuseBlockVerify,
+            "DFlash2 -> lossless draft-coupling=on + draft-verify=block (+15.0% overall / +17.5% code, 4.172 tok/step across N=1,324, 0 leaks)",
+        },
+
+        /* 9. NemoChonk (`mistrallarge5` / `nemochonk_ktq`):
+         *    - Empirically verified native E4M3 fp8 KV cache: 18/18 (100%) synthetic RULER
+         *      (32K/64K/128K) vs 17/18 bf16, 20/20 (100%) Disjoint Dev, 100% Top-1 @ 1K,
+         *      matches checkpoint native dsa.fp8_kv_cache=1.
+         *    - Official sampling default: T=1.0, top_p=1.0, min_p=0.005. */
+        ModelDefaultProfile{
+            "nemochonk",
+            "NemoChonk (Mistral Large 5)",
+            { "mistrallarge5", "nemochonk_ktq" },
+            { "nemochonk", "mistrallarge5" },
+            std::string("fp8"),
+            KvTestStatus::VerifiedFp8,
+            "18/18 (100%) synthetic RULER (32K/64K/128K) vs 17/18 bf16, 20/20 (100%) Disjoint Dev, 100% Top-1 @ 1K, matches checkpoint native dsa.fp8_kv_cache=1",
+            ModelSamplingDefaults{ 1.0f, 1.0f, std::nullopt, 0.005f, std::nullopt },
+            "NemoChonk official sampling default (T=1.0, top_p=1.0, min_p=0.005)",
+            ModelDraftPolicy::None,
+            "",
+        },
     };
     return kProfiles;
 }
@@ -246,12 +287,13 @@ const ModelDefaultProfile* match_model_profile(const std::string& model_arch,
     }
 
     /* Pass 2 (fallback ONLY when arch_id is absent or "unknown"): normalized non-path
-     * model_name token match. Strictly refuses VerifiedI8 KV promotion and model-specific
-     * draft auto-policies via token fallback -- those ALWAYS require exact arch_id! */
+     * model_name token match. Strictly refuses VerifiedI8 / VerifiedFp8 KV promotion and
+     * model-specific draft auto-policies via token fallback -- those ALWAYS require exact arch_id! */
     const std::vector<std::string> tokens = tokenize_model_name(model_name);
     if (!tokens.empty()) {
         for (const ModelDefaultProfile& p : profiles) {
             if (p.kv_test_status == KvTestStatus::VerifiedI8 ||
+                p.kv_test_status == KvTestStatus::VerifiedFp8 ||
                 p.draft_policy != ModelDraftPolicy::None)
                 continue;
             for (const std::string& want : p.match_tokens) {

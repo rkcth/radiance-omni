@@ -17,6 +17,7 @@
 
 #ifdef RAD_OMNI_ONLY
 
+#include "rad_spechub.h"
 #include "util/json.h"
 
 #include <algorithm>
@@ -314,13 +315,16 @@ void resolve_defer_think_grammar(bool master_disabled, Config* cfg, ResolvedDefa
     out->entries.push_back(std::move(e));
 }
 
-/* ---- Wave-2 Rule: Empirically Verified Per-Model KV Cache Policy ----
+/* ---- Wave-2/v3.1.0 Rule: Empirically Verified Per-Model KV Cache Policy ----
  * Promotes kv-cache-dtype to "i8" ONLY when a matched ModelDefaultProfile carries
- * KvTestStatus::VerifiedI8 (backed by True-BF16 KLD + long-context NIAH verification),
- * AND master policy is active, AND execution mode is not deterministic/KLD/calib/capture.
+ * KvTestStatus::VerifiedI8 (backed by True-BF16 KLD + long-context NIAH/RULER verification),
+ * OR to "fp8" ONLY when a matched ModelDefaultProfile carries KvTestStatus::VerifiedFp8 AND
+ * the loaded arch plugin advertises `ctx.probe.kv_fp8_ok != 0`, AND master policy is active,
+ * AND execution mode is not deterministic/KLD/calib/capture.
  * KV-sensitive models (e.g. Inkling-2) are explicitly pinned to lossless "bf16"; untested
  * and unknown models safely remain on lossless "bf16". */
 void resolve_kv_cache_policy(const ModelDefaultProfile* profile,
+                             const AutoPolicyContext& ctx,
                              bool master_disabled,
                              bool cvec_capture,
                              Config* cfg,
@@ -330,13 +334,28 @@ void resolve_kv_cache_policy(const ModelDefaultProfile* profile,
         profile->kv_test_status == KvTestStatus::VerifiedI8 &&
         profile->kv_cache_dtype.has_value() &&
         (*profile->kv_cache_dtype == "i8");
+    const bool profile_wants_fp8 =
+        profile &&
+        profile->kv_test_status == KvTestStatus::VerifiedFp8 &&
+        profile->kv_cache_dtype.has_value() &&
+        (*profile->kv_cache_dtype == "fp8");
+    const bool profile_wants_verified = profile_wants_i8 || profile_wants_fp8;
+    const std::string target_kv =
+        profile_wants_fp8 ? "fp8" : (profile_wants_i8 ? "i8" : "");
+    const bool target_supported =
+        profile_wants_i8 || (profile_wants_fp8 && ctx.probe.kv_fp8_ok != 0);
     const bool profile_pins_bf16 =
         profile && (profile->kv_test_status == KvTestStatus::PinnedBf16Sensitive);
-    const bool mode_blocks_i8 =
+    const bool mode_blocks_verified =
         cfg->deterministic || cfg->kld() || cfg->calib() || cvec_capture;
-    const bool policy_promotes_i8 = profile_wants_i8 && !master_disabled && !mode_blocks_i8;
+    const bool policy_promotes =
+        profile_wants_verified && target_supported && !master_disabled && !mode_blocks_verified;
     const bool given = has_user_flag(*cfg, "--kv-cache-dtype");
     const std::string cur_val = cfg->kv_cache_dtype.empty() ? "bf16" : cfg->kv_cache_dtype;
+    const std::string opt_in_hint =
+        (profile_wants_fp8 && target_supported)
+            ? "--kv-cache-dtype fp8"
+            : (profile_wants_fp8 ? "--kv-cache-dtype bf16" : "--kv-cache-dtype i8");
 
     ResolvedDefault e;
     e.key        = "kv-cache-dtype";
@@ -345,11 +364,12 @@ void resolve_kv_cache_policy(const ModelDefaultProfile* profile,
     if (given) {
         e.value = cur_val;
         if (cur_val == "bf16") {
-            e.opt_out_hint   = "--kv-cache-dtype i8";
+            e.opt_out_hint   = opt_in_hint;
             e.is_lossy_guard = true;
-            if (policy_promotes_i8) {
+            if (policy_promotes) {
                 e.source = DefaultSource::OptOut;
-                e.reason = "explicitly opted out of verified model-profile i8 KV cache (--kv-cache-dtype bf16)";
+                e.reason = "explicitly opted out of verified model-profile " + target_kv +
+                           " KV cache (--kv-cache-dtype bf16)";
             } else {
                 e.source = DefaultSource::LegacyOptinIgnored;
                 e.reason = profile_pins_bf16
@@ -357,11 +377,12 @@ void resolve_kv_cache_policy(const ModelDefaultProfile* profile,
                                : "matches lossless bf16 default";
             }
             e.changed_from_base = false;
-        } else if (policy_promotes_i8 && cur_val == "i8") {
+        } else if (policy_promotes && cur_val == target_kv) {
             e.opt_out_hint      = "--kv-cache-dtype bf16";
             e.is_lossy_guard    = false;
             e.source            = DefaultSource::LegacyOptinIgnored;
-            e.reason            = "matches verified model-profile i8 KV default (" + profile->kv_evidence + ")";
+            e.reason            = "matches verified model-profile " + target_kv +
+                                  " KV default (" + profile->kv_evidence + ")";
             e.changed_from_base = true;
         } else {
             e.opt_out_hint      = "--kv-cache-dtype bf16";
@@ -370,25 +391,32 @@ void resolve_kv_cache_policy(const ModelDefaultProfile* profile,
             e.reason            = "explicit user KV cache dtype override";
             e.changed_from_base = (cur_val != "bf16");
         }
-    } else if (policy_promotes_i8) {
-        cfg->kv_cache_dtype = "i8";
+    } else if (policy_promotes) {
+        cfg->kv_cache_dtype = target_kv;
         cfg->given["--kv-cache-dtype"] = "omni-auto (model-profile: " + profile->profile_id + ")";
-        e.value             = "i8";
+        e.value             = target_kv;
         e.opt_out_hint      = "--kv-cache-dtype bf16";
         e.is_lossy_guard    = false;
         e.source            = DefaultSource::AutoModel;
         e.reason            = "verified model profile '" + profile->profile_id + "' (" + profile->kv_evidence + ")";
         e.changed_from_base = true;
-    } else if (profile_wants_i8 && master_disabled) {
+    } else if (profile_wants_verified && !target_supported) {
         e.value             = "bf16";
-        e.opt_out_hint      = "--kv-cache-dtype i8";
+        e.opt_out_hint      = "--kv-cache-dtype bf16";
+        e.is_lossy_guard    = false;
+        e.source            = DefaultSource::BaseDefault;
+        e.reason            = "kept lossless bf16 (loaded arch plugin did not advertise kv_fp8_ok)";
+        e.changed_from_base = false;
+    } else if (profile_wants_verified && master_disabled) {
+        e.value             = "bf16";
+        e.opt_out_hint      = opt_in_hint;
         e.is_lossy_guard    = true;
         e.source            = DefaultSource::OptOut;
         e.reason            = "reverted to lossless bf16 via --no-omni-defaults";
         e.changed_from_base = false;
-    } else if (profile_wants_i8 && mode_blocks_i8) {
+    } else if (profile_wants_verified && mode_blocks_verified) {
         e.value             = "bf16";
-        e.opt_out_hint      = "--kv-cache-dtype i8";
+        e.opt_out_hint      = opt_in_hint;
         e.is_lossy_guard    = true;
         e.source            = DefaultSource::BaseDefault;
         e.reason            = "pinned lossless bf16 for deterministic/KLD/calib/capture mode";
@@ -801,25 +829,178 @@ void resolve_qwen4_dflash2(const ModelDefaultProfile* profile,
         }
     } else {
         /* Non-Qwen4 DFlash2 model: keep stock fixed draft-depth until empirically verified. */
-        ResolvedDefault e;
-        e.key          = "draft-depth";
-        e.base_value   = "fixed";
-        e.value        = cfg->draft_depth_adaptive ? "adaptive" : "fixed";
-        e.opt_out_hint = "--draft-depth fixed";
-        if (user_depth && cfg->draft_depth_adaptive) {
-            e.source            = DefaultSource::UserOverride;
-            e.reason            = "explicitly enabled by user";
-            e.changed_from_base = true;
-        } else if (user_depth) {
-            e.source            = DefaultSource::LegacyOptinIgnored;
-            e.reason            = "matches base fixed default";
-            e.changed_from_base = false;
-        } else {
-            e.source            = DefaultSource::BaseDefault;
-            e.reason            = "kept fixed (adaptive depth auto-policy verified for qwen4exp DFlash2 only)";
-            e.changed_from_base = false;
+        {
+            ResolvedDefault e;
+            e.key          = "draft-depth";
+            e.base_value   = "fixed";
+            e.value        = cfg->draft_depth_adaptive ? "adaptive" : "fixed";
+            e.opt_out_hint = "--draft-depth fixed";
+            if (user_depth && cfg->draft_depth_adaptive) {
+                e.source            = DefaultSource::UserOverride;
+                e.reason            = "explicitly enabled by user";
+                e.changed_from_base = true;
+            } else if (user_depth) {
+                e.source            = DefaultSource::LegacyOptinIgnored;
+                e.reason            = "matches base fixed default";
+                e.changed_from_base = false;
+            } else {
+                e.source            = DefaultSource::BaseDefault;
+                e.reason            = "kept fixed (adaptive depth auto-policy verified for qwen4exp DFlash2 only)";
+                e.changed_from_base = false;
+            }
+            out->entries.push_back(std::move(e));
         }
-        out->entries.push_back(std::move(e));
+
+        /* Muse Glimmer 1.5 DFlash2: lossless --draft-coupling on + --draft-verify block
+         * (+15.0% overall / +17.5% code, 4.172 tok/step across N=1,324, 0 leaks).
+         * Strictly respects user --draft-coupling / --draft-verify / incompatible drafting flags,
+         * --no-omni-defaults, --deterministic/KLD/calib/capture, and couple_ops_ready. */
+        const bool profile_auto_muse =
+            profile && (profile->draft_policy == ModelDraftPolicy::MuseBlockVerify) &&
+            (ctx.probe.draft_depth > 0);
+        if (profile_auto_muse) {
+            const bool user_verify = has_user_flag(*cfg, "--draft-verify");
+            const int eff_muse_n_spec = user_nspec_explicit ? cfg->n_spec : ctx.probe.draft_depth;
+            const bool muse_depth_supported =
+                eff_muse_n_spec > 0 && eff_muse_n_spec <= (int)RAD_MTP_COUPLE_MAX_ROUNDS;
+            const bool mode_blocks_block_verify =
+                cfg->deterministic || cfg->kld() || cfg->calib() || cvec_capture ||
+                forced_spec_zero || !muse_depth_supported ||
+                cfg->spec_ngram > 0 ||
+                cfg->draft_suffix ||
+                cfg->grammar_jump_forward ||
+                cfg->draft_depth_adaptive ||
+                cfg->draft_verify_traversal ||
+                cfg->draft_window != DraftWindow::Fixed ||
+                ctx.probe.tree_pays != 0 ||
+                !couple_ops_ready;
+            const bool muse_policy_active = !master_disabled && !mode_blocks_block_verify;
+            const bool muse_user_blocks =
+                user_coupling || user_verify || cfg->spec_online_estimator ||
+                (user_depth && cfg->draft_depth_adaptive);
+            const bool muse_auto_apply = muse_policy_active && !muse_user_blocks;
+            const bool muse_user_matches_auto =
+                !cfg->spec_online_estimator &&
+                !(user_depth && cfg->draft_depth_adaptive) &&
+                !(user_coupling && !cfg->draft_coupling) &&
+                user_verify && cfg->draft_verify_block;
+
+            if (muse_auto_apply) {
+                cfg->draft_coupling = true;
+                cfg->given["--draft-coupling"] = "omni-auto (museglimmer-1.5 DFlash2)";
+                cfg->draft_verify_block = true;
+                cfg->given["--draft-verify"] = "omni-auto (museglimmer-1.5 DFlash2)";
+            }
+
+            /* 1. draft-coupling */
+            {
+                ResolvedDefault e;
+                e.key          = "draft-coupling";
+                e.base_value   = "off";
+                e.opt_out_hint = "--draft-coupling off";
+                if (user_coupling && !cfg->draft_coupling) {
+                    e.value             = "off";
+                    e.source            = muse_policy_active ? DefaultSource::OptOut
+                                                             : DefaultSource::LegacyOptinIgnored;
+                    e.reason            = muse_policy_active
+                                              ? "explicitly disabled by user (--draft-coupling off)"
+                                              : "matches base off default";
+                    e.changed_from_base = false;
+                } else if (user_coupling && cfg->draft_coupling) {
+                    e.value             = "on";
+                    e.source            = (muse_policy_active && muse_user_matches_auto)
+                                              ? DefaultSource::LegacyOptinIgnored
+                                              : DefaultSource::UserOverride;
+                    e.reason            = (muse_policy_active && muse_user_matches_auto)
+                                              ? "matches Muse Glimmer 1.5 DFlash2 lossless coupled block-verify default"
+                                              : "explicitly enabled by user";
+                    e.changed_from_base = true;
+                } else if (muse_auto_apply) {
+                    e.value             = "on";
+                    e.source            = DefaultSource::AutoModel;
+                    e.reason            = "Muse Glimmer 1.5 DFlash2 lossless coupled block verify (+15.0% overall / +17.5% code, 4.172 tok/step)";
+                    e.changed_from_base = true;
+                } else if (cfg->draft_coupling) {
+                    e.value             = "on";
+                    e.source            = (muse_policy_active && muse_user_matches_auto)
+                                              ? DefaultSource::LegacyOptinIgnored
+                                              : DefaultSource::UserOverride;
+                    e.reason            = (muse_policy_active && muse_user_matches_auto)
+                                              ? "matches Muse Glimmer 1.5 DFlash2 lossless coupled block-verify default"
+                                              : "implied by user --draft-verify / --draft-depth adaptive / --spec-online-estimator on";
+                    e.changed_from_base = true;
+                } else if (master_disabled && !mode_blocks_block_verify && !muse_user_blocks) {
+                    e.value             = "off";
+                    e.source            = DefaultSource::OptOut;
+                    e.reason            = "reverted to off via --no-omni-defaults";
+                    e.changed_from_base = false;
+                } else {
+                    e.value             = "off";
+                    e.source            = DefaultSource::BaseDefault;
+                    e.reason            = !couple_ops_ready
+                                              ? "inactive (coupled DFlash2 ops unavailable on backend)"
+                                              : (user_verify
+                                                     ? "kept off because user explicitly configured --draft-verify"
+                                                     : "inactive for current execution mode");
+                    e.changed_from_base = false;
+                }
+                out->entries.push_back(std::move(e));
+            }
+
+            /* 2. draft-verify */
+            {
+                const std::string cur_verify =
+                    cfg->draft_verify_block ? "block"
+                                            : (cfg->draft_verify_traversal ? "traversal" : "token");
+                ResolvedDefault e;
+                e.key          = "draft-verify";
+                e.base_value   = "token";
+                e.opt_out_hint = "--draft-verify token";
+                if (user_verify && cfg->draft_verify_block) {
+                    e.value             = "block";
+                    e.source            = (muse_policy_active && muse_user_matches_auto)
+                                              ? DefaultSource::LegacyOptinIgnored
+                                              : DefaultSource::UserOverride;
+                    e.reason            = (muse_policy_active && muse_user_matches_auto)
+                                              ? "matches Muse Glimmer 1.5 DFlash2 lossless block-verify default (+15.0% overall / +17.5% code)"
+                                              : "explicitly enabled by user";
+                    e.changed_from_base = true;
+                } else if (user_verify && cfg->draft_verify_traversal) {
+                    e.value             = "traversal";
+                    e.source            = DefaultSource::UserOverride;
+                    e.reason            = "explicitly selected by user (--draft-verify traversal)";
+                    e.changed_from_base = true;
+                } else if (user_verify) {
+                    e.value             = "token";
+                    e.source            = muse_policy_active ? DefaultSource::OptOut
+                                                             : DefaultSource::LegacyOptinIgnored;
+                    e.reason            = muse_policy_active
+                                              ? "explicitly opted out of Muse Glimmer 1.5 block verify (--draft-verify token)"
+                                              : "matches base token verify default";
+                    e.changed_from_base = false;
+                } else if (muse_auto_apply) {
+                    e.value             = "block";
+                    e.source            = DefaultSource::AutoModel;
+                    e.reason            = "Muse Glimmer 1.5 DFlash2 lossless block verification (+15.0% overall / +17.5% code, 4.172 tok/step, 0 leaks)";
+                    e.changed_from_base = true;
+                } else if (master_disabled && !mode_blocks_block_verify && !muse_user_blocks) {
+                    e.value             = "token";
+                    e.source            = DefaultSource::OptOut;
+                    e.reason            = "reverted to token via --no-omni-defaults";
+                    e.changed_from_base = false;
+                } else {
+                    e.value             = cur_verify;
+                    e.source            = DefaultSource::BaseDefault;
+                    e.reason            = !couple_ops_ready
+                                              ? "kept token (coupled DFlash2 ops unavailable on backend)"
+                                              : (user_coupling
+                                                     ? "kept token because user explicitly configured --draft-coupling"
+                                                     : "kept token for current execution mode");
+                    e.changed_from_base = (cur_verify != "token");
+                }
+                out->entries.push_back(std::move(e));
+            }
+        }
     }
 
     /* spec-verify-budget (remains strictly opt-in 0 unless explicitly set by user) */
@@ -2305,7 +2486,7 @@ void resolve_auto_defaults(const AutoPolicyContext& ctx,
      * KV prefix-cache / hardware / kernel reflection so checkpoint-draft-window, bw-kv-raw8, and
      * spechub-chain see final effective state). */
     resolve_defer_think_grammar(out->master_disabled, cfg, out);
-    resolve_kv_cache_policy(profile, out->master_disabled, cvec_capture, cfg, out);
+    resolve_kv_cache_policy(profile, out->ctx, out->master_disabled, cvec_capture, cfg, out);
     resolve_qwen4_serial_mtp(profile, out->ctx, out->master_disabled, cvec_capture, cfg, out);
     resolve_qwen4_dflash2(profile, out->ctx, out->master_disabled, cvec_capture, cfg, out);
     resolve_kv_prefix_defaults(out->ctx, out->master_disabled, cvec_capture, cfg, out);

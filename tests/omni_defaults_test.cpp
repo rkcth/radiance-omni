@@ -2434,6 +2434,443 @@ TEST(hats_route_sampling_and_tools_neutral_auto_defaults) {
     }
 }
 
+/* 12. v3.1.0 empirically-verified model profiles: Muse Glimmer 1.5 (VerifiedI8 + DFlash2
+ *     lossless draft-coupling=on + draft-verify=block + T=1.0/top_p=1.0/min_p=0.005) and
+ *     NemoChonk (VerifiedFp8 + T=1.0/top_p=1.0/min_p=0.005), opt-outs, & mode safety. */
+TEST(v310_museglimmer_and_nemochonk_verified_profiles) {
+    EnvGuard eg("RADIANCE_OMNI_DEFAULTS");
+    eg.unset();
+    const auto empty_env = map_env({});
+
+    auto make_muse_ctx = [](const char* arch = "museglimmer", bool with_df2 = true) {
+        omni::AutoPolicyContext ctx;
+        ctx.gpu_arch                = "gfx1201";
+        ctx.device_backend          = "aql";
+        ctx.n_cards                 = 2;
+        ctx.min_card_vram_bytes     = 32LL << 30;
+        ctx.host_mem_avail_bytes    = 64LL << 30;
+        ctx.tp                      = 2;
+        ctx.p2p_ok                  = true;
+        ctx.model_arch              = arch;
+        ctx.container_kind          = "omni";
+        ctx.has_dflash2             = with_df2;
+        ctx.has_dflash2_act_i8      = with_df2;
+        ctx.has_dflash_couple_ops   = with_df2;
+        ctx.has_spechub_device      = true;
+        ctx.probe.draft_depth       = with_df2 ? 15 : 0;
+        ctx.probe.draft_depth_fixed = with_df2 ? 1 : 0;
+        ctx.probe.chain_pays        = RAD_CHAIN_ALWAYS;
+        ctx.probe.control_vector_ok = 1;
+        return ctx;
+    };
+
+    auto make_nemochonk_ctx = [](const char* arch = "mistrallarge5") {
+        omni::AutoPolicyContext ctx;
+        ctx.gpu_arch                = "gfx1201";
+        ctx.device_backend          = "aql";
+        ctx.n_cards                 = 2;
+        ctx.min_card_vram_bytes     = 32LL << 30;
+        ctx.host_mem_avail_bytes    = 64LL << 30;
+        ctx.tp                      = 2;
+        ctx.p2p_ok                  = true;
+        ctx.model_arch              = arch;
+        ctx.container_kind          = "omni";
+        ctx.has_dflash2             = false;
+        ctx.probe.kv_fp8_ok         = 1;
+        ctx.probe.draft_depth       = 3;
+        ctx.probe.draft_depth_fixed = 0;
+        ctx.probe.chain_pays        = RAD_CHAIN_ALWAYS;
+        ctx.probe.control_vector_ok = 1;
+        return ctx;
+    };
+
+    /* 1. Muse Glimmer 1.5 (`museglimmer` & `museglimmer_ktq`): VerifiedI8 + DFlash2
+     *    lossless draft-coupling=on + draft-verify=block + official sampling (min_p=0.005). */
+    for (const char* arch : { "museglimmer", "museglimmer_ktq" }) {
+        const auto ctx = make_muse_ctx(arch, /*with_df2=*/true);
+        Config c;
+        REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(ctx, &c, &rd, empty_env);
+
+        CHECK_EQ(c.kv_cache_dtype, std::string("i8"));
+        CHECK(c.draft_coupling);
+        CHECK(c.draft_verify_block);
+        CHECK(!c.draft_depth_adaptive);
+        CHECK(!c.draft_suffix);
+        CHECK_EQ(c.n_spec, -1);  /* never mutates Muse DFlash2 depth (stays probe's 15) */
+        CHECK_EQ(rd.effective_n_spec, 15);
+        CHECK_EQ(rd.model_profile.profile_id, std::string("museglimmer-1.5"));
+        CHECK_EQ(rd.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI8);
+        CHECK_EQ(rd.model_profile.kv_cache_dtype, std::string("i8"));
+        CHECK_NEAR(rd.model_profile.effective_sampling.temp, 1.0f, 1e-6);
+        CHECK_NEAR(rd.model_profile.effective_sampling.top_p, 1.0f, 1e-6);
+        CHECK_NEAR(rd.model_profile.effective_sampling.min_p, 0.005f, 1e-6);
+
+        REQUIRE(rd.find("kv-cache-dtype") != nullptr);
+        CHECK_EQ(rd.find("kv-cache-dtype")->value, std::string("i8"));
+        CHECK_EQ(rd.find("kv-cache-dtype")->source, omni::DefaultSource::AutoModel);
+        CHECK(!rd.find("kv-cache-dtype")->is_lossy_guard);
+
+        REQUIRE(rd.find("draft-coupling") != nullptr);
+        CHECK_EQ(rd.find("draft-coupling")->value, std::string("on"));
+        CHECK_EQ(rd.find("draft-coupling")->source, omni::DefaultSource::AutoModel);
+
+        REQUIRE(rd.find("draft-verify") != nullptr);
+        CHECK_EQ(rd.find("draft-verify")->value, std::string("block"));
+        CHECK_EQ(rd.find("draft-verify")->source, omni::DefaultSource::AutoModel);
+
+        REQUIRE(rd.find("default-min-p") != nullptr);
+        CHECK_EQ(rd.find("default-min-p")->value, std::string("0.005"));
+        CHECK_EQ(rd.find("default-min-p")->source, omni::DefaultSource::AutoModel);
+
+        /* Auto-enabled draft-coupling activates spechub-chain on AQL! */
+        REQUIRE(rd.find("spechub-chain") != nullptr);
+        CHECK_EQ(rd.find("spechub-chain")->value, std::string("on"));
+
+        const std::string blk = rd.format_startup_block();
+        CHECK(blk.find("profile  : museglimmer-1.5 (kv=i8 [verified-i8]") != std::string::npos);
+        CHECK(blk.find("min_p=0.005") != std::string::npos);
+        CHECK(blk.find("draft-verify=block [auto-model]") != std::string::npos);
+
+        const json j = json::parse(rd.to_json());
+        CHECK_EQ(j["model_profile"].value("id", ""), std::string("museglimmer-1.5"));
+        CHECK_EQ(j["model_profile"].value("kv_test_status", ""), std::string("verified-i8"));
+        CHECK_NEAR(j["model_profile"]["sampling_defaults"].value("min_p", -1.0), 0.005, 1e-6);
+        CHECK_EQ(j["settings"]["draft-verify"].value("value", ""), std::string("block"));
+        CHECK(!omni::evaluate_kv_vram_advisory(c, 8192, 131072, &rd));
+    }
+
+    /* 2. Muse Glimmer 1.5 opt-outs, overrides, legacy opt-ins, and incompatible flags. */
+    {
+        const auto ctx = make_muse_ctx("museglimmer", /*with_df2=*/true);
+
+        /* Explicit --kv-cache-dtype bf16 opts out cleanly (no redundant i8 advisory) */
+        Config c_kv;
+        REQUIRE_EQ(parse_cli({ "--kv-cache-dtype", "bf16" }, &c_kv), RAD_OK);
+        omni::ResolvedDefaults rd_kv;
+        omni::resolve_auto_defaults(ctx, &c_kv, &rd_kv, empty_env);
+        CHECK_EQ(c_kv.kv_cache_dtype, std::string("bf16"));
+        CHECK_EQ(rd_kv.find("kv-cache-dtype")->source, omni::DefaultSource::OptOut);
+        CHECK(c_kv.draft_coupling);
+        CHECK(c_kv.draft_verify_block);
+        CHECK(!omni::evaluate_kv_vram_advisory(c_kv, 8192, 131072, &rd_kv));
+
+        /* Explicit --draft-coupling off prevents both draft-coupling and draft-verify=block */
+        Config c_nocoup;
+        REQUIRE_EQ(parse_cli({ "--draft-coupling", "off" }, &c_nocoup), RAD_OK);
+        omni::ResolvedDefaults rd_nocoup;
+        omni::resolve_auto_defaults(ctx, &c_nocoup, &rd_nocoup, empty_env);
+        CHECK(!c_nocoup.draft_coupling);
+        CHECK(!c_nocoup.draft_verify_block);
+        CHECK_EQ(rd_nocoup.find("draft-coupling")->source, omni::DefaultSource::OptOut);
+        CHECK_EQ(rd_nocoup.find("draft-verify")->value, std::string("token"));
+        CHECK_EQ(rd_nocoup.find("draft-verify")->source, omni::DefaultSource::BaseDefault);
+
+        /* Explicit --draft-verify token opts out cleanly without enabling draft-coupling */
+        Config c_tok;
+        REQUIRE_EQ(parse_cli({ "--draft-verify", "token" }, &c_tok), RAD_OK);
+        omni::ResolvedDefaults rd_tok;
+        omni::resolve_auto_defaults(ctx, &c_tok, &rd_tok, empty_env);
+        CHECK(!c_tok.draft_coupling);
+        CHECK(!c_tok.draft_verify_block);
+        CHECK_EQ(rd_tok.find("draft-verify")->value, std::string("token"));
+        CHECK_EQ(rd_tok.find("draft-verify")->source, omni::DefaultSource::OptOut);
+        CHECK_EQ(rd_tok.find("draft-coupling")->value, std::string("off"));
+        CHECK_EQ(rd_tok.find("draft-coupling")->source, omni::DefaultSource::BaseDefault);
+
+        /* Explicit --draft-coupling on alone keeps token verify (does NOT silently force block) */
+        Config c_conly;
+        REQUIRE_EQ(parse_cli({ "--draft-coupling", "on" }, &c_conly), RAD_OK);
+        omni::ResolvedDefaults rd_conly;
+        omni::resolve_auto_defaults(ctx, &c_conly, &rd_conly, empty_env);
+        CHECK(c_conly.draft_coupling);
+        CHECK(!c_conly.draft_verify_block);
+        CHECK_EQ(rd_conly.find("draft-coupling")->source, omni::DefaultSource::UserOverride);
+        CHECK_EQ(rd_conly.find("draft-verify")->value, std::string("token"));
+
+        /* Explicit --draft-verify block (with or without --draft-coupling on) -> LegacyOptinIgnored */
+        Config c_leg;
+        REQUIRE_EQ(parse_cli({ "--draft-verify", "block" }, &c_leg), RAD_OK);
+        omni::ResolvedDefaults rd_leg;
+        omni::resolve_auto_defaults(ctx, &c_leg, &rd_leg, empty_env);
+        CHECK(c_leg.draft_coupling);
+        CHECK(c_leg.draft_verify_block);
+        CHECK_EQ(rd_leg.find("draft-coupling")->source, omni::DefaultSource::LegacyOptinIgnored);
+        CHECK_EQ(rd_leg.find("draft-verify")->source, omni::DefaultSource::LegacyOptinIgnored);
+
+        /* Explicit --draft-verify traversal --draft-coupling on -> UserOverride */
+        Config c_trav;
+        REQUIRE_EQ(parse_cli({ "--draft-coupling", "on", "--draft-verify", "traversal" }, &c_trav), RAD_OK);
+        omni::ResolvedDefaults rd_trav;
+        omni::resolve_auto_defaults(ctx, &c_trav, &rd_trav, empty_env);
+        CHECK(c_trav.draft_coupling);
+        CHECK(c_trav.draft_verify_traversal);
+        CHECK(!c_trav.draft_verify_block);
+        CHECK_EQ(rd_trav.find("draft-verify")->value, std::string("traversal"));
+        CHECK_EQ(rd_trav.find("draft-verify")->source, omni::DefaultSource::UserOverride);
+
+        /* Incompatible flags (--draft-depth adaptive, --grammar-jump-forward on, --draft-suffix on,
+         * --num-speculative-tokens 0, and --num-speculative-tokens 31 > RAD_MTP_COUPLE_MAX_ROUNDS)
+         * MUST NOT auto-enable draft-coupling / draft-verify=block! */
+        for (const auto& flags : std::vector<std::initializer_list<const char*>>{
+                 { "--draft-depth", "adaptive" },
+                 { "--grammar-jump-forward", "on" },
+                 { "--draft-suffix", "on" },
+                 { "--num-speculative-tokens", "0" },
+                 { "--num-speculative-tokens", "31" },
+             }) {
+            Config cx;
+            REQUIRE_EQ(parse_cli(flags, &cx), RAD_OK);
+            omni::ResolvedDefaults rdx;
+            omni::resolve_auto_defaults(ctx, &cx, &rdx, empty_env);
+            CHECK(!cx.draft_verify_block);
+        }
+
+        /* Probe depth > RAD_MTP_COUPLE_MAX_ROUNDS (15), e.g. block_size=32 (draft_depth=31),
+         * MUST NOT auto-enable draft-coupling or draft-verify=block (would fail RAD_E_UNSUPPORTED). */
+        auto deep_ctx = ctx;
+        deep_ctx.probe.draft_depth = 31;
+        Config c_deep;
+        REQUIRE_EQ(parse_cli({}, &c_deep), RAD_OK);
+        omni::ResolvedDefaults rd_deep;
+        omni::resolve_auto_defaults(deep_ctx, &c_deep, &rd_deep, empty_env);
+        CHECK(!c_deep.draft_coupling);
+        CHECK(!c_deep.draft_verify_block);
+        CHECK_EQ(rd_deep.find("draft-verify")->value, std::string("token"));
+        CHECK_EQ(rd_deep.find("draft-verify")->source, omni::DefaultSource::BaseDefault);
+
+        /* Missing coupled DFlash2 ops or tree_pays=1 -> keeps coupling/block off */
+        auto no_ops = ctx;
+        no_ops.has_dflash_couple_ops = false;
+        Config c_noops;
+        REQUIRE_EQ(parse_cli({}, &c_noops), RAD_OK);
+        omni::ResolvedDefaults rd_noops;
+        omni::resolve_auto_defaults(no_ops, &c_noops, &rd_noops, empty_env);
+        CHECK(!c_noops.draft_coupling);
+        CHECK(!c_noops.draft_verify_block);
+
+        auto tree_ctx = ctx;
+        tree_ctx.probe.tree_pays = 1;
+        Config c_tree;
+        REQUIRE_EQ(parse_cli({}, &c_tree), RAD_OK);
+        omni::ResolvedDefaults rd_tree;
+        omni::resolve_auto_defaults(tree_ctx, &c_tree, &rd_tree, empty_env);
+        CHECK(!c_tree.draft_coupling);
+        CHECK(!c_tree.draft_verify_block);
+
+        /* Standalone Muse trunk without DFlash2: promotes i8 KV, leaves drafting untouched */
+        const auto trunk_ctx = make_muse_ctx("museglimmer", /*with_df2=*/false);
+        Config c_trunk;
+        REQUIRE_EQ(parse_cli({}, &c_trunk), RAD_OK);
+        omni::ResolvedDefaults rd_trunk;
+        omni::resolve_auto_defaults(trunk_ctx, &c_trunk, &rd_trunk, empty_env);
+        CHECK_EQ(c_trunk.kv_cache_dtype, std::string("i8"));
+        CHECK(!c_trunk.draft_coupling);
+        CHECK(!c_trunk.draft_verify_block);
+        CHECK(rd_trunk.find("draft-verify") == nullptr);
+    }
+
+    /* 3. Muse Glimmer 1.5 deterministic / KLD / calib / capture / --no-omni-defaults safety. */
+    {
+        const auto ctx = make_muse_ctx("museglimmer", /*with_df2=*/true);
+
+        Config c_off;
+        REQUIRE_EQ(parse_cli({ "--no-omni-defaults" }, &c_off), RAD_OK);
+        omni::ResolvedDefaults rd_off;
+        omni::resolve_auto_defaults(ctx, &c_off, &rd_off, empty_env);
+        CHECK_EQ(c_off.kv_cache_dtype, std::string("bf16"));
+        CHECK(!c_off.draft_coupling);
+        CHECK(!c_off.draft_verify_block);
+        CHECK_NEAR(rd_off.model_profile.effective_sampling.min_p, 0.0f, 1e-6);
+        CHECK_EQ(rd_off.find("kv-cache-dtype")->source, omni::DefaultSource::OptOut);
+        CHECK_EQ(rd_off.find("draft-coupling")->source, omni::DefaultSource::OptOut);
+        CHECK_EQ(rd_off.find("draft-verify")->source, omni::DefaultSource::OptOut);
+        CHECK_EQ(rd_off.find("default-min-p")->source, omni::DefaultSource::OptOut);
+
+        Config c_det;
+        REQUIRE_EQ(parse_cli({ "--deterministic" }, &c_det), RAD_OK);
+        omni::ResolvedDefaults rd_det;
+        omni::resolve_auto_defaults(ctx, &c_det, &rd_det, empty_env);
+        CHECK_EQ(c_det.kv_cache_dtype, std::string("bf16"));
+        CHECK(!c_det.draft_coupling);
+        CHECK(!c_det.draft_verify_block);
+
+        Config c_kld;
+        REQUIRE_EQ(parse_cli({ "--kld-record", "/tmp/ref", "--kld-corpus", "/tmp/c.jsonl" }, &c_kld), RAD_OK);
+        omni::ResolvedDefaults rd_kld;
+        omni::resolve_auto_defaults(ctx, &c_kld, &rd_kld, empty_env);
+        CHECK_EQ(c_kld.kv_cache_dtype, std::string("bf16"));
+        CHECK(!c_kld.draft_coupling);
+        CHECK(!c_kld.draft_verify_block);
+
+        Config c_cal;
+        REQUIRE_EQ(parse_cli({ "--calib-corpus", "/tmp/c.jsonl", "--calib-dir", "/tmp/d" }, &c_cal), RAD_OK);
+        omni::ResolvedDefaults rd_cal;
+        omni::resolve_auto_defaults(ctx, &c_cal, &rd_cal, empty_env);
+        CHECK_EQ(c_cal.kv_cache_dtype, std::string("bf16"));
+        CHECK(!c_cal.draft_coupling);
+        CHECK(!c_cal.draft_verify_block);
+
+        Config c_cap;
+        REQUIRE_EQ(parse_cli({}, &c_cap), RAD_OK);
+        omni::ResolvedDefaults rd_cap;
+        omni::resolve_auto_defaults(ctx, &c_cap, &rd_cap,
+                                    map_env({ { "RADIANCE_CVEC_CAPTURE_FILE", "/tmp/cap.bin" } }));
+        CHECK_EQ(c_cap.kv_cache_dtype, std::string("bf16"));
+        CHECK(!c_cap.draft_coupling);
+        CHECK(!c_cap.draft_verify_block);
+    }
+
+    /* 4. NemoChonk (`mistrallarge5` & `nemochonk_ktq`): VerifiedFp8 + official sampling. */
+    for (const char* arch : { "mistrallarge5", "nemochonk_ktq" }) {
+        const auto ctx = make_nemochonk_ctx(arch);
+        Config c;
+        REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(ctx, &c, &rd, empty_env);
+
+        CHECK_EQ(c.kv_cache_dtype, std::string("fp8"));
+        CHECK_EQ(rd.model_profile.profile_id, std::string("nemochonk"));
+        CHECK_EQ(rd.model_profile.kv_test_status, omni::KvTestStatus::VerifiedFp8);
+        CHECK_EQ(rd.model_profile.kv_cache_dtype, std::string("fp8"));
+        CHECK_NEAR(rd.model_profile.effective_sampling.temp, 1.0f, 1e-6);
+        CHECK_NEAR(rd.model_profile.effective_sampling.top_p, 1.0f, 1e-6);
+        CHECK_NEAR(rd.model_profile.effective_sampling.min_p, 0.005f, 1e-6);
+
+        REQUIRE(rd.find("kv-cache-dtype") != nullptr);
+        CHECK_EQ(rd.find("kv-cache-dtype")->value, std::string("fp8"));
+        CHECK_EQ(rd.find("kv-cache-dtype")->source, omni::DefaultSource::AutoModel);
+        CHECK_EQ(rd.find("kv-cache-dtype")->opt_out_hint, std::string("--kv-cache-dtype bf16"));
+        CHECK(!rd.find("kv-cache-dtype")->is_lossy_guard);
+
+        REQUIRE(rd.find("default-min-p") != nullptr);
+        CHECK_EQ(rd.find("default-min-p")->value, std::string("0.005"));
+        CHECK_EQ(rd.find("default-min-p")->source, omni::DefaultSource::AutoModel);
+
+        const std::string blk = rd.format_startup_block();
+        CHECK(blk.find("profile  : nemochonk (kv=fp8 [verified-fp8]") != std::string::npos);
+        CHECK(blk.find("min_p=0.005") != std::string::npos);
+        for (const std::string& line : rd.format_startup_lines()) {
+            if (line.find("lossy    :") != std::string::npos)
+                CHECK(line.find("kv-cache-dtype") == std::string::npos);
+        }
+
+        const json j = json::parse(rd.to_json());
+        CHECK_EQ(j["model_profile"].value("id", ""), std::string("nemochonk"));
+        CHECK_EQ(j["model_profile"].value("kv_test_status", ""), std::string("verified-fp8"));
+        CHECK_EQ(j["model_profile"].value("kv_cache_dtype", ""), std::string("fp8"));
+        CHECK_NEAR(j["model_profile"]["sampling_defaults"].value("min_p", -1.0), 0.005, 1e-6);
+        CHECK(!omni::evaluate_kv_vram_advisory(c, 8192, 131072, &rd));
+    }
+
+    /* 5. NemoChonk opt-outs, legacy opt-in, kv_fp8_ok guard, and deterministic/kill-switch revert. */
+    {
+        const auto ctx = make_nemochonk_ctx("mistrallarge5");
+
+        /* Explicit --kv-cache-dtype bf16 opts out cleanly (no bogus i8 advisory) */
+        Config c_bf16;
+        REQUIRE_EQ(parse_cli({ "--kv-cache-dtype", "bf16" }, &c_bf16), RAD_OK);
+        omni::ResolvedDefaults rd_bf16;
+        omni::resolve_auto_defaults(ctx, &c_bf16, &rd_bf16, empty_env);
+        CHECK_EQ(c_bf16.kv_cache_dtype, std::string("bf16"));
+        CHECK_EQ(rd_bf16.find("kv-cache-dtype")->source, omni::DefaultSource::OptOut);
+        CHECK(!omni::evaluate_kv_vram_advisory(c_bf16, 8192, 131072, &rd_bf16));
+
+        /* Explicit --kv-cache-dtype fp8 -> LegacyOptinIgnored */
+        Config c_fp8;
+        REQUIRE_EQ(parse_cli({ "--kv-cache-dtype", "fp8" }, &c_fp8), RAD_OK);
+        omni::ResolvedDefaults rd_fp8;
+        omni::resolve_auto_defaults(ctx, &c_fp8, &rd_fp8, empty_env);
+        CHECK_EQ(c_fp8.kv_cache_dtype, std::string("fp8"));
+        CHECK_EQ(rd_fp8.find("kv-cache-dtype")->source, omni::DefaultSource::LegacyOptinIgnored);
+
+        /* Plugin without kv_fp8_ok == 1 safely stays lossless bf16, does NOT advertise unsupported
+         * --kv-cache-dtype fp8 opt-in or lossy-guard, and never emits a KV VRAM advisory. */
+        auto no_fp8_ctx = ctx;
+        no_fp8_ctx.probe.kv_fp8_ok = 0;
+        Config c_nofp8;
+        REQUIRE_EQ(parse_cli({}, &c_nofp8), RAD_OK);
+        omni::ResolvedDefaults rd_nofp8;
+        omni::resolve_auto_defaults(no_fp8_ctx, &c_nofp8, &rd_nofp8, empty_env);
+        CHECK_EQ(c_nofp8.kv_cache_dtype, std::string("bf16"));
+        CHECK_EQ(rd_nofp8.find("kv-cache-dtype")->source, omni::DefaultSource::BaseDefault);
+        CHECK_EQ(rd_nofp8.find("kv-cache-dtype")->opt_out_hint, std::string("--kv-cache-dtype bf16"));
+        CHECK(!rd_nofp8.find("kv-cache-dtype")->is_lossy_guard);
+        CHECK(!omni::evaluate_kv_vram_advisory(c_nofp8, 8192, 131072, &rd_nofp8));
+
+        /* Same with --no-omni-defaults on kv_fp8_ok == 0: stays BaseDefault (never falsely OptOut
+         * from an unsupported fp8 mode) and never advertises fp8. */
+        Config c_nofp8_off;
+        REQUIRE_EQ(parse_cli({ "--no-omni-defaults" }, &c_nofp8_off), RAD_OK);
+        omni::ResolvedDefaults rd_nofp8_off;
+        omni::resolve_auto_defaults(no_fp8_ctx, &c_nofp8_off, &rd_nofp8_off, empty_env);
+        CHECK_EQ(c_nofp8_off.kv_cache_dtype, std::string("bf16"));
+        CHECK_EQ(rd_nofp8_off.find("kv-cache-dtype")->source, omni::DefaultSource::BaseDefault);
+        CHECK_EQ(rd_nofp8_off.find("kv-cache-dtype")->opt_out_hint, std::string("--kv-cache-dtype bf16"));
+        CHECK(!rd_nofp8_off.find("kv-cache-dtype")->is_lossy_guard);
+
+        /* --no-omni-defaults reverts fp8 -> bf16 and min_p -> 0 */
+        Config c_off;
+        REQUIRE_EQ(parse_cli({ "--no-omni-defaults" }, &c_off), RAD_OK);
+        omni::ResolvedDefaults rd_off;
+        omni::resolve_auto_defaults(ctx, &c_off, &rd_off, empty_env);
+        CHECK_EQ(c_off.kv_cache_dtype, std::string("bf16"));
+        CHECK_NEAR(rd_off.model_profile.effective_sampling.min_p, 0.0f, 1e-6);
+        CHECK_EQ(rd_off.find("kv-cache-dtype")->source, omni::DefaultSource::OptOut);
+
+        /* --deterministic, KLD, calib, and cvec capture revert fp8 -> bf16 */
+        Config c_det;
+        REQUIRE_EQ(parse_cli({ "--deterministic" }, &c_det), RAD_OK);
+        omni::ResolvedDefaults rd_det;
+        omni::resolve_auto_defaults(ctx, &c_det, &rd_det, empty_env);
+        CHECK_EQ(c_det.kv_cache_dtype, std::string("bf16"));
+        CHECK_EQ(rd_det.find("kv-cache-dtype")->source, omni::DefaultSource::BaseDefault);
+
+        Config c_kld;
+        REQUIRE_EQ(parse_cli({ "--kld-record", "/tmp/ref", "--kld-corpus", "/tmp/c.jsonl" }, &c_kld), RAD_OK);
+        omni::ResolvedDefaults rd_kld;
+        omni::resolve_auto_defaults(ctx, &c_kld, &rd_kld, empty_env);
+        CHECK_EQ(c_kld.kv_cache_dtype, std::string("bf16"));
+
+        Config c_cal;
+        REQUIRE_EQ(parse_cli({ "--calib-corpus", "/tmp/c.jsonl", "--calib-dir", "/tmp/d" }, &c_cal), RAD_OK);
+        omni::ResolvedDefaults rd_cal;
+        omni::resolve_auto_defaults(ctx, &c_cal, &rd_cal, empty_env);
+        CHECK_EQ(c_cal.kv_cache_dtype, std::string("bf16"));
+
+        Config c_cap;
+        REQUIRE_EQ(parse_cli({}, &c_cap), RAD_OK);
+        omni::ResolvedDefaults rd_cap;
+        omni::resolve_auto_defaults(ctx, &c_cap, &rd_cap,
+                                    map_env({ { "RADIANCE_CVEC_CAPTURE_FILE", "/tmp/cap.bin" } }));
+        CHECK_EQ(c_cap.kv_cache_dtype, std::string("bf16"));
+    }
+
+    /* 6. Token-fallback safety: unknown arch_id MUST NEVER match VerifiedI8/VerifiedFp8/MuseBlockVerify! */
+    {
+        auto unk_muse = make_muse_ctx("", /*with_df2=*/true);
+        unk_muse.model_name = "Meta/Muse-Glimmer-1.5-30B";
+        Config c_um;
+        REQUIRE_EQ(parse_cli({}, &c_um), RAD_OK);
+        omni::ResolvedDefaults rd_um;
+        omni::resolve_auto_defaults(unk_muse, &c_um, &rd_um, empty_env);
+        CHECK(!rd_um.model_profile.matched);
+        CHECK_EQ(c_um.kv_cache_dtype, std::string("bf16"));
+        CHECK(!c_um.draft_coupling);
+        CHECK(!c_um.draft_verify_block);
+
+        auto unk_nc = make_nemochonk_ctx("");
+        unk_nc.model_name = "mistralai/NemoChonk-Nano-95B";
+        Config c_un;
+        REQUIRE_EQ(parse_cli({}, &c_un), RAD_OK);
+        omni::ResolvedDefaults rd_un;
+        omni::resolve_auto_defaults(unk_nc, &c_un, &rd_un, empty_env);
+        CHECK(!rd_un.model_profile.matched);
+        CHECK_EQ(c_un.kv_cache_dtype, std::string("bf16"));
+    }
+}
+
 #else  /* !RAD_OMNI_ONLY: verify 100% stock upstream build cleanliness */
 
 TEST(stock_build_without_rad_omni_only_keeps_upstream_defaults) {
