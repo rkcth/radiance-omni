@@ -1172,3 +1172,264 @@ TEST(nemochonk_tekken_v15_vocab_resolve_and_multiturn_think_exit) {
                                      0, 1, nullptr, 0, nullptr, false, &acts));
     CHECK(acts.empty());
 }
+
+TEST(short_budget_think_exit_scaling_across_qwen_tekken_and_muse) {
+    /* OMNI-ONLY v3.1.0 Fix 1: when 256 <= req_max_tokens <= reserve_output_tokens (e.g. multi-round
+     * proxy turn 4+ or short caller request), scale eff_reserve = req_max_tokens / 2,
+     * eff_min_think = min(cfg.min_think_tokens, req_max_tokens / 4), and
+     * eff_ramp = min(cfg.ramp_tokens, max(1, (req_max_tokens - eff_reserve - eff_min_think) / 2))
+     * across <think>, [THINK], and Muse <|eom|>, while keeping req_max_tokens > reserve bit-exact
+     * and keeping req_max_tokens < 256 (e.g. 128) inactive. */
+    CastThinkExitConfig cfg{};
+    cfg.enabled               = true;
+    cfg.min_think_tokens      = 256;
+    cfg.pid_gate_index        = -1;
+    cfg.max_think_tokens      = 0;
+    cfg.reserve_output_tokens = 2048;
+    cfg.ramp_tokens           = 256;
+    cfg.bias_start            = 2.0f;
+    cfg.bias_max              = 15.0f;
+    cfg.sanitize();
+
+    /* 1. Unscaled path (req_max_tokens = 4096 > 2048): 100% bit-identical to stock formula. */
+    {
+        const CastThinkExitBudget b = cast_think_exit_resolve_budget(cfg, 4096);
+        CHECK(b.active);
+        CHECK_EQ(b.eff_reserve, 2048);
+        CHECK_EQ(b.eff_min_think, 256);
+        CHECK_EQ(b.eff_ramp, 256);
+        CHECK_EQ(b.rstart, 1792);
+        float prog = -1.0f;
+        CHECK_NEAR(cast_think_exit_boost(cfg, true, 1791, 0.0f, 1.0f, 1791, 4096, &prog), 0.0f, 1e-6f);
+        CHECK_NEAR(cast_think_exit_boost(cfg, true, 1792, 0.0f, 1.0f, 1792, 4096, &prog), 2.0f, 1e-6f);
+        CHECK_NEAR(prog, 0.0f, 1e-6f);
+        CHECK_NEAR(cast_think_exit_boost(cfg, true, 2048, 0.0f, 1.0f, 2048, 4096, &prog), 15.0f, 1e-6f);
+        CHECK_NEAR(prog, 1.0f, 1e-6f);
+    }
+
+    /* 2. Scaled budgets: req_max_tokens in {2048, 1500, 1024, 512, 256} and sub-threshold 128. */
+    struct Case {
+        int64_t req_max;
+        bool    active;
+        int64_t exp_reserve;
+        int64_t exp_min_think;
+        int64_t exp_ramp;
+        int64_t exp_rstart;
+    };
+    const Case cases[] = {
+        { 2048, true,  1024, 256, 256, 768 },
+        { 1500, true,   750, 256, 247, 503 },
+        { 1024, true,   512, 256, 128, 384 },
+        {  512, true,   256, 128,  64, 192 },
+        {  256, true,   128,  64,  32,  96 },
+        {  128, false,    0, 256, 256,   0 },
+    };
+
+    /* Three reasoning formats: Qwen <think>/<\/think>, Tekken [THINK]/[/THINK], Muse to=self/<|eom|>. */
+    ReasoningSpan qwen_span{};
+    qwen_span.open        = 151667;
+    qwen_span.close       = 151668;
+    qwen_span.starts_open = true;
+    const std::vector<int32_t> qwen_prompt = { 10, 11, 151667 };
+
+    ReasoningSpan tekken_span{};
+    tekken_span.open        = 34;
+    tekken_span.close       = 35;
+    tekken_span.starts_open = false;
+    const std::vector<int32_t> tekken_prompt = { 1, 3, 38, 39, 4 };
+
+    const CastMuseChannelInfo muse_info = make_muse15_info();
+    const std::vector<int32_t> muse_prompt = {
+        MuseIds::kStart, MuseIds::kAsst, MuseIds::kSpTo, MuseIds::kEqSelf, MuseIds::kMsg
+    };
+
+    for (const Case& tc : cases) {
+        const CastThinkExitBudget b = cast_think_exit_resolve_budget(cfg, tc.req_max);
+        CHECK_EQ(b.active, tc.active);
+        CHECK_EQ(b.eff_reserve, tc.exp_reserve);
+        CHECK_EQ(b.eff_min_think, tc.exp_min_think);
+        CHECK_EQ(b.eff_ramp, tc.exp_ramp);
+        CHECK_EQ(b.rstart, tc.exp_rstart);
+
+        std::vector<CastThinkExitRowAction> acts;
+        if (!tc.active) {
+            /* req_max_tokens = 128 (< 256): reserve scaling stays inactive across all 3 formats. */
+            float prog = -1.0f;
+            CHECK_NEAR(cast_think_exit_boost(cfg, true, 120, 0.0f, 1.0f, 120, tc.req_max, &prog),
+                       0.0f, 1e-6f);
+            std::vector<int32_t> qout(120, 42);
+            CHECK(!cast_think_exit_plan_rows(cfg, qwen_span, qwen_prompt, qout, 0, 0.0f, 1.0f,
+                                             tc.req_max, 0, 1, nullptr, 0, nullptr, false, &acts));
+            std::vector<int32_t> tout = { 34 };
+            tout.insert(tout.end(), 120, 42);
+            CHECK(!cast_think_exit_plan_rows(cfg, tekken_span, tekken_prompt, tout, 0, 0.0f, 1.0f,
+                                             tc.req_max, 0, 1, nullptr, 0, nullptr, false, &acts));
+            std::vector<int32_t> mout(120, MuseIds::kBodyTok);
+            CHECK(!cast_think_exit_plan_rows_muse(cfg, muse_info, muse_prompt, mout, 0.0f, 1.0f,
+                                                  tc.req_max, 0, 1, nullptr, 0, nullptr, false, &acts));
+            continue;
+        }
+
+        const int64_t force_gen = tc.req_max - tc.exp_reserve;
+        CHECK_EQ(tc.exp_rstart + tc.exp_ramp, force_gen);
+
+        /* Direct scalar boost checks: quiet at rstart-1, soft at rstart, full force at force_gen. */
+        {
+            float prog = -1.0f;
+            CHECK_NEAR(cast_think_exit_boost(cfg, true, tc.exp_rstart - 1, 0.0f, 1.0f,
+                                             tc.exp_rstart - 1, tc.req_max, &prog),
+                       0.0f, 1e-6f);
+            CHECK_NEAR(cast_think_exit_boost(cfg, true, tc.exp_rstart, 0.0f, 1.0f,
+                                             tc.exp_rstart, tc.req_max, &prog),
+                       cfg.bias_start, 1e-5f);
+            CHECK_NEAR(prog, 0.0f, 1e-6f);
+            CHECK_NEAR(cast_think_exit_boost(cfg, true, force_gen, 0.0f, 1.0f,
+                                             force_gen, tc.req_max, &prog),
+                       cfg.bias_max, 1e-5f);
+            CHECK_NEAR(prog, 1.0f, 1e-6f);
+        }
+
+        /* A. Qwen <think> / </think> (151668) */
+        {
+            std::vector<int32_t> out_pre((size_t)(tc.exp_rstart - 1), 42);
+            acts.clear();
+            CHECK(!cast_think_exit_plan_rows(cfg, qwen_span, qwen_prompt, out_pre, 0, 0.0f, 1.0f,
+                                             tc.req_max, 0, 1, nullptr, 0, nullptr, false, &acts));
+            CHECK(acts.empty());
+
+            std::vector<int32_t> out_start((size_t)tc.exp_rstart, 42);
+            acts.clear();
+            CHECK(cast_think_exit_plan_rows(cfg, qwen_span, qwen_prompt, out_start, 0, 0.0f, 1.0f,
+                                            tc.req_max, 0, 1, nullptr, 0, nullptr, false, &acts));
+            REQUIRE_EQ(acts.size(), 1u);
+            CHECK_EQ(acts[0].tok, 151668);
+            CHECK(!acts[0].force);
+            CHECK(acts[0].boost > 0.0f);
+
+            std::vector<int32_t> out_force((size_t)force_gen, 42);
+            acts.clear();
+            uint64_t ff_mask = 0;
+            CHECK(cast_think_exit_plan_rows(cfg, qwen_span, qwen_prompt, out_force, 0, 0.0f, 1.0f,
+                                            tc.req_max, 0, 1, nullptr, 0, nullptr, false, &acts,
+                                            nullptr, &ff_mask));
+            REQUIRE_EQ(acts.size(), 1u);
+            CHECK_EQ(acts[0].tok, 151668);
+            CHECK(acts[0].force);
+            CHECK_EQ(ff_mask, 1ull);
+        }
+
+        /* B. Tekken [THINK] (34) / [/THINK] (35) — note 1 leading [THINK] token in output so
+         *    t_gen = output.size() = 1 + t_think. */
+        {
+            std::vector<int32_t> out_pre = { 34 };
+            out_pre.insert(out_pre.end(), (size_t)(tc.exp_rstart - 2), 42);
+            acts.clear();
+            CHECK(!cast_think_exit_plan_rows(cfg, tekken_span, tekken_prompt, out_pre, 0, 0.0f, 1.0f,
+                                             tc.req_max, 0, 1, nullptr, 0, nullptr, false, &acts));
+
+            std::vector<int32_t> out_start = { 34 };
+            out_start.insert(out_start.end(), (size_t)(tc.exp_rstart - 1), 42);
+            acts.clear();
+            CHECK(cast_think_exit_plan_rows(cfg, tekken_span, tekken_prompt, out_start, 0, 0.0f, 1.0f,
+                                            tc.req_max, 0, 1, nullptr, 0, nullptr, false, &acts));
+            REQUIRE_EQ(acts.size(), 1u);
+            CHECK_EQ(acts[0].tok, 35);
+            CHECK(!acts[0].force);
+            CHECK(acts[0].boost > 0.0f);
+
+            std::vector<int32_t> out_force = { 34 };
+            out_force.insert(out_force.end(), (size_t)(force_gen - 1), 42);
+            acts.clear();
+            uint64_t ff_mask = 0;
+            CHECK(cast_think_exit_plan_rows(cfg, tekken_span, tekken_prompt, out_force, 0, 0.0f, 1.0f,
+                                            tc.req_max, 0, 1, nullptr, 0, nullptr, false, &acts,
+                                            nullptr, &ff_mask));
+            REQUIRE_EQ(acts.size(), 1u);
+            CHECK_EQ(acts[0].tok, 35);
+            CHECK(acts[0].force);
+            CHECK_EQ(ff_mask, 1ull);
+        }
+
+        /* C. Muse Glimmer 1.5 `to=self<|message|>` -> `<|eom|>` (200007) */
+        {
+            std::vector<int32_t> out_pre((size_t)(tc.exp_rstart - 1), MuseIds::kBodyTok);
+            acts.clear();
+            CHECK(!cast_think_exit_plan_rows_muse(cfg, muse_info, muse_prompt, out_pre, 0.0f, 1.0f,
+                                                  tc.req_max, 0, 1, nullptr, 0, nullptr, false, &acts));
+
+            std::vector<int32_t> out_start((size_t)tc.exp_rstart, MuseIds::kBodyTok);
+            acts.clear();
+            CHECK(cast_think_exit_plan_rows_muse(cfg, muse_info, muse_prompt, out_start, 0.0f, 1.0f,
+                                                 tc.req_max, 0, 1, nullptr, 0, nullptr, false, &acts));
+            REQUIRE_EQ(acts.size(), 1u);
+            CHECK_EQ(acts[0].tok, MuseIds::kEom);
+            CHECK(!acts[0].force);
+            CHECK(acts[0].boost > 0.0f);
+
+            std::vector<int32_t> out_force((size_t)force_gen, MuseIds::kBodyTok);
+            acts.clear();
+            CHECK(cast_think_exit_plan_rows_muse(cfg, muse_info, muse_prompt, out_force, 0.0f, 1.0f,
+                                                 tc.req_max, 0, 1, nullptr, 0, nullptr, false, &acts));
+            REQUIRE_EQ(acts.size(), 1u);
+            CHECK_EQ(acts[0].tok, MuseIds::kEom);
+            CHECK(acts[0].force);
+
+            /* Once <|eom|> closes to=self and to=user begins, Muse answer tokens are NEVER forced. */
+            out_force.push_back(MuseIds::kEom);
+            out_force.push_back(MuseIds::kTo);
+            out_force.push_back(MuseIds::kEqUser);
+            out_force.push_back(MuseIds::kMsg);
+            out_force.insert(out_force.end(), 10, MuseIds::kBodyTok);
+            acts.clear();
+            CHECK(!cast_think_exit_plan_rows_muse(cfg, muse_info, muse_prompt, out_force, 0.0f, 1.0f,
+                                                  tc.req_max, 0, 1, nullptr, 0, nullptr, false, &acts));
+            CHECK(acts.empty());
+        }
+    }
+
+    /* 3. Preamble / late-opening reasoning (`t_generated > t_think`) on short budget MUST STILL
+     *    deterministically force close at `gen == req_max - eff_reserve` even when `t_think < eff_min_think`
+     *    (e.g., 200 preamble tokens on `req_max_tokens=256`, entering `to=self` / `[THINK]` late). */
+    {
+        float prog = -1.0f;
+        /* req_max=256: eff_reserve=128, eff_min_think=64, rstart=96, force_gen=128.
+         * Suppose 120 tokens were generated before entering reasoning (`t_think=8, t_gen=128`). */
+        CHECK_NEAR(cast_think_exit_boost(cfg, true, /*t_think=*/8, 0.0f, 1.0f,
+                                         /*t_generated=*/128, /*req_max=*/256, &prog),
+                   cfg.bias_max, 1e-5f);
+        CHECK_NEAR(prog, 1.0f, 1e-6f);
+
+        /* Muse late-opening `to=self` after 120 `to=commentary` tokens on req_max=256: */
+        std::vector<int32_t> muse_late = {
+            MuseIds::kStart, MuseIds::kAsst, MuseIds::kSpTo, MuseIds::kEq, MuseIds::kCommentary,
+            MuseIds::kMsg
+        };
+        muse_late.insert(muse_late.end(), 110, MuseIds::kBodyTok);
+        muse_late.push_back(MuseIds::kEom);
+        muse_late.push_back(MuseIds::kTo);
+        muse_late.push_back(MuseIds::kEqSelf);
+        muse_late.push_back(MuseIds::kMsg);
+        muse_late.insert(muse_late.end(), 10, MuseIds::kBodyTok); /* t_think=10 < 64, t_gen=130 >= 128 */
+        std::vector<CastThinkExitRowAction> acts;
+        const std::vector<int32_t> bare_prompt = { MuseIds::kStart, MuseIds::kAsst };
+        CHECK(cast_think_exit_plan_rows_muse(cfg, muse_info, bare_prompt, muse_late, 0.0f, 1.0f,
+                                             256, 0, 1, nullptr, 0, nullptr, false, &acts));
+        REQUIRE_EQ(acts.size(), 1u);
+        CHECK_EQ(acts[0].tok, MuseIds::kEom);
+        CHECK(acts[0].force);
+    }
+
+    /* 4. PID gate floor is NOT lowered below `cfg.min_think_tokens` on short budgets:
+     *    at `req_max=256`, `t_think=70 < cfg.min_think_tokens=256` and `t_gen=70 < rstart=96`,
+     *    even a strong PID signal (`pid_u=1.0`) MUST NOT fire prematurely! */
+    {
+        CastThinkExitConfig pid_cfg = cfg;
+        pid_cfg.pid_gate_index = 0;
+        pid_cfg.pid_threshold  = 0.15f;
+        pid_cfg.pid_full       = 1.0f;
+        float prog = -1.0f;
+        CHECK_NEAR(cast_think_exit_boost(pid_cfg, true, /*t_think=*/70, /*pid_u=*/1.0f, 1.0f,
+                                         /*t_generated=*/70, /*req_max=*/256, &prog),
+                   0.0f, 1e-6f);
+    }
+}

@@ -939,4 +939,213 @@ TEST(cli_flags_and_effective_helpers) {
 }
 #endif
 
+TEST(omni_tool_history_preserves_turn1_to_turn2_kv_cache_salt) {
+    /* OMNI-ONLY v3.1.0 Fix 2: Turn 1 -> Turn 2 behind `radiance-omni-proxy` with ONLY `omni_*`
+     * tool calls & results in history MUST keep `cast_suppress_steer == false` (and produce the
+     * EXACT same KV prefix-cache salt!), while real non-`omni_*` client tool history MUST STILL
+     * set `cast_suppress_steer == true` (and isolate the KV prefix-cache salt). */
+    RecordingSched sched;
+    TinyTok tok;
+    ToolsCapChat chat;
+
+    server::Deps deps;
+    deps.sched = &sched;
+    deps.tok   = &tok;
+    deps.chat  = &chat;
+    deps.control_vector.available                    = [] { return true; };
+    deps.control_vector.get_default                  = [] { return true; };
+    deps.control_vector.has_cast                     = [] { return true; };
+    deps.control_vector.has_auto_refusal             = [] { return false; };
+    deps.control_vector.has_cond_proj                = [] { return false; };
+    deps.control_vector.hats_tools_neutral           = [] { return true; };
+    deps.control_vector.cast_suppress_steer_on_tools = [] { return true; };
+    deps.control_vector.cast_salt                    = [] { return 0xCAFEBABE12345678ull; };
+
+    server::ServerOptions opt;
+    opt.model_id        = "qwen4-35b-a3b";
+    opt.omni_profile_id = "qwen4-35b-a3b";
+    server::Server srv(deps, opt);
+
+    /* Turn 1: user message + omni_* tools only -> cast_suppress_steer == false. */
+    const std::string turn1 = R"({
+        "model": "qwen4-35b-a3b",
+        "messages": [{"role": "user", "content": "explain rust lifetimes"}],
+        "tools": [
+            {"type": "function", "function": {"name": "omni_kb_search", "parameters": {"type": "object"}}},
+            {"type": "function", "function": {"name": "omni_lua", "parameters": {"type": "object"}}}
+        ]
+    })";
+    REQUIRE_EQ(srv.router().call("POST", "/v1/chat/completions", turn1).status, 200);
+    REQUIRE_EQ(sched.submitted.size(), (size_t)1);
+    CHECK(!sched.submitted[0].cast_tools_neutral);
+    CHECK(!sched.submitted[0].cast_suppress_steer);
+    CHECK(sched.submitted[0].use_cast);
+
+    /* Turn 2a: assistant called `omni_kb_search` (`id: "call_omni_1"`), followed by `role: "tool"`
+     * with `tool_call_id: "call_omni_1"` and NO `name` field (exact OpenAI proxy format). */
+    const std::string turn2_omni_by_id = R"({
+        "model": "qwen4-35b-a3b",
+        "messages": [
+            {"role": "user", "content": "explain rust lifetimes"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "call_omni_1", "type": "function",
+                 "function": {"name": "omni_kb_search", "arguments": "{\"q\":\"rust lifetimes\"}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "call_omni_1", "content": "KB result..."}
+        ],
+        "tools": [
+            {"type": "function", "function": {"name": "omni_kb_search", "parameters": {"type": "object"}}},
+            {"type": "function", "function": {"name": "omni_lua", "parameters": {"type": "object"}}}
+        ]
+    })";
+    REQUIRE_EQ(srv.router().call("POST", "/v1/chat/completions", turn2_omni_by_id).status, 200);
+    REQUIRE_EQ(sched.submitted.size(), (size_t)2);
+    CHECK(!sched.submitted[1].cast_tools_neutral);
+    CHECK(!sched.submitted[1].cast_suppress_steer);
+    CHECK(sched.submitted[1].use_cast);
+
+    /* Prove Turn 1 and Turn 2a produce the EXACT SAME KV prefix-cache salt! */
+    std::vector<MMContentKey> mk_t1, mk_t2a;
+    media_keys(sched.submitted[0], &mk_t1,  sched.submitted[0].cvec_salt, /*cast_suppress_steer_on_tools=*/true);
+    media_keys(sched.submitted[1], &mk_t2a, sched.submitted[1].cvec_salt, /*cast_suppress_steer_on_tools=*/true);
+    REQUIRE_EQ(mk_t1.size(), (size_t)1);
+    REQUIRE_EQ(mk_t2a.size(), (size_t)1);
+    CHECK_EQ(mk_t1[0].hash, mk_t2a[0].hash);
+
+    /* Turn 2b: `role: "tool"` with explicit `"name": "omni_lua"` also preserves salt. */
+    const std::string turn2_omni_by_name = R"({
+        "model": "qwen4-35b-a3b",
+        "messages": [
+            {"role": "user", "content": "compute 2+2"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c2", "type": "function",
+                 "function": {"name": "omni_lua", "arguments": "{\"code\":\"return 2+2\"}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "c2", "name": "omni_lua", "content": "4"}
+        ],
+        "tools": [
+            {"type": "function", "function": {"name": "omni_lua", "parameters": {"type": "object"}}}
+        ]
+    })";
+    REQUIRE_EQ(srv.router().call("POST", "/v1/chat/completions", turn2_omni_by_name).status, 200);
+    REQUIRE_EQ(sched.submitted.size(), (size_t)3);
+    CHECK(!sched.submitted[2].cast_suppress_steer);
+    std::vector<MMContentKey> mk_t2b;
+    media_keys(sched.submitted[2], &mk_t2b, sched.submitted[2].cvec_salt, true);
+    REQUIRE_EQ(mk_t2b.size(), (size_t)1);
+    CHECK_EQ(mk_t1[0].hash, mk_t2b[0].hash);
+
+    /* Turn 2c: legacy `function_call` + `role: "function"` for `omni_math` -> NOT suppressed. */
+    const std::string turn2_omni_fn = R"({
+        "model": "qwen4-35b-a3b",
+        "messages": [
+            {"role": "user", "content": "integrate x^2"},
+            {"role": "assistant", "content": "", "function_call": {"name": "omni_math", "arguments": "{}"}},
+            {"role": "function", "name": "omni_math", "content": "x^3/3"}
+        ]
+    })";
+    REQUIRE_EQ(srv.router().call("POST", "/v1/chat/completions", turn2_omni_fn).status, 200);
+    REQUIRE_EQ(sched.submitted.size(), (size_t)4);
+    CHECK(!sched.submitted[3].cast_suppress_steer);
+
+    /* Turn 2d: real non-`omni_*` client tool call in history (even when only `omni_*` tools are
+     * declared on Turn 2!) MUST set `cast_suppress_steer == true` AND isolate the KV salt! */
+    const std::string turn2_client_hist = R"({
+        "model": "qwen4-35b-a3b",
+        "messages": [
+            {"role": "user", "content": "check weather"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "call_cli_1", "type": "function",
+                 "function": {"name": "get_weather", "arguments": "{\"city\":\"NYC\"}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "call_cli_1", "content": "{\"temp\":21}"}
+        ],
+        "tools": [
+            {"type": "function", "function": {"name": "omni_kb_search", "parameters": {"type": "object"}}}
+        ]
+    })";
+    REQUIRE_EQ(srv.router().call("POST", "/v1/chat/completions", turn2_client_hist).status, 200);
+    REQUIRE_EQ(sched.submitted.size(), (size_t)5);
+    const Request& r_cli = sched.submitted[4];
+    CHECK(r_cli.cast_suppress_steer);
+    std::vector<MMContentKey> mk_cli;
+    media_keys(r_cli, &mk_cli, r_cli.cvec_salt, /*cast_suppress_steer_on_tools=*/true);
+    REQUIRE_EQ(mk_cli.size(), (size_t)1);
+    CHECK(mk_t1[0].hash != mk_cli[0].hash);
+
+    /* Turn 2e: orphan `role: "tool"` with unknown `tool_call_id` and no `name` -> fail-safe true. */
+    const std::string turn2_orphan_tool = R"({
+        "model": "qwen4-35b-a3b",
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "tool", "tool_call_id": "call_unknown", "content": "result"}
+        ]
+    })";
+    REQUIRE_EQ(srv.router().call("POST", "/v1/chat/completions", turn2_orphan_tool).status, 200);
+    REQUIRE_EQ(sched.submitted.size(), (size_t)6);
+    CHECK(sched.submitted[5].cast_suppress_steer);
+
+    /* Turn 2f: mixed assistant `tool_calls` (`omni_kb_search` + `bash`) -> client history true. */
+    const std::string turn2_mixed_hist = R"({
+        "model": "qwen4-35b-a3b",
+        "messages": [
+            {"role": "user", "content": "fix bug"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c_omni", "type": "function", "function": {"name": "omni_kb_search", "arguments": "{}"}},
+                {"id": "c_bash", "type": "function", "function": {"name": "bash", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "c_omni", "content": "docs"},
+            {"role": "tool", "tool_call_id": "c_bash", "content": "ok"}
+        ]
+    })";
+    REQUIRE_EQ(srv.router().call("POST", "/v1/chat/completions", turn2_mixed_hist).status, 200);
+    REQUIRE_EQ(sched.submitted.size(), (size_t)7);
+    CHECK(sched.submitted[6].cast_suppress_steer);
+
+    /* Turn 2g (fail-closed): orphan `role: "tool"` claiming `"name": "omni_kb_search"` with an
+     * unknown or missing `tool_call_id` MUST fail closed (`cast_suppress_steer == true`). */
+    const std::string turn2_orphan_named_omni = R"({
+        "model": "qwen4-35b-a3b",
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "tool", "name": "omni_kb_search", "tool_call_id": "call_spoofed", "content": "x"}
+        ]
+    })";
+    REQUIRE_EQ(srv.router().call("POST", "/v1/chat/completions", turn2_orphan_named_omni).status, 200);
+    REQUIRE_EQ(sched.submitted.size(), (size_t)8);
+    CHECK(sched.submitted[7].cast_suppress_steer);
+
+    /* Turn 2h (fail-closed): malformed non-array `tool_calls` -> `cast_suppress_steer == true`. */
+    const std::string turn2_malformed_tc = R"({
+        "model": "qwen4-35b-a3b",
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "", "tool_calls": {"function": {"name": "get_weather"}}},
+            {"role": "user", "content": "follow up"}
+        ]
+    })";
+    REQUIRE_EQ(srv.router().call("POST", "/v1/chat/completions", turn2_malformed_tc).status, 200);
+    REQUIRE_EQ(sched.submitted.size(), (size_t)9);
+    CHECK(sched.submitted[8].cast_suppress_steer);
+
+    /* Turn 2i (fail-closed): second orphan legacy `role: "function"` after `omni_math` does NOT
+     * inherit stale `call_id` and fails closed (`cast_suppress_steer == true`). */
+    const std::string turn2_dup_fn = R"({
+        "model": "qwen4-35b-a3b",
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "", "function_call": {"name": "omni_math", "arguments": "{}"}},
+            {"role": "function", "name": "omni_math", "content": "4"},
+            {"role": "function", "content": "orphan_client_result"}
+        ]
+    })";
+    REQUIRE_EQ(srv.router().call("POST", "/v1/chat/completions", turn2_dup_fn).status, 200);
+    REQUIRE_EQ(sched.submitted.size(), (size_t)10);
+    CHECK(sched.submitted[9].cast_suppress_steer);
+
+    /* Verify Qwen3.8-Flash-Next profile slug is recognized by hats_is_qwen_profile(). */
+    CHECK(hats_is_qwen_profile("qwen3.8-flash-next"));
+    CHECK(hats_is_qwen_profile("qwen38-flash-next"));
+}
+
 RAD_TEST_MAIN()

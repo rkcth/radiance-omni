@@ -397,7 +397,7 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
                          RAD_PARAMS(RAD_RANGE("q_len", 1, g.max_tok), RAD_INT("head_dim", g.head_dim),
                                     RAD_INT("gqa", g.gqa()), RAD_INT("causal", 1),
                                     RAD_INT("window", 0), RAD_INT("n_head", g.n_head),
-                                    RAD_INT("block_size", RAD_KV_BLOCK),
+                                    RAD_INT("block_size", kv_block > 0 ? kv_block : (int64_t)RAD_KV_BLOCK),
                                     RAD_INT("max_seqs", g.max_seqs), RAD_INT("max_ctx", g.max_ctx),
                                     RAD_STR("q_dtype", g.dtype), RAD_STR("kv_dtype", g.kv_dtype)),
                          RAD_NOWEIGHTS), {w.q}, {w.attn.x});

@@ -26,6 +26,7 @@
 #include <random>
 #include <set>
 #include <type_traits>
+#include <unordered_set>
 
 namespace rad {
 namespace server {
@@ -3192,6 +3193,7 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
             } else if (role == "function") {
                 m["role"] = "tool";
                 m["tool_call_id"] = call_id;
+                call_id.clear();
             }
         }
     }
@@ -3386,6 +3388,9 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
     /* OMNI-ONLY: distinguish caller/client tools from built-in `omni_*` proxy tools so
      * `--hats-tools-neutral` and `suppress_steer_on_tools` protect client function calling
      * without inadvertently disabling HATS CAST & per-route sampling behind `radiance-omni-proxy`. */
+    auto is_omni_tool_name = [](const std::string& name) -> bool {
+        return name.rfind("omni_", 0) == 0;
+    };
     out->client_tools_present = false;
     for (const json& t : tools) {
         std::string tname;
@@ -3399,7 +3404,7 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
                 if (nit != t.end() && nit->is_string()) tname = nit->get<std::string>();
             }
         }
-        if (tname.rfind("omni_", 0) != 0) {
+        if (!is_omni_tool_name(tname)) {
             out->client_tools_present = true;
             break;
         }
@@ -3604,7 +3609,12 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
     {
         MguardPromptScan mg_scan{};
         bool any_user_msg = false;
-        bool has_tool_history = false;
+        /* OMNI-ONLY — DO NOT UPSTREAM: track `has_client_tool_history` ignoring built-in `omni_*`
+         * proxy tool calls and their corresponding `role: "tool"` / `"function"` messages (matching
+         * `client_tools_present` identically) so Turn 1 -> Turn 2 behind `radiance-omni-proxy`
+         * keeps `cast_suppress_steer == false` and preserves the KV prefix-cache salt. */
+        bool has_client_tool_history = false;
+        std::unordered_set<std::string> omni_tool_call_ids;
         for (const auto& m : messages) {
             if (!m.is_object()) continue;
             const std::string role = str_or(m, "role");
@@ -3625,17 +3635,53 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
                     }
                 }
             }
-            if (!has_tool_history) {
+            if (!has_client_tool_history) {
                 if (role == "tool" || role == "function") {
-                    has_tool_history = true;
+                    const std::string m_name = str_or(m, "name");
+                    const std::string m_tcid = str_or(m, "tool_call_id");
+                    const bool name_ok = m_name.empty() || is_omni_tool_name(m_name);
+                    const bool id_ok   = !m_tcid.empty() && omni_tool_call_ids.count(m_tcid) > 0;
+                    /* Fail-closed: require a matching recorded omni_* tool_call_id (and matching
+                     * omni_* name if present). Note legacy `role: "function"` turns paired with
+                     * an assistant `function_call` were already normalized to `role: "tool"` with
+                     * a synthesized `tool_call_id` above; any unpaired/orphan result fails closed. */
+                    if (!(name_ok && id_ok)) has_client_tool_history = true;
                 } else {
                     const auto tcit = m.find("tool_calls");
-                    if (tcit != m.end() && tcit->is_array() && !tcit->empty()) {
-                        has_tool_history = true;
-                    } else {
+                    if (tcit != m.end() && !tcit->is_null()) {
+                        if (!tcit->is_array()) {
+                            has_client_tool_history = true;
+                        } else if (!tcit->empty()) {
+                            for (const json& tc : *tcit) {
+                                std::string tname;
+                                std::string tcid;
+                                if (tc.is_object()) {
+                                    tcid = str_or(tc, "id");
+                                    const auto fit = tc.find("function");
+                                    if (fit != tc.end() && fit->is_object()) {
+                                        tname = str_or(*fit, "name");
+                                    } else {
+                                        tname = str_or(tc, "name");
+                                    }
+                                }
+                                if (is_omni_tool_name(tname)) {
+                                    if (!tcid.empty()) omni_tool_call_ids.insert(tcid);
+                                } else {
+                                    has_client_tool_history = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (!has_client_tool_history) {
                         const auto fcit = m.find("function_call");
-                        if (fcit != m.end() && fcit->is_object() && !fcit->empty()) {
-                            has_tool_history = true;
+                        if (fcit != m.end() && !fcit->is_null()) {
+                            if (!fcit->is_object()) {
+                                has_client_tool_history = true;
+                            } else if (!fcit->empty()) {
+                                const std::string fname = str_or(*fcit, "name");
+                                if (!is_omni_tool_name(fname)) has_client_tool_history = true;
+                            }
                         }
                     }
                 }
@@ -3647,7 +3693,7 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
         const bool user_grammar_or_schema = !opt.grammar.empty() || !opt.json_schema.empty() ||
                                             (!out->sp.grammar.empty() && !out->tools_present);
         out->cast_suppress_steer =
-            out->client_tools_present || has_tool_history || user_grammar_or_schema;
+            out->client_tools_present || has_client_tool_history || user_grammar_or_schema;
     }
 
     /* The format's end-of-turn markers join the caller's stop strings; both end generation with

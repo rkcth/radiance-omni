@@ -315,14 +315,24 @@ void resolve_defer_think_grammar(bool master_disabled, Config* cfg, ResolvedDefa
     out->entries.push_back(std::move(e));
 }
 
-/* ---- Wave-2/v3.1.0 Rule: Empirically Verified Per-Model KV Cache Policy ----
- * Promotes kv-cache-dtype to "i8" ONLY when a matched ModelDefaultProfile carries
- * KvTestStatus::VerifiedI8 (backed by True-BF16 KLD + long-context NIAH/RULER verification),
- * OR to "fp8" ONLY when a matched ModelDefaultProfile carries KvTestStatus::VerifiedFp8 AND
- * the loaded arch plugin advertises `ctx.probe.kv_fp8_ok != 0`, AND master policy is active,
- * AND execution mode is not deterministic/KLD/calib/capture.
- * KV-sensitive models (e.g. Inkling-2) are explicitly pinned to lossless "bf16"; untested
- * and unknown models safely remain on lossless "bf16". */
+/* Forward declarations for VRAM/RAM helpers shared by KV-tier & arena-guard resolvers. */
+int64_t effective_card_vram_bytes(const AutoPolicyContext& ctx);
+int64_t effective_host_ram_bytes(const AutoPolicyContext& ctx);
+bool    is_co_resident_vram(const AutoPolicyContext& ctx);
+
+/* ---- Wave-2/v3.1.0 Rule: Empirically Verified VRAM-Tiered Per-Model KV Cache Policy ----
+ * Promotes kv-cache-dtype strictly from verified model profiles when master policy is active
+ * and execution mode is not deterministic/KLD/calib/capture:
+ *   - VerifiedI6r (+ optional allow_tight_vram_i4r):
+ *       1. On <= 18 GiB/card (16 GB tier) OR 32 GB tp=1 cards with < 6 GiB post-weight KV
+ *          headroom, promotes to "i4r" (VerifiedI4rTight) when geometry & backend support i4r.
+ *       2. Otherwise promotes to "i6r" (VerifiedI6r) when geometry & backend support i6r.
+ *       3. Automatically falls back to "i8" (VerifiedI8) when backend lacks i6r/i4r (e.g.
+ *          Blackwell libbw today) or geometry is outside h256/gqa{6,12}.
+ *       4. Falls back to lossless "bf16" if backend lacks i8 as well.
+ *   - VerifiedI8: promotes to "i8" when backend supports i8, else lossless "bf16".
+ *   - VerifiedFp8: promotes to "fp8" ONLY when loaded arch plugin advertises kv_fp8_ok != 0.
+ *   - PinnedBf16Sensitive (e.g. Inkling-2) & UntestedSafeBf16: stay lossless "bf16". */
 void resolve_kv_cache_policy(const ModelDefaultProfile* profile,
                              const AutoPolicyContext& ctx,
                              bool master_disabled,
@@ -339,11 +349,87 @@ void resolve_kv_cache_policy(const ModelDefaultProfile* profile,
         profile->kv_test_status == KvTestStatus::VerifiedFp8 &&
         profile->kv_cache_dtype.has_value() &&
         (*profile->kv_cache_dtype == "fp8");
-    const bool profile_wants_verified = profile_wants_i8 || profile_wants_fp8;
-    const std::string target_kv =
-        profile_wants_fp8 ? "fp8" : (profile_wants_i8 ? "i8" : "");
-    const bool target_supported =
-        profile_wants_i8 || (profile_wants_fp8 && ctx.probe.kv_fp8_ok != 0);
+    const bool profile_wants_i6r =
+        profile &&
+        (profile->kv_test_status == KvTestStatus::VerifiedI6r ||
+         profile->kv_test_status == KvTestStatus::VerifiedI4rTight) &&
+        profile->kv_cache_dtype.has_value() &&
+        (*profile->kv_cache_dtype == "i6r" || *profile->kv_cache_dtype == "i4r");
+    const bool profile_wants_verified = profile_wants_i8 || profile_wants_fp8 || profile_wants_i6r;
+
+    std::string   target_kv;
+    bool          target_supported = false;
+    DefaultSource target_source    = DefaultSource::AutoModel;
+    KvTestStatus  resolved_status  = profile ? profile->kv_test_status : KvTestStatus::UntestedSafeBf16;
+    std::string   promote_reason;
+    std::string   unsupported_reason;
+
+    if (profile_wants_fp8) {
+        if (ctx.probe.kv_fp8_ok != 0) {
+            target_kv        = "fp8";
+            target_supported = true;
+            resolved_status  = KvTestStatus::VerifiedFp8;
+            promote_reason   = "verified model profile '" + profile->profile_id + "' (" + profile->kv_evidence + ")";
+        } else {
+            unsupported_reason = "kept lossless bf16 (loaded arch plugin did not advertise kv_fp8_ok)";
+        }
+    } else if (profile_wants_i6r) {
+        const bool rot_geom_ok =
+            !profile->kv_i6r_requires_h256_gqa6_12 ||
+            (ctx.model_head_dim == 256 && (ctx.model_gqa == 6 || ctx.model_gqa == 12));
+        const int64_t eff_vram = effective_card_vram_bytes(ctx);
+        const bool is_16g_tier = (eff_vram > 0 && eff_vram <= kVram16GbTierBytes);
+        const bool is_32g_tp1_tight =
+            (ctx.tp == 1 && eff_vram > kVram16GbTierBytes && eff_vram <= kVram32GbTierMaxBytes &&
+             ctx.static_weight_bytes_per_card > 0 &&
+             (eff_vram - ctx.static_weight_bytes_per_card) < kTightKvHeadroomBytes);
+        const bool want_tight_i4r = profile->allow_tight_vram_i4r && (is_16g_tier || is_32g_tp1_tight);
+
+        if (want_tight_i4r && rot_geom_ok && ctx.has_kv_i4r_ops) {
+            target_kv        = "i4r";
+            target_supported = true;
+            target_source    = DefaultSource::AutoHw;
+            resolved_status  = KvTestStatus::VerifiedI4rTight;
+            promote_reason   = is_16g_tier
+                                   ? "tight-VRAM 16 GB tier (<= 18 GiB/card) promoted verified profile '" +
+                                         profile->profile_id + "' to i4r (" + profile->kv_evidence + ")"
+                                   : "tight-VRAM 32 GB tp=1 (< 6 GiB post-weight KV headroom) promoted verified profile '" +
+                                         profile->profile_id + "' to i4r (" + profile->kv_evidence + ")";
+        } else if (rot_geom_ok && ctx.has_kv_i6r_ops) {
+            target_kv        = "i6r";
+            target_supported = true;
+            target_source    = DefaultSource::AutoModel;
+            resolved_status  = KvTestStatus::VerifiedI6r;
+            promote_reason   = want_tight_i4r
+                                   ? "verified model profile '" + profile->profile_id +
+                                         "' i6r (tight-VRAM i4r kernel unavailable on backend; " + profile->kv_evidence + ")"
+                                   : "verified model profile '" + profile->profile_id + "' (" + profile->kv_evidence + ")";
+        } else if (ctx.has_kv_i8_ops) {
+            target_kv        = "i8";
+            target_supported = true;
+            target_source    = DefaultSource::AutoModel;
+            resolved_status  = KvTestStatus::VerifiedI8;
+            promote_reason   = !rot_geom_ok
+                                   ? "verified model profile '" + profile->profile_id +
+                                         "' fell back from i6r to i8 (geometry head_dim=" +
+                                         std::to_string(ctx.model_head_dim) + ", gqa=" +
+                                         std::to_string(ctx.model_gqa) + " outside h256/gqa{6,12})"
+                                   : "verified model profile '" + profile->profile_id +
+                                         "' fell back from i6r to i8 (backend lacks rotated i6r kernels)";
+        } else {
+            unsupported_reason = "kept lossless bf16 (backend lacks rotated i6r and i8 KV kernels)";
+        }
+    } else if (profile_wants_i8) {
+        if (ctx.has_kv_i8_ops) {
+            target_kv        = "i8";
+            target_supported = true;
+            resolved_status  = KvTestStatus::VerifiedI8;
+            promote_reason   = "verified model profile '" + profile->profile_id + "' (" + profile->kv_evidence + ")";
+        } else {
+            unsupported_reason = "kept lossless bf16 (backend lacks i8 KV kernels)";
+        }
+    }
+
     const bool profile_pins_bf16 =
         profile && (profile->kv_test_status == KvTestStatus::PinnedBf16Sensitive);
     const bool mode_blocks_verified =
@@ -352,10 +438,13 @@ void resolve_kv_cache_policy(const ModelDefaultProfile* profile,
         profile_wants_verified && target_supported && !master_disabled && !mode_blocks_verified;
     const bool given = has_user_flag(*cfg, "--kv-cache-dtype");
     const std::string cur_val = cfg->kv_cache_dtype.empty() ? "bf16" : cfg->kv_cache_dtype;
+    if (profile && profile_wants_verified && policy_promotes && (!given || cur_val == target_kv)) {
+        out->model_profile.kv_test_status = resolved_status;
+    }
     const std::string opt_in_hint =
-        (profile_wants_fp8 && target_supported)
-            ? "--kv-cache-dtype fp8"
-            : (profile_wants_fp8 ? "--kv-cache-dtype bf16" : "--kv-cache-dtype i8");
+        (profile_wants_verified && target_supported)
+            ? ("--kv-cache-dtype " + target_kv)
+            : (profile_wants_verified ? "--kv-cache-dtype bf16" : "--kv-cache-dtype i8");
 
     ResolvedDefault e;
     e.key        = "kv-cache-dtype";
@@ -397,15 +486,15 @@ void resolve_kv_cache_policy(const ModelDefaultProfile* profile,
         e.value             = target_kv;
         e.opt_out_hint      = "--kv-cache-dtype bf16";
         e.is_lossy_guard    = false;
-        e.source            = DefaultSource::AutoModel;
-        e.reason            = "verified model profile '" + profile->profile_id + "' (" + profile->kv_evidence + ")";
+        e.source            = target_source;
+        e.reason            = promote_reason;
         e.changed_from_base = true;
     } else if (profile_wants_verified && !target_supported) {
         e.value             = "bf16";
         e.opt_out_hint      = "--kv-cache-dtype bf16";
         e.is_lossy_guard    = false;
         e.source            = DefaultSource::BaseDefault;
-        e.reason            = "kept lossless bf16 (loaded arch plugin did not advertise kv_fp8_ok)";
+        e.reason            = unsupported_reason;
         e.changed_from_base = false;
     } else if (profile_wants_verified && master_disabled) {
         e.value             = "bf16";
@@ -437,6 +526,94 @@ void resolve_kv_cache_policy(const ModelDefaultProfile* profile,
                                   ? profile->kv_evidence
                                   : "untested model -- stays safe lossless bf16";
         e.changed_from_base = (cur_val != "bf16");
+    }
+    out->entries.push_back(std::move(e));
+}
+
+/* ---- v3.1.0 Rule: 16 GB VRAM-Tier Activation-Arena Guard (OMNI-ONLY — DO NOT UPSTREAM) ----
+ * On <= 18 GiB/card GPUs (e.g. 16 GB desktop cards or --gpu-memory-mib 15360), the stock
+ * max_num_batched_tokens = 2048 allocates a ~4.35 GiB activation arena that OOMs dense 27B
+ * models, whereas 512 shrinks the arena ~7.5x to ~536 MiB and unlocks 47K-168K context.
+ * Strictly skipped for media generators (probe.gen_rows > 0), embedding/reranker/classifier
+ * models (is_embedding_model == true, where max_tok is the hard per-input token limit),
+ * deterministic/KLD/calib/capture modes, --no-omni-defaults, and explicit user overrides. */
+void resolve_max_num_batched_tokens_guard(const AutoPolicyContext& ctx,
+                                          bool master_disabled,
+                                          bool cvec_capture,
+                                          Config* cfg,
+                                          ResolvedDefaults* out) {
+    const int64_t base_max_tok = (ctx.probe.gen_rows > 0) ? (int64_t)ctx.probe.gen_rows : 2048;
+    const int64_t eff_vram     = effective_card_vram_bytes(ctx);
+    const bool is_16g_tier     = (eff_vram > 0 && eff_vram <= kVram16GbTierBytes);
+    const bool eligible        = is_16g_tier && (ctx.probe.gen_rows <= 0) && !ctx.is_embedding_model;
+    const bool user_set        = has_user_flag(*cfg, "--max-num-batched-tokens");
+    const auto git             = cfg->given.find("--max-num-batched-tokens");
+    const bool was_omni_auto   = (git != cfg->given.end() && git->second.rfind("omni-auto", 0) == 0);
+    if (!eligible && !user_set) {
+        if (was_omni_auto) {
+            cfg->max_tok = base_max_tok;
+            cfg->given.erase("--max-num-batched-tokens");
+        }
+        return;
+    }
+
+    const bool mode_blocks =
+        cfg->deterministic || cfg->kld() || cfg->calib() || cvec_capture;
+    const bool policy_active = eligible && !master_disabled && !mode_blocks;
+
+    ResolvedDefault e;
+    e.key          = "max-num-batched-tokens";
+    e.base_value   = std::to_string(base_max_tok);
+    e.opt_out_hint = "--max-num-batched-tokens " + std::to_string(base_max_tok);
+
+    if (user_set) {
+        e.value = std::to_string(cfg->max_tok);
+        if (policy_active && cfg->max_tok == kMaxTok16GbCap) {
+            e.source = DefaultSource::LegacyOptinIgnored;
+            e.reason = "matches 16 GB VRAM-tier activation-arena cap (512)";
+        } else if (policy_active && cfg->max_tok == base_max_tok) {
+            e.source = DefaultSource::OptOut;
+            e.reason = "explicitly kept " + std::to_string(base_max_tok) +
+                       " on 16 GB VRAM tier (--max-num-batched-tokens " +
+                       std::to_string(base_max_tok) + ")";
+        } else {
+            e.source = DefaultSource::UserOverride;
+            e.reason = "explicit user --max-num-batched-tokens";
+        }
+        e.changed_from_base = (cfg->max_tok != base_max_tok);
+    } else if (policy_active && cfg->max_tok > kMaxTok16GbCap) {
+        cfg->max_tok = kMaxTok16GbCap;
+        cfg->given["--max-num-batched-tokens"] = "omni-auto (hw-16gb-arena)";
+        e.value             = std::to_string(kMaxTok16GbCap);
+        e.source            = DefaultSource::AutoHw;
+        e.reason            = "16 GB VRAM tier (<= 18 GiB/card): caps activation arena ~7.5x (~4.35 GiB -> ~536 MiB) to prevent OOM and unlock long context";
+        e.changed_from_base = true;
+    } else if (policy_active) {
+        /* Idempotent re-resolve when cfg->max_tok is already <= 512 (e.g. second call). */
+        cfg->given["--max-num-batched-tokens"] = "omni-auto (hw-16gb-arena)";
+        e.value             = std::to_string(cfg->max_tok);
+        e.source            = DefaultSource::AutoHw;
+        e.reason            = "16 GB VRAM tier (<= 18 GiB/card): already at or below activation-arena cap (512)";
+        e.changed_from_base = (cfg->max_tok != base_max_tok);
+    } else if (eligible && master_disabled && !mode_blocks) {
+        if (was_omni_auto) {
+            cfg->max_tok = base_max_tok;
+            cfg->given.erase("--max-num-batched-tokens");
+        }
+        e.value             = std::to_string(cfg->max_tok);
+        e.source            = DefaultSource::OptOut;
+        e.reason            = "reverted to stock " + std::to_string(base_max_tok) + " via --no-omni-defaults";
+        e.changed_from_base = (cfg->max_tok != base_max_tok);
+    } else {
+        if (was_omni_auto) {
+            cfg->max_tok = base_max_tok;
+            cfg->given.erase("--max-num-batched-tokens");
+        }
+        e.value             = std::to_string(cfg->max_tok);
+        e.source            = DefaultSource::BaseDefault;
+        e.reason            = "kept stock " + std::to_string(base_max_tok) +
+                              " for deterministic/KLD/calib/capture mode";
+        e.changed_from_base = (cfg->max_tok != base_max_tok);
     }
     out->entries.push_back(std::move(e));
 }
@@ -2454,7 +2631,8 @@ void resolve_auto_defaults(const AutoPolicyContext& ctx,
     out->ctx.container_kind       = safe_container_kind(ctx);
     out->ctx.file_sampling_origin = safe_sampling_origin(ctx.file_sampling_origin);
     /* Never retain raw model_name in resolved context after profile matching (zero path risk). */
-    const ModelDefaultProfile* profile = match_model_profile(out->ctx.model_arch, ctx.model_name);
+    const ModelDefaultProfile* profile =
+        match_model_profile(out->ctx.model_arch, ctx.model_name, out->ctx.model_gqa);
     out->ctx.model_name.clear();
     if (out->ctx.tp < 1) out->ctx.tp = 1;
     if (out->ctx.n_cards <= 0) out->ctx.n_cards = out->ctx.tp;
@@ -2482,11 +2660,12 @@ void resolve_auto_defaults(const AutoPolicyContext& ctx,
     out->mode_blocks_kv_advisory =
         cfg->deterministic || cfg->kld() || cfg->calib() || cvec_capture;
 
-    /* Wave-1 + Wave-2 + Wave-3 rules (in dependency order: KV policy and drafting resolve before
-     * KV prefix-cache / hardware / kernel reflection so checkpoint-draft-window, bw-kv-raw8, and
-     * spechub-chain see final effective state). */
+    /* Wave-1 + Wave-2 + Wave-3 + v3.1.0 rules (in dependency order: KV policy, 16 GB arena guard,
+     * and drafting resolve before KV prefix-cache / hardware / kernel reflection so
+     * checkpoint-draft-window, bw-kv-raw8, and spechub-chain see final effective state). */
     resolve_defer_think_grammar(out->master_disabled, cfg, out);
     resolve_kv_cache_policy(profile, out->ctx, out->master_disabled, cvec_capture, cfg, out);
+    resolve_max_num_batched_tokens_guard(out->ctx, out->master_disabled, cvec_capture, cfg, out);
     resolve_qwen4_serial_mtp(profile, out->ctx, out->master_disabled, cvec_capture, cfg, out);
     resolve_qwen4_dflash2(profile, out->ctx, out->master_disabled, cvec_capture, cfg, out);
     resolve_kv_prefix_defaults(out->ctx, out->master_disabled, cvec_capture, cfg, out);

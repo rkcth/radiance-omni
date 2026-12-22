@@ -18,6 +18,8 @@ const char* kv_test_status_name(KvTestStatus s) {
         case KvTestStatus::PinnedBf16Sensitive: return "pinned-bf16-sensitive";
         case KvTestStatus::VerifiedI8:          return "verified-i8";
         case KvTestStatus::VerifiedFp8:         return "verified-fp8";
+        case KvTestStatus::VerifiedI6r:         return "verified-i6r";
+        case KvTestStatus::VerifiedI4rTight:    return "verified-i4r-tight";
     }
     return "untested-safe-bf16";
 }
@@ -106,12 +108,37 @@ std::vector<std::string> tokenize_model_name(const std::string& raw) {
 
 const std::vector<ModelDefaultProfile>& model_default_profiles() {
     static const std::vector<ModelDefaultProfile> kProfiles = {
-        /* 1. Qwen4-35B-A3B (`qwen4exp`):
-         *    - Empirically verified i8 KV cache (+0.000056 nats / +0.27% True-BF16 KL on
-         *      Superquant RCO-4.3, 36/36 100% 256K NIAH, 2.09M KV on 2x R9700).
-         *    - Official Qwen4-35B-A3B coding default:
-         *      temperature=0.6, top_p=0.95, top_k=20, presence_penalty=0.0.
-         *    - DFlash2 -> d=7 adaptive (draft-depth-load=off); Serial MTP -> d=2 + suffix:6. */
+        /* 1a. Qwen3.8-Flash-Next (`qwen4exp` with per-rank gqa in {3, 6, 12}: TP=1/2 -> 12,
+         *     TP=4 -> 6, TP=8 -> 3 where kv_i6r_requires_h256_gqa6_12 cleanly falls back to i8):
+         *     - Empirically verified rotated i6r KV cache (falls back cleanly to i8 -> bf16 on
+         *       backends without i6r kernels, e.g. Blackwell libbw): i6r beat i8 on fidelity
+         *       (1K KL 0.0129 vs 0.0210), 98.1% Top-1, 12/12 RULER, 19/20 exact Dev20 parity,
+         *       +2.10 GiB MoE VRAM freed.
+         *     - Official Qwen4/Qwen3.8 coding default: T=0.6, top_p=0.95, top_k=20, pres_pen=0.0. */
+        ModelDefaultProfile{
+            "qwen3.8-flash-next",
+            "Qwen3.8-Flash-Next",
+            { "qwen4exp" },
+            { "qwen38flashnext", "flashnext" },
+            std::string("i6r"),
+            KvTestStatus::VerifiedI6r,
+            "i6r beat i8 on fidelity (1K KL 0.0129 vs 0.0210), 98.1% Top-1, 12/12 RULER, 19/20 exact Dev20 parity, +2.10 GiB MoE VRAM freed",
+            ModelSamplingDefaults{ 0.6f, 0.95f, 20, std::nullopt, 0.0f },
+            "Qwen3.8-Flash-Next official coding default (T=0.6, top_p=0.95, top_k=20, presence_penalty=0.0)",
+            ModelDraftPolicy::Qwen4Auto,
+            "DFlash2 -> d=7 adaptive (draft-depth-load=off); Serial MTP -> d=2 + suffix:6",
+            { 3, 6, 12 },
+            /*allow_tight_vram_i4r=*/false,
+            /*kv_i6r_requires_h256_gqa6_12=*/true,
+        },
+
+        /* 1b. Qwen4-35B-A3B (`qwen4exp` with gqa=8/4 or unspecified):
+         *     - Empirically verified i8 KV cache (+0.000056 nats / +0.27% True-BF16 KL on
+         *       Superquant RCO-4.3, 36/36 100% 256K NIAH, 2.09M KV on 2x R9700).
+         *     - Stays on VerifiedI8 (gqa=8/4 does not promote to i6r yet).
+         *     - Official Qwen4-35B-A3B coding default:
+         *       temperature=0.6, top_p=0.95, top_k=20, presence_penalty=0.0.
+         *     - DFlash2 -> d=7 adaptive (draft-depth-load=off); Serial MTP -> d=2 + suffix:6. */
         ModelDefaultProfile{
             "qwen4-35b-a3b",
             "Qwen4-35B-A3B",
@@ -160,14 +187,40 @@ const std::vector<ModelDefaultProfile>& model_default_profiles() {
             "",
         },
 
-        /* 4. Qwen3.5 / Qwen3.8 (`qwen35`, `qwen35moe`):
-         *    - Untested on True-BF16 KLD matrix -> safe lossless bf16.
-         *    - Official Qwen3.5/3.8 coding default: temperature=0.6, top_p=0.95, top_k=20. */
+        /* 4a. Qwen3.5 / Qwen3.8 Dense (`qwen35`):
+         *     - Empirically verified rotated i6r KV + tight-VRAM i4r upgrade on Qwen3.8-27B
+         *       (head_dim=256, gqa=6): i6r 100.0% Top-1 @ 32K (KL=0.000963), 27/30 tie vs bf16,
+         *       +9.5% 64K speed; i4r tight-VRAM 98.3% Top-1, 0 RULER retrieval errors, 64K-168K
+         *       ctx on 16 GB. Gated strictly on head_dim==256 && (gqa==6 || gqa==12) + backend
+         *       kernel support, cleanly falling back to i8 -> bf16 on Blackwell libbw or other
+         *       qwen35 geometries.
+         *     - Official Qwen3.5/3.8 coding default: temperature=0.6, top_p=0.95, top_k=20. */
         ModelDefaultProfile{
             "qwen35",
             "Qwen3.5/3.8",
-            { "qwen35", "qwen35moe" },
+            { "qwen35" },
             { "qwen35", "qwen38" },
+            std::string("i6r"),
+            KvTestStatus::VerifiedI6r,
+            "Qwen3.8-27B 3.50 bpw verified: i6r 100.0% Top-1 @ 32K (KL=0.000963), 27/30 tie vs bf16, +9.5% 64K speed; i4r tight-VRAM 98.3% Top-1, 0 RULER errors, 64K-168K ctx on 16 GB",
+            ModelSamplingDefaults{ 0.6f, 0.95f, 20, std::nullopt, std::nullopt },
+            "Qwen3.5/3.8 official coding default (T=0.6, top_p=0.95, top_k=20)",
+            ModelDraftPolicy::None,
+            "",
+            {},
+            /*allow_tight_vram_i4r=*/true,
+            /*kv_i6r_requires_h256_gqa6_12=*/true,
+        },
+
+        /* 4b. Qwen3.5 MoE (`qwen35moe`, e.g. Qwen3.5-35B-A3B):
+         *     - Untested on True-BF16 KLD matrix -> stays safe lossless bf16 (never auto-promotes
+         *       lossy i8/i6r/i4r on unverified MoE weights).
+         *     - Official Qwen3.5 coding default: temperature=0.6, top_p=0.95, top_k=20. */
+        ModelDefaultProfile{
+            "qwen35moe",
+            "Qwen3.5 MoE",
+            { "qwen35moe" },
+            { "qwen35moe" },
             std::nullopt,
             KvTestStatus::UntestedSafeBf16,
             "Untested on True-BF16 KLD matrix -- stays safe lossless bf16",
@@ -270,13 +323,27 @@ const std::vector<ModelDefaultProfile>& model_default_profiles() {
 }
 
 const ModelDefaultProfile* match_model_profile(const std::string& model_arch,
-                                               const std::string& model_name) {
+                                               const std::string& model_name,
+                                               int64_t gqa) {
     const auto& profiles = model_default_profiles();
     const std::string arch_lc = to_lower_trimmed(model_arch);
 
-    /* Pass 1 (authoritative): exact canonical arch_id match. */
+    /* Pass 1 (authoritative): exact canonical arch_id match.
+     * Geometry-specialized profiles (non-empty `match_gqa`, e.g. Qwen3.8-Flash-Next gqa in {6,12}
+     * vs Qwen4-35B-A3B gqa in {8,4} under shared `qwen4exp`) are checked first when `gqa > 0`. */
     if (!arch_lc.empty() && arch_lc != "unknown") {
+        if (gqa > 0) {
+            for (const ModelDefaultProfile& p : profiles) {
+                if (p.match_gqa.empty()) continue;
+                if (std::find(p.match_gqa.begin(), p.match_gqa.end(), gqa) == p.match_gqa.end())
+                    continue;
+                for (const std::string& a : p.match_arches) {
+                    if (arch_lc == a) return &p;
+                }
+            }
+        }
         for (const ModelDefaultProfile& p : profiles) {
+            if (!p.match_gqa.empty()) continue;
             for (const std::string& a : p.match_arches) {
                 if (arch_lc == a) return &p;
             }
@@ -287,13 +354,16 @@ const ModelDefaultProfile* match_model_profile(const std::string& model_arch,
     }
 
     /* Pass 2 (fallback ONLY when arch_id is absent or "unknown"): normalized non-path
-     * model_name token match. Strictly refuses VerifiedI8 / VerifiedFp8 KV promotion and
-     * model-specific draft auto-policies via token fallback -- those ALWAYS require exact arch_id! */
+     * model_name token match. Strictly refuses VerifiedI8 / VerifiedFp8 / VerifiedI6r /
+     * VerifiedI4rTight KV promotion and model-specific draft auto-policies via token fallback --
+     * those ALWAYS require exact arch_id! */
     const std::vector<std::string> tokens = tokenize_model_name(model_name);
     if (!tokens.empty()) {
         for (const ModelDefaultProfile& p : profiles) {
             if (p.kv_test_status == KvTestStatus::VerifiedI8 ||
                 p.kv_test_status == KvTestStatus::VerifiedFp8 ||
+                p.kv_test_status == KvTestStatus::VerifiedI6r ||
+                p.kv_test_status == KvTestStatus::VerifiedI4rTight ||
                 p.draft_policy != ModelDraftPolicy::None)
                 continue;
             for (const std::string& want : p.match_tokens) {

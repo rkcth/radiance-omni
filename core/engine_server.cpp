@@ -650,7 +650,8 @@ int Engine::run_server() {
     }
 #ifdef RAD_OMNI_ONLY
     if (const rad::omni::ModelDefaultProfile* prof = rad::omni::match_model_profile(
-            meta_.arch_id ? meta_.arch_id : "", meta_.name ? meta_.name : "")) {
+            meta_.arch_id ? meta_.arch_id : "", meta_.name ? meta_.name : "",
+            rad::omni::effective_model_gqa(meta_.n_head, meta_.n_head_kv, cfg_.tp))) {
         o.omni_profile_id = prof->profile_id;
     }
 #endif

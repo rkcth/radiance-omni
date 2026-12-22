@@ -58,6 +58,7 @@
 #include <algorithm>
 #include <map>
 #include <set>
+#include <unordered_set>
 #include <functional>
 #include <utility>
 #include <vector>
@@ -2091,11 +2092,23 @@ int Engine::declare() {
                 if (vram_co_resident < 0) vram_co_resident = 0;
                 if (card_shared) vram_co_resident = 1;
                 const auto hit = cfg_.card_headroom_mib.find(dev);
-                const int64_t headroom =
-                    (hit != cfg_.card_headroom_mib.end() ? hit->second : cfg_.gpu_headroom_mib) * kMiB;
-                int64_t claimable = std::max<int64_t>(0, live_free - std::max<int64_t>(0, headroom));
+                int64_t headroom_mib =
+                    (hit != cfg_.card_headroom_mib.end() ? hit->second : cfg_.gpu_headroom_mib);
+                /* Mirror vram_budget_resolve() so --gpu-memory-mib (e.g. --gpu-memory-mib 15360)
+                 * accurately bounds claimable VRAM in declare() before Fix 3 & Fix 4 run. */
+                if (cfg_.vram_claim <= 0 && cfg_.gpu_memory_mib > 0) {
+                    const int64_t cap_mib = dp.vram_bytes / kMiB;
+                    if (cfg_.gpu_memory_mib <= cap_mib) {
+                        headroom_mib = std::max<int64_t>(headroom_mib, cap_mib - cfg_.gpu_memory_mib);
+                    }
+                }
+                const int64_t headroom = std::max<int64_t>(0, headroom_mib) * kMiB;
+                int64_t claimable = std::max<int64_t>(0, live_free - headroom);
                 if (cfg_.vram_claim > 0 && claimable > cfg_.vram_claim)
                     claimable = cfg_.vram_claim;
+                if (cfg_.vram_claim <= 0 && cfg_.gpu_memory_mib > 0 &&
+                    claimable > cfg_.gpu_memory_mib * kMiB)
+                    claimable = cfg_.gpu_memory_mib * kMiB;
                 if (min_free_vram < 0 || claimable < min_free_vram)
                     min_free_vram = claimable;
             }
@@ -2183,6 +2196,156 @@ int Engine::declare() {
 
         actx.model_arch = meta_.arch_id ? meta_.arch_id : "";
         actx.model_name = meta_.name ? meta_.name : "";
+        actx.is_embedding_model = is_embedding_model_meta(meta_);
+        actx.model_head_dim =
+            meta_.head_dim > 0 ? meta_.head_dim
+                               : (meta_.n_head > 0 ? meta_.n_embd / meta_.n_head : 0);
+        actx.model_gqa = rad::omni::effective_model_gqa(meta_.n_head, meta_.n_head_kv, actx.tp);
+        /* Probe backend KV kernel support without polluting the selection table (`record=false`). */
+        {
+            const int64_t qsa_ratio = rad_meta_geti(
+                &meta_, "qwen4exp.indexer_compress_ratio",
+                rad_meta_geti(&meta_, "indexer_compress_ratio", 0));
+            const int64_t dflash_chain =
+                rad_meta_geti(&meta_, "draft.dflash_config.block_size", 8) - 1;
+            const int64_t eff_n_spec_probe =
+                (cfg_.n_spec >= 0) ? cfg_.n_spec
+                                   : (arch_probe_.draft_depth > 0 ? arch_probe_.draft_depth : 0);
+            const bool tree_want =
+                (arch_probe_.tree_pays != 0) && (eff_n_spec_probe > dflash_chain);
+
+            auto has_kv_dtype_ops = [&](const char* kv_dt, int domain, bool require_bs4) -> bool {
+                if (!reg_) return false;
+                const int64_t hd = actx.model_head_dim > 0 ? actx.model_head_dim : 128;
+                const int64_t gq = actx.model_gqa > 0 ? actx.model_gqa : 1;
+                Geometry gs;
+                gs.set_i("block_size", require_bs4 ? 4 : 16);
+                gs.set_i("head_dim", hd);
+                gs.set_s("kv_dtype", kv_dt);
+                if (!reg_->select("kv_store", gs, domain, nullptr, /*record=*/false)) return false;
+
+                Geometry gd;
+                gd.set_i("window", 0);
+                gd.set_i("head_dim", hd);
+                gd.set_i("gqa", gq);
+                gd.set_i("causal", 1);
+                gd.set_i("q_len", 1);
+                gd.set_s("q_dtype", "bf16");
+                gd.set_s("kv_dtype", kv_dt);
+                if (require_bs4) gd.set_i("block_size", 4);
+                if (!reg_->select("attn_paged", gd, domain, nullptr, /*record=*/false)) return false;
+
+                if (tree_want &&
+                    !reg_->select("attn_paged_tree", gd, domain, nullptr, /*record=*/false))
+                    return false;
+
+                Geometry gp = gd;
+                gp.set_i("q_len", 128);
+                if (!reg_->select("attn_paged", gp, domain, nullptr, /*record=*/false)) return false;
+                return true;
+            };
+            const int kv_i8_dom =
+                (reg_ && reg_->no_device_code()) ? RAD_DOMAIN_HOST : RAD_DOMAIN_DEVICE;
+            actx.has_kv_i8_ops = has_kv_dtype_ops("i8", kv_i8_dom, /*require_bs4=*/(qsa_ratio == 4));
+            const bool rot_meta_ok =
+                actx.model_head_dim == 256 &&
+                (actx.model_gqa == 6 || actx.model_gqa == 12) &&
+                (qsa_ratio <= 0 || qsa_ratio == 4);
+            actx.has_kv_i6r_ops =
+                rot_meta_ok && has_kv_dtype_ops("i6r", RAD_DOMAIN_DEVICE, /*require_bs4=*/true);
+            actx.has_kv_i4r_ops =
+                rot_meta_ok && has_kv_dtype_ops("i4r", RAD_DOMAIN_DEVICE, /*require_bs4=*/true);
+        }
+        /* Estimate resident static GPU weight bytes per card (excluding off-card RAM/disk
+         * embeddings, PLE n-gram tables, disabled vision towers, disabled drafters, and
+         * deduplicating tied/aliased offsets) for the 32 GB tp=1 < 6 GiB headroom check. */
+        {
+            const bool skip_embed = (cfg_.embedding_placement == TablePlacement::Ram);
+            const bool skip_vision =
+                (cfg_.mm_max_patches == 0) ||
+                (cfg_.tower_placement == TablePlacement::Ram) ||
+                (cfg_.mm_max_patches < 0 && !mm::decoder_available());
+            const bool skip_draft = (cfg_.n_spec == 0);
+
+            auto starts_with_s = [](const char* s, const char* pre) -> bool {
+                return s && std::strncmp(s, pre, std::strlen(pre)) == 0;
+            };
+            auto is_offcard_weight = [&](const char* wname) -> bool {
+                if (!wname || !*wname) return false;
+                if (cfg_.ngram_placement != TablePlacement::Vram &&
+                    (std::strstr(wname, "ngram") != nullptr ||
+                     std::strstr(wname, "per_layer_embd") != nullptr))
+                    return true;
+                if (skip_embed &&
+                    (std::strcmp(wname, "token_embd.weight") == 0 ||
+                     std::strstr(wname, "embed_tokens") != nullptr))
+                    return true;
+                if (skip_vision &&
+                    (starts_with_s(wname, "v.") || starts_with_s(wname, "visual.") ||
+                     starts_with_s(wname, "vision_") || starts_with_s(wname, "model.visual.") ||
+                     starts_with_s(wname, "model.vision_") || starts_with_s(wname, "mm_projector.")))
+                    return true;
+                if (skip_draft &&
+                    (starts_with_s(wname, "mtp.") || starts_with_s(wname, "draft.") ||
+                     starts_with_s(wname, "dflash.")))
+                    return true;
+                return false;
+            };
+            uint64_t total_w = 0;
+            bool have_w = false;
+            auto add_sat = [&](uint64_t b) {
+                if (UINT64_MAX - total_w < b) total_w = UINT64_MAX;
+                else total_w += b;
+            };
+            if (file_ || side_) {
+                have_w = true;
+                std::unordered_set<uint64_t> overridden_file_off;
+                if (file_ && side_) {
+                    for (int64_t i = 0; i < file_->entry_count(); ++i) {
+                        const RadFileEntry& ent = file_->entry(i);
+                        const char* nm = file_->str(ent.name);
+                        if (!is_offcard_weight(nm) && side_->find(nm) != nullptr)
+                            overridden_file_off.insert(ent.offset);
+                    }
+                }
+                std::unordered_set<uint64_t> seen_file_off;
+                if (file_) {
+                    for (int64_t i = 0; i < file_->entry_count(); ++i) {
+                        const RadFileEntry& ent = file_->entry(i);
+                        const char* nm = file_->str(ent.name);
+                        if (is_offcard_weight(nm)) continue;
+                        if (side_ && (side_->find(nm) != nullptr ||
+                                      overridden_file_off.count(ent.offset) > 0))
+                            continue;
+                        if (!seen_file_off.insert(ent.offset).second) continue;
+                        add_sat(ent.bytes);
+                    }
+                }
+                if (side_) {
+                    std::unordered_set<uint64_t> seen_side_off;
+                    for (int64_t i = 0; i < side_->entry_count(); ++i) {
+                        const RadFileEntry& ent = side_->entry(i);
+                        const char* nm = side_->str(ent.name);
+                        if (is_offcard_weight(nm)) continue;
+                        if (!seen_side_off.insert(ent.offset).second) continue;
+                        add_sat(ent.bytes);
+                    }
+                }
+            } else if (ckpt_) {
+                have_w = true;
+                std::unordered_set<const void*> seen_ckpt_ptrs;
+                for (const SrcTensor& t : ckpt_->tensors()) {
+                    if (is_offcard_weight(t.name.c_str())) continue;
+                    if (t.data && !seen_ckpt_ptrs.insert(t.data).second) continue;
+                    if (t.bytes > 0) add_sat((uint64_t) t.bytes);
+                }
+            }
+            if (have_w && total_w > 0) {
+                const uint64_t per_card = total_w / (uint64_t) std::max(1, actx.tp);
+                actx.static_weight_bytes_per_card =
+                    per_card > (uint64_t) INT64_MAX ? INT64_MAX : (int64_t) per_card;
+            }
+        }
         actx.is_omni_container = (omni_ != nullptr);
         actx.omni_has_default_hats = (omni_ && omni_->default_hats_section() != nullptr);
         actx.container_kind = omni_ ? "omni" : (file_ ? "rad" : (ckpt_ ? "checkpoint" : "unknown"));
