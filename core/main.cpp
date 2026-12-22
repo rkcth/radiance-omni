@@ -28,7 +28,8 @@ int refuse_flags(int argc, char** argv) {
 int main(int argc, char** argv) {
 #ifdef RAD_OMNI_ONLY
     /* OMNI-ONLY — DO NOT UPSTREAM: Zero-YAML direct CLI launch for self-contained .omni bundles
-     * (`radiance [-m|--model] MODEL.omni [--port N] [--host ADDR] [--tp N] [--check]`). Non-.omni
+     * (`radiance [-m|--model] MODEL.omni [--port N] [--host ADDR] [--tp N]
+     *  [--max-model-len N] [--max-num-seqs N] [--gpu-memory-mib N] [--check]`). Non-.omni
      * files (.rad, HF repos/dirs) and unsupported flags fall straight through to refuse_flags(). */
     const rad::fleet::CliRequest cli = rad::fleet::parse_cli(argc, argv);
     if (cli.action == rad::fleet::CliAction::Help) {

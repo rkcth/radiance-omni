@@ -223,6 +223,56 @@ TEST(direct_flag_forms_and_optional_flags) {
         CHECK_EQ(fc.models[0].cfg.host, "127.0.0.1");
         CHECK_EQ(fc.models[0].cfg.tp, 1);
     }
+    {
+        /* Power-user & 16 GB emulation optional flags: --max-model-len, --max-num-seqs, --gpu-memory-mib. */
+        const std::string p = std::string(kMissingDir) + "/qwen38.omni";
+        const auto req = parse_vec({
+            "radiance", p, "--port", "18040", "--max-model-len", "65536",
+            "--max-num-seqs", "4", "--gpu-memory-mib", "15360", "--check"
+        });
+        REQUIRE(req.action == fleet::CliAction::DirectOmni);
+        CHECK(req.check);
+        CHECK(req.has_port && req.port == 18040);
+        CHECK(req.has_max_model_len && req.max_model_len == 65536);
+        CHECK(req.has_max_num_seqs && req.max_num_seqs == 4);
+        CHECK(req.has_gpu_memory_mib && req.gpu_memory_mib == 15360);
+
+        fleet::FleetConfig fc;
+        REQUIRE_EQ(fleet::load_direct_omni(req, &fc), RAD_OK);
+        REQUIRE_EQ(fc.models.size(), 1u);
+        const Config& cfg = fc.models[0].cfg;
+        CHECK_EQ(cfg.port, 18040);
+        CHECK_EQ(cfg.max_ctx, 65536);
+        CHECK_EQ(cfg.max_seqs, 4);
+        CHECK_EQ(cfg.gpu_memory_mib, 15360);
+        CHECK_EQ(cfg.given.at("--max-model-len"), std::string("command line"));
+        CHECK_EQ(cfg.given.at("--max-num-seqs"), std::string("command line"));
+        CHECK_EQ(cfg.given.at("--gpu-memory-mib"), std::string("command line"));
+    }
+    {
+        /* Explicit --max-model-len 0 (full native context opt-out) & --max-num-seqs 1 accepted,
+         * plus upper bounds (16777216 / 4096). */
+        const std::string p = std::string(kMissingDir) + "/qwen4.omni";
+        const auto req = parse_vec({
+            "radiance", "-m", p, "--max-model-len", "0", "--max-num-seqs", "1", "--gpu-memory-mib", "1"
+        });
+        REQUIRE(req.action == fleet::CliAction::DirectOmni);
+        fleet::FleetConfig fc;
+        REQUIRE_EQ(fleet::load_direct_omni(req, &fc), RAD_OK);
+        CHECK_EQ(fc.models[0].cfg.max_ctx, 0);
+        CHECK_EQ(fc.models[0].cfg.max_seqs, 1);
+        CHECK_EQ(fc.models[0].cfg.gpu_memory_mib, 1);
+        CHECK(fc.models[0].cfg.given.count("--max-model-len") == 1u);
+
+        const auto req_hi = parse_vec({
+            "radiance", p, "--max-model-len", "16777216", "--max-num-seqs", "4096"
+        });
+        REQUIRE(req_hi.action == fleet::CliAction::DirectOmni);
+        fleet::FleetConfig fc_hi;
+        REQUIRE_EQ(fleet::load_direct_omni(req_hi, &fc_hi), RAD_OK);
+        CHECK_EQ(fc_hi.models[0].cfg.max_ctx, 16777216);
+        CHECK_EQ(fc_hi.models[0].cfg.max_seqs, 4096);
+    }
 }
 
 TEST(special_characters_and_injection_safe_paths) {
@@ -294,6 +344,11 @@ TEST(non_omni_paths_fall_through_to_refuse_flags) {
     CHECK(parse_vec({ "radiance", "--port", "8000" }).action == fleet::CliAction::RefuseFlags);
     CHECK(parse_vec({ "radiance", "--port=8000", "foo.omni" }).action == fleet::CliAction::RefuseFlags);
     CHECK(parse_vec({ "radiance", "--check" }).action == fleet::CliAction::RefuseFlags);
+    /* New direct flags remain strictly .omni-only (refused on .rad / HF / bare flags). */
+    CHECK(parse_vec({ "radiance", "foo.rad", "--max-model-len", "32768" }).action == fleet::CliAction::RefuseFlags);
+    CHECK(parse_vec({ "radiance", "foo.rad", "--max-num-seqs", "8" }).action == fleet::CliAction::RefuseFlags);
+    CHECK(parse_vec({ "radiance", "foo.rad", "--gpu-memory-mib", "15360" }).action == fleet::CliAction::RefuseFlags);
+    CHECK(parse_vec({ "radiance", "--gpu-memory-mib", "15360" }).action == fleet::CliAction::RefuseFlags);
 }
 
 TEST(existing_disk_files_enforce_omni_magic_and_file_type) {
@@ -433,6 +488,26 @@ TEST(direct_loader_defensive_api_guards) {
     CHECK(fleet::load_direct_omni(req, &fc) != RAD_OK);
     req.host = "-h";
     CHECK(fleet::load_direct_omni(req, &fc) != RAD_OK);
+    req.has_host = false; req.host.clear();
+
+    req.has_max_model_len = true; req.max_model_len = -1;
+    CHECK(fleet::load_direct_omni(req, &fc) != RAD_OK);
+    req.max_model_len = 16777217;
+    CHECK(fleet::load_direct_omni(req, &fc) != RAD_OK);
+    req.has_max_model_len = false; req.max_model_len = 0;
+
+    req.has_max_num_seqs = true; req.max_num_seqs = 0;
+    CHECK(fleet::load_direct_omni(req, &fc) != RAD_OK);
+    req.max_num_seqs = -2;
+    CHECK(fleet::load_direct_omni(req, &fc) != RAD_OK);
+    req.max_num_seqs = 4097;
+    CHECK(fleet::load_direct_omni(req, &fc) != RAD_OK);
+    req.has_max_num_seqs = false; req.max_num_seqs = 0;
+
+    req.has_gpu_memory_mib = true; req.gpu_memory_mib = 0;
+    CHECK(fleet::load_direct_omni(req, &fc) != RAD_OK);
+    req.gpu_memory_mib = INT64_MAX;
+    CHECK(fleet::load_direct_omni(req, &fc) != RAD_OK);
 }
 
 TEST(conflicting_config_invalid_bounds_and_unknown_flags_refused) {
@@ -443,6 +518,32 @@ TEST(conflicting_config_invalid_bounds_and_unknown_flags_refused) {
     CHECK(parse_vec({ "radiance", "foo.omni", "--config", "a.yaml" }).action == fleet::CliAction::InvalidDirect);
     CHECK(parse_vec({ "radiance", "foo.omni", "--config" }).action == fleet::CliAction::InvalidDirect);
     CHECK(parse_vec({ "radiance", "--config", "a.yaml", "--port", "8000" }).action == fleet::CliAction::RefuseFlags);
+    CHECK(parse_vec({ "radiance", "--config", "a.yaml", "--max-model-len", "32768" }).action == fleet::CliAction::RefuseFlags);
+    CHECK(parse_vec({ "radiance", "--config", "a.yaml", "--max-num-seqs", "8" }).action == fleet::CliAction::RefuseFlags);
+    CHECK(parse_vec({ "radiance", "--config", "a.yaml", "--gpu-memory-mib", "15360" }).action == fleet::CliAction::RefuseFlags);
+
+    /* Invalid --max-model-len values (incl. upper-bound & INT64_MAX overflows). */
+    for (const char* v : { "-1", "16777217", "abc", "", "32768x", "+32768", " 32768",
+                           "9223372036854775807", "9223372036854775808", "99999999999999999999" }) {
+        CHECK(parse_vec({ "radiance", "foo.omni", "--max-model-len", v }).action == fleet::CliAction::InvalidDirect);
+    }
+    CHECK(parse_vec({ "radiance", "foo.omni", "--max-model-len" }).action == fleet::CliAction::InvalidDirect);
+    CHECK(parse_vec({ "radiance", "foo.omni", "--max-model-len", "32768", "--max-model-len", "65536" }).action == fleet::CliAction::InvalidDirect);
+
+    /* Invalid --max-num-seqs values (incl. upper-bound & INT64_MAX overflows). */
+    for (const char* v : { "0", "-1", "4097", "abc", "", "8x", "+8", " 8",
+                           "9223372036854775807", "9223372036854775808", "99999999999999999999" }) {
+        CHECK(parse_vec({ "radiance", "foo.omni", "--max-num-seqs", v }).action == fleet::CliAction::InvalidDirect);
+    }
+    CHECK(parse_vec({ "radiance", "foo.omni", "--max-num-seqs" }).action == fleet::CliAction::InvalidDirect);
+    CHECK(parse_vec({ "radiance", "foo.omni", "--max-num-seqs", "4", "--max-num-seqs", "8" }).action == fleet::CliAction::InvalidDirect);
+
+    /* Invalid --gpu-memory-mib values. */
+    for (const char* v : { "0", "-1", "abc", "", "15360x", "+15360", " 15360", "9223372036854775807", "99999999999999999999" }) {
+        CHECK(parse_vec({ "radiance", "foo.omni", "--gpu-memory-mib", v }).action == fleet::CliAction::InvalidDirect);
+    }
+    CHECK(parse_vec({ "radiance", "foo.omni", "--gpu-memory-mib" }).action == fleet::CliAction::InvalidDirect);
+    CHECK(parse_vec({ "radiance", "foo.omni", "--gpu-memory-mib", "15360", "--gpu-memory-mib", "24576" }).action == fleet::CliAction::InvalidDirect);
 
     /* Invalid --port values. */
     for (const char* p : { "0", "-1", "65536", "99999", "abc", "", "8000x", "+8000", " 8000" }) {
@@ -507,6 +608,9 @@ TEST(print_reference_documents_direct_omni_launch) {
     CHECK(text.find("--port") != std::string::npos);
     CHECK(text.find("--host") != std::string::npos);
     CHECK(text.find("--tp") != std::string::npos);
+    CHECK(text.find("--max-model-len") != std::string::npos);
+    CHECK(text.find("--max-num-seqs") != std::string::npos);
+    CHECK(text.find("--gpu-memory-mib") != std::string::npos);
 }
 
 #else

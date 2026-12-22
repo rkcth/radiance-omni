@@ -379,10 +379,17 @@ void resolve_kv_cache_policy(const ModelDefaultProfile* profile,
             (ctx.model_head_dim == 256 && (ctx.model_gqa == 6 || ctx.model_gqa == 12));
         const int64_t eff_vram = effective_card_vram_bytes(ctx);
         const bool is_16g_tier = (eff_vram > 0 && eff_vram <= kVram16GbTierBytes);
+        const int64_t exp_w = std::max<int64_t>(0, ctx.expert_weight_bytes_per_card);
+        const int64_t total_gpu_w =
+            (ctx.static_weight_bytes_per_card >= 0)
+                ? ((INT64_MAX - ctx.static_weight_bytes_per_card < exp_w)
+                       ? INT64_MAX
+                       : (ctx.static_weight_bytes_per_card + exp_w))
+                : -1;
         const bool is_32g_tp1_tight =
             (ctx.tp == 1 && eff_vram > kVram16GbTierBytes && eff_vram <= kVram32GbTierMaxBytes &&
-             ctx.static_weight_bytes_per_card > 0 &&
-             (eff_vram - ctx.static_weight_bytes_per_card) < kTightKvHeadroomBytes);
+             total_gpu_w >= 0 &&
+             (eff_vram - total_gpu_w) < kTightKvHeadroomBytes);
         const bool want_tight_i4r = profile->allow_tight_vram_i4r && (is_16g_tier || is_32g_tp1_tight);
 
         if (want_tight_i4r && rot_geom_ok && ctx.has_kv_i4r_ops) {
@@ -614,6 +621,583 @@ void resolve_max_num_batched_tokens_guard(const AutoPolicyContext& ctx,
         e.reason            = "kept stock " + std::to_string(base_max_tok) +
                               " for deterministic/KLD/calib/capture mode";
         e.changed_from_base = (cfg->max_tok != base_max_tok);
+    }
+    out->entries.push_back(std::move(e));
+}
+
+/* ---- v3.1.0 Rule: 16 GB Vision-Tower RAM Offload Guard (OMNI-ONLY — DO NOT UPSTREAM) ----
+ * On <= 18 GiB/card GPUs, a multimodal model whose resident GPU weights (dense + experts +
+ * vision tower) leave < 6 GiB of VRAM headroom (e.g. Qwen3.8-27B 3.50 bpw 12.93 GiB with
+ * 879 MiB vision tower, or NemoChonk with 3.11 GiB Pixtral tower) benefits enormously from
+ * pinning the encoder tower in host RAM when unset, freeing 0.85..3.11 GiB for KV & experts
+ * with zero generation quality impact (read once per image). Strictly skipped when host RAM
+ * cannot comfortably pin the tower (emb_pin + tower * tp + 4 GiB margin), for non-16 GB cards,
+ * small VLMs that already fit with >= 6 GiB headroom, generators, embedding models, deterministic /
+ * KLD / calib / capture modes, --no-omni-defaults, or explicit --vision-tower-placement. */
+void resolve_vision_tower_placement(const AutoPolicyContext& ctx,
+                                    bool master_disabled,
+                                    bool cvec_capture,
+                                    Config* cfg,
+                                    ResolvedDefaults* out,
+                                    int64_t* vision_static_delta_out) {
+    if (vision_static_delta_out) *vision_static_delta_out = 0;
+    const int64_t eff_vram   = effective_card_vram_bytes(ctx);
+    const int64_t usable_ram = effective_host_ram_bytes(ctx);
+    const bool is_16g_tier   = (eff_vram > 0 && eff_vram <= kVram16GbTierBytes);
+    const bool user_set      = has_user_flag(*cfg, "--vision-tower-placement");
+    const auto git           = cfg->given.find("--vision-tower-placement");
+    const bool was_omni_auto = (git != cfg->given.end() && git->second.rfind("omni-auto", 0) == 0);
+    /* Explicit bit from AutoPolicyContext tells us unambiguously whether static_weight_bytes_per_card
+     * already excluded vision_tower_bytes_per_card (works identically for both same-ctx double-resolve
+     * and fresh Engine::declare() rebuilds). */
+    const bool tower_excluded_in_ctx = !ctx.static_weights_include_vision;
+    auto emit_delta = [&]() {
+        if (!vision_static_delta_out || ctx.vision_tower_bytes_per_card <= 0) return;
+        const bool final_ram = (cfg->tower_placement == TablePlacement::Ram);
+        if (!tower_excluded_in_ctx && final_ram)
+            *vision_static_delta_out = -ctx.vision_tower_bytes_per_card;
+        else if (tower_excluded_in_ctx && !final_ram)
+            *vision_static_delta_out = ctx.vision_tower_bytes_per_card;
+        else
+            *vision_static_delta_out = 0;
+    };
+
+    bool under_pressure = false;
+    if (ctx.static_weight_bytes_per_card >= 0) {
+        const __int128 total_w =
+            (__int128)ctx.static_weight_bytes_per_card +
+            (__int128)std::max<int64_t>(0, ctx.expert_weight_bytes_per_card) +
+            (tower_excluded_in_ctx ? (__int128)std::max<int64_t>(0, ctx.vision_tower_bytes_per_card)
+                                   : (__int128)0);
+        under_pressure = (total_w > ((__int128)eff_vram - (__int128)kTightKvHeadroomBytes));
+    }
+    const int64_t tp_eff = std::max<int64_t>(1, ctx.tp);
+    const __int128 emb_pin_total =
+        (cfg->embedding_placement == TablePlacement::Ram && ctx.embed_bytes_per_card > 0)
+            ? (__int128)ctx.embed_bytes_per_card * (__int128)tp_eff
+            : (__int128)0;
+    const __int128 tower_pin_total =
+        ctx.vision_tower_bytes_per_card > 0
+            ? (__int128)ctx.vision_tower_bytes_per_card * (__int128)tp_eff
+            : (__int128)0;
+    /* Reserve 4 GiB above embedding + vision tower pins for host arenas, checkpoints, and prefix
+     * cache so lockable_room() in resolve_table_placement() succeeds without fallback. */
+    const bool host_can_pin =
+        usable_ram > 0 &&
+        (__int128)usable_ram >= emb_pin_total + tower_pin_total + (__int128)(4ll << 30);
+
+    const bool eligible =
+        is_16g_tier && (ctx.probe.gen_rows <= 0) && !ctx.is_embedding_model &&
+        (ctx.vision_tower_bytes_per_card > 0) && (cfg->mm_max_patches != 0) &&
+        under_pressure && host_can_pin;
+
+    if (!eligible && !user_set) {
+        if (was_omni_auto) {
+            cfg->tower_placement = TablePlacement::Vram;
+            cfg->given.erase("--vision-tower-placement");
+        }
+        emit_delta();
+        return;
+    }
+
+    const bool mode_blocks   = cfg->deterministic || cfg->kld() || cfg->calib() || cvec_capture;
+    const bool policy_active = eligible && !master_disabled && !mode_blocks;
+
+    auto name_of = [](TablePlacement p) -> std::string {
+        return p == TablePlacement::Ram ? "ram" : "vram";
+    };
+
+    ResolvedDefault e;
+    e.key          = "vision-tower-placement";
+    e.base_value   = "vram";
+    e.opt_out_hint = "--vision-tower-placement vram";
+
+    if (user_set) {
+        e.value = name_of(cfg->tower_placement);
+        if (policy_active && cfg->tower_placement == TablePlacement::Ram) {
+            e.source = DefaultSource::LegacyOptinIgnored;
+            e.reason = "matches 16 GB VRAM-tier vision-tower RAM offload default";
+        } else if (policy_active && cfg->tower_placement == TablePlacement::Vram) {
+            e.source = DefaultSource::OptOut;
+            e.reason = "explicitly kept encoder tower in VRAM on 16 GB tier (--vision-tower-placement vram)";
+        } else {
+            e.source = DefaultSource::UserOverride;
+            e.reason = "explicit user --vision-tower-placement";
+        }
+        e.changed_from_base = (cfg->tower_placement != TablePlacement::Vram);
+    } else if (policy_active) {
+        cfg->tower_placement = TablePlacement::Ram;
+        cfg->given["--vision-tower-placement"] = "omni-auto (hw-16gb-vision)";
+        e.value             = "ram";
+        e.source            = DefaultSource::AutoHw;
+        e.reason            = "16 GB VRAM tier (<= 18 GiB/card): pins encoder tower in host RAM to preserve KV & expert VRAM headroom";
+        e.changed_from_base = true;
+    } else if (eligible && master_disabled && !mode_blocks) {
+        if (was_omni_auto) {
+            cfg->tower_placement = TablePlacement::Vram;
+            cfg->given.erase("--vision-tower-placement");
+        }
+        e.value             = name_of(cfg->tower_placement);
+        e.source            = DefaultSource::OptOut;
+        e.reason            = "reverted to stock vram via --no-omni-defaults";
+        e.changed_from_base = (cfg->tower_placement != TablePlacement::Vram);
+    } else {
+        if (was_omni_auto) {
+            cfg->tower_placement = TablePlacement::Vram;
+            cfg->given.erase("--vision-tower-placement");
+        }
+        e.value             = name_of(cfg->tower_placement);
+        e.source            = DefaultSource::BaseDefault;
+        e.reason            = "kept stock vram for deterministic/KLD/calib/capture mode";
+        e.changed_from_base = (cfg->tower_placement != TablePlacement::Vram);
+    }
+    emit_delta();
+    out->entries.push_back(std::move(e));
+}
+
+/* ---- v3.1.0 Rule: VRAM-Aware Unset max-num-seqs Guard (OMNI-ONLY — DO NOT UPSTREAM) ----
+ * Stock max_num_seqs = 256 allocates multi-GiB step-staging tables (~1.58 GiB) and up to
+ * 30+ GiB of fixed linear/GDN recurrent state slots on hybrid models, OOMing Zero-YAML .omni
+ * launches and minimal YAMLs on 16-32 GB cards. Auto-caps unset max-num-seqs by effective
+ * per-card VRAM: <= 18 GiB -> 2, (18, 28) GiB -> 4, >= 28 GiB -> 8. */
+void resolve_max_num_seqs(const AutoPolicyContext& ctx,
+                          bool master_disabled,
+                          bool cvec_capture,
+                          Config* cfg,
+                          ResolvedDefaults* out) {
+    const int64_t eff_vram   = effective_card_vram_bytes(ctx);
+    const bool eligible      = (eff_vram > 0) && (ctx.probe.gen_rows <= 0) && !ctx.is_embedding_model;
+    const bool user_set      = has_user_flag(*cfg, "--max-num-seqs");
+    const auto git           = cfg->given.find("--max-num-seqs");
+    const bool was_omni_auto = (git != cfg->given.end() && git->second.rfind("omni-auto", 0) == 0);
+    if (!eligible && !user_set) {
+        if (was_omni_auto) {
+            cfg->max_seqs = kBaseMaxNumSeqs;
+            cfg->given.erase("--max-num-seqs");
+        }
+        return;
+    }
+
+    int64_t target_seqs = kMaxSeqs32Gb;
+    const char* tier_label = "32 GB+ VRAM tier (>= 28 GiB/card)";
+    if (eff_vram <= kVram16GbTierBytes) {
+        target_seqs = kMaxSeqs16Gb;
+        tier_label  = "16 GB VRAM tier (<= 18 GiB/card)";
+    } else if (eff_vram < kVram32GbTierMinBytes) {
+        target_seqs = kMaxSeqs24Gb;
+        tier_label  = "24 GB VRAM tier (19-27 GiB/card)";
+    }
+
+    const bool mode_blocks   = cfg->deterministic || cfg->kld() || cfg->calib() || cvec_capture;
+    const bool policy_active = eligible && !master_disabled && !mode_blocks;
+
+    ResolvedDefault e;
+    e.key          = "max-num-seqs";
+    e.base_value   = std::to_string(kBaseMaxNumSeqs);
+    e.opt_out_hint = "--max-num-seqs 256";
+
+    if (user_set) {
+        e.value = std::to_string(cfg->max_seqs);
+        if (policy_active && cfg->max_seqs == target_seqs) {
+            e.source = DefaultSource::LegacyOptinIgnored;
+            e.reason = std::string("matches ") + tier_label + " concurrency cap (" +
+                       std::to_string(target_seqs) + ")";
+        } else if (policy_active && cfg->max_seqs == kBaseMaxNumSeqs) {
+            e.source = DefaultSource::OptOut;
+            e.reason = "explicitly kept stock --max-num-seqs 256";
+        } else {
+            e.source = DefaultSource::UserOverride;
+            e.reason = "explicit user --max-num-seqs";
+        }
+        e.changed_from_base = (cfg->max_seqs != kBaseMaxNumSeqs);
+    } else if (policy_active && (cfg->max_seqs > target_seqs || was_omni_auto)) {
+        cfg->max_seqs = target_seqs;
+        cfg->given["--max-num-seqs"] = "omni-auto (hw-vram)";
+        e.value             = std::to_string(target_seqs);
+        e.source            = DefaultSource::AutoHw;
+        e.reason            = std::string(tier_label) + ": caps unset max-num-seqs (256 -> " +
+                              std::to_string(target_seqs) +
+                              ") to avoid multi-GiB staging & recurrent-state bloat";
+        e.changed_from_base = (target_seqs != kBaseMaxNumSeqs);
+    } else if (policy_active) {
+        /* Already <= target_seqs without omni-auto tag (e.g. caller pre-lowered max_seqs). */
+        e.value             = std::to_string(cfg->max_seqs);
+        e.source            = DefaultSource::BaseDefault;
+        e.reason            = std::string(tier_label) + ": already at or below concurrency cap";
+        e.changed_from_base = (cfg->max_seqs != kBaseMaxNumSeqs);
+    } else if (eligible && master_disabled && !mode_blocks) {
+        if (was_omni_auto) {
+            cfg->max_seqs = kBaseMaxNumSeqs;
+            cfg->given.erase("--max-num-seqs");
+        }
+        e.value             = std::to_string(cfg->max_seqs);
+        e.source            = DefaultSource::OptOut;
+        e.reason            = "reverted to stock 256 via --no-omni-defaults";
+        e.changed_from_base = (cfg->max_seqs != kBaseMaxNumSeqs);
+    } else {
+        if (was_omni_auto) {
+            cfg->max_seqs = kBaseMaxNumSeqs;
+            cfg->given.erase("--max-num-seqs");
+        }
+        e.value             = std::to_string(cfg->max_seqs);
+        e.source            = DefaultSource::BaseDefault;
+        e.reason            = "kept stock 256 for deterministic/KLD/calib/capture mode";
+        e.changed_from_base = (cfg->max_seqs != kBaseMaxNumSeqs);
+    }
+    out->entries.push_back(std::move(e));
+}
+
+int64_t scaled_kv_bytes_per_tok(int64_t bf16_bpt, const std::string& kv_dtype) {
+    if (bf16_bpt <= 0) return 0;
+    /* Conservative scale factors matching real-silicon KVManager::plan_groups() bytes/tok:
+     *   bf16: 1.00x, i8/fp8: ~0.53x (incl. per-token scales), i6r: ~0.39x, i4r: ~0.27x. */
+    int64_t num = 100;
+    if      (kv_dtype == "i4r")                      num = 27;
+    else if (kv_dtype == "i6r")                      num = 39;
+    else if (kv_dtype == "i8" || kv_dtype == "fp8")  num = 53;
+    const __int128 scaled = ((__int128)bf16_bpt * num + 99) / 100;
+    return scaled > (__int128)INT64_MAX ? INT64_MAX : (int64_t)scaled;
+}
+
+/* ---- v3.1.0 Rule: Auto Host Pool for Spilling MoE Experts (OMNI-ONLY — DO NOT UPSTREAM) ----
+ * When a MoE model's routed experts exceed a card's elastic VRAM (e.g. qwen4.omni on 16 GB or
+ * NemoChonk 95B-A7B on 1x 32 GB / 1x 16 GB), leaving host_pool_mib == 0 causes Planner::plan()
+ * to abort with RAD_E_NOMEM ("the host pool is full and no --weights-disk-tier was given").
+ * Auto-sizes host_pool_mib from usable host RAM (after subtracting RAM-placed embeddings,
+ * vision tower, and a 4 GiB OS/prefix-cache cushion) ONLY when experts actually overflow the
+ * card and the operator did not pass --host-pool-mib or --weights-disk-tier. */
+void resolve_host_pool_mib(const AutoPolicyContext& ctx,
+                           bool master_disabled,
+                           bool cvec_capture,
+                           int64_t vision_static_delta,
+                           Config* cfg,
+                           ResolvedDefaults* out) {
+    constexpr int64_t kMiB = 1ll << 20;
+    constexpr int64_t kExpertSlabMargin = 320ll << 20;
+    const int64_t eff_vram   = effective_card_vram_bytes(ctx);
+    const int64_t usable_ram = effective_host_ram_bytes(ctx);
+    const bool user_set      = has_user_flag(*cfg, "--host-pool-mib");
+    const auto git           = cfg->given.find("--host-pool-mib");
+    const bool was_omni_auto = (git != cfg->given.end() && git->second.rfind("omni-auto", 0) == 0);
+
+    int64_t auto_mib = 0;
+    const bool can_assess =
+        (eff_vram > 0) && (ctx.expert_weight_bytes_per_card > 0) &&
+        (ctx.static_weight_bytes_per_card >= 0) && !cfg->weights_disk_tier &&
+        !ctx.is_unified_memory && (ctx.device_backend != "host") &&
+        (cfg->placement != "all_vram") &&
+        (ctx.probe.gen_rows <= 0) && !ctx.is_embedding_model;
+    if (can_assess) {
+        const bool is_16g_tier = (eff_vram <= kVram16GbTierBytes);
+        const int64_t overhead =
+            ctx.est_overhead_bytes_per_card > 0
+                ? ctx.est_overhead_bytes_per_card
+                : (is_16g_tier ? (1280ll << 20) : (1792ll << 20));
+        const int64_t claimable_est = std::max<int64_t>(0, eff_vram - overhead);
+        const __int128 sw =
+            (__int128)ctx.static_weight_bytes_per_card + (__int128)vision_static_delta;
+        const int64_t static_w =
+            sw <= 0 ? 0 : (sw > (__int128)INT64_MAX ? INT64_MAX : (int64_t)sw);
+        const int64_t elastic_est = std::max<int64_t>(0, claimable_est - static_w);
+
+        const std::string eff_kv_dt = cfg->kv_cache_dtype.empty() ? "bf16" : cfg->kv_cache_dtype;
+        const int64_t kv_bpt = scaled_kv_bytes_per_tok(ctx.kv_bytes_per_tok_bf16, eff_kv_dt);
+        const int64_t kv_win_seq = scaled_kv_bytes_per_tok(ctx.kv_window_bytes_per_seq_bf16, eff_kv_dt);
+        const int64_t eff_seqs = std::max<int64_t>(1, cfg->max_seqs);
+        const int64_t min_ctx = (ctx.model_n_ctx_train > 0)
+                                    ? std::min<int64_t>(ctx.model_n_ctx_train, kMaxCtxStepFloor)
+                                    : kMaxCtxStepFloor;
+        const __int128 kv_min_raw =
+            ((__int128)std::max<int64_t>(0, ctx.kv_fixed_bytes_per_seq) + (__int128)kv_win_seq) *
+                (__int128)eff_seqs +
+            (__int128)min_ctx * (__int128)kv_bpt;
+        const __int128 kv_min_reserve =
+            kv_min_raw > (__int128)(512ll << 20) ? kv_min_raw : (__int128)(512ll << 20);
+        const __int128 expert_need =
+            (__int128)ctx.expert_weight_bytes_per_card + (__int128)kExpertSlabMargin;
+
+        /* Trigger ONLY when routed experts cannot fit on card beside a minimal KV reservation. */
+        if (expert_need + kv_min_reserve > (__int128)elastic_est) {
+            const __int128 vram_for_experts = ((__int128)elastic_est * 3) / 4;
+            __int128 spill = (expert_need > vram_for_experts)
+                                 ? (expert_need - vram_for_experts)
+                                 : (__int128)(512ll << 20);
+            /* Add 512 MiB slab/prefill-ring headroom and round up to 256 MiB. */
+            spill += (__int128)(512ll << 20);
+            const __int128 cap_spill =
+                (__int128)ctx.expert_weight_bytes_per_card + (__int128)(512ll << 20);
+            if (spill > cap_spill) spill = cap_spill;
+            constexpr int64_t kAlign = 256ll << 20;
+            const __int128 need_mib = (((spill + kAlign - 1) / kAlign) * kAlign) / kMiB;
+
+            const int64_t tp_eff = std::max<int64_t>(1, ctx.tp);
+            const __int128 other_pins =
+                ((cfg->embedding_placement == TablePlacement::Ram && ctx.embed_bytes_per_card > 0)
+                     ? (__int128)ctx.embed_bytes_per_card * tp_eff : (__int128)0) +
+                ((cfg->tower_placement == TablePlacement::Ram && ctx.vision_tower_bytes_per_card > 0)
+                     ? (__int128)ctx.vision_tower_bytes_per_card * tp_eff : (__int128)0) +
+                (__int128)(4ll << 30); /* 4 GiB OS + checkpoints + prefix-cache safety margin */
+            if (usable_ram > 0 && (__int128)usable_ram > other_pins) {
+                const __int128 avail_per_rank_mib =
+                    (((__int128)usable_ram - other_pins) / tp_eff) / kMiB;
+                const __int128 chosen = std::min(need_mib, avail_per_rank_mib);
+                if (chosen >= 512) {
+                    const int64_t kMaxMib = INT64_MAX >> 20;
+                    auto_mib = chosen > (__int128)kMaxMib ? kMaxMib : (int64_t)chosen;
+                }
+            }
+        }
+    }
+
+    if (auto_mib <= 0 && !user_set) {
+        if (was_omni_auto) {
+            cfg->host_pool_mib = 0;
+            cfg->given.erase("--host-pool-mib");
+        }
+        return;
+    }
+
+    const bool mode_blocks   = cfg->deterministic || cfg->kld() || cfg->calib() || cvec_capture;
+    const bool policy_active = (auto_mib > 0) && !master_disabled && !mode_blocks;
+    const int64_t tp_eff     = std::max<int64_t>(1, ctx.tp);
+    auto total_mib_of = [&](int64_t per_rank_mib) -> int64_t {
+        if (per_rank_mib <= 0) return 0;
+        const __int128 tot = (__int128)per_rank_mib * (__int128)tp_eff;
+        const int64_t kMaxMib = INT64_MAX >> 20;
+        return tot > (__int128)kMaxMib ? kMaxMib : (int64_t)tot;
+    };
+    const int64_t total_auto_mib = total_mib_of(auto_mib);
+
+    ResolvedDefault e;
+    e.key          = "host-pool-mib";
+    e.base_value   = "0";
+    e.opt_out_hint = "--host-pool-mib 0";
+
+    /* Config::host_pool_mib stores the per-rank share while CLI/YAML --host-pool-mib and startup
+     * reports display the total across all TP ranks (core/config.cpp:2643, 2773). */
+    if (user_set) {
+        const int64_t total_cur = total_mib_of(cfg->host_pool_mib);
+        e.value = std::to_string(total_cur);
+        if (policy_active && cfg->host_pool_mib == auto_mib) {
+            e.source = DefaultSource::LegacyOptinIgnored;
+            e.reason = "matches Omni MoE overflow host-pool size (" + std::to_string(total_auto_mib) + " MiB total)";
+        } else if (policy_active && cfg->host_pool_mib == 0) {
+            e.source = DefaultSource::OptOut;
+            e.reason = "explicitly kept --host-pool-mib 0";
+        } else {
+            e.source = DefaultSource::UserOverride;
+            e.reason = "explicit user --host-pool-mib";
+        }
+        e.changed_from_base = (cfg->host_pool_mib != 0);
+    } else if (policy_active) {
+        cfg->host_pool_mib = auto_mib;
+        cfg->given["--host-pool-mib"] = "omni-auto (hw-ram-spill)";
+        e.value             = std::to_string(total_auto_mib);
+        e.source            = DefaultSource::AutoHw;
+        e.reason            = "MoE experts exceed card VRAM: auto-sizes pinned host spill pool (" +
+                              std::to_string(total_auto_mib) + " MiB total, " +
+                              std::to_string(auto_mib) + " MiB/rank) from usable system RAM so Zero-YAML boot succeeds";
+        e.changed_from_base = true;
+    } else if (auto_mib > 0 && master_disabled && !mode_blocks) {
+        if (was_omni_auto) {
+            cfg->host_pool_mib = 0;
+            cfg->given.erase("--host-pool-mib");
+        }
+        e.value             = std::to_string(total_mib_of(cfg->host_pool_mib));
+        e.source            = DefaultSource::OptOut;
+        e.reason            = "reverted to 0 via --no-omni-defaults";
+        e.changed_from_base = (cfg->host_pool_mib != 0);
+    } else {
+        if (was_omni_auto) {
+            cfg->host_pool_mib = 0;
+            cfg->given.erase("--host-pool-mib");
+        }
+        e.value             = std::to_string(total_mib_of(cfg->host_pool_mib));
+        e.source            = DefaultSource::BaseDefault;
+        e.reason            = "kept 0 for deterministic/KLD/calib/capture mode";
+        e.changed_from_base = (cfg->host_pool_mib != 0);
+    }
+    out->entries.push_back(std::move(e));
+}
+
+/* ---- v3.1.0 Rule: VRAM-Aware Unset max-model-len Guard (OMNI-ONLY — DO NOT UPSTREAM) ----
+ * Leaving --max-model-len unset on 1M-context containers (e.g. qwen4.omni, NemoChonk) sizes
+ * 1 sequence's KV cache larger than a 16-32 GB card, starving MoE experts to 0 B and causing
+ * immediate DID NOT FIT OOM. Applies a VRAM-tier cap (<=18 GiB: 32768, 19-27 GiB: 65536,
+ * 28-79 GiB: 131072, >=80 GiB: 262144), never exceeds native model_n_ctx_train, and steps
+ * down cleanly across 262144 -> 131072 -> 65536 -> 32768 -> 16384 -> 8192 whenever 1 full
+ * sequence's KV would starve resident weights/experts. */
+void resolve_max_model_len(const AutoPolicyContext& ctx,
+                           bool master_disabled,
+                           bool cvec_capture,
+                           int64_t vision_static_delta,
+                           Config* cfg,
+                           ResolvedDefaults* out) {
+    const int64_t eff_vram   = effective_card_vram_bytes(ctx);
+    const int64_t model_ctx  = ctx.model_n_ctx_train;
+    const bool eligible      = (eff_vram > 0) && (model_ctx > 0) &&
+                               (ctx.probe.gen_rows <= 0) && !ctx.is_embedding_model;
+    const bool user_set      = has_user_flag(*cfg, "--max-model-len");
+    const auto git           = cfg->given.find("--max-model-len");
+    const bool was_omni_auto = (git != cfg->given.end() && git->second.rfind("omni-auto", 0) == 0);
+    if (!eligible && !user_set) {
+        if (was_omni_auto) {
+            cfg->max_ctx = 0;
+            cfg->given.erase("--max-model-len");
+        }
+        return;
+    }
+
+    int64_t tier_cap = kMaxCtx32GbCap;
+    const char* tier_label = "32 GB VRAM tier (28-79 GiB/card)";
+    if (eff_vram <= kVram16GbTierBytes) {
+        tier_cap   = kMaxCtx16GbCap;
+        tier_label = "16 GB VRAM tier (<= 18 GiB/card)";
+    } else if (eff_vram < kVram32GbTierMinBytes) {
+        tier_cap   = kMaxCtx24GbCap;
+        tier_label = "24 GB VRAM tier (19-27 GiB/card)";
+    } else if (eff_vram >= kVram80GbTierMinBytes) {
+        tier_cap   = kMaxCtx80GbCap;
+        tier_label = "80+ GB VRAM tier (>= 80 GiB/card)";
+    }
+
+    int64_t target = (model_ctx > 0) ? std::min(model_ctx, tier_cap) : tier_cap;
+    bool stepped_down_for_headroom = false;
+
+    if (eligible && ctx.kv_bytes_per_tok_bf16 > 0 && ctx.static_weight_bytes_per_card >= 0) {
+        const bool is_16g_tier = (eff_vram <= kVram16GbTierBytes);
+        const int64_t overhead =
+            ctx.est_overhead_bytes_per_card > 0
+                ? ctx.est_overhead_bytes_per_card
+                : (is_16g_tier ? (1280ll << 20) : (1792ll << 20));
+        const int64_t claimable_est = std::max<int64_t>(0, eff_vram - overhead);
+        const __int128 sw =
+            (__int128)ctx.static_weight_bytes_per_card + (__int128)vision_static_delta;
+        const int64_t static_w =
+            sw <= 0 ? 0 : (sw > (__int128)INT64_MAX ? INT64_MAX : (int64_t)sw);
+        const int64_t elastic_est = std::max<int64_t>(0, claimable_est - static_w);
+        const int64_t expert_w    = std::max<int64_t>(0, ctx.expert_weight_bytes_per_card);
+        const int64_t host_pool_b =
+            (cfg->host_pool_mib > 0 && cfg->host_pool_mib <= (INT64_MAX >> 20))
+                ? (cfg->host_pool_mib << 20)
+                : 0;
+
+        int64_t kv_budget_for_one = 0;
+        if (expert_w > 0) {
+            constexpr int64_t kExpertSlabMargin = 320ll << 20;
+            const int64_t expert_unpooled = std::max<int64_t>(0, expert_w - host_pool_b);
+            const int64_t expert_need =
+                (INT64_MAX - expert_unpooled < kExpertSlabMargin)
+                    ? INT64_MAX
+                    : (expert_unpooled + kExpertSlabMargin);
+            if (elastic_est > expert_need) {
+                /* All unpooled experts fit on card: keep 100% of them resident! */
+                kv_budget_for_one = elastic_est - expert_need;
+            } else {
+                /* Experts exceed card even after host pool: cap 1-seq KV at 25% of elastic
+                 * VRAM so experts always keep >= 75% of elastic VRAM (never starved to 0 B). */
+                kv_budget_for_one = elastic_est / 4;
+            }
+        } else {
+            /* Dense model: leave 64 MiB rounding cushion out of elastic VRAM. */
+            kv_budget_for_one = std::max<int64_t>(0, elastic_est - (64ll << 20));
+        }
+
+        const std::string eff_kv_dt = cfg->kv_cache_dtype.empty() ? "bf16" : cfg->kv_cache_dtype;
+        const int64_t kv_bpt        = scaled_kv_bytes_per_tok(ctx.kv_bytes_per_tok_bf16, eff_kv_dt);
+        const int64_t kv_win_seq    = scaled_kv_bytes_per_tok(ctx.kv_window_bytes_per_seq_bf16, eff_kv_dt);
+        const int64_t eff_seqs      = std::max<int64_t>(1, cfg->max_seqs);
+        const __int128 kv_fixed =
+            ((__int128)std::max<int64_t>(0, ctx.kv_fixed_bytes_per_seq) + (__int128)kv_win_seq) *
+            (__int128)eff_seqs;
+
+        auto fits_one = [&](int64_t cand) -> bool {
+            return kv_fixed + (__int128)cand * (__int128)kv_bpt <= (__int128)kv_budget_for_one;
+        };
+
+        if (kv_bpt > 0 && !fits_one(target)) {
+            static constexpr int64_t kLadder[] = { 262144, 131072, 65536, 32768, 16384, 8192 };
+            int64_t stepped = std::min<int64_t>(target, kMaxCtxStepFloor);
+            for (int64_t cand : kLadder) {
+                if (cand >= target || cand > model_ctx) continue;
+                if (fits_one(cand)) {
+                    stepped = cand;
+                    break;
+                }
+            }
+            if (stepped < target) {
+                target = stepped;
+                stepped_down_for_headroom = true;
+            }
+        }
+    }
+
+    const bool needs_cap = eligible && (target < model_ctx);
+    if (!needs_cap && !user_set) {
+        if (was_omni_auto) {
+            cfg->max_ctx = 0;
+            cfg->given.erase("--max-model-len");
+        }
+        return;
+    }
+
+    const bool mode_blocks   = cfg->deterministic || cfg->kld() || cfg->calib() || cvec_capture;
+    const bool policy_active = needs_cap && !master_disabled && !mode_blocks;
+    const std::string native_str =
+        model_ctx > 0 ? std::to_string(model_ctx) : std::string("0");
+
+    ResolvedDefault e;
+    e.key          = "max-model-len";
+    e.base_value   = native_str;
+    e.opt_out_hint = "--max-model-len " + native_str;
+
+    if (user_set) {
+        const int64_t eff_user = (cfg->max_ctx == 0 && model_ctx > 0) ? model_ctx : cfg->max_ctx;
+        e.value = std::to_string(eff_user);
+        if (policy_active && cfg->max_ctx == target) {
+            e.source = DefaultSource::LegacyOptinIgnored;
+            e.reason = std::string("matches ") + tier_label + " context cap (" +
+                       std::to_string(target) + ")";
+        } else if (policy_active && (cfg->max_ctx == 0 || cfg->max_ctx == model_ctx)) {
+            e.source = DefaultSource::OptOut;
+            e.reason = "explicitly kept full native context (--max-model-len " +
+                       std::to_string(cfg->max_ctx) + ")";
+        } else {
+            e.source = DefaultSource::UserOverride;
+            e.reason = "explicit user --max-model-len";
+        }
+        e.changed_from_base = (model_ctx > 0) ? (eff_user != model_ctx) : (cfg->max_ctx != 0);
+    } else if (policy_active) {
+        cfg->max_ctx = target;
+        cfg->given["--max-model-len"] = "omni-auto (hw-vram)";
+        e.value             = std::to_string(target);
+        e.source            = DefaultSource::AutoHw;
+        e.reason            = std::string(tier_label) + ": caps unset max-model-len (" +
+                              native_str + " -> " + std::to_string(target) +
+                              (stepped_down_for_headroom
+                                   ? ") with elastic headroom step-down so 1-sequence KV never starves weights/experts"
+                                   : ") so 1-sequence KV fits comfortably beside weights/experts");
+        e.changed_from_base = true;
+    } else if (needs_cap && master_disabled && !mode_blocks) {
+        if (was_omni_auto) {
+            cfg->max_ctx = 0;
+            cfg->given.erase("--max-model-len");
+        }
+        const int64_t eff_cur = (cfg->max_ctx > 0) ? cfg->max_ctx : model_ctx;
+        e.value             = std::to_string(eff_cur);
+        e.source            = DefaultSource::OptOut;
+        e.reason            = "reverted to native context (" + native_str + ") via --no-omni-defaults";
+        e.changed_from_base = (eff_cur != model_ctx);
+    } else {
+        if (was_omni_auto) {
+            cfg->max_ctx = 0;
+            cfg->given.erase("--max-model-len");
+        }
+        const int64_t eff_cur = (cfg->max_ctx > 0) ? cfg->max_ctx : model_ctx;
+        e.value             = std::to_string(eff_cur);
+        e.source            = DefaultSource::BaseDefault;
+        e.reason            = "kept native context (" + native_str + ") for deterministic/KLD/calib/capture mode";
+        e.changed_from_base = (eff_cur != model_ctx);
     }
     out->entries.push_back(std::move(e));
 }
@@ -2311,7 +2895,24 @@ void resolve_kv_prefix_defaults(const AutoPolicyContext& ctx,
     const bool mode_blocks =
         cfg->deterministic || cfg->kld() || cfg->calib() || cvec_capture || !cfg->prefix_cache;
     const bool policy_active = !master_disabled && !mode_blocks;
-    const int64_t usable_ram = effective_host_ram_bytes(ctx);
+    /* Deduct host RAM already committed to RAM-placed embeddings, vision towers, and any
+     * omni-auto MoE overflow host_pool_mib so prefix-cache-mib never double-counts host RAM. */
+    const int64_t raw_usable_ram = effective_host_ram_bytes(ctx);
+    const int64_t tp_eff = std::max<int64_t>(1, ctx.tp);
+    const bool host_pool_is_omni =
+        cfg->given.count("--host-pool-mib") &&
+        cfg->given.at("--host-pool-mib").rfind("omni-auto", 0) == 0;
+    const __int128 extra_pins =
+        ((cfg->embedding_placement == TablePlacement::Ram && ctx.embed_bytes_per_card > 0)
+             ? (__int128)ctx.embed_bytes_per_card * tp_eff : (__int128)0) +
+        ((cfg->tower_placement == TablePlacement::Ram && ctx.vision_tower_bytes_per_card > 0)
+             ? (__int128)ctx.vision_tower_bytes_per_card * tp_eff : (__int128)0) +
+        ((host_pool_is_omni && cfg->host_pool_mib > 0)
+             ? ((__int128)cfg->host_pool_mib << 20) * tp_eff : (__int128)0);
+    const int64_t usable_ram =
+        (raw_usable_ram > 0 && (__int128)raw_usable_ram > extra_pins)
+            ? (int64_t)((__int128)raw_usable_ram - extra_pins)
+            : 0;
     const bool co_resident = ctx.fleet_managed || is_co_resident_vram(ctx);
 
     /* 1. checkpoint-interval (base: 2048 -> omni: 512) */
@@ -2660,12 +3261,23 @@ void resolve_auto_defaults(const AutoPolicyContext& ctx,
     out->mode_blocks_kv_advisory =
         cfg->deterministic || cfg->kld() || cfg->calib() || cvec_capture;
 
-    /* Wave-1 + Wave-2 + Wave-3 + v3.1.0 rules (in dependency order: KV policy, 16 GB arena guard,
-     * and drafting resolve before KV prefix-cache / hardware / kernel reflection so
-     * checkpoint-draft-window, bw-kv-raw8, and spechub-chain see final effective state). */
+    /* Wave-1 + Wave-2 + Wave-3 + v3.1.0 rules (in dependency order:
+     *   1. KV dtype, 16 GB arena guard, 16 GB vision-tower RAM offload, and max-num-seqs
+     *      resolve BEFORE max-model-len so elastic headroom accounts for the resolved KV dtype,
+     *      vision offload, and fixed recurrent state per sequence.
+     *   2. Drafting resolves before KV prefix-cache / hardware / kernel reflection so
+     *      checkpoint-draft-window, bw-kv-raw8, and spechub-chain see final effective state.) */
     resolve_defer_think_grammar(out->master_disabled, cfg, out);
     resolve_kv_cache_policy(profile, out->ctx, out->master_disabled, cvec_capture, cfg, out);
     resolve_max_num_batched_tokens_guard(out->ctx, out->master_disabled, cvec_capture, cfg, out);
+    int64_t vision_static_delta = 0;
+    resolve_vision_tower_placement(out->ctx, out->master_disabled, cvec_capture, cfg, out,
+                                   &vision_static_delta);
+    resolve_max_num_seqs(out->ctx, out->master_disabled, cvec_capture, cfg, out);
+    resolve_host_pool_mib(out->ctx, out->master_disabled, cvec_capture, vision_static_delta,
+                          cfg, out);
+    resolve_max_model_len(out->ctx, out->master_disabled, cvec_capture, vision_static_delta,
+                          cfg, out);
     resolve_qwen4_serial_mtp(profile, out->ctx, out->master_disabled, cvec_capture, cfg, out);
     resolve_qwen4_dflash2(profile, out->ctx, out->master_disabled, cvec_capture, cfg, out);
     resolve_kv_prefix_defaults(out->ctx, out->master_disabled, cvec_capture, cfg, out);
@@ -2885,6 +3497,60 @@ void refresh_post_declare_defaults(const Config& cfg,
             }
         }
     }
+}
+
+void refresh_post_plan_defaults(const Config& cfg,
+                                bool vision_fell_back_to_vram,
+                                int64_t final_max_ctx,
+                                ResolvedDefaults* rd,
+                                bool host_pool_reverted) {
+    if (!rd) return;
+    auto find_mut = [&](const char* key) -> ResolvedDefault* {
+        for (ResolvedDefault& e : rd->entries)
+            if (e.key == key) return &e;
+        return nullptr;
+    };
+
+    if (vision_fell_back_to_vram) {
+        if (ResolvedDefault* e = find_mut("vision-tower-placement")) {
+            e->value             = "vram";
+            e->source            = DefaultSource::BaseDefault;
+            e->reason            = "reverted to vram after plan (no encoder tower or insufficient host lockable room)";
+            e->changed_from_base = false;
+        }
+    }
+
+    if (host_pool_reverted) {
+        if (ResolvedDefault* e = find_mut("host-pool-mib")) {
+            e->value             = "0";
+            e->source            = DefaultSource::BaseDefault;
+            e->reason            = "reverted to 0 after fleet host-room check (insufficient shared host RAM)";
+            e->changed_from_base = false;
+        }
+    }
+
+    if (final_max_ctx > 0) {
+        if (ResolvedDefault* e = find_mut("max-model-len")) {
+            const std::string v = std::to_string(final_max_ctx);
+            if (e->value != v) {
+                e->value             = v;
+                e->source            = DefaultSource::AutoHw;
+                e->reason            = "re-stepped after plan fallback so 1-sequence KV fits beside on-card weights";
+                e->changed_from_base = (v != e->base_value);
+            }
+        } else if (rd->ctx.model_n_ctx_train > 0 && final_max_ctx < rd->ctx.model_n_ctx_train) {
+            ResolvedDefault e;
+            e.key               = "max-model-len";
+            e.base_value        = std::to_string(rd->ctx.model_n_ctx_train);
+            e.value             = std::to_string(final_max_ctx);
+            e.source            = DefaultSource::AutoHw;
+            e.opt_out_hint      = "--max-model-len " + e.base_value;
+            e.reason            = "re-stepped after plan fallback so 1-sequence KV fits beside on-card weights";
+            e.changed_from_base = true;
+            rd->entries.push_back(std::move(e));
+        }
+    }
+    (void)cfg;
 }
 
 const ResolvedDefault* ResolvedDefaults::find(const std::string& key) const {

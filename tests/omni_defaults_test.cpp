@@ -28,6 +28,7 @@
 
 #ifdef RAD_OMNI_ONLY
 #include "config/omni_auto_defaults.h"
+#include "mem/vram_budget.h"
 #endif
 
 #include <algorithm>
@@ -3228,6 +3229,615 @@ TEST(v310_vram_tiered_i6r_i4r_and_16gb_arena_guard) {
         omni::resolve_auto_defaults(ctx32, &c_idem32, &rd_i32, empty_env);
         CHECK_EQ(c_idem32.max_tok, 2048);
         CHECK(rd_i32.find("max-num-batched-tokens") == nullptr);
+    }
+}
+
+TEST(v310_zeroyaml_vram_aware_ctx_seqs_and_vision_offload) {
+    const auto empty_env = map_env({});
+    constexpr int64_t kMiB = 1LL << 20;
+    constexpr int64_t kGiB = 1LL << 30;
+
+    auto make_qwen4_omni_ctx = [&](int64_t card_vram, int64_t free_vram, int tp = 1) {
+        omni::AutoPolicyContext ctx = make_qwen4_df2_ctx();
+        ctx.n_cards                      = tp;
+        ctx.tp                           = tp;
+        ctx.p2p_ok                       = (tp > 1);
+        ctx.min_card_vram_bytes          = card_vram;
+        ctx.min_card_free_vram_bytes     = free_vram;
+        ctx.host_mem_avail_bytes         = 148LL * kGiB;
+        ctx.host_mem_usable_bytes        = 146LL * kGiB;
+        ctx.model_n_ctx_train            = 1048576;
+        ctx.model_head_dim               = 256;
+        ctx.model_gqa                    = 8;
+        ctx.static_weight_bytes_per_card = (int64_t)(4.03 * kGiB);
+        ctx.expert_weight_bytes_per_card = (int64_t)(16.28 * kGiB) / tp;
+        ctx.vision_tower_bytes_per_card  = 852LL * kMiB;
+        ctx.kv_bytes_per_tok_bf16        = 21760;          /* ~10.9 KiB/tok at i8 */
+        ctx.kv_fixed_bytes_per_seq       = 134LL * kMiB;   /* GDN state + conv + draft */
+        ctx.container_kind               = "omni";
+        ctx.is_omni_container            = true;
+        ctx.omni_has_default_hats        = true;
+        return ctx;
+    };
+
+    /* 1. qwen4.omni across 32 GB / 24 GB / 16 GB / 96 GB VRAM tiers with ZERO flags. */
+    {
+        /* 32 GB R9700: max_seqs=8, max_ctx=131072, kv=i8, ngram=disk, vision=vram. */
+        const auto ctx32 = make_qwen4_omni_ctx(32LL * kGiB, (int64_t)(31.29 * kGiB));
+        Config c32;
+        REQUIRE_EQ(parse_cli({}, &c32), RAD_OK);
+        omni::ResolvedDefaults rd32;
+        omni::resolve_auto_defaults(ctx32, &c32, &rd32, empty_env);
+        CHECK_EQ(c32.kv_cache_dtype, std::string("i8"));
+        CHECK_EQ(c32.ngram_placement, TablePlacement::Disk);
+        CHECK_EQ(c32.embedding_placement, TablePlacement::Ram);
+        CHECK_EQ(c32.tower_placement, TablePlacement::Vram);
+        CHECK_EQ(c32.max_seqs, 8);
+        CHECK_EQ(c32.max_ctx, 131072);
+        CHECK_EQ(c32.max_tok, 2048);
+        REQUIRE(rd32.find("max-num-seqs") != nullptr);
+        CHECK_EQ(rd32.find("max-num-seqs")->source, omni::DefaultSource::AutoHw);
+        CHECK_EQ(rd32.find("max-num-seqs")->opt_out_hint, std::string("--max-num-seqs 256"));
+        REQUIRE(rd32.find("max-model-len") != nullptr);
+        CHECK_EQ(rd32.find("max-model-len")->source, omni::DefaultSource::AutoHw);
+        CHECK_EQ(rd32.find("max-model-len")->value, std::string("131072"));
+        CHECK_EQ(rd32.find("max-model-len")->opt_out_hint, std::string("--max-model-len 1048576"));
+        const std::string blk = rd32.format_startup_block();
+        CHECK(blk.find("max-num-seqs=8 [auto-hw] (--max-num-seqs 256)") != std::string::npos);
+        CHECK(blk.find("max-model-len=131072 [auto-hw] (--max-model-len 1048576)") != std::string::npos);
+        const json rj = json::parse(rd32.to_json());
+        CHECK_EQ(rj["settings"]["max-num-seqs"]["value"], std::string("8"));
+        CHECK_EQ(rj["settings"]["max-model-len"]["value"], std::string("131072"));
+
+        /* 24 GB card: max_seqs=4, steps down max_ctx so 16.28 GiB experts stay resident! */
+        const auto ctx24 = make_qwen4_omni_ctx(24LL * kGiB, 23LL * kGiB);
+        Config c24;
+        REQUIRE_EQ(parse_cli({}, &c24), RAD_OK);
+        omni::ResolvedDefaults rd24;
+        omni::resolve_auto_defaults(ctx24, &c24, &rd24, empty_env);
+        CHECK_EQ(c24.max_seqs, 4);
+        CHECK_EQ(c24.max_ctx, 8192);
+        CHECK_EQ(c24.tower_placement, TablePlacement::Vram);
+
+        /* 24 GB with vision already offloaded to RAM: 65536 fits beside all 16.28 GiB experts! */
+        auto ctx24_vram = ctx24;
+        ctx24_vram.static_weight_bytes_per_card = (int64_t)(3.20 * kGiB);
+        ctx24_vram.vision_tower_bytes_per_card  = 0;
+        Config c24v;
+        REQUIRE_EQ(parse_cli({ "--vision-tower-placement", "ram" }, &c24v), RAD_OK);
+        omni::ResolvedDefaults rd24v;
+        omni::resolve_auto_defaults(ctx24_vram, &c24v, &rd24v, empty_env);
+        CHECK_EQ(c24v.max_seqs, 4);
+        CHECK_EQ(c24v.max_ctx, 65536);
+
+        /* 16 GB card: max_tok=512, max_seqs=2, vision=ram, auto host-pool-mib for expert spill,
+         * max_ctx=32768 (never starves experts!). */
+        const auto ctx16 = make_qwen4_omni_ctx(16LL * kGiB, (int64_t)(14.93 * kGiB));
+        Config c16;
+        REQUIRE_EQ(parse_cli({}, &c16), RAD_OK);
+        omni::ResolvedDefaults rd16;
+        omni::resolve_auto_defaults(ctx16, &c16, &rd16, empty_env);
+        CHECK_EQ(c16.max_tok, 512);
+        CHECK_EQ(c16.max_seqs, 2);
+        CHECK_EQ(c16.tower_placement, TablePlacement::Ram);
+        CHECK(c16.host_pool_mib >= 8192); /* spills ~9 GiB of 16.28 GiB experts to pinned host RAM */
+        CHECK_EQ(c16.max_ctx, 32768);
+        REQUIRE(rd16.find("vision-tower-placement") != nullptr);
+        CHECK_EQ(rd16.find("vision-tower-placement")->source, omni::DefaultSource::AutoHw);
+        CHECK_EQ(rd16.find("vision-tower-placement")->opt_out_hint,
+                 std::string("--vision-tower-placement vram"));
+        REQUIRE(rd16.find("host-pool-mib") != nullptr);
+        CHECK_EQ(rd16.find("host-pool-mib")->source, omni::DefaultSource::AutoHw);
+        CHECK_EQ(rd16.find("host-pool-mib")->opt_out_hint, std::string("--host-pool-mib 0"));
+        /* 32 GB card fits all 16.28 GiB experts in VRAM -> host_pool_mib stays 0! */
+        CHECK_EQ(c32.host_pool_mib, 0);
+        CHECK(rd32.find("host-pool-mib") == nullptr);
+
+        /* 96 GB RTX PRO 6000 (>= 80 GiB): max_seqs=8, max_ctx=262144! */
+        const auto ctx96 = make_qwen4_omni_ctx(96LL * kGiB, 92LL * kGiB);
+        Config c96;
+        REQUIRE_EQ(parse_cli({}, &c96), RAD_OK);
+        omni::ResolvedDefaults rd96;
+        omni::resolve_auto_defaults(ctx96, &c96, &rd96, empty_env);
+        CHECK_EQ(c96.max_seqs, 8);
+        CHECK_EQ(c96.max_ctx, 262144);
+        CHECK_EQ(c96.tower_placement, TablePlacement::Vram);
+    }
+
+    /* 2. Dense Qwen3.8-27B 3.50 bpw (16 GB & 32 GB) + Muse Glimmer 1.5 (32 GB). */
+    {
+        omni::AutoPolicyContext q38;
+        q38.gpu_arch                     = "gfx1201";
+        q38.device_backend               = "aql";
+        q38.n_cards                      = 1;
+        q38.tp                           = 1;
+        q38.min_card_vram_bytes          = 32LL * kGiB;
+        q38.min_card_free_vram_bytes     = (int64_t)(14.93 * kGiB); /* --gpu-memory-mib 15360 */
+        q38.host_mem_avail_bytes         = 157LL * kGiB;
+        q38.host_mem_usable_bytes        = 155LL * kGiB;
+        q38.model_arch                   = "qwen35";
+        q38.model_head_dim               = 256;
+        q38.model_gqa                    = 6;
+        q38.model_n_ctx_train            = 262144;
+        q38.static_weight_bytes_per_card = (int64_t)(12.93 * kGiB); /* 12.07 dense+df2 + 0.86 vision */
+        q38.vision_tower_bytes_per_card  = 879LL * kMiB;
+        q38.kv_bytes_per_tok_bf16        = 65536;
+        q38.kv_fixed_bytes_per_seq       = 322LL * kMiB;
+        q38.has_kv_i8_ops                = true;
+        q38.has_kv_i6r_ops               = true;
+        q38.has_kv_i4r_ops               = true;
+        q38.container_kind               = "omni";
+
+        /* 16 GB emulation: vision=ram frees 879 MiB, i4r + max_tok=512 + seqs=2 + ctx=32768! */
+        Config c16;
+        REQUIRE_EQ(parse_cli({}, &c16), RAD_OK);
+        omni::ResolvedDefaults rd16;
+        omni::resolve_auto_defaults(q38, &c16, &rd16, empty_env);
+        CHECK_EQ(c16.kv_cache_dtype, std::string("i4r"));
+        CHECK_EQ(c16.max_tok, 512);
+        CHECK_EQ(c16.embedding_placement, TablePlacement::Ram);
+        CHECK_EQ(c16.tower_placement, TablePlacement::Ram);
+        CHECK_EQ(c16.max_seqs, 2);
+        CHECK_EQ(c16.max_ctx, 32768);
+
+        /* Same-tier double-resolve idempotency: second call on identical ctx MUST keep 32768,
+         * and a fresh Engine::declare() rebuild with static_weights_include_vision=false MUST too! */
+        omni::ResolvedDefaults rd16_2;
+        omni::resolve_auto_defaults(q38, &c16, &rd16_2, empty_env);
+        CHECK_EQ(c16.tower_placement, TablePlacement::Ram);
+        CHECK_EQ(c16.max_ctx, 32768);
+        CHECK_EQ(c16.max_seqs, 2);
+
+        auto q38_redeclared = q38;
+        q38_redeclared.static_weight_bytes_per_card -= q38.vision_tower_bytes_per_card;
+        q38_redeclared.static_weights_include_vision = false;
+        omni::ResolvedDefaults rd16_3;
+        omni::resolve_auto_defaults(q38_redeclared, &c16, &rd16_3, empty_env);
+        CHECK_EQ(c16.tower_placement, TablePlacement::Ram);
+        CHECK_EQ(c16.max_ctx, 32768);
+        CHECK_EQ(c16.max_seqs, 2);
+
+        /* Re-declare with static_weights_include_vision=false where vision reverts to VRAM (low RAM):
+         * vision_static_delta adds the tower back so max_ctx accounts for the restored tower! */
+        auto q38_revert = q38_redeclared;
+        q38_revert.host_mem_avail_bytes  = 2LL * kGiB;
+        q38_revert.host_mem_usable_bytes = 2LL * kGiB;
+        Config c16_rev = c16;
+        omni::ResolvedDefaults rd16_rev;
+        omni::resolve_auto_defaults(q38_revert, &c16_rev, &rd16_rev, empty_env);
+        CHECK_EQ(c16_rev.tower_placement, TablePlacement::Vram);
+        /* 14.93 - 1.25 - 12.93 = 0.75 GiB elastic -> 704 MiB KV budget minus 644 MiB fixed -> steps to 8192! */
+        CHECK_EQ(c16_rev.max_ctx, 8192);
+
+        /* 32 GB full R9700: i6r + max_tok=2048 + vision=vram + seqs=8 + ctx=131072! */
+        auto q38_32 = q38;
+        q38_32.min_card_free_vram_bytes = (int64_t)(31.29 * kGiB);
+        Config c32;
+        REQUIRE_EQ(parse_cli({}, &c32), RAD_OK);
+        omni::ResolvedDefaults rd32;
+        omni::resolve_auto_defaults(q38_32, &c32, &rd32, empty_env);
+        CHECK_EQ(c32.kv_cache_dtype, std::string("i6r"));
+        CHECK_EQ(c32.max_tok, 2048);
+        CHECK_EQ(c32.tower_placement, TablePlacement::Vram);
+        CHECK_EQ(c32.max_seqs, 8);
+        CHECK_EQ(c32.max_ctx, 131072);
+
+        /* Muse Glimmer 1.5 (30B dense, 262K ctx) on 32 GB: kv=i8, seqs=8, ctx=131072! */
+        omni::AutoPolicyContext muse;
+        muse.gpu_arch                     = "gfx1201";
+        muse.device_backend               = "aql";
+        muse.n_cards                      = 1;
+        muse.tp                           = 1;
+        muse.min_card_vram_bytes          = 32LL * kGiB;
+        muse.min_card_free_vram_bytes     = (int64_t)(31.29 * kGiB);
+        muse.host_mem_avail_bytes         = 128LL * kGiB;
+        muse.model_arch                   = "museglimmer";
+        muse.model_n_ctx_train            = 262144;
+        muse.static_weight_bytes_per_card = (int64_t)(18.5 * kGiB);
+        muse.kv_bytes_per_tok_bf16        = 13107;
+        muse.has_kv_i8_ops                = true;
+        muse.container_kind               = "omni";
+        Config cm;
+        REQUIRE_EQ(parse_cli({}, &cm), RAD_OK);
+        omni::ResolvedDefaults rdm;
+        omni::resolve_auto_defaults(muse, &cm, &rdm, empty_env);
+        CHECK_EQ(cm.kv_cache_dtype, std::string("i8"));
+        CHECK_EQ(cm.max_seqs, 8);
+        CHECK_EQ(cm.max_ctx, 131072);
+    }
+
+    /* 3. NemoChonk (`mistrallarge5`, 1M ctx, 3.11 GiB Pixtral vision, 46.22 GiB experts). */
+    {
+        auto make_nc = [&](int tp, int64_t free_vram, bool vision_already_ram) {
+            omni::AutoPolicyContext nc;
+            nc.gpu_arch                     = "gfx1201";
+            nc.device_backend               = "aql";
+            nc.n_cards                      = tp;
+            nc.tp                           = tp;
+            nc.p2p_ok                       = (tp > 1);
+            nc.min_card_vram_bytes          = 32LL * kGiB;
+            nc.min_card_free_vram_bytes     = free_vram;
+            nc.host_mem_avail_bytes         = 151LL * kGiB;
+            nc.host_mem_usable_bytes        = 148LL * kGiB;
+            nc.model_arch                   = "mistrallarge5";
+            nc.model_n_ctx_train            = 1048576;
+            nc.probe.kv_fp8_ok              = 1;
+            const int64_t vis = vision_already_ram ? 0 : (int64_t)(3.11 * kGiB);
+            nc.static_weight_bytes_per_card = ((int64_t)(4.31 * kGiB) / tp) + vis;
+            nc.expert_weight_bytes_per_card = (int64_t)(46.22 * kGiB) / tp;
+            nc.vision_tower_bytes_per_card  = vis;
+            nc.kv_bytes_per_tok_bf16        = 12288;
+            nc.kv_fixed_bytes_per_seq       = (54LL * kMiB) / tp;
+            nc.container_kind               = "omni";
+            return nc;
+        };
+
+        /* TP=2 on 2x 32 GB with vision in VRAM: steps 131072 -> 65536 so all 23.11 GiB experts fit! */
+        Config c_tp2;
+        REQUIRE_EQ(parse_cli({ "--tp", "2" }, &c_tp2), RAD_OK);
+        omni::ResolvedDefaults rd_tp2;
+        omni::resolve_auto_defaults(make_nc(2, (int64_t)(31.19 * kGiB), false), &c_tp2, &rd_tp2, empty_env);
+        CHECK_EQ(c_tp2.kv_cache_dtype, std::string("fp8"));
+        CHECK_EQ(c_tp2.max_seqs, 8);
+        CHECK_EQ(c_tp2.max_ctx, 65536);
+
+        /* TP=2 with --vision-tower-placement ram: 131072 fits comfortably beside all experts! */
+        Config c_tp2v;
+        REQUIRE_EQ(parse_cli({ "--tp", "2", "--vision-tower-placement", "ram" }, &c_tp2v), RAD_OK);
+        omni::ResolvedDefaults rd_tp2v;
+        omni::resolve_auto_defaults(make_nc(2, (int64_t)(31.19 * kGiB), true), &c_tp2v, &rd_tp2v, empty_env);
+        CHECK_EQ(c_tp2v.max_seqs, 8);
+        CHECK_EQ(c_tp2v.max_ctx, 131072);
+
+        /* 1x 32 GB: experts exceed card (46.22 GiB), auto-sizes host_pool_mib (~30 GiB) & max_ctx=131072. */
+        Config c_1x32;
+        REQUIRE_EQ(parse_cli({}, &c_1x32), RAD_OK);
+        omni::ResolvedDefaults rd_1x32;
+        omni::resolve_auto_defaults(make_nc(1, (int64_t)(31.29 * kGiB), false), &c_1x32, &rd_1x32, empty_env);
+        CHECK_EQ(c_1x32.kv_cache_dtype, std::string("fp8"));
+        CHECK_EQ(c_1x32.max_seqs, 8);
+        CHECK(c_1x32.host_pool_mib >= 28000);
+        CHECK_EQ(c_1x32.max_ctx, 131072);
+        /* TP=2 fits all 23.11 GiB experts on card -> host_pool_mib stays 0! */
+        CHECK_EQ(c_tp2.host_pool_mib, 0);
+
+        /* 1x 16 GB: auto vision=ram (frees 3.11 GiB!), host_pool_mib (~40 GiB), max_tok=512, max_seqs=2, max_ctx=32768! */
+        Config c_1x16;
+        REQUIRE_EQ(parse_cli({}, &c_1x16), RAD_OK);
+        omni::ResolvedDefaults rd_1x16;
+        omni::resolve_auto_defaults(make_nc(1, (int64_t)(14.93 * kGiB), false), &c_1x16, &rd_1x16, empty_env);
+        CHECK_EQ(c_1x16.kv_cache_dtype, std::string("fp8"));
+        CHECK_EQ(c_1x16.max_tok, 512);
+        CHECK_EQ(c_1x16.tower_placement, TablePlacement::Ram);
+        CHECK(c_1x16.host_pool_mib >= 36000);
+        CHECK_EQ(c_1x16.max_seqs, 2);
+        CHECK_EQ(c_1x16.max_ctx, 32768);
+    }
+
+    /* 4. Step-down ladder, native context preservation, vision RAM guards, & UBSan boundary safety. */
+    {
+        /* Small 4B VLM on 16 GB (3 GiB total weights) keeps vision in VRAM & respects 8K native ctx. */
+        omni::AutoPolicyContext small;
+        small.gpu_arch                     = "gfx1201";
+        small.device_backend               = "aql";
+        small.min_card_vram_bytes          = 16LL * kGiB;
+        small.min_card_free_vram_bytes     = 15LL * kGiB;
+        small.host_mem_avail_bytes         = 64LL * kGiB;
+        small.model_arch                   = "llama";
+        small.model_n_ctx_train            = 8192;
+        small.static_weight_bytes_per_card = 3LL * kGiB;
+        small.vision_tower_bytes_per_card  = 400LL * kMiB;
+        small.kv_bytes_per_tok_bf16        = 65536;
+        Config cs;
+        REQUIRE_EQ(parse_cli({}, &cs), RAD_OK);
+        omni::ResolvedDefaults rds;
+        omni::resolve_auto_defaults(small, &cs, &rds, empty_env);
+        CHECK_EQ(cs.tower_placement, TablePlacement::Vram);
+        CHECK(rds.find("vision-tower-placement") == nullptr);
+        CHECK_EQ(cs.max_seqs, 2);
+        CHECK_EQ(cs.max_ctx, 0); /* 8192 native ctx already fits <= 32768 -> never exceeds native ctx */
+        CHECK(rds.find("max-model-len") == nullptr);
+
+        /* Tight 16 GB dense bf16 model steps down 32768 -> 16384 -> 8192 (and never below 8192). */
+        omni::AutoPolicyContext tight = small;
+        tight.model_n_ctx_train            = 131072;
+        tight.static_weight_bytes_per_card = (int64_t)(12.4 * kGiB);
+        tight.vision_tower_bytes_per_card  = 0;
+        tight.kv_bytes_per_tok_bf16        = 65536; /* 64 KiB/tok: 16K = 1 GiB, 32K = 2 GiB */
+        Config ct16;
+        REQUIRE_EQ(parse_cli({}, &ct16), RAD_OK);
+        omni::ResolvedDefaults rdt16;
+        omni::resolve_auto_defaults(tight, &ct16, &rdt16, empty_env);
+        CHECK_EQ(ct16.max_ctx, 16384);
+
+        tight.static_weight_bytes_per_card = (int64_t)(13.5 * kGiB); /* only ~0.25 GiB elastic */
+        Config ct8;
+        REQUIRE_EQ(parse_cli({}, &ct8), RAD_OK);
+        omni::ResolvedDefaults rdt8;
+        omni::resolve_auto_defaults(tight, &ct8, &rdt8, empty_env);
+        CHECK_EQ(ct8.max_ctx, 8192); /* floors cleanly at 8192 */
+
+        /* Low-RAM host (2 GiB usable) refuses vision RAM offload on 16 GB. */
+        auto lowram = make_qwen4_omni_ctx(16LL * kGiB, 15LL * kGiB);
+        lowram.host_mem_avail_bytes  = 2LL * kGiB;
+        lowram.host_mem_usable_bytes = 2LL * kGiB;
+        Config clr;
+        REQUIRE_EQ(parse_cli({}, &clr), RAD_OK);
+        omni::ResolvedDefaults rdlr;
+        omni::resolve_auto_defaults(lowram, &clr, &rdlr, empty_env);
+        CHECK_EQ(clr.tower_placement, TablePlacement::Vram);
+
+        /* Hostile huge KV/weight/VRAM values must not trigger signed overflow under UBSan. */
+        auto hostile = make_qwen4_omni_ctx(INT64_MAX, INT64_MAX);
+        hostile.kv_bytes_per_tok_bf16        = INT64_MAX / 4;
+        hostile.kv_fixed_bytes_per_seq       = INT64_MAX / 4;
+        hostile.expert_weight_bytes_per_card = INT64_MAX - 1024;
+        Config ch;
+        REQUIRE_EQ(parse_cli({}, &ch), RAD_OK);
+        omni::ResolvedDefaults rdh;
+        omni::resolve_auto_defaults(hostile, &ch, &rdh, empty_env);
+        CHECK_EQ(ch.max_ctx, 8192);
+
+        /* Unified-memory APU (dp.unified), host backend, and placement=all_vram NEVER auto-set host_pool_mib! */
+        auto ctx16_uni = make_qwen4_omni_ctx(16LL * kGiB, (int64_t)(14.93 * kGiB));
+        ctx16_uni.is_unified_memory = true;
+        Config c_uni;
+        REQUIRE_EQ(parse_cli({}, &c_uni), RAD_OK);
+        omni::ResolvedDefaults rd_uni;
+        omni::resolve_auto_defaults(ctx16_uni, &c_uni, &rd_uni, empty_env);
+        CHECK_EQ(c_uni.host_pool_mib, 0);
+        CHECK(rd_uni.find("host-pool-mib") == nullptr);
+
+        auto ctx16_host = make_qwen4_omni_ctx(16LL * kGiB, (int64_t)(14.93 * kGiB));
+        ctx16_host.device_backend = "host";
+        Config c_host;
+        REQUIRE_EQ(parse_cli({}, &c_host), RAD_OK);
+        omni::ResolvedDefaults rd_host;
+        omni::resolve_auto_defaults(ctx16_host, &c_host, &rd_host, empty_env);
+        CHECK_EQ(c_host.host_pool_mib, 0);
+
+        Config c_allv;
+        REQUIRE_EQ(parse_cli({ "--placement", "all_vram" }, &c_allv), RAD_OK);
+        omni::ResolvedDefaults rd_allv;
+        omni::resolve_auto_defaults(make_qwen4_omni_ctx(16LL * kGiB, (int64_t)(14.93 * kGiB)),
+                                    &c_allv, &rd_allv, empty_env);
+        CHECK_EQ(c_allv.host_pool_mib, 0);
+
+        /* TP=2 spilling MoE reports total host-pool-mib (per_rank * tp) in ResolvedDefault! */
+        auto nc_tp2_16 = make_qwen4_omni_ctx(16LL * kGiB, (int64_t)(14.93 * kGiB), /*tp=*/2);
+        nc_tp2_16.expert_weight_bytes_per_card = (int64_t)(23.11 * kGiB);
+        Config c_tp2s;
+        REQUIRE_EQ(parse_cli({ "--tp", "2" }, &c_tp2s), RAD_OK);
+        omni::ResolvedDefaults rd_tp2s;
+        omni::resolve_auto_defaults(nc_tp2_16, &c_tp2s, &rd_tp2s, empty_env);
+        CHECK(c_tp2s.host_pool_mib > 0);
+        REQUIRE(rd_tp2s.find("host-pool-mib") != nullptr);
+        CHECK_EQ(rd_tp2s.find("host-pool-mib")->value, std::to_string(c_tp2s.host_pool_mib * 2));
+    }
+
+    /* 5. Explicit user overrides, exclusions, and idempotent re-resolution. */
+    {
+        const auto ctx16 = make_qwen4_omni_ctx(16LL * kGiB, (int64_t)(14.93 * kGiB));
+
+        /* Explicit user overrides win completely (including --max-model-len 0 opt-out!). */
+        Config c_ov;
+        REQUIRE_EQ(parse_cli({ "--max-model-len", "65536", "--max-num-seqs", "16",
+                               "--vision-tower-placement", "vram" }, &c_ov), RAD_OK);
+        omni::ResolvedDefaults rd_ov;
+        omni::resolve_auto_defaults(ctx16, &c_ov, &rd_ov, empty_env);
+        CHECK_EQ(c_ov.max_ctx, 65536);
+        CHECK_EQ(c_ov.max_seqs, 16);
+        CHECK_EQ(c_ov.tower_placement, TablePlacement::Vram);
+        CHECK_EQ(rd_ov.find("max-model-len")->source, omni::DefaultSource::UserOverride);
+        CHECK_EQ(rd_ov.find("max-num-seqs")->source, omni::DefaultSource::UserOverride);
+        CHECK_EQ(rd_ov.find("vision-tower-placement")->source, omni::DefaultSource::OptOut);
+
+        Config c_opt0;
+        REQUIRE_EQ(parse_cli({ "--max-model-len", "0", "--max-num-seqs", "256" }, &c_opt0), RAD_OK);
+        omni::ResolvedDefaults rd_opt0;
+        omni::resolve_auto_defaults(ctx16, &c_opt0, &rd_opt0, empty_env);
+        CHECK_EQ(c_opt0.max_ctx, 0);
+        CHECK_EQ(c_opt0.max_seqs, 256);
+        CHECK_EQ(rd_opt0.find("max-model-len")->source, omni::DefaultSource::OptOut);
+        CHECK_EQ(rd_opt0.find("max-num-seqs")->source, omni::DefaultSource::OptOut);
+
+        /* Match Engine::declare()'s exact actx when --vision-tower-placement ram is passed
+         * (static_weight_bytes_per_card already excludes vision, static_weights_include_vision=false). */
+        auto ctx16_ram_actx = ctx16;
+        ctx16_ram_actx.static_weight_bytes_per_card -= ctx16.vision_tower_bytes_per_card;
+        ctx16_ram_actx.static_weights_include_vision = false;
+        Config c_leg;
+        REQUIRE_EQ(parse_cli({ "--max-model-len", "32768", "--max-num-seqs", "2",
+                               "--vision-tower-placement", "ram", "--host-pool-mib", "0" }, &c_leg), RAD_OK);
+        omni::ResolvedDefaults rd_leg;
+        omni::resolve_auto_defaults(ctx16_ram_actx, &c_leg, &rd_leg, empty_env);
+        CHECK_EQ(rd_leg.find("max-model-len")->source, omni::DefaultSource::LegacyOptinIgnored);
+        CHECK_EQ(rd_leg.find("max-num-seqs")->source, omni::DefaultSource::LegacyOptinIgnored);
+        CHECK_EQ(rd_leg.find("vision-tower-placement")->source, omni::DefaultSource::LegacyOptinIgnored);
+        CHECK_EQ(c_leg.host_pool_mib, 0);
+        CHECK_EQ(rd_leg.find("host-pool-mib")->source, omni::DefaultSource::OptOut);
+
+        /* --no-omni-defaults reverts max_seqs, max_ctx, vision_tower_placement, and host_pool_mib. */
+        Config c_off;
+        REQUIRE_EQ(parse_cli({ "--no-omni-defaults" }, &c_off), RAD_OK);
+        omni::ResolvedDefaults rd_off;
+        omni::resolve_auto_defaults(ctx16, &c_off, &rd_off, empty_env);
+        CHECK_EQ(c_off.max_seqs, 256);
+        CHECK_EQ(c_off.max_ctx, 0);
+        CHECK_EQ(c_off.tower_placement, TablePlacement::Vram);
+        CHECK_EQ(c_off.host_pool_mib, 0);
+        CHECK_EQ(rd_off.find("max-num-seqs")->source, omni::DefaultSource::OptOut);
+        CHECK_EQ(rd_off.find("max-model-len")->source, omni::DefaultSource::OptOut);
+        CHECK_EQ(rd_off.find("vision-tower-placement")->source, omni::DefaultSource::OptOut);
+        CHECK_EQ(rd_off.find("host-pool-mib")->source, omni::DefaultSource::OptOut);
+
+        /* --deterministic, KLD, calib, and cvec capture keep stock defaults untouched. */
+        Config c_det;
+        REQUIRE_EQ(parse_cli({ "--deterministic" }, &c_det), RAD_OK);
+        omni::ResolvedDefaults rd_det;
+        omni::resolve_auto_defaults(ctx16, &c_det, &rd_det, empty_env);
+        CHECK_EQ(c_det.max_seqs, 256);
+        CHECK_EQ(c_det.max_ctx, 0);
+        CHECK_EQ(c_det.tower_placement, TablePlacement::Vram);
+
+        Config c_kld;
+        REQUIRE_EQ(parse_cli({ "--kld-record", "/tmp/ref", "--kld-corpus", "/tmp/c.jsonl" }, &c_kld), RAD_OK);
+        omni::ResolvedDefaults rd_kld;
+        omni::resolve_auto_defaults(ctx16, &c_kld, &rd_kld, empty_env);
+        CHECK_EQ(c_kld.max_seqs, 256);
+        CHECK_EQ(c_kld.max_ctx, 0);
+        CHECK_EQ(c_kld.tower_placement, TablePlacement::Vram);
+
+        Config c_cal;
+        REQUIRE_EQ(parse_cli({ "--calib-corpus", "/tmp/c.jsonl", "--calib-dir", "/tmp/d" }, &c_cal), RAD_OK);
+        omni::ResolvedDefaults rd_cal;
+        omni::resolve_auto_defaults(ctx16, &c_cal, &rd_cal, empty_env);
+        CHECK_EQ(c_cal.max_seqs, 256);
+        CHECK_EQ(c_cal.max_ctx, 0);
+        CHECK_EQ(c_cal.tower_placement, TablePlacement::Vram);
+
+        Config c_cap;
+        REQUIRE_EQ(parse_cli({}, &c_cap), RAD_OK);
+        omni::ResolvedDefaults rd_cap;
+        omni::resolve_auto_defaults(ctx16, &c_cap, &rd_cap,
+                                    map_env({ { "RADIANCE_CVEC_CAPTURE_FILE", "/tmp/cap.bin" } }));
+        CHECK_EQ(c_cap.max_seqs, 256);
+        CHECK_EQ(c_cap.max_ctx, 0);
+        CHECK_EQ(c_cap.tower_placement, TablePlacement::Vram);
+
+        /* Media generator (probe.gen_rows > 0) and embedding/reranker are NEVER capped. */
+        auto gen16 = ctx16;
+        gen16.probe.gen_rows = 4096;
+        Config c_gen;
+        REQUIRE_EQ(parse_cli({}, &c_gen), RAD_OK);
+        omni::ResolvedDefaults rd_gen;
+        omni::resolve_auto_defaults(gen16, &c_gen, &rd_gen, empty_env);
+        CHECK_EQ(c_gen.max_seqs, 256);
+        CHECK_EQ(c_gen.max_ctx, 0);
+        CHECK_EQ(c_gen.tower_placement, TablePlacement::Vram);
+        CHECK(rd_gen.find("max-num-seqs") == nullptr);
+        CHECK(rd_gen.find("max-model-len") == nullptr);
+
+        auto emb16 = ctx16;
+        emb16.is_embedding_model = true;
+        Config c_emb;
+        REQUIRE_EQ(parse_cli({}, &c_emb), RAD_OK);
+        omni::ResolvedDefaults rd_emb;
+        omni::resolve_auto_defaults(emb16, &c_emb, &rd_emb, empty_env);
+        CHECK_EQ(c_emb.max_seqs, 256);
+        CHECK_EQ(c_emb.max_ctx, 0);
+        CHECK_EQ(c_emb.tower_placement, TablePlacement::Vram);
+        CHECK(rd_emb.find("max-num-seqs") == nullptr);
+        CHECK(rd_emb.find("max-model-len") == nullptr);
+
+        /* Idempotent re-resolve across tiers + clean restoration when disabling omni_defaults. */
+        Config c_id;
+        REQUIRE_EQ(parse_cli({}, &c_id), RAD_OK);
+        omni::ResolvedDefaults r1, r2, r3;
+        omni::resolve_auto_defaults(ctx16, &c_id, &r1, empty_env);
+        CHECK_EQ(c_id.max_seqs, 2);
+        CHECK_EQ(c_id.max_ctx, 32768);
+        CHECK_EQ(c_id.tower_placement, TablePlacement::Ram);
+        CHECK(c_id.host_pool_mib > 0);
+        const auto ctx32 = make_qwen4_omni_ctx(32LL * kGiB, (int64_t)(31.29 * kGiB));
+        omni::resolve_auto_defaults(ctx32, &c_id, &r2, empty_env);
+        CHECK_EQ(c_id.max_seqs, 8);
+        CHECK_EQ(c_id.max_ctx, 131072);
+        CHECK_EQ(c_id.tower_placement, TablePlacement::Vram);
+        CHECK_EQ(c_id.host_pool_mib, 0);
+        c_id.omni_defaults = false;
+        omni::resolve_auto_defaults(ctx32, &c_id, &r3, empty_env);
+        CHECK_EQ(c_id.max_seqs, 256);
+        CHECK_EQ(c_id.max_ctx, 0);
+        CHECK_EQ(c_id.tower_placement, TablePlacement::Vram);
+        CHECK_EQ(c_id.host_pool_mib, 0);
+    }
+
+    /* 6. End-to-end Direct .omni CLI -> resolve_auto_defaults() -> vram_budget_resolve()
+     *    + refresh_post_plan_defaults() fallback honesty check. */
+    {
+        /* (a) Zero-YAML qwen4.omni on 32 GB R9700: 100% of 16.28 GiB experts fit in VRAM! */
+        const char* argv32[] = { "radiance", "/nonexistent_e2e_test/qwen4.omni", "--port", "18040" };
+        const fleet::CliRequest cli32 = fleet::parse_cli(4, argv32);
+        REQUIRE(cli32.action == fleet::CliAction::DirectOmni);
+        fleet::FleetConfig fc32;
+        REQUIRE_EQ(fleet::load_direct_omni(cli32, &fc32), RAD_OK);
+        Config cfg32 = fc32.models[0].cfg;
+        omni::ResolvedDefaults rd32;
+        omni::resolve_auto_defaults(make_qwen4_omni_ctx(32LL * kGiB, (int64_t)(31.29 * kGiB)),
+                                    &cfg32, &rd32, empty_env);
+        CHECK_EQ(cfg32.max_seqs, 8);
+        CHECK_EQ(cfg32.max_ctx, 131072);
+        VramFacts f32{};
+        f32.capacity    = (int64_t)(31.86 * kGiB);
+        f32.free        = (int64_t)(31.50 * kGiB);
+        f32.arena       = 650LL * kMiB;
+        f32.staging     = 120LL * kMiB;
+        f32.n_queues    = 4;
+        f32.queue_bytes = 36LL * kMiB;
+        f32.prefetch    = 16LL * kMiB;
+        f32.statics     = (int64_t)(4.03 * kGiB);
+        f32.experts     = (int64_t)(16.28 * kGiB);
+        f32.expert_floor = (int64_t)(16.58 * kGiB);
+        f32.kv_fixed    = 1050LL * kMiB;
+        f32.kv_one      = f32.kv_fixed + cfg32.max_ctx * 11200LL;
+        f32.kv_ceiling  = f32.kv_fixed + cfg32.max_seqs * cfg32.max_ctx * 11200LL;
+        f32.lends       = true;
+        VramBudget vb32{};
+        REQUIRE_EQ(vram_budget_resolve(cfg32, { f32 }, &vb32), RAD_OK);
+        CHECK(vb32.experts >= f32.expert_floor);
+        CHECK(vb32.kv >= f32.kv_one);
+
+        /* (b) Direct .omni with --gpu-memory-mib 15360 on qwen4.omni: auto host_pool_mib +
+         *     vision=ram + max_tok=512 + max_seqs=2 + max_ctx=32768 fits vram_budget_resolve()! */
+        const char* argv16[] = { "radiance", "/nonexistent_e2e_test/qwen4.omni",
+                                 "--gpu-memory-mib", "15360" };
+        const fleet::CliRequest cli16 = fleet::parse_cli(4, argv16);
+        REQUIRE(cli16.action == fleet::CliAction::DirectOmni);
+        fleet::FleetConfig fc16;
+        REQUIRE_EQ(fleet::load_direct_omni(cli16, &fc16), RAD_OK);
+        Config cfg16 = fc16.models[0].cfg;
+        omni::ResolvedDefaults rd16;
+        omni::resolve_auto_defaults(make_qwen4_omni_ctx(32LL * kGiB, (int64_t)(14.93 * kGiB)),
+                                    &cfg16, &rd16, empty_env);
+        CHECK_EQ(cfg16.tower_placement, TablePlacement::Ram);
+        CHECK(cfg16.host_pool_mib >= 8192);
+        VramFacts f16{};
+        f16.capacity     = (int64_t)(31.86 * kGiB);
+        f16.free         = (int64_t)(31.50 * kGiB);
+        f16.arena        = 535LL * kMiB;
+        f16.staging      = 80LL * kMiB;
+        f16.n_queues     = 4;
+        f16.queue_bytes  = 36LL * kMiB;
+        f16.prefetch     = 16LL * kMiB;
+        f16.statics      = (int64_t)(3.20 * kGiB); /* vision offloaded to RAM */
+        f16.experts      = (int64_t)(16.28 * kGiB);
+        f16.expert_floor = std::max<int64_t>(0, f16.experts - (cfg16.host_pool_mib << 20) + 320LL * kMiB);
+        f16.kv_fixed     = 265LL * kMiB;
+        f16.kv_one       = f16.kv_fixed + cfg16.max_ctx * 11200LL;
+        f16.kv_ceiling   = f16.kv_fixed + cfg16.max_seqs * cfg16.max_ctx * 11200LL;
+        f16.lends        = true;
+        VramBudget vb16{};
+        REQUIRE_EQ(vram_budget_resolve(cfg16, { f16 }, &vb16), RAD_OK);
+        CHECK(vb16.experts >= f16.expert_floor);
+        CHECK(vb16.kv >= f16.kv_one);
+
+        /* (c) refresh_post_plan_defaults() truthfully syncs vision fallback, host-pool revert, & re-stepped max_ctx. */
+        omni::refresh_post_plan_defaults(cfg16, /*vision_fell_back_to_vram=*/true,
+                                         /*final_max_ctx=*/16384, &rd16, /*host_pool_reverted=*/true);
+        REQUIRE(rd16.find("vision-tower-placement") != nullptr);
+        CHECK_EQ(rd16.find("vision-tower-placement")->value, std::string("vram"));
+        CHECK_EQ(rd16.find("vision-tower-placement")->source, omni::DefaultSource::BaseDefault);
+        CHECK(!rd16.find("vision-tower-placement")->changed_from_base);
+        REQUIRE(rd16.find("host-pool-mib") != nullptr);
+        CHECK_EQ(rd16.find("host-pool-mib")->value, std::string("0"));
+        CHECK_EQ(rd16.find("host-pool-mib")->source, omni::DefaultSource::BaseDefault);
+        REQUIRE(rd16.find("max-model-len") != nullptr);
+        CHECK_EQ(rd16.find("max-model-len")->value, std::string("16384"));
+        const json j16 = json::parse(rd16.to_json());
+        CHECK_EQ(j16["settings"]["vision-tower-placement"]["value"], std::string("vram"));
+        CHECK_EQ(j16["settings"]["host-pool-mib"]["value"], std::string("0"));
+        CHECK_EQ(j16["settings"]["max-model-len"]["value"], std::string("16384"));
     }
 }
 
