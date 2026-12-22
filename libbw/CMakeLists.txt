@@ -66,6 +66,8 @@ set(BW_CUDA_SRCS
   bw_ar.cu
   bw_lora.cu
   bw_spechub.cu
+  bw_ml5.cu
+  bw_sdsa.cu
 )
 
 if(RAD_CUDA_FOUND)

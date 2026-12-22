@@ -30,6 +30,25 @@ __device__ __forceinline__ float bw_gelu_tanh(float x) {
     return 0.5f * x * (1.0f + tanhf(kSqrt2OverPi * (x + kCoeff * x * x * x)));
 }
 
+__global__ void bw_binary_i32_kernel(const void* a, bw::TensorView av,
+                                     const void* b, bw::TensorView bv,
+                                     void* y, bw::TensorView yv,
+                                     int64_t rows, int64_t n,
+                                     int a_bcast, int b_bcast, int is_mul) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t tot = rows * n;
+    if (idx >= tot) return;
+    const int64_t r = idx / n;
+    const int64_t c = idx % n;
+    const int64_t ab = bw::rowoff(av, a_bcast ? 0 : r, n);
+    const int64_t bb = bw::rowoff(bv, b_bcast ? 0 : r, n);
+    const int64_t yb = bw::rowoff(yv, r, n);
+    const uint32_t aval = static_cast<uint32_t>(bw::ld_int(av.dtype, a, ab + c * bw::laststride(av)));
+    const uint32_t bval = static_cast<uint32_t>(bw::ld_int(bv.dtype, b, bb + c * bw::laststride(bv)));
+    const int32_t out = static_cast<int32_t>(is_mul ? (aval * bval) : (aval + bval));
+    bw::st_int(yv.dtype, y, yb + c * bw::laststride(yv), static_cast<int64_t>(out));
+}
+
 __global__ void bw_binary_kernel(const void* a, bw::TensorView av,
                                  const void* b, bw::TensorView bv,
                                  void* y, bw::TensorView yv,
@@ -304,10 +323,18 @@ static int bw_launch_binary(const RadArgs* a, RadStream s, int is_mul) {
     if (has_div && (!std::isfinite(div_val) || div_val == 0.0f)) return RAD_E_INVAL;
     bw::drain_stale_error(is_mul ? "bw_mul" : "bw_add");
     const int64_t tot = rows * n;
-    const unsigned grid = static_cast<unsigned>((tot + 255) / 256);
-    bw_binary_kernel<<<grid, 256, 0, bw::to_cuda_stream(s)>>>(
-        ta->data, bw::make_view(ta), tb->data, bw::make_view(tb), ty->data, bw::make_view(ty),
-        rows, n, a_bcast, b_bcast, is_mul, has_div, div_val);
+    const int64_t grid64 = (tot + 255) / 256;
+    if (!bw::grid_fits_1d(grid64)) return RAD_E_SHAPE;
+    const unsigned grid = static_cast<unsigned>(grid64);
+    if (!has_div && ta->dtype == RAD_I32 && tb->dtype == RAD_I32 && ty->dtype == RAD_I32) {
+        bw_binary_i32_kernel<<<grid, 256, 0, bw::to_cuda_stream(s)>>>(
+            ta->data, bw::make_view(ta), tb->data, bw::make_view(tb), ty->data, bw::make_view(ty),
+            rows, n, a_bcast, b_bcast, is_mul);
+    } else {
+        bw_binary_kernel<<<grid, 256, 0, bw::to_cuda_stream(s)>>>(
+            ta->data, bw::make_view(ta), tb->data, bw::make_view(tb), ty->data, bw::make_view(ty),
+            rows, n, a_bcast, b_bcast, is_mul, has_div, div_val);
+    }
     return bw::check_cuda(cudaGetLastError());
 }
 

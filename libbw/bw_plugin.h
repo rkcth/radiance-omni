@@ -469,6 +469,48 @@ int bw_shape_mtp_couple_verify     (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_dflash_couple_propose (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_mtp_trav_verify       (const RadParam*, int, int, RadOpdDesc*);
 
+/* NemoChonk / MistralLarge5 + SDSA + Pixtral Vision (bw_ml5.cu, bw_sdsa.cu, bw_ple_vision.cu) */
+int bw_rad_sub_i32                     (const RadArgs*, RadStream);
+int bw_rad_add_rmsnorm                 (const RadArgs*, RadStream);
+int bw_rad_relu2_clamped               (const RadArgs*, RadStream);
+int bw_rad_relu2_clamped_quant_fp8     (const RadArgs*, RadStream);
+int bw_rad_relu2_clamped_had_quant_i8g (const RadArgs*, RadStream);
+int bw_rad_wres_read                   (const RadArgs*, RadStream);
+int bw_rad_wres_write                  (const RadArgs*, RadStream);
+int bw_rad_wres_read_had_quant_i8g     (const RadArgs*, RadStream);
+int bw_rad_gdp_gate_norm_had_quant_i8g (const RadArgs*, RadStream);
+int bw_rad_gdp_update                  (const RadArgs*, RadStream);
+int bw_rad_gdp_chunk                   (const RadArgs*, RadStream);
+int bw_rad_dsa_quant                   (const RadArgs*, RadStream);
+int bw_rad_kv_store_fp8ds              (const RadArgs*, RadStream);
+int bw_rad_dsa_index_store             (const RadArgs*, RadStream);
+int bw_rad_dsa_token_score             (const RadArgs*, RadStream);
+int bw_rad_dsa_token_select            (const RadArgs*, RadStream);
+int bw_rad_mqa_attn_sparse             (const RadArgs*, RadStream);
+int bw_rad_pixtral_rope                (const RadArgs*, RadStream);
+int bw_rad_embed_attn                  (const RadArgs*, RadStream);
+
+int bw_shape_sub_i32                     (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_add_rmsnorm                 (const RadParam*, int, int, RadOpdDesc*);
+int bw_fuse_add_rmsnorm                  (const RadParam*, int, uint64_t, int, RadFuseStep*);
+int bw_shape_relu2_clamped               (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_relu2_clamped_quant_fp8     (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_relu2_clamped_had_quant_i8g (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_wres_read                   (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_wres_write                  (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_wres_read_had_quant_i8g     (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_gdp_gate_norm_had_quant_i8g (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_gdp_update                  (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_gdp_chunk                   (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_dsa_quant                   (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_kv_store_fp8ds              (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_dsa_index_store             (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_dsa_token_score             (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_dsa_token_select            (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_mqa_attn_sparse             (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_pixtral_rope                (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_embed_attn                  (const RadParam*, int, int, RadOpdDesc*);
+
 #ifdef __cplusplus
 }
 #endif

@@ -2433,4 +2433,333 @@ int bw_shape_mtp_trav_verify(const RadParam* p, int n_p, int operand, RadOpdDesc
     return RAD_OK;
 }
 
+/* ================================================================== NemoChonk / ML5 + SDSA + Pixtral */
+
+int bw_shape_sub_i32(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0);
+    if (M <= 0) return RAD_E_UNSUPPORTED;
+    OpdList o;
+    o.t(RAD_I32, { M });
+    o.t(RAD_I32, { 1 });
+    o.t(RAD_I32, { M });
+    return o.finish(operand, out);
+}
+
+int bw_shape_add_rmsnorm(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0);
+    const int64_t n = gi(p, n_p, "n", 0);
+    if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t dt = act_dt(p, n_p);
+    OpdList o;
+    o.t(dt, { M, n });
+    o.t(dt, { M, n });
+    o.t(RAD_F32, { n });
+    o.t(dt, { M, n });
+    return o.finish(operand, out);
+}
+
+int bw_fuse_add_rmsnorm(const RadParam* p, int n_p, uint64_t /*present*/, int step, RadFuseStep* out) {
+    if (!out) return RAD_E_INVAL;
+    const int64_t M = gi(p, n_p, "M", 0);
+    const int64_t n = gi(p, n_p, "n", 0);
+    if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
+
+    auto find_param = [&](const char* key) -> const RadParam* {
+        for (int i = 0; i < n_p; ++i) {
+            if (p[i].key && std::strcmp(p[i].key, key) == 0) return &p[i];
+        }
+        return nullptr;
+    };
+    auto mirror = [&](const char* key, bool required) -> bool {
+        const RadParam* rp = find_param(key);
+        if (!rp) return !required;
+        if (out->n_p < RAD_MAX_FUSE_PARAMS) out->p[out->n_p++] = *rp;
+        return true;
+    };
+
+    std::memset(out, 0, sizeof *out);
+    if (step == 0) {
+        out->op = "add";
+        if (!mirror("M", true) || !mirror("n", true) || !mirror("dtype", true))
+            return RAD_E_UNSUPPORTED;
+        out->from[0] = 0;
+        out->from[1] = 1;
+        out->from[2] = 0;
+        out->n_from  = 3;
+        return RAD_OK;
+    }
+    if (step == 1) {
+        out->op = "rmsnorm";
+        if (!mirror("M", true) || !mirror("n", true) || !mirror("eps", true) || !mirror("dtype", true))
+            return RAD_E_UNSUPPORTED;
+        (void)mirror("wadd", false);
+        (void)mirror("mult", false);
+        out->from[0] = 0;
+        out->from[1] = 2;
+        out->from[2] = 3;
+        out->n_from  = 3;
+        return RAD_OK;
+    }
+    return RAD_E_NOTFOUND;
+}
+
+int bw_shape_relu2_clamped(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
+    if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t dt = act_dt(p, n_p);
+    OpdList o;
+    o.t(dt, { M, n });
+    o.t(dt, { M, n });
+    return o.finish(operand, out);
+}
+
+int bw_shape_relu2_clamped_quant_fp8(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
+    int64_t g = gi(p, n_p, "group", 0);
+    if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
+    if (g <= 0 || g > n) g = n;
+    const int64_t ng = (n + g - 1) / g;
+    const uint32_t dt = act_dt(p, n_p);
+    OpdList o;
+    o.t(dt, { M, n });
+    o.t(RAD_F8E4M3, { M, n });
+    o.t(RAD_F32, { M, ng });
+    o.t(RAD_BF16, { M, n });
+    o.skip();
+    return o.finish(operand, out);
+}
+
+int bw_shape_relu2_clamped_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), g = gi(p, n_p, "group", 128);
+    if (M <= 0 || n <= 0 || g <= 0 || (n % g) != 0) return RAD_E_UNSUPPORTED;
+    const int64_t ng = n / g;
+    const uint32_t dt = act_dt(p, n_p);
+    OpdList o;
+    o.t(dt, { M, n });
+    o.t(RAD_I8, { M, n });
+    o.t(RAD_F32, { M, ng });
+    o.t(RAD_BF16, { M, n });
+    return o.finish(operand, out);
+}
+
+int bw_shape_wres_read(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), s = gi(p, n_p, "streams", 3);
+    if (M <= 0 || n <= 0 || s < 1 || s > 8) return RAD_E_UNSUPPORTED;
+    const uint32_t dt = act_dt(p, n_p);
+    OpdList o;
+    o.t(dt, { M, s * n });
+    o.t(RAD_F32, { s });
+    o.t(dt, { M, n });
+    return o.finish(operand, out);
+}
+
+int bw_shape_wres_write(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), s = gi(p, n_p, "streams", 3);
+    if (M <= 0 || n <= 0 || s < 1 || s > 8) return RAD_E_UNSUPPORTED;
+    const uint32_t dt = act_dt(p, n_p);
+    OpdList o;
+    o.t(dt, { M, n });
+    o.t(dt, { M, n });
+    o.t(RAD_F32, { s });
+    o.t(RAD_F32, { s });
+    o.t(dt, { M, s * n });
+    return o.finish(operand, out);
+}
+
+int bw_shape_wres_read_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), ns = gi(p, n_p, "streams", 3);
+    const int64_t g = gi(p, n_p, "group", 128);
+    if (M <= 0 || n <= 0 || ns < 1 || ns > 8 || g <= 0 || (n % g) != 0) return RAD_E_UNSUPPORTED;
+    const int64_t ng = n / g;
+    const uint32_t dt = act_dt(p, n_p);
+    OpdList o;
+    o.t(dt, { M, ns * n });
+    o.t(RAD_F32, { ns });
+    o.t(RAD_F32, { n });
+    o.t(RAD_I8, { M, n });
+    o.t(RAD_F32, { M, ng });
+    o.t(RAD_BF16, { M, n });
+    return o.finish(operand, out);
+}
+
+int bw_shape_gdp_gate_norm_had_quant_i8g(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), g = gi(p, n_p, "group", 128);
+    if (M <= 0 || n <= 0 || g <= 0 || (n % g) != 0) return RAD_E_UNSUPPORTED;
+    const int64_t ng = n / g;
+    const uint32_t dt = act_dt(p, n_p);
+    OpdList o;
+    o.t(dt, { M, n });
+    o.t(dt, { M, n });
+    o.t(RAD_F32, { n });
+    o.t(RAD_I8, { M, n });
+    o.t(RAD_F32, { M, ng });
+    o.t(RAD_BF16, { M, n });
+    return o.finish(operand, out);
+}
+
+static int bw_gdp_shape_common(const RadParam* p, int n_p, int operand, bool update, RadOpdDesc* out) {
+    const uint32_t dt = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), H = gi(p, n_p, "heads", 0),
+                  K = gi(p, n_p, "head_k", 0), V = gi(p, n_p, "head_v", 0),
+                  n = gi(p, n_p, "householder", 0);
+    if (M < 1 || H < 1 || K < 1 || K > 128 || V < 1 || V > 128 || n < 1 || n > 4)
+        return RAD_E_UNSUPPORTED;
+    const char* mode = gs(p, n_p, "mode");
+    const char* form = gs(p, n_p, "state_form");
+    const bool verify = update && mode && std::strcmp(mode, "verify") == 0;
+    const bool anchor = verify && form && std::strcmp(form, "anchor") == 0;
+    const int64_t history = verify ? M : 1;
+    const int64_t width   = anchor ? 6 : history;
+    const int64_t slots   = ((history + 1) > width) ? (history + 1) : width;
+    OpdList o;
+    o.t(dt, { M, H, K });
+    o.t(dt, { M, H, n, K });
+    o.t(dt, { M, H, n, V });
+    o.t(dt, { M, H });
+    o.t(dt, { M, H, n });
+    o.t(RAD_F32, { H });
+    o.t(RAD_F32, { H });
+    o.t(RAD_F32, { slots, H, V, K });
+    o.t_idx({ 1, width }, slots, -1, RAD_OPD_F_IDX_UNIQUE);
+    o.t_idx({ 2 }, M, -1, RAD_OPD_F_IDX_CU);
+    if (update) o.t_idx({ 1 }, 0, 1);
+    o.t_idx({ 1 }, 0, 1);
+    o.t(dt, { M, H, V });
+    if (update) {
+        for (int i = 0; i < 9; ++i) o.skip();
+    }
+    return o.finish(operand, out);
+}
+
+int bw_shape_gdp_update(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    return bw_gdp_shape_common(p, n_p, operand, true, out);
+}
+
+int bw_shape_gdp_chunk(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    return bw_gdp_shape_common(p, n_p, operand, false, out);
+}
+
+int bw_shape_dsa_quant(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
+    if (M < 1 || n < 1 || n > 4096) return RAD_E_UNSUPPORTED;
+    OpdList o;
+    o.t(RAD_BF16, { M, n });
+    o.t(RAD_F8E4M3, { M, n });
+    o.t(RAD_F32, { M, 1 });
+    return o.finish(operand, out);
+}
+
+int bw_shape_kv_store_fp8ds(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t dt = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), D = gi(p, n_p, "head_dim", 0), bs = gi(p, n_p, "block_size", 0);
+    if (M < 1 || D < 128 || (D % 128) != 0 || bs < 1) return RAD_E_UNSUPPORTED;
+    const int64_t pages = (M + bs - 1) / bs + 2;
+    OpdList o;
+    o.t(dt, { M, D });
+    o.t(dt, { M, D });
+    o.t_idx({ M }, pages * bs, -1, RAD_OPD_F_IDX_UNIQUE);
+    o.t(RAD_U8, { pages, 1, bs, 2 * D + 8 * D / 128 });
+    return o.finish(operand, out);
+}
+
+int bw_shape_dsa_index_store(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), bs = gi(p, n_p, "block_size", 0);
+    if (M < 1 || n < 4 || (n % 4) != 0 || bs < 1) return RAD_E_UNSUPPORTED;
+    const int64_t pages = (M + bs - 1) / bs + 2;
+    OpdList o;
+    o.t(RAD_F8E4M3, { M, n });
+    o.t(RAD_F32, { M });
+    o.t_idx({ M }, pages * bs, -1, RAD_OPD_F_IDX_UNIQUE);
+    o.t(RAD_U8, { pages, 1, bs, n + 4 });
+    for (int i = 0; i < 4; ++i) o.skip();
+    return o.finish(operand, out);
+}
+
+int bw_shape_dsa_token_score(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), H = gi(p, n_p, "heads", 0);
+    const int64_t win = gi(p, n_p, "window", -1), bs = gi(p, n_p, "block_size", 0), S = gi(p, n_p, "seqs", 0);
+    if (M < 1 || n < 4 || (n % 4) != 0 || H < 1 || H > 64 || win < 0 || bs < 1 || S < 1)
+        return RAD_E_UNSUPPORTED;
+    const int64_t ctx    = (M > win + bs + 16) ? M : (win + bs + 16);
+    const int64_t blocks = (ctx + bs - 1) / bs;
+    const int64_t cols   = blocks * bs;
+    const int64_t pages  = (S * blocks > 1) ? (S * blocks) : 1;
+    OpdList o;
+    o.t(RAD_F8E4M3, { M, H, n });
+    o.t(RAD_F32, { M, H }, RAD_FILL_SIGMOID);
+    o.t(RAD_F32, { M, H });
+    o.t(RAD_U8, { pages, 1, bs, n + 4 });
+    o.t_idx({ S, blocks }, pages);
+    o.t_idx({ M }, cols);
+    o.t_idx({ S + 1 }, M, -1, RAD_OPD_F_IDX_CU);
+    o.t(RAD_F32, { M, cols });
+    o.skip();
+    return o.finish(operand, out);
+}
+
+int bw_shape_dsa_token_select(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), topk = gi(p, n_p, "topk", 0);
+    const int64_t win = gi(p, n_p, "window", -1), bs = gi(p, n_p, "block_size", 0), S = gi(p, n_p, "seqs", 0);
+    if (M < 1 || topk < 1 || win < 0 || bs < 1 || S < 1) return RAD_E_UNSUPPORTED;
+    const int64_t ctx    = (M > topk + win + bs) ? M : (topk + win + bs);
+    const int64_t blocks = (ctx + bs - 1) / bs;
+    const int64_t cols   = blocks * bs;
+    const int64_t pages  = (S * blocks > 1) ? (S * blocks) : 1;
+    OpdList o;
+    o.t(RAD_F32, { M, cols });
+    o.t_idx({ S, blocks }, pages);
+    o.t_idx({ M }, cols);
+    o.t_idx({ S + 1 }, M, -1, RAD_OPD_F_IDX_CU);
+    o.t(RAD_I32, { M, topk + win });
+    o.t(RAD_I32, { M });
+    return o.finish(operand, out);
+}
+
+int bw_shape_mqa_attn_sparse(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t dt = act_dt(p, n_p);
+    const char* kv_s  = gs(p, n_p, "kv_dtype");
+    const bool fp8_ds = (kv_s && std::strcmp(kv_s, "fp8_ds") == 0);
+    const uint32_t kv_dt = fp8_ds ? static_cast<uint32_t>(RAD_U8)
+                         : ((kv_s && *kv_s) ? rad_param_getdt(p, n_p, "kv_dtype") : dt);
+    const int64_t M = gi(p, n_p, "M", 0), h = gi(p, n_p, "heads", 0),
+                  D = gi(p, n_p, "head_dim", 0), bs = gi(p, n_p, "block_size", 0);
+    if (kv_dt == RAD_DT_INVALID || M < 1 || h < 1 || D < 1 || bs < 1) return RAD_E_UNSUPPORTED;
+    if (fp8_ds && (D < 128 || (D % 128) != 0)) return RAD_E_UNSUPPORTED;
+    const int64_t kv_row  = fp8_ds ? (2 * D + 8 * (D / 128)) : (2 * D);
+    const int64_t max_sel = (bs * 2 > 16) ? (bs * 2) : 16;
+    const int64_t pages   = ((max_sel + bs - 1) / bs + 1 > 2) ? ((max_sel + bs - 1) / bs + 1) : 2;
+    OpdList o;
+    o.t(dt, { M, h, D });
+    o.t(kv_dt, { pages, 1, bs, kv_row });
+    o.t_idx({ M, max_sel }, pages * bs);
+    o.t_idx({ M }, 0, max_sel);
+    o.t(dt, { M, h, D });
+    o.skip();
+    o.skip();
+    return o.finish(operand, out);
+}
+
+int bw_shape_pixtral_rope(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), D = gi(p, n_p, "head_dim", 0), H = gi(p, n_p, "n_head", 0);
+    if (M <= 0 || D <= 0 || (D % 4) != 0 || H <= 0) return RAD_E_UNSUPPORTED;
+    OpdList o;
+    o.t(act_dt(p, n_p), { M, 3 * H * D });
+    o.t_idx({ 2, M }, 80);
+    return o.finish(operand, out);
+}
+
+int bw_shape_embed_attn(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), D = gi(p, n_p, "head_dim", 0), G = gi(p, n_p, "gqa", 1);
+    const int64_t S = gi(p, n_p, "n_seq", 1);
+    if (M <= 0 || D <= 0 || G <= 0 || S < 1) return RAD_E_UNSUPPORTED;
+    const uint32_t dt = act_dt(p, n_p);
+    OpdList o;
+    o.t(dt, { M, G * D });
+    o.t(dt, { M, D });
+    o.t(dt, { M, D });
+    o.t_idx({ S + 1 }, M, -1, RAD_OPD_F_IDX_CU);
+    o.t(dt, { M, G * D });
+    return o.finish(operand, out);
+}
+
 }  /* extern "C" */
