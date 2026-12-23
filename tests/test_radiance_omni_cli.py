@@ -298,7 +298,7 @@ class TestManifestAndSemver(unittest.TestCase):
     def test_manifest_has_all_six_models_and_eight_verified_omni_files(self) -> None:
         disk_manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
         self.assertEqual(disk_manifest["schema_version"], 1)
-        self.assertEqual(disk_manifest["latest_engine_semver"], "3.1.0")
+        self.assertEqual(disk_manifest["latest_engine_semver"], "3.1.1")
         self.assertEqual(disk_manifest["container_abi"], 1)
 
         ids = [m["id"] for m in disk_manifest["models"]]
@@ -330,6 +330,12 @@ class TestManifestAndSemver(unittest.TestCase):
         bad_abi["models"][0]["variants"]["32gb"]["container_abi"] = "one"
         with self.assertRaises(ValueError):
             cli.validate_manifest(bad_abi)
+
+        for bad_profiles in (None, [], ["auto", "auto"], [" auto "], [""], [123]):
+            bad_p = json.loads(json.dumps(cli.EMBEDDED_MANIFEST))
+            bad_p["models"][0]["variants"]["32gb"]["profiles"] = bad_profiles
+            with self.assertRaises(ValueError):
+                cli.validate_manifest(bad_p)
 
         bad_url = json.loads(json.dumps(cli.EMBEDDED_MANIFEST))
         bad_url["models"][0]["variants"]["32gb"]["url"] = "http://insecure.example/x.omni"
@@ -697,7 +703,7 @@ class TestListAndDryRun(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("variant: 16gb", out)
         self.assertIn("qwen3.8-27b-exl3-3.50bpw-16gb-v1.omni", out)
-        self.assertIn("ghcr.io/rkcth/radiance-omni:blackwell-v3.1.0", out)
+        self.assertIn("ghcr.io/rkcth/radiance-omni:blackwell-v3.1.1", out)
         self.assertNotIn(":blackwell-latest", out)
         self.assertIn("--host 127.0.0.1", out)
         self.assertIn("--gpus all", out)
@@ -898,7 +904,7 @@ class TestSecurityDownloadAndPreflight(unittest.TestCase):
 
             # When --with-tools runs against a pythonless slim image, probe fails BEFORE download!
             probe_slim = TestDoctorProbes()._ubuntu_2x_r9700_probe()
-            probe_slim._cmds[("docker", "image", "inspect", "ghcr.io/rkcth/radiance-omni:v3.1.0")] = cli.CmdResult(0, "[]")
+            probe_slim._cmds[("docker", "image", "inspect", "ghcr.io/rkcth/radiance-omni:v3.1.1")] = cli.CmdResult(0, "[]")
             with mock.patch.object(cli, "ensure_model_downloaded") as mock_dl2:
                 with mock.patch.object(subprocess, "call") as mock_call:
                     rc2, _, err2 = _run_cli(
@@ -1020,6 +1026,42 @@ class TestOmniBinaryAndUpdateChecker(unittest.TestCase):
                 )
                 self.assertEqual(rc_q2, 0)
                 self.assertEqual(out_q2, "")
+
+        # Simulated v3.1.0 engine host with v3.1.1 manifest:
+        # 1) v3.1.1 artifact with min_engine_semver=3.1.0 is offered as a compatible update over local v3.1.0 r1.
+        # 2) Future artifact with min_engine_semver=3.1.1 is engine-gated on a v3.1.0 host.
+        with tempfile.TemporaryDirectory() as td:
+            mdir = Path(td)
+            make_synthetic_omni(
+                mdir / "muse-glimmer-1.5-30b-ktq-m500-tp1-v1.omni",
+                artifact_version=1,
+                artifact_semver="3.1.0",
+            )
+            make_synthetic_omni(
+                mdir / "nemochonk-nano-95b-a7b-iq8r-v1.omni",
+                artifact_version=1,
+                artifact_semver="3.1.0",
+            )
+            man_311 = json.loads(json.dumps(cli.EMBEDDED_MANIFEST))
+            man_311["models"][1]["variants"]["iq8r"]["min_engine_semver"] = "3.1.1"
+            with _ManifestHTTPServer(man_311) as srv:
+                probe = TestDoctorProbes()._ubuntu_2x_r9700_probe()
+                rc, out, _ = _run_cli(
+                    [
+                        "update", "--check", "--json",
+                        "--manifest-url", srv.url,
+                        "--engine-version", "3.1.0",
+                        "--models-dir", str(mdir),
+                    ],
+                    probe,
+                )
+                self.assertEqual(rc, 0)
+                payload = json.loads(out)
+                compat_ids = [u["model_id"] for u in payload["compatible_updates"]]
+                gated_ids = [u["model_id"] for u in payload["engine_gated_updates"]]
+                self.assertIn("muse", compat_ids)
+                self.assertNotIn("nemochonk", compat_ids)
+                self.assertIn("nemochonk", gated_ids)
 
     def test_update_never_suggests_downgrade_and_blocks_non_loopback_http(self) -> None:
         self.assertFalse(

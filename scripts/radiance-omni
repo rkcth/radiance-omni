@@ -35,8 +35,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 CLI_VERSION = "3.1.1"
-PINNED_ENGINE_SEMVER = "3.1.0"
-PINNED_ENGINE_TAG = "v3.1.0"
+PINNED_ENGINE_SEMVER = "3.1.1"
+PINNED_ENGINE_TAG = "v3.1.1"
+DEFAULT_ENGINE_VERSION = PINNED_ENGINE_SEMVER
 CONTAINER_ABI = 1
 DEFAULT_MANIFEST_URL = (
     "https://raw.githubusercontent.com/rkcth/radiance-omni/main/docs/omni_manifest.json"
@@ -67,20 +68,20 @@ SAFE_HOST_RE = re.compile(r"^(?:\[[0-9A-Fa-f:%]+\]|[A-Za-z0-9][A-Za-z0-9._:%-]*)
 EMBEDDED_MANIFEST: Dict[str, Any] = {
     "schema_version": 1,
     "updated_at": "2026-12-23",
-    "latest_engine_semver": "3.1.0",
-    "latest_engine_tag": "v3.1.0",
+    "latest_engine_semver": "3.1.1",
+    "latest_engine_tag": "v3.1.1",
     "container_abi": 1,
     "images": {
-        "amd": "ghcr.io/rkcth/radiance-omni:v3.1.0",
-        "nvidia_blackwell": "ghcr.io/rkcth/radiance-omni:blackwell-v3.1.0",
-        "cpu": "ghcr.io/rkcth/radiance-omni:v3.1.0",
+        "amd": "ghcr.io/rkcth/radiance-omni:v3.1.1",
+        "nvidia_blackwell": "ghcr.io/rkcth/radiance-omni:blackwell-v3.1.1",
+        "cpu": "ghcr.io/rkcth/radiance-omni:v3.1.1",
     },
     "models": [
         {
             "id": "muse",
             "aliases": ["muse", "muse-glimmer", "muse-1.5", "muse-glimmer-1.5"],
             "name": "Muse-Glimmer-1.5-30B",
-            "highlights": "80.16% QualityBench avg (all-time local record: 95.93% IFEval, 84.57% LCB6, 93.33% AIME, 92.50% BFCL), 80-128 tok/s",
+            "highlights": "80.16% QualityBench avg (all-time local record: 95.93% IFEval, 84.57% LCB6, 93.33% AIME, 92.50% BFCL; v3.1.1 adds +2.22 pp SWE-60 per-route T=0.6 & 4 profiles), 80-128 tok/s",
             "recommended_for": "Highest overall benchmark quality on 32 GB GPUs (AMD R9700 / RTX 5090)",
             "default_variant": "32gb",
             "variants": {
@@ -89,13 +90,14 @@ EMBEDDED_MANIFEST: Dict[str, Any] = {
                     "filename": "muse-glimmer-1.5-30b-ktq-m500-tp1-v1.omni",
                     "hf_repo": "rkcth/Muse-Glimmer-1.5-30B-Radiance-Omni",
                     "url": "https://huggingface.co/rkcth/Muse-Glimmer-1.5-30B-Radiance-Omni/resolve/main/muse-glimmer-1.5-30b-ktq-m500-tp1-v1.omni",
-                    "size_bytes": 27052630592,
-                    "sha256": "b412628cfe99ce675b291973c2146a70a7f9fbeb254208a11bff9db41bec993a",
-                    "directory_sha256": "c510980a817d8885dbd4e97b975b3228b70fc6eacc5201a86b2a44b02ac0c615",
-                    "artifact_version": 1,
-                    "artifact_semver": "3.1.0",
+                    "size_bytes": 27054056256,
+                    "sha256": "fd4ed5363dd0ef1307d08fcd0e4bdb1d3beee1f7370bd291f3c82a44e452f55b",
+                    "directory_sha256": "d6c586dff57da2b7030d27e5354750847d7c5d2f8a2718be383179a2736fd585",
+                    "artifact_version": 2,
+                    "artifact_semver": "3.1.1",
                     "min_engine_semver": "3.1.0",
                     "container_abi": 1,
+                    "profiles": ["auto", "auto_uncensored", "prose_en", "prose_de"],
                     "hardware_tier": "32 GB",
                     "min_vram_gb": 32,
                     "min_ram_gb": 16,
@@ -117,13 +119,14 @@ EMBEDDED_MANIFEST: Dict[str, Any] = {
                     "filename": "nemochonk-nano-95b-a7b-iq8r-v1.omni",
                     "hf_repo": "rkcth/NemoChonk-Nano-95B-A7B-Radiance-Omni",
                     "url": "https://huggingface.co/rkcth/NemoChonk-Nano-95B-A7B-Radiance-Omni/resolve/main/nemochonk-nano-95b-a7b-iq8r-v1.omni",
-                    "size_bytes": 59232604736,
-                    "sha256": "e6ef845e36580eec6406b9961b8a52dc80e1e5a8cc1d563d050d9300afdd9e6f",
-                    "directory_sha256": "3b2b0b9dfbe801e7cc61c04306fe18aadd2d6cc54b45e37cdf4125aea77f0e1d",
-                    "artifact_version": 1,
-                    "artifact_semver": "3.1.0",
+                    "size_bytes": 59233432384,
+                    "sha256": "8db5de9263d7ed027f619653dae1c5c813e11641e1e9a346480e054a3497add7",
+                    "directory_sha256": "2ee8a7105eafe332a657bc631cc6d77bd7904797dc57048fa3060f6527caee3c",
+                    "artifact_version": 2,
+                    "artifact_semver": "3.1.1",
                     "min_engine_semver": "3.1.0",
                     "container_abi": 1,
+                    "profiles": ["auto", "auto_uncensored", "prose_en", "prose_de"],
                     "hardware_tier": "16 GB + 64 GB RAM / 2x 32 GB / 96 GB",
                     "min_vram_gb": 16,
                     "recommended_vram_gb": 64,
@@ -146,13 +149,14 @@ EMBEDDED_MANIFEST: Dict[str, Any] = {
                     "filename": "qwen3.8-27b-exl3-3.50bpw-16gb-v1.omni",
                     "hf_repo": "rkcth/Qwen3.8-27B-Radiance-Omni",
                     "url": "https://huggingface.co/rkcth/Qwen3.8-27B-Radiance-Omni/resolve/main/qwen3.8-27b-exl3-3.50bpw-16gb-v1.omni",
-                    "size_bytes": 14356677184,
-                    "sha256": "19edc6acd73642e0c88077b883635686d82cd7ea239dcf51c6803689080aa0ad",
-                    "directory_sha256": "58cb5635e2c80e6135f73eda7e341d4c3077b84b863931b09549ea5e4fe230fa",
-                    "artifact_version": 1,
-                    "artifact_semver": "3.1.0",
+                    "size_bytes": 14357881664,
+                    "sha256": "f75a34ade6d1bacd4d696b2b3269b499c728e668a6a2d7ba3d2a6d8832f3e898",
+                    "directory_sha256": "8543469b094f2c04435510f4df8916333e7ea6ddb616ad945b264627c1d22bc8",
+                    "artifact_version": 2,
+                    "artifact_semver": "3.1.1",
                     "min_engine_semver": "3.1.0",
                     "container_abi": 1,
+                    "profiles": ["auto", "auto_uncensored", "prose_en", "prose_de"],
                     "hardware_tier": "16 GB",
                     "min_vram_gb": 16,
                     "min_ram_gb": 16,
@@ -665,6 +669,15 @@ def validate_manifest(data: Any) -> Dict[str, Any]:
                 not _is_strict_int(vdata["default_tp"]) or not (1 <= vdata["default_tp"] <= 16)
             ):
                 raise ValueError(f"Manifest variant '{mid}/{vkey}' has invalid default_tp")
+            if "profiles" in vdata:
+                profs = vdata["profiles"]
+                if (
+                    not isinstance(profs, list)
+                    or not profs
+                    or not all(isinstance(p, str) and p == p.strip() and bool(p) for p in profs)
+                    or len(set(profs)) != len(profs)
+                ):
+                    raise ValueError(f"Manifest variant '{mid}/{vkey}' has invalid profiles list")
             for num_field in ("min_vram_gb", "min_ram_gb", "recommended_vram_gb"):
                 nv = vdata.get(num_field)
                 if nv is not None and (not _is_strict_number(nv) or nv < 0):
@@ -2395,7 +2408,7 @@ def build_docker_run_command(
         proxy_cmd_str = " ".join(shlex.quote(a) for a in proxy_args)
         missing_tools_msg = (
             "radiance-omni: error: --with-tools requires python3 and radiance-omni-proxy inside the container "
-            f"(included in :blackwell-v3.1.0; slim AMD :v3.1.0 omits python3 — from a built source checkout "
+            f"(included in :blackwell-v3.1.1; slim AMD :v3.1.1 omits python3 — from a built source checkout "
             f"with cos_exec_cli and unpacked coproc_kb, run: python3 tools/radiance-omni-proxy "
             f"--upstream http://{upstream_host}:{port} --port {tools_port} --mode omni_5)."
         )
@@ -2758,7 +2771,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc.add_argument("--models-dir", default=None, help="Model cache directory to check disk space on.")
 
     # list
-    p_list = sub.add_parser("list", help="List curated v3.1.0 .omni bundles, VRAM tiers, and highlights.")
+    p_list = sub.add_parser("list", help="List curated v3.1.1 .omni bundles, VRAM tiers, and highlights.")
     p_list.add_argument("--json", action="store_true", help="Output catalog as JSON.")
     p_list.add_argument("--models-dir", default=None, help=argparse.SUPPRESS)
 
