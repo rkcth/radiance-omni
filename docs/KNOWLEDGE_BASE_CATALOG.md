@@ -1,6 +1,6 @@
 # Radiance Omni — Offline Knowledge Base Catalog
 
-*Last verified: **2026-12-21** · **87** offline packs · **38,406** indexed reference documents (`85` `.jsonl` shards) · `0 B` GPU VRAM*
+*Last verified: **2026-12-23** · **87** offline packs · **38,406** indexed reference documents (`85` `.jsonl` shards) · `0 B` GPU VRAM*
 
 Every Radiance Omni release ships with these curated, primary-source offline knowledge packs accessible via `omni_kb_search` / `omni_kb_get` (and `radiance-coproc-mcp`).
 

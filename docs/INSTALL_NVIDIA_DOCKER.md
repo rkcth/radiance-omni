@@ -6,6 +6,25 @@ This beginner-friendly guide walks you through running our prebuilt **Radiance O
 
 ---
 
+## Quick Install (2 Commands — Recommended)
+
+Want the fastest setup on Linux Mint / Ubuntu / Fedora / Arch without memorizing Docker flags? Install the pure-stdlib `radiance-omni` Linux CLI (`~/.local/bin/radiance-omni`, zero `sudo` required):
+
+```bash
+# 1. Install CLI & check NVIDIA driver (>= 570), Blackwell sm_120, and container toolkit readiness
+curl -fsSL https://raw.githubusercontent.com/rkcth/radiance-omni/main/install.sh | sh
+
+# 2. Pick a model and launch (auto-selects 16 GB vs 32 GB variant, verifies SHA-256, pulls pinned :blackwell-v3.1.0)
+radiance-omni doctor
+radiance-omni list
+radiance-omni run qwen3.8-27b --with-tools  # auto-picks 16gb EXL3 on RTX 5070 Ti / 32gb IQ8R on RTX 5090
+radiance-omni update --check                # zero-telemetry compatibility-gated update check
+```
+
+*(Prefer running raw `docker` commands yourself? Follow Steps 1–5 below!)*
+
+---
+
 ## Supported Hardware & Driver Requirements
 
 The prebuilt Blackwell image **`ghcr.io/rkcth/radiance-omni:blackwell-latest`** (and pinned tags such as `:blackwell-v3.1.0`) targets **NVIDIA Blackwell (`sm_120`)** GPUs:

@@ -1,0 +1,1033 @@
+#!/usr/bin/env python3
+"""Unit and integration tests for `scripts/radiance-omni`, `install.sh`, and `docs/omni_manifest.json`.
+
+OMNI-ONLY — DO NOT UPSTREAM (Omni-Only: true (do not upstream))
+"""
+
+from __future__ import annotations
+
+import hashlib
+import http.server
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import socketserver
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+import zlib
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+CLI_PATH = REPO_ROOT / "scripts" / "radiance-omni"
+INSTALL_SH = REPO_ROOT / "install.sh"
+SCRIPTS_INSTALL_SH = REPO_ROOT / "scripts" / "install.sh"
+MANIFEST_PATH = REPO_ROOT / "docs" / "omni_manifest.json"
+
+
+def _load_cli_module():
+    loader = importlib.machinery.SourceFileLoader("radiance_omni_cli", str(CLI_PATH))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[loader.name] = mod
+    loader.exec_module(mod)
+    return mod
+
+
+cli = _load_cli_module()
+
+
+class MockProbe(cli.SystemProbe):
+    """Deterministic probe stub for OS, GPU, kernel, Docker, and disk scenarios."""
+
+    def __init__(
+        self,
+        *,
+        files: Optional[Dict[str, str]] = None,
+        dirs: Optional[Dict[str, List[str]]] = None,
+        existing_paths: Optional[set[str]] = None,
+        rw_paths: Optional[set[str]] = None,
+        uname_release: str = "6.12.10-generic",
+        binaries: Optional[set[str]] = None,
+        cmd_outputs: Optional[Dict[Any, Any]] = None,
+        session_groups: Optional[List[str]] = None,
+        configured_groups: Optional[List[str]] = None,
+        euid: int = 1000,
+        disk_free_bytes: int = 200 * 1024 ** 3,
+    ) -> None:
+        self._files = files or {}
+        self._dirs = dirs or {}
+        self._existing = existing_paths or set()
+        self._rw = rw_paths or set()
+        self._uname = uname_release
+        self._bins = binaries if binaries is not None else {"docker", "curl"}
+        self._cmds = cmd_outputs or {}
+        self._sess_groups = session_groups or []
+        self._conf_groups = configured_groups if configured_groups is not None else list(self._sess_groups)
+        self._euid = euid
+        self._disk_free = disk_free_bytes
+
+    def read_text(self, path: str) -> Optional[str]:
+        return self._files.get(path)
+
+    def path_exists(self, path: str) -> bool:
+        return path in self._existing or path in self._files
+
+    def path_access(self, path: str, mode: int) -> bool:
+        return path in self._rw
+
+    def list_dir(self, path: str) -> List[str]:
+        return list(self._dirs.get(path, []))
+
+    def uname_release(self) -> str:
+        return self._uname
+
+    def which(self, binary: str) -> Optional[str]:
+        return f"/usr/bin/{binary}" if binary in self._bins else None
+
+    def run_cmd(self, argv: Sequence[str], timeout: float = 5.0) -> Any:
+        key = tuple(argv)
+        if key in self._cmds:
+            return self._cmds[key]
+        if argv and argv[0] in self._cmds:
+            return self._cmds[argv[0]]
+        return cli.CmdResult(1, "", f"unexpected cmd: {argv}")
+
+    def current_euid(self) -> int:
+        return self._euid
+
+    def session_groups(self) -> List[str]:
+        return list(self._sess_groups)
+
+    def configured_groups(self) -> List[str]:
+        return list(self._conf_groups)
+
+    def disk_free_bytes(self, path: Path) -> Optional[int]:
+        return self._disk_free
+
+
+def make_synthetic_omni(
+    path: Path,
+    *,
+    artifact_version: int = 1,
+    artifact_semver: Optional[str] = "3.1.0",
+    model_name: str = "museglimmer",
+    container_abi: int = 1,
+    hdr_major: Optional[int] = None,
+    corrupt_hdr_crc: bool = False,
+    corrupt_dir_sha: bool = False,
+    manifest_raw_json: Optional[bytes] = None,
+    tombstone_first_manifest: bool = False,
+    dir_salt: bytes = b"salt-v1",
+) -> str:
+    """Create a frozen-ABI v1.0 .omni binary file (optionally injecting faults for integrity tests)."""
+    if manifest_raw_json is not None:
+        manifest_bytes = manifest_raw_json
+    else:
+        obj: Dict[str, Any] = {
+            "format": "omni",
+            "format_version": "1.0",
+            "artifact_version": artifact_version,
+            "model_name": model_name,
+        }
+        if artifact_semver is not None:
+            obj["artifact_semver"] = artifact_semver
+        manifest_bytes = json.dumps(obj).encode("utf-8")
+
+    manifest_off = 4096
+    manifest_padded = ((len(manifest_bytes) + 4095) // 4096) * 4096
+    dir_off = manifest_off + manifest_padded
+
+    sec_sha = hashlib.sha256(manifest_bytes + dir_salt).digest()
+    sec_name = b"manifest" + b"\x00" * (48 - len(b"manifest"))
+
+    entries = bytearray()
+    sec_cnt = 1
+    if tombstone_first_manifest:
+        # First manifest entry is tombstoned with bogus payload; second is active valid manifest
+        entries.extend(
+            struct.pack(
+                "<II48sIIQQQQ32s",
+                cli.OMNI_SEC_MANIFEST,
+                cli.OMNI_SEC_FLAG_TOMBSTONE,
+                sec_name,
+                0,
+                0,
+                manifest_off,
+                1,
+                4096,
+                1,
+                b"\x00" * 32,
+            )
+        )
+        sec_cnt = 2
+
+    entries.extend(
+        struct.pack(
+            "<II48sIIQQQQ32s",
+            cli.OMNI_SEC_MANIFEST,
+            0,
+            sec_name,
+            artifact_version,
+            0,
+            manifest_off,
+            len(manifest_bytes),
+            manifest_padded,
+            sec_cnt,
+            sec_sha,
+        )
+    )
+    dir_bytes = bytes(entries)
+    dir_size = len(dir_bytes)
+    footer_off = dir_off + dir_size
+
+    ftr_prefix = struct.pack(
+        "<8sHHIQII",
+        cli.OMNI_FOOTER_MAGIC,
+        container_abi,
+        0,
+        artifact_version,
+        dir_off,
+        dir_size,
+        sec_cnt,
+    )
+    dir_sha = hashlib.sha256(ftr_prefix + dir_bytes).digest()
+    if corrupt_dir_sha:
+        dir_sha = bytes([dir_sha[0] ^ 0xFF]) + dir_sha[1:]
+    footer = ftr_prefix + dir_sha
+
+    hdr_prefix = struct.pack(
+        "<8sHHIIIQQQQ",
+        cli.OMNI_MAGIC,
+        hdr_major if hdr_major is not None else container_abi,
+        0,
+        artifact_version,
+        0x8,
+        4096,
+        1798000000,
+        0,
+        0,
+        footer_off,
+    )
+    hdr_crc = zlib.crc32(hdr_prefix) & 0xFFFFFFFF
+    if corrupt_hdr_crc:
+        hdr_crc ^= 0xDEADBEEF
+    header = hdr_prefix + struct.pack("<II", hdr_crc, 0)
+
+    buf = bytearray()
+    buf.extend(header)
+    buf.extend(b"\x00" * (manifest_off - len(header)))
+    buf.extend(manifest_bytes)
+    buf.extend(b"\x00" * (manifest_padded - len(manifest_bytes)))
+    buf.extend(dir_bytes)
+    buf.extend(footer)
+    path.write_bytes(bytes(buf))
+    return dir_sha.hex()
+
+
+def _run_cli(argv: List[str], probe: cli.SystemProbe) -> tuple[int, str, str]:
+    out = io.StringIO()
+    err = io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        rc = cli.main(argv, probe=probe)
+    return rc, out.getvalue(), err.getvalue()
+
+
+class _ManifestHTTPServer:
+    """Localhost HTTP test server serving a configurable JSON manifest."""
+
+    def __init__(self, payload: Any, delay_s: float = 0.0) -> None:
+        self.payload = payload
+        self.delay_s = delay_s
+        self._server: Optional[socketserver.TCPServer] = None
+        self._thread: Optional[threading.Thread] = None
+        self.url = ""
+
+    def __enter__(self) -> "_ManifestHTTPServer":
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                if outer.delay_s > 0:
+                    import time
+                    time.sleep(outer.delay_s)
+                body = json.dumps(outer.payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, fmt: str, *args: Any) -> None:
+                pass
+
+        socketserver.TCPServer.allow_reuse_address = True
+        self._server = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+        port = self._server.server_address[1]
+        self.url = f"http://127.0.0.1:{port}/omni_manifest.json"
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+
+
+class TestManifestAndSemver(unittest.TestCase):
+    def test_embedded_manifest_matches_docs_manifest_exactly(self) -> None:
+        disk_manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(disk_manifest, cli.EMBEDDED_MANIFEST)
+        cli.validate_manifest(disk_manifest)
+
+    def test_manifest_has_all_six_models_and_eight_verified_omni_files(self) -> None:
+        disk_manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(disk_manifest["schema_version"], 1)
+        self.assertEqual(disk_manifest["latest_engine_semver"], "3.1.0")
+        self.assertEqual(disk_manifest["container_abi"], 1)
+
+        ids = [m["id"] for m in disk_manifest["models"]]
+        self.assertEqual(
+            ids,
+            ["muse", "nemochonk", "qwen3.8-27b", "qwen4", "qwen3.8-flash-next", "gemma4"],
+        )
+        variants = cli.iter_manifest_variants(disk_manifest)
+        self.assertEqual(len(variants), 8)
+        for _model, _vkey, v in variants:
+            self.assertRegex(v["sha256"], r"^[0-9a-f]{64}$")
+            self.assertRegex(v["directory_sha256"], r"^[0-9a-f]{64}$")
+            self.assertGreater(v["size_bytes"], 1024 ** 3)
+            self.assertEqual(v["container_abi"], 1)
+            self.assertTrue(v["filename"].endswith(".omni"))
+
+    def test_manifest_rejects_path_traversal_and_malformed_types(self) -> None:
+        bad = json.loads(json.dumps(cli.EMBEDDED_MANIFEST))
+        bad["models"][0]["variants"]["32gb"]["filename"] = "../../etc/evil.omni"
+        with self.assertRaises(ValueError):
+            cli.validate_manifest(bad)
+
+        bad_abs = json.loads(json.dumps(cli.EMBEDDED_MANIFEST))
+        bad_abs["models"][0]["variants"]["32gb"]["filename"] = "/tmp/evil.omni"
+        with self.assertRaises(ValueError):
+            cli.validate_manifest(bad_abs)
+
+        bad_abi = json.loads(json.dumps(cli.EMBEDDED_MANIFEST))
+        bad_abi["models"][0]["variants"]["32gb"]["container_abi"] = "one"
+        with self.assertRaises(ValueError):
+            cli.validate_manifest(bad_abi)
+
+        bad_url = json.loads(json.dumps(cli.EMBEDDED_MANIFEST))
+        bad_url["models"][0]["variants"]["32gb"]["url"] = "http://insecure.example/x.omni"
+        with self.assertRaises(ValueError):
+            cli.validate_manifest(bad_url)
+
+        # Docker option injection via images, bool schema_version, fail-open min_engine_semver, non-str dir_sha
+        bad_img = json.loads(json.dumps(cli.EMBEDDED_MANIFEST))
+        bad_img["images"]["amd"] = "--privileged"
+        with self.assertRaises(ValueError):
+            cli.validate_manifest(bad_img)
+
+        bad_sv = json.loads(json.dumps(cli.EMBEDDED_MANIFEST))
+        bad_sv["schema_version"] = True
+        with self.assertRaises(ValueError):
+            cli.validate_manifest(bad_sv)
+
+        bad_semver = json.loads(json.dumps(cli.EMBEDDED_MANIFEST))
+        bad_semver["models"][0]["variants"]["32gb"]["min_engine_semver"] = "TBD"
+        with self.assertRaises(ValueError):
+            cli.validate_manifest(bad_semver)
+
+        bad_dsha = json.loads(json.dumps(cli.EMBEDDED_MANIFEST))
+        bad_dsha["models"][0]["variants"]["32gb"]["directory_sha256"] = 12345
+        with self.assertRaises(ValueError):
+            cli.validate_manifest(bad_dsha)
+
+        # NaN / Infinity rejected, and registry port allowed in SAFE_IMAGE_REF_RE
+        bad_nan = json.loads(json.dumps(cli.EMBEDDED_MANIFEST))
+        bad_nan["models"][0]["variants"]["32gb"]["min_vram_gb"] = float("nan")
+        with self.assertRaises(ValueError):
+            cli.validate_manifest(bad_nan)
+        self.assertEqual(
+            cli.validate_safe_image_ref("localhost:5000/rkcth/radiance-omni:v3.1.0"),
+            "localhost:5000/rkcth/radiance-omni:v3.1.0",
+        )
+
+    def test_load_local_manifest_respects_updated_at_and_rejects_corrupt_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cpath = Path(td) / "omni_manifest.json"
+            # Older date at same 3.1.0 semver must NOT shadow newer embedded manifest
+            stale = json.loads(json.dumps(cli.EMBEDDED_MANIFEST))
+            stale["updated_at"] = "2025-01-01"
+            stale["models"][0]["name"] = "StaleName"
+            cpath.write_text(json.dumps(stale), encoding="utf-8")
+            self.assertEqual(cli.load_local_manifest(cpath)["models"][0]["name"], "Muse-Glimmer-1.5-30B")
+
+            # Corrupt/traversal cache falls back cleanly to embedded manifest
+            evil = json.loads(json.dumps(cli.EMBEDDED_MANIFEST))
+            evil["updated_at"] = "2099-01-01"
+            evil["models"][0]["variants"]["32gb"]["filename"] = "../pwn.omni"
+            cpath.write_text(json.dumps(evil), encoding="utf-8")
+            self.assertEqual(cli.load_local_manifest(cpath), cli.EMBEDDED_MANIFEST)
+
+    def test_semver_prerelease_and_omni_post_precedence(self) -> None:
+        self.assertLess(cli.parse_semver("3.2.0-rc1"), cli.parse_semver("3.2.0"))
+        self.assertLess(cli.parse_semver("3.1.0"), cli.parse_semver("3.1.0-omni.1"))
+        self.assertLess(cli.parse_semver("3.1.0-omni.1"), cli.parse_semver("3.1.0-omni.2"))
+        self.assertLess(cli.parse_semver("3.1.0-omni.9"), cli.parse_semver("3.1.1"))
+
+
+class TestDoctorProbes(unittest.TestCase):
+    def _mint_rtx5070ti_probe(
+        self,
+        *,
+        with_ctk: bool = True,
+        daemon_json_unreadable: bool = False,
+        with_ryzen_igpu: bool = False,
+        driver: str = "570.124.04",
+        cc: str = "12.0",
+        vram_mib: int = 16303,
+        gpu_count: int = 1,
+    ) -> MockProbe:
+        files: Dict[str, str] = {
+            "/etc/os-release": (
+                'NAME="Linux Mint"\n'
+                'PRETTY_NAME="Linux Mint 22.1"\n'
+                'ID=linuxmint\n'
+                'ID_LIKE="ubuntu debian"\n'
+                'VERSION_CODENAME=xia\n'
+                'UBUNTU_CODENAME=noble\n'
+            ),
+            "/proc/meminfo": "MemTotal:       33554432 kB\n",
+        }
+        dirs: Dict[str, List[str]] = {}
+        if with_ryzen_igpu:
+            dirs["/sys/class/drm"] = ["card0"]
+            files["/sys/class/drm/card0/device/vendor"] = "0x1002\n"
+            files["/sys/class/drm/card0/device/device"] = "0x164e\n"
+            files["/sys/class/drm/card0/device/mem_info_vram_total"] = str(512 * 1024 ** 2)
+
+        bins = {"docker", "curl", "nvidia-smi"}
+        cmds: Dict[Any, Any] = {
+            (
+                "nvidia-smi",
+                "--query-gpu=name,memory.total,driver_version,compute_cap",
+                "--format=csv,noheader,nounits",
+            ): cli.CmdResult(
+                0,
+                "".join(f"NVIDIA GeForce RTX 5070 Ti, {vram_mib}, {driver}, {cc}\n" for _ in range(gpu_count)),
+            ),
+            ("docker", "info", "--format", "{{.ServerVersion}}"): cli.CmdResult(0, "27.5.1\n"),
+        }
+        if with_ctk:
+            bins.add("nvidia-ctk")
+            if daemon_json_unreadable:
+                cmds[("docker", "info", "--format", "{{json .Runtimes}}")] = cli.CmdResult(
+                    0, '{"nvidia":{"path":"nvidia-container-runtime"},"runc":{"path":"runc"}}\n'
+                )
+            else:
+                files["/etc/docker/daemon.json"] = '{"runtimes": {"nvidia": {"path": "nvidia-container-runtime"}}}'
+
+        return MockProbe(
+            files=files,
+            dirs=dirs,
+            uname_release="6.8.0-51-generic",
+            binaries=bins,
+            cmd_outputs=cmds,
+            session_groups=["rob", "docker"],
+            configured_groups=["rob", "docker"],
+        )
+
+    def _ubuntu_2x_r9700_probe(
+        self,
+        *,
+        kernel: str = "6.12.10-generic",
+        has_render: bool = True,
+        has_docker: bool = True,
+        vram_gib: int = 32,
+        gpu_count: int = 2,
+    ) -> MockProbe:
+        files: Dict[str, str] = {
+            "/etc/os-release": 'PRETTY_NAME="Ubuntu 24.04.2 LTS"\nID=ubuntu\nVERSION_CODENAME=noble\n',
+            "/proc/meminfo": "MemTotal:      134217728 kB\n",
+        }
+        cards: List[str] = []
+        for idx in range(gpu_count):
+            c = f"card{idx}"
+            cards.append(c)
+            files[f"/sys/class/drm/{c}/device/vendor"] = "0x1002\n"
+            files[f"/sys/class/drm/{c}/device/device"] = "0x7550\n"
+            files[f"/sys/class/drm/{c}/device/mem_info_vram_total"] = str(vram_gib * 1024 ** 3)
+        dirs = {"/sys/class/drm": cards + ["renderD128", "renderD129"]}
+        bins = {"curl", "rocminfo"}
+        cmds: Dict[Any, Any] = {
+            ("rocminfo",): cli.CmdResult(0, "".join("  Name: gfx1201\n" for _ in range(gpu_count))),
+        }
+        if has_docker:
+            bins.add("docker")
+            cmds[("docker", "info", "--format", "{{.ServerVersion}}")] = cli.CmdResult(0, "27.5.1\n")
+        groups = ["rob", "docker", "video", "render"] if has_render else ["rob", "docker", "video"]
+        rw = {"/dev/kfd"} if has_render else set()
+        return MockProbe(
+            files=files,
+            dirs=dirs,
+            existing_paths={"/dev/kfd", "/dev/dri"},
+            rw_paths=rw,
+            uname_release=kernel,
+            binaries=bins,
+            cmd_outputs=cmds,
+            session_groups=groups,
+            configured_groups=groups,
+        )
+
+    def test_linux_mint_rtx5070ti_pass_including_ryzen_igpu_and_0600_daemon_json(self) -> None:
+        probe = self._mint_rtx5070ti_probe(with_ctk=True, daemon_json_unreadable=True, with_ryzen_igpu=True)
+        rc, out, _ = _run_cli(["doctor", "--json"], probe)
+        self.assertEqual(rc, 0)
+        data = json.loads(out)
+        self.assertEqual(data["overall"], "PASS")
+        self.assertEqual(data["backend"], "nvidia")
+        self.assertEqual(data["os"]["id"], "linuxmint")
+        self.assertEqual(data["os"]["version_codename"], "xia")
+        self.assertEqual(data["os"]["ubuntu_codename"], "noble")
+        self.assertEqual(len(data["amd_gpus"]), 0)  # tiny Ryzen iGPU ignored on NVIDIA rig
+
+    def test_am5_ryzen_igpu_with_unbound_rdna4_on_kernel_6_8_triggers_kernel_fix(self) -> None:
+        probe = MockProbe(
+            files={
+                "/etc/os-release": 'NAME="Linux Mint"\nID=linuxmint\nVERSION_CODENAME=wilma\nUBUNTU_CODENAME=noble\n',
+                "/proc/meminfo": "MemTotal:       67108864 kB\n",
+                "/sys/class/drm/card0/device/vendor": "0x1002\n",
+                "/sys/class/drm/card0/device/device": "0x164e\n",
+                "/sys/class/drm/card0/device/mem_info_vram_total": str(512 * 1024 ** 2),
+            },
+            dirs={"/sys/class/drm": ["card0"]},
+            uname_release="6.8.0-51-generic",
+            binaries={"docker", "curl", "lspci"},
+            cmd_outputs={
+                ("lspci", "-nn"): cli.CmdResult(
+                    0,
+                    "03:00.0 VGA compatible controller [0300]: Advanced Micro Devices [AMD/ATI] Navi 48 [1002:7550]\n"
+                    "0d:00.0 VGA compatible controller [0300]: Advanced Micro Devices [AMD/ATI] Raphael [1002:164e]\n",
+                ),
+                ("docker", "info", "--format", "{{.ServerVersion}}"): cli.CmdResult(0, "27.5.1\n"),
+            },
+            session_groups=["rob", "docker", "video", "render"],
+        )
+        rc, out, _ = _run_cli(["doctor"], probe)
+        self.assertEqual(rc, 1)
+        self.assertIn("< 6.12 required for AMD RDNA4", out)
+        self.assertIn("Linux Mint Update Manager", out)
+
+    def test_linux_mint_missing_nvidia_ctk_gives_mint_codename_fix(self) -> None:
+        probe = self._mint_rtx5070ti_probe(with_ctk=False)
+        rc, out, _ = _run_cli(["doctor"], probe)
+        self.assertEqual(rc, 1)
+        self.assertIn("UBUNTU_CODENAME=noble", out)
+        self.assertIn("nvidia-container-toolkit", out)
+        self.assertIn("gpg --dearmor --yes", out)
+
+    def test_nvidia_old_driver_and_non_blackwell_checks(self) -> None:
+        probe_old = self._mint_rtx5070ti_probe(driver="560.35.03", cc="12.0")
+        rc, out, _ = _run_cli(["doctor", "--brief"], probe_old)
+        self.assertEqual(rc, 1)
+        self.assertIn("< 570", out)
+
+        probe_ada = self._mint_rtx5070ti_probe(driver="570.124.04", cc="8.9")
+        rc2, out2, _ = _run_cli(["doctor", "--json"], probe_ada)
+        self.assertEqual(rc2, 0)
+        ada_data = json.loads(out2)
+        self.assertEqual(ada_data["overall"], "WARN")
+        self.assertEqual(ada_data["backend"], "cpu")  # non-Blackwell falls back cleanly to CPU!
+
+    def test_ubuntu_dual_r9700_pass_and_both_cards_get_gfx1201(self) -> None:
+        probe = self._ubuntu_2x_r9700_probe(kernel="6.12.10-generic", has_render=True, has_docker=True)
+        rc, out, _ = _run_cli(["doctor", "--json"], probe)
+        self.assertEqual(rc, 0)
+        data = json.loads(out)
+        self.assertEqual(data["overall"], "PASS")
+        self.assertEqual(data["backend"], "amd")
+        self.assertEqual(data["gpu_count"], 2)
+        self.assertEqual([g["gfx"] for g in data["amd_gpus"]], ["gfx1201", "gfx1201"])
+
+    def test_amd_missing_render_old_kernel_and_missing_docker(self) -> None:
+        probe = self._ubuntu_2x_r9700_probe(kernel="6.8.0-45-generic", has_render=False, has_docker=False)
+        rc, out, _ = _run_cli(["doctor"], probe)
+        self.assertEqual(rc, 1)
+        self.assertIn("< 6.12", out)
+        self.assertIn("sg render", out)
+        self.assertIn("docker.io", out)
+
+
+class TestListAndDryRun(unittest.TestCase):
+    def test_list_human_and_json(self) -> None:
+        probe = TestDoctorProbes()._ubuntu_2x_r9700_probe()
+        rc, out, _ = _run_cli(["list"], probe)
+        self.assertEqual(rc, 0)
+        for alias in ("muse", "nemochonk", "qwen3.8-27b", "qwen4", "qwen3.8-flash-next", "gemma4"):
+            self.assertIn(alias, out)
+        rc2, out2, _ = _run_cli(["list", "--json"], probe)
+        self.assertEqual(rc2, 0)
+        self.assertEqual(len(json.loads(out2)["models"]), 6)
+
+    def test_dry_run_16gb_and_24gb_select_16gb_variant_and_loopback_bind(self) -> None:
+        probe16 = TestDoctorProbes()._mint_rtx5070ti_probe(vram_mib=16303)
+        rc, out, _ = _run_cli(["run", "qwen3.8-27b", "--dry-run", "--models-dir", "relative/models"], probe16)
+        self.assertEqual(rc, 0)
+        self.assertIn("variant: 16gb", out)
+        self.assertIn("qwen3.8-27b-exl3-3.50bpw-16gb-v1.omni", out)
+        self.assertIn("ghcr.io/rkcth/radiance-omni:blackwell-v3.1.0", out)
+        self.assertNotIn(":blackwell-latest", out)
+        self.assertIn("--host 127.0.0.1", out)
+        self.assertIn("--gpus all", out)
+        self.assertIn("--ulimit core=0:0", out)
+        self.assertIn("--ulimit memlock=-1", out)
+        self.assertIn("-e HSA_ENABLE_COREDUMP=0", out)
+        self.assertIn("--security-opt seccomp=unconfined", out)
+        self.assertIn("--ipc=host", out)
+        # Relative models-dir must be resolved to an absolute host path!
+        self.assertNotIn("-v relative/models:/models:ro", out)
+        self.assertIn("/relative/models:/models:ro", out)
+
+        # Single 24 GB GPU must ALSO pick 16gb (32gb IQ8R requires >=30 GiB)
+        probe24 = TestDoctorProbes()._mint_rtx5070ti_probe(vram_mib=24576)
+        rc24, out24, _ = _run_cli(["run", "qwen3.8-27b", "--dry-run"], probe24)
+        self.assertEqual(rc24, 0)
+        self.assertIn("variant: 16gb", out24)
+
+        # 2x 16 GB must pick 16gb for qwen3.8-27b (consistent with TP=1) and NOT auto-select TP=2 for 64 GB QFN
+        probe_2x16 = TestDoctorProbes()._ubuntu_2x_r9700_probe(vram_gib=16, gpu_count=2)
+        rc_2x16, out_2x16, _ = _run_cli(["run", "qwen3.8-27b", "--dry-run"], probe_2x16)
+        self.assertEqual(rc_2x16, 0)
+        self.assertIn("variant: 16gb", out_2x16)
+        rc_qfn, out_qfn, _ = _run_cli(["run", "qwen3.8-flash-next", "--dry-run"], probe_2x16)
+        self.assertEqual(rc_qfn, 0)
+        self.assertIn("TP=1", out_qfn)
+
+    def test_low_ram_preflight_blocks_tiered_qwen4_fp8ple_and_qfn_and_custom_host_upstream(self) -> None:
+        # 16 GiB VRAM + 16 GiB RAM must block qwen4 fp8ple (min_ram_gb=32)
+        probe_16ram = TestDoctorProbes()._mint_rtx5070ti_probe(vram_mib=16303)
+        probe_16ram._files["/proc/meminfo"] = "MemTotal:       16777216 kB\n"
+        with mock.patch.object(cli, "ensure_model_downloaded") as mock_dl:
+            rc, _, err = _run_cli(["run", "qwen4", "--variant", "fp8ple", "--no-update-check"], probe_16ram)
+            self.assertEqual(rc, 1)
+            self.assertIn("requires at least 32 GiB system RAM", err)
+            mock_dl.assert_not_called()
+
+        # 2x 32 GiB VRAM + 64 GiB RAM must block qwen3.8-flash-next (min_ram_gb=128)
+        probe_64ram = TestDoctorProbes()._ubuntu_2x_r9700_probe(vram_gib=32, gpu_count=2)
+        probe_64ram._files["/proc/meminfo"] = "MemTotal:       67108864 kB\n"
+        with mock.patch.object(cli, "ensure_model_downloaded") as mock_dl2:
+            rc2, _, err2 = _run_cli(["run", "qwen3.8-flash-next", "--no-update-check"], probe_64ram)
+            self.assertEqual(rc2, 1)
+            self.assertIn("requires at least 128 GiB system RAM", err2)
+            mock_dl2.assert_not_called()
+
+        # Custom --host IP propagates to proxy --upstream when --with-tools is set; bad quote rejected!
+        rc3, out3, _ = _run_cli(["run", "muse", "--with-tools", "--host", "192.168.1.50", "--dry-run"], probe_64ram)
+        self.assertEqual(rc3, 0)
+        self.assertIn("--upstream http://192.168.1.50:8000", out3)
+
+        rc_bad_host, _, err_bh = _run_cli(["run", "muse", "--with-tools", "--host", "127.0.0.1';id;'", "--dry-run"], probe_64ram)
+        self.assertEqual(rc_bad_host, 2)
+        self.assertIn("Invalid --host", err_bh)
+
+        # 2x 16 GB rig running muse (TP=1, 32 GB min) must be blocked BEFORE download!
+        probe_2x16 = TestDoctorProbes()._ubuntu_2x_r9700_probe(vram_gib=16, gpu_count=2)
+        with mock.patch.object(cli, "ensure_model_downloaded") as mock_dl_muse:
+            rc_m, _, err_m = _run_cli(["run", "muse", "--no-update-check"], probe_2x16)
+            self.assertEqual(rc_m, 1)
+            self.assertIn("TP=1 only provides 16.0 GiB", err_m)
+            mock_dl_muse.assert_not_called()
+
+    def test_qwen4_cached_bf16ple_preserved_when_free_disk_below_70gib(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mdir = Path(td)
+            (mdir / "qwen4-35b-a3b-superquant-rco43-bf16ple-df2-v3.omni").write_bytes(b"cached")
+            probe = TestDoctorProbes()._ubuntu_2x_r9700_probe()
+            probe._disk_free = 35 * 1024 ** 3  # < 70 GiB remaining after download
+            rc, out, _ = _run_cli(["run", "qwen4", "--dry-run", "--models-dir", str(mdir)], probe)
+            self.assertEqual(rc, 0)
+            self.assertIn("variant: bf16ple", out)
+
+    def test_dry_run_2x32gb_amd_with_tools_and_gemma4_staged_label(self) -> None:
+        probe = TestDoctorProbes()._ubuntu_2x_r9700_probe()
+        rc, out, _ = _run_cli(["run", "nemochonk", "--with-tools", "--dry-run", "--port", "8010"], probe)
+        self.assertEqual(rc, 0)
+        self.assertIn("TP=2", out)
+        self.assertIn("--tp 2", out)
+        self.assertIn("--entrypoint /bin/sh", out)
+        self.assertIn("radiance-omni-proxy", out)
+        self.assertIn("--mode omni_5", out)
+        self.assertIn("--port 8011", out)
+        self.assertNotIn("--hats-tools-neutral on", out)
+        self.assertNotIn("--client-tools-exclusive", out)
+
+        rc_g, out_g, _ = _run_cli(["run", "gemma4", "--dry-run"], probe)
+        self.assertEqual(rc_g, 0)
+        self.assertIn("STAGED / LOCAL FILE REQUIRED", out_g)
+
+
+class TestSecurityDownloadAndPreflight(unittest.TestCase):
+    def test_plain_sha256_sidecar_cannot_bypass_verification(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mdir = Path(td)
+            f = mdir / "muse-glimmer-1.5-30b-ktq-m500-tp1-v1.omni"
+            f.write_bytes(b"tampered-bytes")
+            expected = "a" * 64
+            # Attacker places a matching plain .sha256 text file next to tampered .omni!
+            Path(f"{f}.sha256").write_text(f"{expected}  {f.name}\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "SHA-256 verification FAILED"):
+                cli.verify_file_sha256(f, expected, allow_sidecar_fastpath=True)
+
+    def test_custom_hf_requires_sha256_or_allow_unverified(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mdir = Path(td)
+            probe = TestDoctorProbes()._ubuntu_2x_r9700_probe()
+            resolved = cli.resolve_model_spec("org/repo:custom-v1.omni", None, cli.EMBEDDED_MANIFEST, {}, mdir, probe)
+            with self.assertRaisesRegex(ValueError, "Mandatory SHA-256 verification required"):
+                cli.ensure_model_downloaded(resolved, probe, mdir, allow_unverified=False)
+
+    def test_complete_part_file_skips_curl_and_finalizes_and_hf_token_not_in_argv(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mdir = Path(td)
+            payload = b"complete-omni-payload"
+            sha = hashlib.sha256(payload).hexdigest()
+            target = mdir / "custom-v1.omni"
+            part = Path(f"{target}.part")
+            part.write_bytes(payload)
+
+            probe = MockProbe(binaries={"curl", "docker"})
+            resolved = {
+                "source": "catalog",
+                "model_id": "custom",
+                "filename": "custom-v1.omni",
+                "local_path": target,
+                "url": "https://huggingface.co/rkcth/Test/resolve/main/custom-v1.omni",
+                "size_bytes": len(payload),
+                "sha256": sha,
+                "available_on_hf": True,
+            }
+            with mock.patch.object(subprocess, "run") as mock_run:
+                out_path = cli.ensure_model_downloaded(resolved, probe, mdir)
+                self.assertEqual(out_path, target)
+                self.assertTrue(target.is_file())
+                self.assertFalse(part.exists())
+                self.assertFalse(Path(f"{part}.sha256.json").exists())  # no orphan .part sidecar!
+                mock_run.assert_not_called()  # skipped curl cleanly!
+
+            # Oversized .part is discarded and HF_TOKEN passed via stdin (-K -), never in argv!
+            target.unlink()
+            part.write_bytes(b"X" * (len(payload) + 100))
+
+            def fake_curl(cmd: List[str], input: Any = None, **kwargs: Any) -> Any:
+                self.assertNotIn("hf_secret_tok_123", " ".join(cmd))
+                self.assertIn("--proto-redir", cmd)
+                self.assertIn("-K", cmd)
+                self.assertIn('oauth2-bearer = "hf_secret_tok_123"', input)
+                part.write_bytes(payload)
+                return mock.Mock(returncode=0)
+
+            with mock.patch.dict(os.environ, {"HF_TOKEN": "hf_secret_tok_123"}):
+                with mock.patch.object(subprocess, "run", side_effect=fake_curl):
+                    out_path2 = cli.ensure_model_downloaded(resolved, probe, mdir)
+                    self.assertEqual(out_path2, target)
+
+    def test_same_filename_refresh_atomically_replaces_old_artifact(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mdir = Path(td)
+            old_bytes = b"old-omni-v1"
+            new_bytes = b"new-omni-v1-updated"
+            new_sha = hashlib.sha256(new_bytes).hexdigest()
+            target = mdir / "muse-glimmer-1.5-30b-ktq-m500-tp1-v1.omni"
+            target.write_bytes(old_bytes)
+
+            probe = MockProbe(binaries={"curl", "docker"})
+            resolved = {
+                "source": "catalog",
+                "model_id": "muse",
+                "filename": target.name,
+                "local_path": target,
+                "url": "https://huggingface.co/rkcth/Muse/resolve/main/" + target.name,
+                "size_bytes": len(new_bytes),
+                "sha256": new_sha,
+                "available_on_hf": True,
+            }
+            # Without --refresh -> rejected!
+            with self.assertRaises(ValueError):
+                cli.ensure_model_downloaded(resolved, probe, mdir, refresh=False)
+
+            # With --refresh -> downloads to .part, verifies SHA-256, atomically replaces!
+            def fake_curl(cmd: List[str], **kwargs: Any) -> Any:
+                Path(f"{target}.part").write_bytes(new_bytes)
+                return mock.Mock(returncode=0)
+
+            with mock.patch.object(subprocess, "run", side_effect=fake_curl):
+                cli.ensure_model_downloaded(resolved, probe, mdir, refresh=True)
+            self.assertEqual(target.read_bytes(), new_bytes)
+
+    def test_preflight_blocks_download_when_docker_missing_and_with_tools_probes_python3(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            probe_nodocker = TestDoctorProbes()._ubuntu_2x_r9700_probe(has_docker=False)
+            with mock.patch.object(cli, "ensure_model_downloaded") as mock_dl:
+                rc, _, err = _run_cli(["run", "muse", "--models-dir", td, "--no-update-check"], probe_nodocker)
+                self.assertEqual(rc, 1)
+                self.assertIn("Environment prerequisites are not ready", err)
+                mock_dl.assert_not_called()
+
+            # When --with-tools runs against a pythonless slim image, probe fails BEFORE download!
+            probe_slim = TestDoctorProbes()._ubuntu_2x_r9700_probe()
+            probe_slim._cmds[("docker", "image", "inspect", "ghcr.io/rkcth/radiance-omni:v3.1.0")] = cli.CmdResult(0, "[]")
+            with mock.patch.object(cli, "ensure_model_downloaded") as mock_dl2:
+                with mock.patch.object(subprocess, "call") as mock_call:
+                    rc2, _, err2 = _run_cli(
+                        ["run", "muse", "--with-tools", "--no-pull", "--no-update-check", "--models-dir", td],
+                        probe_slim,
+                    )
+                    self.assertEqual(rc2, 1)
+                    self.assertIn("does not bundle python3 + radiance-omni-proxy", err2)
+                    mock_dl2.assert_not_called()  # failed BEFORE downloading!
+                    mock_call.assert_not_called()
+
+
+class TestOmniBinaryAndUpdateChecker(unittest.TestCase):
+    def test_inspect_omni_enforces_crc_dir_sha_abi_tombstone_and_dict_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            good = d / "good.omni"
+            dir_sha = make_synthetic_omni(good, tombstone_first_manifest=True, artifact_semver=None)
+            info = cli.inspect_omni_file(good)
+            self.assertIsNotNone(info)
+            assert info is not None
+            self.assertEqual(info["directory_sha256"], dir_sha)
+            self.assertEqual(info["artifact_semver"], "0.0.0")  # missing semver defaults to 0.0.0
+
+            bad_crc = d / "bad_crc.omni"
+            make_synthetic_omni(bad_crc, corrupt_hdr_crc=True)
+            self.assertIsNone(cli.inspect_omni_file(bad_crc))
+
+            bad_dir = d / "bad_dir.omni"
+            make_synthetic_omni(bad_dir, corrupt_dir_sha=True)
+            self.assertIsNone(cli.inspect_omni_file(bad_dir))
+
+            bad_abi = d / "bad_abi.omni"
+            make_synthetic_omni(bad_abi, container_abi=1, hdr_major=2)
+            self.assertIsNone(cli.inspect_omni_file(bad_abi))
+
+            bad_json_list = d / "bad_list.omni"
+            make_synthetic_omni(bad_json_list, manifest_raw_json=b"[1, 2, 3]")
+            self.assertIsNone(cli.inspect_omni_file(bad_json_list))
+
+    def test_incompatible_min_engine_semver_silent_in_quiet_and_shown_in_explicit_check(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mdir = Path(td)
+            local_omni = mdir / "muse-glimmer-1.5-30b-ktq-m500-tp1-v1.omni"
+            make_synthetic_omni(local_omni, artifact_version=1, artifact_semver="3.1.0")
+
+            remote = json.loads(json.dumps(cli.EMBEDDED_MANIFEST))
+            remote["latest_engine_semver"] = "3.2.0"
+            remote["latest_engine_tag"] = "v3.2.0"
+            remote["images"]["amd"] = "ghcr.io/rkcth/radiance-omni:v3.2.0"
+            remote["images"]["nvidia_blackwell"] = "ghcr.io/rkcth/radiance-omni:blackwell-v3.2.0"
+            remote["models"][0]["variants"]["32gb"].update(
+                {
+                    "filename": "muse-glimmer-1.5-30b-ktq-m500-tp1-v2.omni",
+                    "artifact_version": 2,
+                    "artifact_semver": "3.2.0",
+                    "min_engine_semver": "3.2.0",
+                    "directory_sha256": "f" * 64,
+                }
+            )
+
+            probe = cli.SystemProbe()
+            with _ManifestHTTPServer(remote) as srv:
+                rc_q, out_q, err_q = _run_cli(
+                    ["update", "--check", "--quiet", "--manifest-url", srv.url, "--engine-version", "3.1.0", "--models-dir", str(mdir)],
+                    probe,
+                )
+                self.assertEqual(rc_q, 0)
+                self.assertEqual(out_q, "")
+                self.assertEqual(err_q, "")
+
+                rc_c, out_c, _ = _run_cli(
+                    ["update", "--check", "--manifest-url", srv.url, "--engine-version", "3.1.0", "--models-dir", str(mdir)],
+                    probe,
+                )
+                self.assertEqual(rc_c, 0)
+                self.assertIn("ENGINE UPDATE", out_c)
+                self.assertIn("docker pull ghcr.io/rkcth/radiance-omni:v3.2.0", out_c)
+                self.assertIn("does NOT auto-pull", out_c)
+                self.assertIn("UNLOCKED AFTER UPGRADING ENGINE", out_c)
+
+    def test_compatible_update_alerts_and_skips_unpublished_gemma4(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mdir = Path(td)
+            make_synthetic_omni(mdir / "muse-glimmer-1.5-30b-ktq-m500-tp1-v1.omni", artifact_version=1, artifact_semver="3.1.0")
+            make_synthetic_omni(mdir / "gemma4-31b-it-w4a8-df-v2.omni", artifact_version=1, artifact_semver="1.0.0")
+
+            remote = json.loads(json.dumps(cli.EMBEDDED_MANIFEST))
+            remote["models"][0]["variants"]["32gb"].update(
+                {
+                    "filename": "muse-glimmer-1.5-30b-ktq-m500-tp1-v2.omni",
+                    "artifact_version": 2,
+                    "artifact_semver": "3.1.1",
+                    "min_engine_semver": "3.1.0",
+                    "container_abi": 1,
+                    "directory_sha256": "a" * 64,
+                }
+            )
+            probe = cli.SystemProbe()
+            with _ManifestHTTPServer(remote) as srv:
+                rc_q, out_q, _ = _run_cli(
+                    ["update", "--check", "--quiet", "--manifest-url", srv.url, "--engine-version", "3.1.0", "--models-dir", str(mdir)],
+                    probe,
+                )
+                self.assertEqual(rc_q, 0)
+                self.assertIn("Compatible update ready for muse", out_q)
+                self.assertNotIn("gemma4", out_q)
+
+                # Once upgraded -v2.omni coexists with older -v1.omni, ghost alerts are suppressed!
+                v2_dir_sha = make_synthetic_omni(
+                    mdir / "muse-glimmer-1.5-30b-ktq-m500-tp1-v2.omni",
+                    artifact_version=2,
+                    artifact_semver="3.1.1",
+                )
+                remote["models"][0]["variants"]["32gb"]["directory_sha256"] = v2_dir_sha
+                rc_q2, out_q2, _ = _run_cli(
+                    ["update", "--check", "--quiet", "--manifest-url", srv.url, "--engine-version", "3.1.0", "--models-dir", str(mdir)],
+                    probe,
+                )
+                self.assertEqual(rc_q2, 0)
+                self.assertEqual(out_q2, "")
+
+    def test_update_never_suggests_downgrade_and_blocks_non_loopback_http(self) -> None:
+        self.assertFalse(
+            cli._is_remote_newer(
+                {"artifact_semver": "3.1.0", "artifact_version": 2, "directory_sha256": "1" * 64},
+                {"artifact_semver": "3.1.0", "artifact_version": 1, "directory_sha256": "2" * 64},
+            )
+        )
+        with self.assertRaises(ValueError):
+            cli.SystemProbe().fetch_url("http://example.com/omni_manifest.json", timeout=1.0)
+
+    def test_offline_and_malformed_remote_manifest_resilience(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            probe = cli.SystemProbe()
+            dead_url = "http://127.0.0.1:1/omni_manifest.json"
+            rc_q, out_q, err_q = _run_cli(
+                ["update", "--check", "--quiet", "--manifest-url", dead_url, "--models-dir", td],
+                probe,
+            )
+            self.assertEqual(rc_q, 0)
+            self.assertEqual(out_q, "")
+            self.assertEqual(err_q, "")
+
+            # Malformed remote manifest is handled gracefully without traceback
+            with _ManifestHTTPServer({"schema_version": 1, "models": "not-a-list"}) as srv:
+                rc_j, out_j, _ = _run_cli(
+                    ["update", "--check", "--json", "--manifest-url", srv.url, "--models-dir", td],
+                    probe,
+                )
+                self.assertEqual(rc_j, 0)
+                self.assertTrue(json.loads(out_j)["offline"])
+
+
+class TestInstallScript(unittest.TestCase):
+    def test_posix_syntax(self) -> None:
+        for script in (INSTALL_SH, SCRIPTS_INSTALL_SH):
+            res = subprocess.run(["sh", "-n", str(script)], capture_output=True, text=True, check=False)
+            self.assertEqual(res.returncode, 0, msg=f"{script}: {res.stderr}")
+
+    def test_sandbox_from_dir_install_trailing_slash_sha_case_and_uninstall(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = root / "custom-bin"
+            cache_home = root / "cache"
+            models_dir = cache_home / "radiance-omni" / "models"
+            models_dir.mkdir(parents=True, exist_ok=True)
+            dummy_model = models_dir / "keep-me.omni"
+            dummy_model.write_bytes(b"precious-weights")
+
+            cli_sha_upper = hashlib.sha256(CLI_PATH.read_bytes()).hexdigest().upper()
+            env = os.environ.copy()
+            env["XDG_CACHE_HOME"] = str(cache_home)
+            env["PATH"] = "/usr/bin:/bin"
+            env["RADIANCE_OMNI_CLI_SHA256"] = cli_sha_upper
+
+            res = subprocess.run(
+                ["sh", str(SCRIPTS_INSTALL_SH), "--from-dir", str(REPO_ROOT), "--bin-dir", f"{bin_dir}/", "--no-doctor"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            installed = bin_dir / "radiance-omni"
+            self.assertTrue(installed.is_file())
+            self.assertTrue(os.access(installed, os.X_OK))
+            self.assertTrue((cache_home / "radiance-omni" / "omni_manifest.json").is_file())
+            self.assertIn(f'export PATH="{bin_dir}:$PATH"', res.stdout)
+
+            # Re-install with bin_dir on PATH -> no PATH warning
+            env_on_path = env.copy()
+            env_on_path["PATH"] = f"{bin_dir}:/usr/bin:/bin"
+            res2 = subprocess.run(
+                ["sh", str(INSTALL_SH), "--from-dir", str(REPO_ROOT), "--bin-dir", f"{bin_dir}/", "--no-doctor"],
+                env=env_on_path,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res2.returncode, 0, msg=res2.stderr)
+            self.assertNotIn("not currently on your PATH", res2.stdout)
+
+            ver = subprocess.run([str(installed), "--version"], env=env_on_path, capture_output=True, text=True, check=False)
+            self.assertEqual(ver.returncode, 0, msg=ver.stderr)
+            self.assertIn("radiance-omni 3.1.1", ver.stdout)
+
+            un = subprocess.run(
+                ["sh", str(INSTALL_SH), "--bin-dir", str(bin_dir), "--uninstall"],
+                env=env_on_path,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(un.returncode, 0, msg=un.stderr)
+            self.assertFalse(installed.exists())
+            self.assertFalse((cache_home / "radiance-omni" / "omni_manifest.json").exists())
+            self.assertTrue(dummy_model.is_file())
+
+    def test_install_rejects_unsafe_version_ref_and_unset_home_handled(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            res = subprocess.run(
+                ["sh", str(INSTALL_SH), "--version", "../evil", "--bin-dir", td, "--no-doctor"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("unsafe --version", res.stderr)
+
+            env_no_home = {"PATH": "/usr/bin:/bin"}
+            res_nh = subprocess.run(
+                ["sh", str(INSTALL_SH), "--no-doctor"],
+                env=env_no_home,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res_nh.returncode, 0)
+            self.assertIn("HOME is unset", res_nh.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
