@@ -7136,9 +7136,10 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
         b->restore_fn = [this, b](const Request& req, bool whole_only) -> RestoreResult {
             if (req.parcel_in) handoff_import(req);
             if (!pump_) return RestoreResult::Whole;
-            const bool cast_eff = req.use_cast &&
-                                  !cast_steer_suppressed(req, b->cast_suppress_steer_on_tools);
-            const uint64_t salt = (req.sp.use_control_vector || cast_eff)
+            /* Match PCBinding::lookup/insert/probe_hit identically: pass the base salt whenever
+             * manual projection or CAST is active so media_keys() applies the exact same
+             * kCastSuppressSalt transform for direct Engine::submit() callers with cvec_salt==0. */
+            const uint64_t salt = (req.sp.use_control_vector || req.use_cast)
                                       ? (req.cvec_salt ? req.cvec_salt : b->salt_id)
                                       : 0;
             TierPump& P = *pump_;

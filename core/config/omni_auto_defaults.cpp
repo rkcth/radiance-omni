@@ -2571,7 +2571,7 @@ void resolve_kernel_and_hw_defaults(const AutoPolicyContext& ctx,
         out->entries.push_back(std::move(e));
     }
 
-    /* 14. HATS Client-Tools Neutral Pass-Through (--hats-tools-neutral auto|on|off) */
+    /* 14. HATS Client-Tools Neutral Pass-Through (--hats-tools-neutral off|on|auto; strictly opt-in) */
     {
         const bool user_given = has_user_flag(cfg, "--hats-tools-neutral");
 
@@ -2580,27 +2580,23 @@ void resolve_kernel_and_hw_defaults(const AutoPolicyContext& ctx,
         e.base_value   = "off";
         e.opt_out_hint = "--hats-tools-neutral off";
 
-        if (cfg.hats_tools_neutral == "off") {
-            e.value             = "off";
-            e.source            = DefaultSource::OptOut;
-            e.reason            = "explicitly disabled by user (--hats-tools-neutral off)";
-            e.changed_from_base = false;
-        } else if (cfg.hats_tools_neutral == "on") {
+        if (cfg.hats_tools_neutral == "on") {
             e.value             = "on";
-            e.source            = out->master_disabled ? DefaultSource::UserOverride
-                                                       : DefaultSource::LegacyOptinIgnored;
-            e.reason            = "neutralize HATS task steering on client tools requests while preserving auto_refusal";
+            e.source            = DefaultSource::UserOverride;
+            e.reason            = "explicit opt-in (neutralize HATS task steering on client tools requests while preserving auto_refusal)";
             e.changed_from_base = true;
-        } else if (out->master_disabled) {
+        } else if (user_given) {
             e.value             = "off";
-            e.source            = DefaultSource::OptOut;
-            e.reason            = "client-tools neutral pass-through suppressed via --no-omni-defaults";
+            e.source            = DefaultSource::LegacyOptinIgnored;
+            e.reason            = (cfg.hats_tools_neutral == "auto")
+                                      ? "auto resolves to off (strictly opt-in; pass --hats-tools-neutral on to neutralize client tools)"
+                                      : "matches safe off default (full HATS steering active alongside client tools)";
             e.changed_from_base = false;
         } else {
-            e.value             = "on";
-            e.source            = user_given ? DefaultSource::LegacyOptinIgnored : DefaultSource::DefaultOn;
-            e.reason            = "neutralize HATS task steering on client tools requests while preserving auto_refusal";
-            e.changed_from_base = true;
+            e.value             = "off";
+            e.source            = DefaultSource::BaseDefault;
+            e.reason            = "strictly opt-in (default off so real-world harnesses keep full HATS steering alongside client tools)";
+            e.changed_from_base = false;
         }
         out->entries.push_back(std::move(e));
     }
@@ -3342,9 +3338,9 @@ bool hats_route_sampling_effective(const Config& cfg, bool has_cast) {
 }
 
 bool hats_tools_neutral_effective(const Config& cfg) {
-    if (cfg.hats_tools_neutral == "off") return false;
-    if (cfg.hats_tools_neutral == "on")  return true;
-    return cfg.omni_defaults;
+    /* Strictly opt-in: canonical default is "off", and "auto" resolves to "off" as well so
+     * real-world agent harnesses always keep full HATS CAST steering alongside client tools. */
+    return cfg.hats_tools_neutral == "on";
 }
 
 void refresh_post_declare_defaults(const Config& cfg,
@@ -3492,8 +3488,8 @@ void refresh_post_declare_defaults(const Config& cfg,
         if (ResolvedDefault* e = find_mut("hats-tools-neutral")) {
             if (hats_tools_neutral_effective(cfg)) {
                 e->reason = has_cast
-                    ? "active with HATS CAST (neutralizes task steering on client tools, preserves auto_refusal)"
-                    : "active (client-tools coding sampling protection; no HATS CAST loaded)";
+                    ? "explicit opt-in active with HATS CAST (neutralizes task steering on client tools, preserves auto_refusal)"
+                    : "explicit opt-in active (client-tools coding sampling protection; no HATS CAST loaded)";
             }
         }
     }

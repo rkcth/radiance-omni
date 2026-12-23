@@ -756,9 +756,9 @@ static const Flag g_flags[] = {
     { "--hats-route-sampling", "MODE", "auto (default) | on | off -- HATS per-route sampling (OMNI-ONLY;\n"
     "                                    default on when --omni-defaults is active and HATS CAST is loaded;\n"
     "                                    user API & CLI/--generation-config always win)" },
-    { "--hats-tools-neutral",  "MODE", "auto (default) | on | off -- neutralize HATS task steering on requests\n"
-    "                                    with non-empty client tools unless a named control_vector is given\n"
-    "                                    (OMNI-ONLY; preserves auto_refusal safety gating)" },
+    { "--hats-tools-neutral",  "MODE", "off (default) | on | auto -- strictly opt-in: neutralize HATS task steering\n"
+    "                                    on requests with non-empty client tools unless a named control_vector\n"
+    "                                    is given (OMNI-ONLY; default/auto is off; preserves auto_refusal)" },
 #endif
     { "-v",                   nullptr,  "verbose" },
     { "-vv",                  nullptr,  "very verbose" },

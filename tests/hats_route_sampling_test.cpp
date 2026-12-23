@@ -154,8 +154,20 @@ struct ToolsCapChat final : server::IChatTemplate {
               server::ChatRender* out, std::string* /*err*/) const override {
         (void)messages;
         (void)tools;
-        (void)opt;
         out->prompt = "hello world";
+        if (!opt.grammar.empty()) out->grammar = opt.grammar;
+        else if (!opt.json_schema.empty()) out->grammar = "root ::= object";
+        return RAD_OK;
+    }
+};
+
+struct TinyGrammar final : server::IGrammarCompiler {
+    int from_json_schema(const json&, std::string& out, std::string&) const override {
+        out = "root ::= object";
+        return RAD_OK;
+    }
+    int compile(const std::string&, std::shared_ptr<const GbnfProgram>*,
+                std::string&) const override {
         return RAD_OK;
     }
 };
@@ -909,10 +921,15 @@ TEST(cli_flags_and_effective_helpers) {
     Config c_def;
     REQUIRE_EQ(parse_cli_vec({}, &c_def), RAD_OK);
     CHECK_EQ(c_def.hats_route_sampling, std::string("auto"));
-    CHECK_EQ(c_def.hats_tools_neutral, std::string("auto"));
+    CHECK_EQ(c_def.hats_tools_neutral, std::string("off"));
     CHECK(omni::hats_route_sampling_effective(c_def, /*has_cast=*/true));
     CHECK(!omni::hats_route_sampling_effective(c_def, /*has_cast=*/false));
-    CHECK(omni::hats_tools_neutral_effective(c_def));
+    CHECK(!omni::hats_tools_neutral_effective(c_def));
+
+    Config c_auto;
+    REQUIRE_EQ(parse_cli_vec({ "--hats-tools-neutral", "auto" }, &c_auto), RAD_OK);
+    CHECK_EQ(c_auto.hats_tools_neutral, std::string("auto"));
+    CHECK(!omni::hats_tools_neutral_effective(c_auto));
 
     Config c_off;
     REQUIRE_EQ(parse_cli_vec({ "--hats-route-sampling", "off", "--hats-tools-neutral", "off" }, &c_off), RAD_OK);
@@ -932,12 +949,208 @@ TEST(cli_flags_and_effective_helpers) {
     CHECK(!omni::hats_route_sampling_effective(c_force_on, false));
     CHECK(omni::hats_tools_neutral_effective(c_force_on));
 
+    /* Explicit --hats-tools-neutral on with default omni-defaults also enables opt-in mode. */
+    Config c_optin;
+    REQUIRE_EQ(parse_cli_vec({ "--hats-tools-neutral", "on" }, &c_optin), RAD_OK);
+    CHECK(omni::hats_tools_neutral_effective(c_optin));
+
     /* Invalid values rejected. */
     Config c_bad;
     CHECK_EQ(parse_cli_vec({ "--hats-route-sampling", "bogus" }, &c_bad), RAD_E_INVAL);
     CHECK_EQ(parse_cli_vec({ "--hats-tools-neutral", "maybe" }, &c_bad), RAD_E_INVAL);
 }
 #endif
+
+TEST(default_tools_neutral_off_keeps_full_cast_steering_and_kv_salt_with_client_tools) {
+    /* When `--hats-tools-neutral` is OFF (the new canonical default), real-world agent harnesses
+     * sending client `tools` (e.g. bash, read_file) and client tool history MUST keep full CAST
+     * steering & per-route sampling ACTIVE and preserve identical KV prefix-cache salt from
+     * Turn 1 -> Turn 2 — EVEN when the `.hats` manifest sets `suppress_steer_on_tools = true`!
+     * Meanwhile explicit non-tool grammar/JSON-schema still sets `cast_suppress_steer == true`,
+     * and explicit `--hats-tools-neutral on` still cleanly opts into client-tool neutralization. */
+    RecordingSched sched;
+    TinyTok tok;
+    ToolsCapChat chat;
+    TinyGrammar gram;
+
+    bool tools_neutral_flag = false; /* canonical default: off */
+    server::Deps deps;
+    deps.sched   = &sched;
+    deps.tok     = &tok;
+    deps.chat    = &chat;
+    deps.grammar = &gram;
+    deps.control_vector.available                    = [] { return true; };
+    deps.control_vector.get_default                  = [] { return true; };
+    deps.control_vector.has_cast                     = [] { return true; };
+    deps.control_vector.has_auto_refusal             = [] { return true; };
+    deps.control_vector.has_cond_proj                = [] { return true; };
+    deps.control_vector.hats_tools_neutral           = [&] { return tools_neutral_flag; };
+    deps.control_vector.cast_suppress_steer_on_tools = [] { return true; }; /* simulate legacy .hats manifest */
+    deps.control_vector.cast_salt                    = [] { return 0xDEADBEEF12345678ull; };
+    deps.control_vector.acquire = [](const std::string& name, CvecSlots::Lease* out, std::string*) {
+        out->slot            = (name == kCvecAutoRefusalSlot) ? 0 : 1;
+        out->offset          = out->slot * 64;
+        out->salt            = (name == kCvecAutoRefusalSlot) ? 0x1111ull : 0x2222ull;
+        out->mode            = CvecMode::Project;
+        out->condition_layer = (name == kCvecAutoRefusalSlot) ? 1 : -1;
+        out->hold            = std::make_shared<int>(1);
+        return RAD_OK;
+    };
+
+    server::ServerOptions opt;
+    opt.model_id        = "qwen4-35b-a3b";
+    opt.omni_profile_id = "qwen4-35b-a3b";
+    opt.default_sampling.temp  = 1.0f;
+    opt.default_sampling.top_p = 1.0f;
+    opt.default_sampling.top_k = 0;
+    server::Server srv(deps, opt);
+
+    /* Turn 1: realistic coding harness request with `bash` + `read_file` client tools. */
+    const std::string harness_t1 = R"({
+        "model": "qwen4-35b-a3b",
+        "messages": [{"role": "user", "content": "Fix the bug in main.cpp"}],
+        "tools": [
+            {"type": "function", "function": {"name": "bash", "parameters": {"type": "object"}}},
+            {"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}}
+        ]
+    })";
+    REQUIRE_EQ(srv.router().call("POST", "/v1/chat/completions", harness_t1).status, 200);
+    REQUIRE_EQ(sched.submitted.size(), (size_t)1);
+    const Request& rq_t1 = sched.submitted[0];
+    CHECK(rq_t1.use_cast);
+    CHECK(!rq_t1.cast_tools_neutral);
+    CHECK(!rq_t1.cast_suppress_steer);
+    CHECK(!cast_steer_suppressed(rq_t1, /*suppress_steer_on_tools=*/true));
+    CHECK_NEAR(rq_t1.sp.temp, 1.0f, 1e-6f); /* NOT overridden by tools_neutral coding sampling */
+
+    /* Turn 2a: client tool history WITH client `tools[]` still attached (standard harness turn 2). */
+    const std::string harness_t2_with_tools = R"({
+        "model": "qwen4-35b-a3b",
+        "messages": [
+            {"role": "user", "content": "Fix the bug in main.cpp"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"main.cpp\"}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "int main() { return 0; }"}
+        ],
+        "tools": [
+            {"type": "function", "function": {"name": "bash", "parameters": {"type": "object"}}},
+            {"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}}
+        ]
+    })";
+    REQUIRE_EQ(srv.router().call("POST", "/v1/chat/completions", harness_t2_with_tools).status, 200);
+    REQUIRE_EQ(sched.submitted.size(), (size_t)2);
+    const Request& rq_t2a = sched.submitted[1];
+    CHECK(!rq_t2a.cast_tools_neutral);
+    CHECK(!rq_t2a.cast_suppress_steer);
+    CHECK(!cast_steer_suppressed(rq_t2a, /*suppress_steer_on_tools=*/true));
+
+    /* Turn 2b: client tool history WITHOUT `tools[]` on turn 2. */
+    const std::string harness_t2_no_tools = R"({
+        "model": "qwen4-35b-a3b",
+        "messages": [
+            {"role": "user", "content": "Fix the bug in main.cpp"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"main.cpp\"}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "int main() { return 0; }"}
+        ]
+    })";
+    REQUIRE_EQ(srv.router().call("POST", "/v1/chat/completions", harness_t2_no_tools).status, 200);
+    REQUIRE_EQ(sched.submitted.size(), (size_t)3);
+    const Request& rq_t2b = sched.submitted[2];
+    CHECK(!rq_t2b.cast_tools_neutral);
+    CHECK(!rq_t2b.cast_suppress_steer);
+    CHECK(!cast_steer_suppressed(rq_t2b, /*suppress_steer_on_tools=*/true));
+
+    /* Prove Turn 1, Turn 2a, and Turn 2b all share the EXACT SAME KV prefix-cache salt even when
+     * the `.hats` manifest has `suppress_steer_on_tools == true`! */
+    std::vector<MMContentKey> mk1, mk2a, mk2b;
+    media_keys(sched.submitted[0], &mk1,  sched.submitted[0].cvec_salt, /*cast_suppress_steer_on_tools=*/true);
+    media_keys(sched.submitted[1], &mk2a, sched.submitted[1].cvec_salt, /*cast_suppress_steer_on_tools=*/true);
+    media_keys(sched.submitted[2], &mk2b, sched.submitted[2].cvec_salt, /*cast_suppress_steer_on_tools=*/true);
+    REQUIRE_EQ(mk1.size(),  (size_t)1);
+    REQUIRE_EQ(mk2a.size(), (size_t)1);
+    REQUIRE_EQ(mk2b.size(), (size_t)1);
+    CHECK_EQ(mk1[0].hash, mk2a[0].hash);
+    CHECK_EQ(mk1[0].hash, mk2b[0].hash);
+
+    /* Verify d_cast_on_rows ACTUALLY activates CAST steering & route-sampling event for Turn 1
+     * even with `crc.suppress_steer_on_tools = true`! */
+    StepPlan plan;
+    StepEntry e0{};
+    Request s0 = sched.submitted[0];
+    s0.id = 500;
+    s0.prompt = { 1, 2, 3 };
+    e0.req = &s0; e0.seq = s0.id; e0.card = 0; e0.n_tokens = 3; e0.is_prefill = true; e0.produces_token = true;
+    plan.e = { e0 };
+    plan.n_tok = 3;
+    const int32_t cu[2]  = { 0, 3 };
+    const int32_t pos[3] = { 0, 1, 2 };
+    CastRuntimeConfig crc{};
+    crc.route_sampling          = true;
+    crc.suppress_steer_on_tools = true; /* manifest Guard 1 ON — must NOT suppress client tools when tools_neutral=off! */
+    std::vector<CastRouteEvent> events;
+    DeriveInput din{};
+    din.plan = &plan; din.n_seq = 1; din.n_tok = 3;
+    din.cu_seqlens = cu; din.positions = pos;
+    din.cast_cfg = &crc; din.cast_route_events = &events;
+    std::vector<int32_t> cast_rows(3, -1);
+    int64_t n_out = 0;
+    const DeriveRow* d_cast = derive_row(derive_index("cast_on_rows"));
+    REQUIRE(d_cast != nullptr);
+    REQUIRE_EQ(d_cast->fn(din, cast_rows.data(), 3, &n_out), RAD_OK);
+    CHECK(cast_rows[2] > 0); /* CAST steering ACTIVE (positive encoded phase/card, not -1 sentinel)! */
+    REQUIRE_EQ(events.size(), (size_t)1);
+    CHECK(events[0].apply_route_sampling);
+
+    /* Explicit non-tool JSON schema MUST STILL suppress CAST steering under manifest Guard 1! */
+    const std::string schema_req = R"({
+        "model": "qwen4-35b-a3b",
+        "messages": [{"role": "user", "content": "Return JSON"}],
+        "response_format": {"type": "json_schema", "json_schema": {"name": "s", "schema": {"type": "object"}}}
+    })";
+    REQUIRE_EQ(srv.router().call("POST", "/v1/chat/completions", schema_req).status, 200);
+    REQUIRE_EQ(sched.submitted.size(), (size_t)4);
+    CHECK(!sched.submitted[3].cast_tools_neutral);
+    CHECK(sched.submitted[3].cast_suppress_steer);
+    CHECK(cast_steer_suppressed(sched.submitted[3], /*suppress_steer_on_tools=*/true));
+
+    /* Explicit "control_vector": false keeps stock parity (use_cast == false, sampling untouched). */
+    const std::string stock_parity_req = R"({
+        "model": "qwen4-35b-a3b",
+        "control_vector": false,
+        "messages": [{"role": "user", "content": "Fix main.cpp"}],
+        "tools": [{"type": "function", "function": {"name": "bash", "parameters": {"type": "object"}}}]
+    })";
+    REQUIRE_EQ(srv.router().call("POST", "/v1/chat/completions", stock_parity_req).status, 200);
+    REQUIRE_EQ(sched.submitted.size(), (size_t)5);
+    CHECK(!sched.submitted[4].use_cast);
+    CHECK(!sched.submitted[4].cast_tools_neutral);
+    CHECK(!sched.submitted[4].cast_suppress_steer);
+    CHECK_NEAR(sched.submitted[4].sp.temp, 1.0f, 1e-6f);
+
+    /* Explicit opt-in `--hats-tools-neutral on` suppresses Turn 1 & Turn 2 identically with
+     * matching KV salt (verified under BOTH manifest suppress_steer_on_tools=false and true!). */
+    tools_neutral_flag = true;
+    REQUIRE_EQ(srv.router().call("POST", "/v1/chat/completions", harness_t1).status, 200);
+    REQUIRE_EQ(srv.router().call("POST", "/v1/chat/completions", harness_t2_no_tools).status, 200);
+    REQUIRE_EQ(sched.submitted.size(), (size_t)7);
+    CHECK(sched.submitted[5].cast_tools_neutral);
+    CHECK(sched.submitted[5].cast_suppress_steer);
+    CHECK_NEAR(sched.submitted[5].sp.temp, 0.6f, 1e-6f);
+    CHECK(sched.submitted[6].cast_tools_neutral);
+    CHECK(sched.submitted[6].cast_suppress_steer);
+    for (bool manifest_sup : { false, true }) {
+        std::vector<MMContentKey> mk_on1, mk_on2;
+        media_keys(sched.submitted[5], &mk_on1, sched.submitted[5].cvec_salt, manifest_sup);
+        media_keys(sched.submitted[6], &mk_on2, sched.submitted[6].cvec_salt, manifest_sup);
+        REQUIRE_EQ(mk_on1.size(), (size_t)1);
+        REQUIRE_EQ(mk_on2.size(), (size_t)1);
+        CHECK_EQ(mk_on1[0].hash, mk_on2[0].hash); /* Turn 1 -> Turn 2 consistent under opt-in on */
+        CHECK(mk_on1[0].hash != mk1[0].hash);     /* Isolated from steered KV blocks */
+    }
+}
 
 TEST(omni_tool_history_preserves_turn1_to_turn2_kv_cache_salt) {
     /* OMNI-ONLY v3.1.0 Fix 2: Turn 1 -> Turn 2 behind `radiance-omni-proxy` with ONLY `omni_*`

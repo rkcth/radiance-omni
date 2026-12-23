@@ -3220,10 +3220,9 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
         if (out->cast_post_tool_token >= 0) {
             ch = fnv(&out->cast_post_tool_token, sizeof(out->cast_post_tool_token), ch);
             if (out->cast_suppress_steer_on_tools) {
-                RAD_WARN("control vector %s: cast.post_tool_token (%d) is configured while "
-                         "cast.suppress_steer_on_tools is true (Guard 1 suppresses CAST routing on "
-                         "tool-history turns); set cast.suppress_steer_on_tools=false to enable "
-                         "post_tool_token rerouting",
+                RAD_INFO("control vector %s: cast.post_tool_token (%d) is configured alongside "
+                         "cast.suppress_steer_on_tools=true (active under default --hats-tools-neutral off; "
+                         "only suppressed if --hats-tools-neutral on is explicitly enabled)",
                          path.c_str(), out->cast_post_tool_token);
             }
         }

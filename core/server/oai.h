@@ -174,7 +174,8 @@ struct OaiRequest {
     bool want_logprobs = false;
 
     bool tools_present = false;
-    bool client_tools_present = false; /* true when at least one non-`omni_*` caller tool is declared */
+    bool client_tools_present = false;        /* true when at least one non-`omni_*` caller tool is declared */
+    bool client_tool_history_present = false; /* true when message history has non-`omni_*` tool calls/results */
     /* OpenAI's deprecated functions API: the request sent `functions`, so the reply carries its
      * call as `function_call` (one at most) and ends in finish_reason "function_call". */
     bool legacy_functions = false;
@@ -187,8 +188,10 @@ struct OaiRequest {
     std::string peer;             /* the handler sets it from the transport; "" in-process */
     int64_t     t_received_ns = -1;   /* HttpRequest::t_received_ns, for timings' ttft and total */
     bool parse_tools = false;
-    /* Deterministic Guard 1: tools, tool-role history, or caller grammar/JSON-schema active ->
-     * suppress CAST style routing/steering while keeping force_close & auto_refusal active. */
+    /* Deterministic Guard 1 (non-tool structured constraints): caller grammar, JSON schema, or
+     * FIM /infill active -> suppress CAST style routing/steering while keeping force_close &
+     * auto_refusal active. Client `tools` and `client_tool_history_present` are tracked separately
+     * and only suppress CAST steering when opt-in `--hats-tools-neutral on` is explicitly enabled. */
     bool cast_suppress_steer = false;
     /* HATS Phase 2: 4-bit deterministic CastTurnContext + last role:user turn hash & token offset
      * (computed once per chat request; 0 / 0 / -1 on completions). */

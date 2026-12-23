@@ -1240,16 +1240,16 @@ struct Request {
     bool                     coproc_enable       = false;
     std::vector<std::string> coproc_tags;
     std::string              coproc_tenant;
-    /* Deterministic Guard 1: when tools, tool-role history, or a grammar/JSON schema is active,
-     * suppress CAST routing & style steering (d_cast_on_rows emits 0) while keeping
-     * `use_cast = true` so Stage-2 force_close (`stage_think_exit_rows`) and global `auto_refusal`
-     * remain 100% active. */
+    /* Deterministic Guard 1: when a non-tool grammar/JSON schema or FIM /infill is active (or
+     * client tools/tool-history under opt-in `--hats-tools-neutral on`), suppress CAST routing &
+     * style steering (d_cast_on_rows emits 0) while keeping `use_cast = true` so Stage-2
+     * force_close (`stage_think_exit_rows`) and global `auto_refusal` remain 100% active. */
     bool                 cast_suppress_steer = false;
-    /* OMNI-ONLY: Client-Tools Neutral Pass-Through (--hats-tools-neutral):
-     * True when the request supplied non-empty `tools` without an explicitly named
-     * `control_vector` and `--hats-tools-neutral` is active. Forces CAST task-steering experts
-     * neutral (cast_on_rows == 0, isolated KV salt) while strictly preserving `auto_refusal`
-     * safety gating and Stage-2 force_close. */
+    /* OMNI-ONLY: Client-Tools Neutral Pass-Through (opt-in `--hats-tools-neutral on`):
+     * True when the request has non-`omni_*` client tools or client tool history without an
+     * explicitly named `control_vector` and `--hats-tools-neutral on` is explicitly enabled.
+     * Forces CAST task-steering experts neutral (cast_on_rows == 0, isolated KV salt) while
+     * strictly preserving `auto_refusal` safety gating and Stage-2 force_close. */
     bool                 cast_tools_neutral = false;
     /* OMNI-ONLY: Explicit user-override bitmask (kSamplingExplicit*) from API JSON + server
      * CLI/--generation-config/sidecar, plus latched HATS route ID & idempotent base snapshot for
@@ -2271,13 +2271,15 @@ struct Config {
      *   on / off: explicit operator override (opt-out via --hats-route-sampling off or
      *             --no-omni-defaults). */
     std::string hats_route_sampling = "auto";
-    /* HATS Client-Tools Neutral Pass-Through (--hats-tools-neutral auto|on|off):
-     *   auto (default): ON when omni_defaults is active; forces CAST task-steering experts
-     *                   neutral on non-empty `tools` requests without an explicit named
-     *                   `control_vector` while strictly preserving `auto_refusal` safety gating.
-     *   on / off: explicit operator override (opt-out via --hats-tools-neutral off or
-     *             --no-omni-defaults). */
-    std::string hats_tools_neutral  = "auto";
+    /* HATS Client-Tools Neutral Pass-Through (--hats-tools-neutral off|on|auto):
+     *   off (default) / auto: OFF by default so real-world agent harnesses (which send client
+     *                         `tools` on nearly every turn) always receive full HATS CAST
+     *                         steering and per-route sampling alongside caller tools (Guard 2
+     *                         code/tool-call fence suspension remains active).
+     *   on: strictly opt-in; forces CAST task-steering experts neutral on client `tools` /
+     *       client tool-history requests without an explicit named `control_vector` while
+     *       strictly preserving `auto_refusal` safety gating. */
+    std::string hats_tools_neutral  = "off";
 #endif
     /* plugin-options: from the YAML file (docs/GUIDE.md): the server-wide level with this model's
      * laid over it, unchecked until the plugins are known (plugin/options.h). Empty from the

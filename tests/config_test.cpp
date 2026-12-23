@@ -831,7 +831,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--hats-effort-think-cap", { "off" } },
         { "--hats-think-loop-exit", { "on" } },
         { "--hats-route-sampling", { "off" } },
-        { "--hats-tools-neutral", { "off" } },
+        { "--hats-tools-neutral", { "on" } },
 #endif
         { "--lpm-sibling-window", { "16" } },
         { "--msg-boundary-ckpt", { "on" } },

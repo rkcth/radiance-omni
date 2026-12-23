@@ -114,6 +114,35 @@ bool Server::has_readonly_access(const HttpRequest& req) const {
     return local_operator_readonly(req);
 }
 
+/* OMNI-ONLY: Shared resolution of opt-in Client-Tools Neutral Pass-Through
+ * (`--hats-tools-neutral on`) and non-tool Guard 1 suppression (grammar/JSON-schema/FIM),
+ * used identically by both `Server::submit_all()` and TTC route suppression in `Server::serve()`.
+ * When `--hats-tools-neutral` is off (the default), client `tools` and `client_tool_history`
+ * NEVER suppress CAST steering or per-route sampling even if the `.hats` manifest sets
+ * `suppress_steer_on_tools = true`. */
+static void resolve_cast_tool_suppression(const OaiRequest& r, const Deps& deps,
+                                          bool* out_tools_neutral,
+                                          bool* out_non_tool_suppress) {
+    auto is_auto_cvec_alias = [](const std::string& nm) {
+        return nm.empty() || nm == kCvecAutoSlot || nm == kCvecDefaultSlot ||
+               nm == kCvecAutoUncensoredSlot;
+    };
+    const bool has_explicit_named_cvec =
+        !is_auto_cvec_alias(r.control_vector_name) ||
+        !is_auto_cvec_alias(r.control_vector_name2) ||
+        !is_auto_cvec_alias(r.control_vector_name3);
+    const bool tools_neutral_enabled =
+        deps.control_vector.hats_tools_neutral &&
+        deps.control_vector.hats_tools_neutral();
+    const bool has_client_tools_or_history =
+        r.client_tools_present || r.client_tool_history_present;
+    *out_tools_neutral =
+        has_client_tools_or_history && r.control_vector != 0 && !has_explicit_named_cvec &&
+        tools_neutral_enabled;
+    *out_non_tool_suppress =
+        r.cast_suppress_steer || (!r.sp.grammar.empty() && !r.tools_present);
+}
+
 HttpResponse Server::forbidden_admin(const HttpRequest& req, const char* default_msg) {
     if (opt_.dashboard_readonly_remote) {
         return error_response(
@@ -794,18 +823,10 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
         }
     }
 
-    auto is_auto_cvec_alias = [](const std::string& nm) {
-        return nm.empty() || nm == kCvecAutoSlot || nm == kCvecDefaultSlot ||
-               nm == kCvecAutoUncensoredSlot;
-    };
-    const bool has_explicit_named_cvec =
-        !is_auto_cvec_alias(r.control_vector_name) ||
-        !is_auto_cvec_alias(r.control_vector_name2) ||
-        !is_auto_cvec_alias(r.control_vector_name3);
-    const bool tools_neutral =
-        r.client_tools_present && r.control_vector != 0 && !has_explicit_named_cvec &&
-        deps_.control_vector.hats_tools_neutral &&
-        deps_.control_vector.hats_tools_neutral();
+    bool tools_neutral = false;
+    bool non_tool_suppress = false;
+    resolve_cast_tool_suppression(r, deps_, &tools_neutral, &non_tool_suppress);
+    const bool effective_cast_suppress_steer = non_tool_suppress || tools_neutral;
     const uint8_t req_explicit_mask =
         r.sampling_explicit_mask | lim_.server_sampling_explicit_mask;
     SamplingParams effective_sp = r.sp;
@@ -874,7 +895,7 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
             rq.coproc_enable       = (r.coproc_mode > 0);
             rq.coproc_tags         = r.coproc_tags;
             rq.coproc_tenant       = r.npack_project;
-            rq.cast_suppress_steer = r.cast_suppress_steer || (!r.sp.grammar.empty() && !r.tools_present);
+            rq.cast_suppress_steer = effective_cast_suppress_steer;
             rq.cast_turn_ctx = r.cast_turn_ctx;
             rq.cast_last_user_hash = r.cast_last_user_hash;
             rq.cast_last_user_end_tok = r.cast_last_user_end_tok;
@@ -4037,21 +4058,12 @@ HttpResponse Server::serve(const HttpRequest& req, OaiRequest& r) {
                          r.ttc_user_prompt, sm, in_flight_.load(std::memory_order_relaxed));
     }
 
-    auto is_auto_cvec_alias_ttc = [](const std::string& nm) {
-        return nm.empty() || nm == kCvecAutoSlot || nm == kCvecDefaultSlot ||
-               nm == kCvecAutoUncensoredSlot;
-    };
-    const bool has_explicit_named_cvec =
-        !is_auto_cvec_alias_ttc(r.control_vector_name) ||
-        !is_auto_cvec_alias_ttc(r.control_vector_name2) ||
-        !is_auto_cvec_alias_ttc(r.control_vector_name3);
-    const bool tools_neutral_suppresses_route =
-        r.client_tools_present && r.control_vector != 0 && !has_explicit_named_cvec &&
-        deps_.control_vector.hats_tools_neutral &&
-        deps_.control_vector.hats_tools_neutral();
+    bool tools_neutral_suppresses_route = false;
+    bool non_tool_suppress = false;
+    resolve_cast_tool_suppression(r, deps_, &tools_neutral_suppresses_route, &non_tool_suppress);
     const bool guard1_suppresses_route =
         tools_neutral_suppresses_route ||
-        ((r.cast_suppress_steer || (!r.sp.grammar.empty() && !r.tools_present)) &&
+        (non_tool_suppress &&
          (deps_.control_vector.cast_suppress_steer_on_tools &&
           deps_.control_vector.cast_suppress_steer_on_tools()));
     if (tr.active()) {

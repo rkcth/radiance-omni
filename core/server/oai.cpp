@@ -3385,9 +3385,10 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
         }
     }
     out->tools_present = !tools.empty();
-    /* OMNI-ONLY: distinguish caller/client tools from built-in `omni_*` proxy tools so
-     * `--hats-tools-neutral` and `suppress_steer_on_tools` protect client function calling
-     * without inadvertently disabling HATS CAST & per-route sampling behind `radiance-omni-proxy`. */
+    /* OMNI-ONLY: distinguish caller/client tools from built-in `omni_*` proxy tools so opt-in
+     * `--hats-tools-neutral on` protects client function calling without inadvertently disabling
+     * HATS CAST & per-route sampling behind `radiance-omni-proxy` (when `--hats-tools-neutral` is
+     * off [default], client tools also keep full CAST steering active alongside Guard 2 fences). */
     auto is_omni_tool_name = [](const std::string& name) -> bool {
         return name.rfind("omni_", 0) == 0;
     };
@@ -3611,8 +3612,10 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
         bool any_user_msg = false;
         /* OMNI-ONLY — DO NOT UPSTREAM: track `has_client_tool_history` ignoring built-in `omni_*`
          * proxy tool calls and their corresponding `role: "tool"` / `"function"` messages (matching
-         * `client_tools_present` identically) so Turn 1 -> Turn 2 behind `radiance-omni-proxy`
-         * keeps `cast_suppress_steer == false` and preserves the KV prefix-cache salt. */
+         * `client_tools_present` identically). Recorded on `out->client_tool_history_present` so
+         * opt-in `--hats-tools-neutral on` suppresses client tool loops consistently across turns
+         * while default `--hats-tools-neutral off` keeps full CAST steering and identical KV salt
+         * across Turn 1 -> Turn 2 even when a `.hats` manifest sets `suppress_steer_on_tools`. */
         bool has_client_tool_history = false;
         std::unordered_set<std::string> omni_tool_call_ids;
         for (const auto& m : messages) {
@@ -3692,8 +3695,11 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
         }
         const bool user_grammar_or_schema = !opt.grammar.empty() || !opt.json_schema.empty() ||
                                             (!out->sp.grammar.empty() && !out->tools_present);
-        out->cast_suppress_steer =
-            out->client_tools_present || has_client_tool_history || user_grammar_or_schema;
+        out->client_tool_history_present = has_client_tool_history;
+        /* Keep non-tool structured grammar/JSON-schema suppression decoupled from client tools so
+         * default `--hats-tools-neutral off` never suppresses CAST steering on real-world agent
+         * harnesses even if a `.hats` binary manifest contains `suppress_steer_on_tools = true`. */
+        out->cast_suppress_steer = user_grammar_or_schema;
     }
 
     /* The format's end-of-turn markers join the caller's stop strings; both end generation with

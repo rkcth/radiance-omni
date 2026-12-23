@@ -2358,8 +2358,9 @@ TEST(wave3_kv_prefix_cache_and_hw_ngram_auto_defaults) {
 
 TEST(hats_route_sampling_and_tools_neutral_auto_defaults) {
     auto empty_env = [](const char*) -> const char* { return nullptr; };
-    /* 1. Active omni-defaults on .omni container with embedded default HATS: both default ON
-     *    with exact opt-out hints in startup block and /server_info JSON. */
+    /* 1. Active omni-defaults on .omni container with embedded default HATS:
+     *    hats-route-sampling defaults ON, while hats-tools-neutral defaults strictly OFF
+     *    so real-world agent harnesses keep full HATS steering alongside client tools. */
     {
         omni::AutoPolicyContext ctx = make_qwen4_df2_ctx();
         ctx.container_kind        = "omni";
@@ -2368,6 +2369,7 @@ TEST(hats_route_sampling_and_tools_neutral_auto_defaults) {
         ctx.probe.control_vector_ok = true;
         Config cfg;
         REQUIRE_EQ(parse_cli({}, &cfg), RAD_OK);
+        CHECK_EQ(cfg.hats_tools_neutral, std::string("off"));
         omni::ResolvedDefaults rd;
         omni::resolve_auto_defaults(ctx, &cfg, &rd, empty_env);
 
@@ -2378,29 +2380,32 @@ TEST(hats_route_sampling_and_tools_neutral_auto_defaults) {
         CHECK_EQ(hrs->value, std::string("on"));
         CHECK_EQ(hrs->source, omni::DefaultSource::AutoModel);
         CHECK_EQ(hrs->opt_out_hint, std::string("--hats-route-sampling off"));
-        CHECK_EQ(htn->value, std::string("on"));
-        CHECK_EQ(htn->source, omni::DefaultSource::DefaultOn);
+        CHECK_EQ(htn->value, std::string("off"));
+        CHECK_EQ(htn->source, omni::DefaultSource::BaseDefault);
+        CHECK(!htn->changed_from_base);
         CHECK_EQ(htn->opt_out_hint, std::string("--hats-tools-neutral off"));
 
         const std::string blk = rd.format_startup_block();
         CHECK(blk.find("hats-route-sampling=on") != std::string::npos);
         CHECK(blk.find("--hats-route-sampling off") != std::string::npos);
-        CHECK(blk.find("hats-tools-neutral=on") != std::string::npos);
-        CHECK(blk.find("--hats-tools-neutral off") != std::string::npos);
+        CHECK(blk.find("hats-tools-neutral=on") == std::string::npos);
 
         const json j = json::parse(rd.to_json());
         CHECK_EQ(j["settings"]["hats-route-sampling"]["value"], "on");
         CHECK_EQ(j["settings"]["hats-route-sampling"]["opt_out"], "--hats-route-sampling off");
-        CHECK_EQ(j["settings"]["hats-tools-neutral"]["value"], "on");
+        CHECK_EQ(j["settings"]["hats-tools-neutral"]["value"], "off");
+        CHECK_EQ(j["settings"]["hats-tools-neutral"]["source"], "base-default");
         CHECK_EQ(j["settings"]["hats-tools-neutral"]["opt_out"], "--hats-tools-neutral off");
 
         /* Post-declare reflection when no CAST vector actually loaded flips hats-route-sampling off. */
         omni::refresh_post_declare_defaults(cfg, false, false, "off", false, &rd, -1, /*hats_cast_loaded=*/0);
         CHECK_EQ(rd.find("hats-route-sampling")->value, std::string("off"));
         CHECK_EQ(rd.find("hats-route-sampling")->source, omni::DefaultSource::BaseDefault);
+        CHECK_EQ(rd.find("hats-tools-neutral")->value, std::string("off"));
     }
 
-    /* 2. Explicit opt-outs (--hats-route-sampling off / --hats-tools-neutral off) and --no-omni-defaults. */
+    /* 2. Explicit opt-outs (--hats-route-sampling off / --hats-tools-neutral off|auto),
+     *    --no-omni-defaults, and explicit opt-in (--hats-tools-neutral on). */
     {
         omni::AutoPolicyContext ctx = make_qwen4_df2_ctx();
         ctx.container_kind        = "omni";
@@ -2415,7 +2420,15 @@ TEST(hats_route_sampling_and_tools_neutral_auto_defaults) {
         CHECK_EQ(rd_optout.find("hats-route-sampling")->value, std::string("off"));
         CHECK_EQ(rd_optout.find("hats-route-sampling")->source, omni::DefaultSource::OptOut);
         CHECK_EQ(rd_optout.find("hats-tools-neutral")->value, std::string("off"));
-        CHECK_EQ(rd_optout.find("hats-tools-neutral")->source, omni::DefaultSource::OptOut);
+        CHECK_EQ(rd_optout.find("hats-tools-neutral")->source, omni::DefaultSource::LegacyOptinIgnored);
+
+        /* `--hats-tools-neutral auto` resolves strictly to off as well. */
+        Config cfg_auto;
+        REQUIRE_EQ(parse_cli({ "--hats-tools-neutral", "auto" }, &cfg_auto), RAD_OK);
+        omni::ResolvedDefaults rd_auto;
+        omni::resolve_auto_defaults(ctx, &cfg_auto, &rd_auto, empty_env);
+        CHECK_EQ(rd_auto.find("hats-tools-neutral")->value, std::string("off"));
+        CHECK_EQ(rd_auto.find("hats-tools-neutral")->source, omni::DefaultSource::LegacyOptinIgnored);
 
         Config cfg_no_omni;
         REQUIRE_EQ(parse_cli({ "--no-omni-defaults" }, &cfg_no_omni), RAD_OK);
@@ -2424,7 +2437,16 @@ TEST(hats_route_sampling_and_tools_neutral_auto_defaults) {
         CHECK_EQ(rd_no_omni.find("hats-route-sampling")->value, std::string("off"));
         CHECK_EQ(rd_no_omni.find("hats-route-sampling")->source, omni::DefaultSource::OptOut);
         CHECK_EQ(rd_no_omni.find("hats-tools-neutral")->value, std::string("off"));
-        CHECK_EQ(rd_no_omni.find("hats-tools-neutral")->source, omni::DefaultSource::OptOut);
+        CHECK_EQ(rd_no_omni.find("hats-tools-neutral")->source, omni::DefaultSource::BaseDefault);
+
+        /* Explicit opt-in `--hats-tools-neutral on` enables pass-through as UserOverride. */
+        Config cfg_optin;
+        REQUIRE_EQ(parse_cli({ "--hats-tools-neutral", "on" }, &cfg_optin), RAD_OK);
+        omni::ResolvedDefaults rd_optin;
+        omni::resolve_auto_defaults(ctx, &cfg_optin, &rd_optin, empty_env);
+        CHECK_EQ(rd_optin.find("hats-tools-neutral")->value, std::string("on"));
+        CHECK_EQ(rd_optin.find("hats-tools-neutral")->source, omni::DefaultSource::UserOverride);
+        CHECK(rd_optin.find("hats-tools-neutral")->changed_from_base);
     }
 }
 
