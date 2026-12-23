@@ -1366,7 +1366,8 @@ static int launch_attn(const RadArgs* a, RadStream stream, bool sink = false) {
 /* ------------------------------------------------------------------ the exported entry points */
 extern "C" {
 
-/* The bf16 cache (KV8 0) and the int8 one (KV8 2, kv_store_i8's row) at the two geometries. */
+/* The bf16 cache (KV8 0) and the int8 one (KV8 2, kv_store_i8's row) at the served geometries:
+ * h128/gqa8 for Qwen4-35B-A3B's DFlash2 drafter, h256/gqa2 and h512/gqa8 for Gemma 4. */
 #define R3DH_WIN_DEF(HD, G)                                                                        \
     int r3dh_rad_attn_window_h##HD##_gqa##G##_bf16(const RadArgs* a, RadStream s) {                \
         return r3dh_win::launch_attn<HD, G, 0>(a, s);                                              \
@@ -1374,7 +1375,7 @@ extern "C" {
     int r3dh_rad_attn_window_h##HD##_gqa##G##_i8(const RadArgs* a, RadStream s) {                  \
         return r3dh_win::launch_attn<HD, G, 2>(a, s);                                              \
     }
-R3DH_WIN_DEF(256, 2) R3DH_WIN_DEF(512, 8)
+R3DH_WIN_DEF(128, 8) R3DH_WIN_DEF(256, 2) R3DH_WIN_DEF(512, 8)
 #undef R3DH_WIN_DEF
 
 /* A tree verify: the same kernel with TREE, which reads the ninth operand (spec_parent) and masks
@@ -1390,6 +1391,7 @@ R3DH_WIN_TREE_DEF(256, 2)
 #undef R3DH_WIN_TREE_DEF
 
 /* Called at declare with no tensors: the partials are capped, so the size is a constant. */
+int64_t r3dh_rad_attn_window_h128_scratch(const RadArgs*) { return r3dh_win::scratch_need<128>(); }
 int64_t r3dh_rad_attn_window_h256_scratch(const RadArgs*) { return r3dh_win::scratch_need<256>(); }
 int64_t r3dh_rad_attn_window_h512_scratch(const RadArgs*) { return r3dh_win::scratch_need<512>(); }
 

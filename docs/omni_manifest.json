@@ -191,7 +191,7 @@
       "id": "gemma4",
       "aliases": ["gemma4", "gemma-4", "gemma4-31b", "gemma-4-31b-it"],
       "name": "Gemma-4-31B-it",
-      "highlights": "Dense 31B W4A8 + DFlash (d=15) + Vision; engine support ships in v3.1.0, public HF .omni bundle queued for v3.2.0",
+      "highlights": "Dense 31B W4A8 + DFlash (d=15) + Vision (W4A8 runs on engine >= 3.0.0; gemma4_ktq EXL3 engine support starts in v3.1.0); public HF .omni bundle queued for v3.2.0",
       "recommended_for": "Gemma 4 dense 31B on 32 GB (or 16 GB layer-tiered); pass a local .omni path today",
       "default_variant": "w4a8",
       "variants": {

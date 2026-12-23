@@ -433,7 +433,11 @@ TEST(strict_five_tier_precedence_and_opt_out) {
         uint8_t mask = 0xFF;
         const SamplingParams sp = resolve_sampling_defaults(meta, true, cfg, nullptr, nullptr, &mask);
         CHECK_EQ((int)mask, 0); /* Passive container metadata is NOT Tier 2! */
+#ifdef RAD_OMNI_ONLY
         CHECK_NEAR(sp.temp, 0.6f, 1e-6f); /* Tier 4 Omni model profile */
+#else
+        CHECK_NEAR(sp.temp, 0.8f, 1e-6f); /* Stock passive container metadata */
+#endif
 
         /* Explicit CLI --temp 0.45 locks ONLY temperature bit. */
         Config cfg_cli;

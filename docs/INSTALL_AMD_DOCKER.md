@@ -13,6 +13,7 @@ Want the fastest setup without typing Docker flags or downloading models manuall
 ```bash
 # 1. Install CLI & run hardware/kernel/group readiness check
 curl -fsSL https://raw.githubusercontent.com/rkcth/radiance-omni/main/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
 
 # 2. Pick a model and launch (resumable HF download + SHA-256 check + all AMD Docker flags handled automatically)
 radiance-omni doctor
@@ -21,7 +22,7 @@ radiance-omni run muse                      # or qwen3.8-27b on 16 GB, nemochonk
 radiance-omni update --check                # zero-telemetry compatibility-gated update check
 ```
 
-*(Note: `--with-tools` launches `radiance-omni-proxy` in the same container when the container includes `python3` — included in `:blackwell-v3.1.0`; on the `FROM scratch` slim AMD image `:v3.1.0`, run `radiance-omni-proxy` or `radiance-coproc-mcp` on the host with Python 3. Prefer running raw `docker` commands yourself? Follow Steps 1–4 below!)*
+*(Note: `--with-tools` launches `radiance-omni-proxy` in the same container when the container includes `python3` — included in `:blackwell-v3.1.0`. The `FROM scratch` slim AMD image `:v3.1.0` omits `python3` inside the container, and `install.sh` installs only `radiance-omni`; to enable host `omni_5` tools against `:v3.1.0`, run `python3 tools/radiance-omni-proxy --upstream http://127.0.0.1:8000 --port 8001` from a built source checkout with `cos_exec_cli` and unpacked `coproc_kb`. Prefer running raw `docker` commands yourself? Follow Steps 1–4 below!)*
 
 ---
 
@@ -177,9 +178,9 @@ Then mount `-v "$HOME/radiance/radiance.yaml:/etc/radiance/radiance.yaml:ro"` an
    - **Anthropic Base URL:** `http://localhost:8000` (`/v1/messages`)
    - **API Key:** any placeholder string (e.g. `local`), unless you configured `--api-key`.
 4. **Optional — Enable Built-In Offline Tools & Knowledge Bases (`omni_5` / `omni_4_nolua`):**
-   Every image bundles `cos_exec_cli` and our 87 offline documentation & reference packs (`38,406` docs) plus sandboxed `omni_lua`, `omni_math`, and `omni_sym` tools (`0 B` GPU VRAM). On Python-equipped containers (or from a host checkout/install), run `radiance-omni-proxy` alongside `radiance` on port `8001` (use `--mode omni_4_nolua` or `--disable-tools omni_lua` to omit Lua while keeping KB + math + symbolic tools alongside your client's own tools; note the `FROM scratch` slim ROCm image `:v3.1.0` omits `python3` inside the container):
+   Every image bundles `cos_exec_cli` and our 87 offline documentation & reference packs (`38,406` docs) plus sandboxed `omni_lua`, `omni_math`, and `omni_sym` tools (`0 B` GPU VRAM). On Python-equipped containers, or from a built host source checkout (with `cos_exec_cli` and unpacked `coproc_kb`; `install.sh` installs only `radiance-omni`), run `tools/radiance-omni-proxy` alongside `radiance` on port `8001` (use `--mode omni_4_nolua` or `--disable-tools omni_lua` to omit Lua while keeping KB + math + symbolic tools alongside your client's own tools; note the `FROM scratch` slim ROCm image `:v3.1.0` omits `python3` inside the container):
    ```bash
-   radiance-omni-proxy --upstream http://127.0.0.1:8000 --port 8001
+   python3 tools/radiance-omni-proxy --upstream http://127.0.0.1:8000 --port 8001
    ```
    Then point your client at **`http://localhost:8001/v1`** instead of `:8000/v1`.
 

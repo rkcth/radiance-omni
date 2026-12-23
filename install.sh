@@ -105,29 +105,35 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --version)
       [ "$#" -ge 2 ] || { err "--version requires a value"; exit 1; }
+      [ -n "$2" ] || { err "--version cannot be empty"; exit 1; }
       VERSION="$2"
       shift 2
       ;;
     --version=*)
       VERSION="${1#--version=}"
+      [ -n "$VERSION" ] || { err "--version cannot be empty"; exit 1; }
       shift
       ;;
     --bin-dir)
       [ "$#" -ge 2 ] || { err "--bin-dir requires a value"; exit 1; }
+      [ -n "$2" ] || { err "--bin-dir cannot be empty"; exit 1; }
       BIN_DIR="$2"
       shift 2
       ;;
     --bin-dir=*)
       BIN_DIR="${1#--bin-dir=}"
+      [ -n "$BIN_DIR" ] || { err "--bin-dir cannot be empty"; exit 1; }
       shift
       ;;
     --from-dir)
       [ "$#" -ge 2 ] || { err "--from-dir requires a value"; exit 1; }
+      [ -n "$2" ] || { err "--from-dir cannot be empty"; exit 1; }
       FROM_DIR="$2"
       shift 2
       ;;
     --from-dir=*)
       FROM_DIR="${1#--from-dir=}"
+      [ -n "$FROM_DIR" ] || { err "--from-dir cannot be empty"; exit 1; }
       shift
       ;;
     --uninstall)
