@@ -2552,14 +2552,17 @@ int Engine::declare() {
             }
 
             if (arch_s == "mistrallarge5" || arch_s == "nemochonk_ktq") {
-                /* SDSA sparse MQA: unsharded 1 KV head per rank; core + index + optional MTP. */
+                /* SDSA sparse MQA: unsharded 1 KV head per rank; core + index + optional MTP.
+                 * DFlash2 uses a bounded sliding window rather than an unbounded SDSA MTP layer. */
+                const char* da = rad_meta_gets(&meta_, "draft.architectures", "");
+                const bool has_df2 = (da && std::strstr(da, "DFlash2") != nullptr);
                 const int64_t core_layers = n_full > 0 ? n_full : 8;
                 const int64_t hd_sdsa     = actx.model_head_dim > 0 ? actx.model_head_dim : 256;
                 const int64_t idx_dim     = rad_meta_geti(&meta_, "dsa.index_head_dim", 128);
-                const int64_t mtp_layers  = (arch_probe_.draft_depth > 0 && cfg_.n_spec != 0) ? 1 : 0;
+                const int64_t mtp_layers  = (!has_df2 && arch_probe_.draft_depth > 0 && cfg_.n_spec != 0) ? 1 : 0;
                 const __int128 bpt =
                     (__int128)(core_layers + mtp_layers) * hd_sdsa * 4 +
-                    (__int128)(core_layers + 1) * std::max<int64_t>(0, idx_dim) * 2;
+                    (__int128)(core_layers + mtp_layers) * std::max<int64_t>(0, idx_dim) * 2;
                 actx.kv_bytes_per_tok_bf16 = bpt > (__int128)INT64_MAX ? INT64_MAX : (int64_t)bpt;
             } else if (arch_s == "gemma4") {
                 /* Gemma 4 global KV uses num_global_key_value_heads + global_head_dim (may differ
@@ -2595,15 +2598,21 @@ int Engine::declare() {
             __int128 fixed_seq = 0;
             if (n_linear > 0) {
                 const int64_t state_elt = (cfg_.state_cache_dtype == "f32" || cfg_.state_cache_dtype.empty()) ? 4 : 2;
-                const int64_t state_copies = (arch_probe_.draft_depth > 0 && cfg_.n_spec != 0) ? 2 : 1;
+                const int64_t eff_spec = cfg_.n_spec >= 0 ? cfg_.n_spec : arch_probe_.draft_depth;
+                const int64_t state_copies = (eff_spec > 0) ? 2 : 1;
                 if (arch_s == "mistrallarge5" || arch_s == "nemochonk_ktq") {
                     const int64_t gdp_h = rad_meta_geti(&meta_, "gdp.n_qk_heads",
                                                         rad_meta_geti(&meta_, "gdp.n_heads", 0));
                     const int64_t gdp_dk = rad_meta_geti(&meta_, "gdp.qk_head_dim", 128);
                     const int64_t gdp_dv = rad_meta_geti(&meta_, "gdp.v_head_dim", gdp_dk);
+                    const int64_t gdp_n  = std::max<int64_t>(1, rad_meta_geti(&meta_, "gdp.num_householder", 3));
                     if (gdp_h > 0 && gdp_dk > 0 && gdp_dv > 0) {
                         const int64_t gdp_h_rank = std::max<int64_t>(1, ceil_div_pos(gdp_h, tp_i));
-                        fixed_seq += (__int128)n_linear * state_copies * state_elt *
+                        const int64_t rec_max =
+                            std::max<int64_t>(1, (gdp_dv * gdp_dk) / (1 + gdp_n * (gdp_dk + gdp_dv + 1)));
+                        const int64_t gdp_copies =
+                            eff_spec > 0 ? std::min<int64_t>(3, 1 + ceil_div_pos(1 + eff_spec, rec_max)) : 1;
+                        fixed_seq += (__int128)n_linear * gdp_copies * state_elt *
                                      gdp_h_rank * gdp_dk * gdp_dv;
                     }
                 } else {

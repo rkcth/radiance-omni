@@ -4102,6 +4102,71 @@ void test_dflash(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStream_t s
             report("dflash_select(trilinear)", "dflash_select", ok && eq, eq ? 0.0 : 1.0, 0.0);
         }
     }
+
+    /* E2. dflash_select short_block strided output (M=4, steps=3, pitch=15 where 15 % 3 == 0) */
+    {
+        const int64_t M = 4, steps = 3, pitch = 15, K = 6, R = 8, V = 64;
+        std::vector<int32_t> hcand(static_cast<size_t>(M * steps * K));
+        for (auto& v : hcand) v = static_cast<int32_t>(rand_u32() % static_cast<uint32_t>(V));
+        std::vector<float> hunary(static_cast<size_t>(M * steps * K));
+        for (auto& v : hunary) v = rand_f32(3.0f);
+        std::vector<uint16_t> hhp(static_cast<size_t>(M * steps * R)),
+                              hpred(static_cast<size_t>(V * R)),
+                              hsucc(static_cast<size_t>(V * R));
+        for (auto& v : hhp)   v = rad_f32_to_bf16(rand_f32(1.0f));
+        for (auto& v : hpred) v = rad_f32_to_bf16(rand_f32(0.5f));
+        for (auto& v : hsucc) v = rad_f32_to_bf16(rand_f32(0.5f));
+        std::vector<int32_t> hanch = { 5, 19, 31, 47 };
+        std::vector<int32_t> htok_ref(static_cast<size_t>(M * pitch), -7),
+                             htok_bw(static_cast<size_t>(M * pitch), -7);
+
+        auto make_strided_tok = [&](void* ptr, int64_t cols) {
+            RadTensor t = make_2d(ptr, RAD_I32, M, cols);
+            t.stride[0] = pitch;
+            t.stride[1] = 1;
+            return t;
+        };
+        RadParam p[] = { P_I("M", M), P_I("steps", steps), P_I("top_k", K), P_I("rank", R),
+                         P_I("n_vocab", V), P_I("anchor_stride", 1), P_S("dtype", "bf16") };
+        RadTensor rt[] = { make_3d(hcand.data(), RAD_I32, M, steps, K),
+                           make_3d(hunary.data(), RAD_F32, M, steps, K),
+                           make_3d(hhp.data(), RAD_BF16, M, steps, R),
+                           make_1d(hanch.data(), RAD_I32, M),
+                           make_2d(hpred.data(), RAD_BF16, V, R),
+                           make_2d(hsucc.data(), RAD_BF16, V, R),
+                           make_strided_tok(htok_ref.data(), steps) };
+        RadArgs ra { rt, 7, p, 7, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        bool ok = launch_ref_ok(ref, "dflash_select", ra);
+        if (g_dry_run) {
+            report("dflash_select(short_block_strided)[dry]", "dflash_select", ok, 0.0, 0.0);
+        } else {
+            DevBuf dcand(hcand.size() * 4), dun(hunary.size() * 4), dhp(hhp.size() * 2),
+                   danch(hanch.size() * 4), dpred(hpred.size() * 2), dsucc(hsucc.size() * 2),
+                   dtok(htok_bw.size() * 4);
+            ok = ok && dcand.upload(hcand.data()) && dun.upload(hunary.data()) &&
+                 dhp.upload(hhp.data()) && danch.upload(hanch.data()) &&
+                 dpred.upload(hpred.data()) && dsucc.upload(hsucc.data()) &&
+                 dtok.upload(htok_bw.data());
+            /* Test BOTH bcol view ([M, steps] stride=[pitch,1]) and wide view ([M, pitch]). */
+            bool eq_all = true;
+            for (int64_t cols : { steps, pitch }) {
+                std::fill(htok_bw.begin(), htok_bw.end(), -7);
+                ok = ok && dtok.upload(htok_bw.data());
+                RadTensor bt[] = { make_3d(dcand.ptr, RAD_I32, M, steps, K),
+                                   make_3d(dun.ptr, RAD_F32, M, steps, K),
+                                   make_3d(dhp.ptr, RAD_BF16, M, steps, R),
+                                   make_1d(danch.ptr, RAD_I32, M),
+                                   make_2d(dpred.ptr, RAD_BF16, V, R),
+                                   make_2d(dsucc.ptr, RAD_BF16, V, R),
+                                   make_strided_tok(dtok.ptr, cols) };
+                RadArgs ba { bt, 7, p, 7, nullptr, 0, nullptr, 0, 1, -1, 0 };
+                ok = ok && launch_bw_ok(bw, "bw_dflash_select", ba, s) && dtok.download(htok_bw.data());
+                if (htok_bw != htok_ref) eq_all = false;
+            }
+            report("dflash_select(short_block_strided)", "dflash_select",
+                   ok && eq_all, eq_all ? 0.0 : 1.0, 0.0);
+        }
+    }
 }
 
 /* ================================================================== 8. HATS / CAST v3+ */
@@ -13444,6 +13509,215 @@ void test_nemochonk_ml5_sdsa_vision(const LoadedPlugin& bw, const LoadedPlugin& 
             ok = ok && (err <= 1.0);
         }
         report("gdp_update_k128_v128_optin_smem", "gdp_update", ok, err, 1.0);
+    }
+
+    /* 6c. gdp_update anchor 16-row two-factor-copy (K=128, V=64, n=3 -> 14 rec/copy, width=9) */
+    {
+        const int64_t H = 2, K = 128, V = 64, nh = 3, T = 16, N = 1, n_slots = 3, idx_w = 9;
+        std::vector<uint16_t> hq(static_cast<size_t>(T * H * K)),
+                              hk(static_cast<size_t>(T * H * nh * K)),
+                              hv(static_cast<size_t>(T * H * nh * V)),
+                              ha(static_cast<size_t>(T * H)),
+                              hb(static_cast<size_t>(T * H * nh));
+        for (auto& v : hq) v = rad_f32_to_bf16(rand_f32(0.4f));
+        for (auto& v : hk) v = rad_f32_to_bf16(rand_f32(0.4f));
+        for (auto& v : hv) v = rad_f32_to_bf16(rand_f32(0.4f));
+        for (auto& v : ha) v = rad_f32_to_bf16(rand_f32(0.3f));
+        for (auto& v : hb) v = rad_f32_to_bf16(rand_f32(0.3f));
+        std::vector<float> halog = { -1.1f, -0.8f }, hdtb = { 0.1f, -0.1f };
+        std::vector<float> st_ref(static_cast<size_t>(n_slots * H * V * K), 0.0f),
+                           st_bw(static_cast<size_t>(n_slots * H * V * K), 0.0f);
+        std::vector<int32_t> hidx9 = { 0, 0, 0, 1, 1, 1, 2, 2, 2 };
+        std::vector<int32_t> hidx6 = { 0, 0, 0, 1, 1, 1 };
+        std::vector<int32_t> hcu = { 0, static_cast<int32_t>(T) }, hna = { 0 }, hinit = { 0 };
+        std::vector<uint16_t> o_ref(static_cast<size_t>(T * H * V), 0),
+                              o_bw(static_cast<size_t>(T * H * V), 0);
+        const RadParam ps[] = {
+            P_I("M", T), P_I("heads", H), P_I("head_k", K), P_I("head_v", V),
+            P_I("householder", nh), P_F("scale", 1.0 / std::sqrt(static_cast<double>(K))),
+            P_F("l2_eps", 1e-6), P_S("dtype", "bf16"), P_S("mode", "verify"),
+            P_S("state_form", "anchor")
+        };
+        RadTensor rt[13] = {
+            make_2d(hq.data(), RAD_BF16, T, H * K), make_2d(hk.data(), RAD_BF16, T, H * nh * K),
+            make_2d(hv.data(), RAD_BF16, T, H * nh * V), make_2d(ha.data(), RAD_BF16, T, H),
+            make_2d(hb.data(), RAD_BF16, T, H * nh), make_1d(halog.data(), RAD_F32, H),
+            make_1d(hdtb.data(), RAD_F32, H), make_4d(st_ref.data(), RAD_F32, n_slots, H, V, K),
+            make_2d(hidx9.data(), RAD_I32, N, idx_w), make_1d(hcu.data(), RAD_I32, N + 1),
+            make_1d(hna.data(), RAD_I32, N), make_1d(hinit.data(), RAD_I32, N),
+            make_2d(o_ref.data(), RAD_BF16, T, H * V)
+        };
+        RadArgs ra{}; ra.t = rt; ra.n_t = 13; ra.p = ps; ra.n_p = 10;
+        bool ok = launch_ref_ok(ref, "gdp_update", ra);
+        DevBuf dq(hq.size() * 2), dk(hk.size() * 2), dv(hv.size() * 2), da(ha.size() * 2),
+               db(hb.size() * 2), dalog(halog.size() * 4), ddtb(hdtb.size() * 4),
+               dst(st_bw.size() * 4), didx9(hidx9.size() * 4), didx6(hidx6.size() * 4),
+               dcu(hcu.size() * 4), dna(hna.size() * 4), dinit(hinit.size() * 4),
+               d_o(o_bw.size() * 2);
+        dq.upload(hq.data()); dk.upload(hk.data()); dv.upload(hv.data()); da.upload(ha.data());
+        db.upload(hb.data()); dalog.upload(halog.data()); ddtb.upload(hdtb.data());
+        dst.upload(st_bw.data()); didx9.upload(hidx9.data()); didx6.upload(hidx6.data());
+        dcu.upload(hcu.data()); dna.upload(hna.data()); dinit.upload(hinit.data());
+        RadTensor bt[13] = {
+            make_2d(dq.ptr, RAD_BF16, T, H * K), make_2d(dk.ptr, RAD_BF16, T, H * nh * K),
+            make_2d(dv.ptr, RAD_BF16, T, H * nh * V), make_2d(da.ptr, RAD_BF16, T, H),
+            make_2d(db.ptr, RAD_BF16, T, H * nh), make_1d(dalog.ptr, RAD_F32, H),
+            make_1d(ddtb.ptr, RAD_F32, H), make_4d(dst.ptr, RAD_F32, n_slots, H, V, K),
+            make_2d(didx9.ptr, RAD_I32, N, idx_w), make_1d(dcu.ptr, RAD_I32, N + 1),
+            make_1d(dna.ptr, RAD_I32, N), make_1d(dinit.ptr, RAD_I32, N),
+            make_2d(d_o.ptr, RAD_BF16, T, H * V)
+        };
+        RadArgs ba{}; ba.t = bt; ba.n_t = 13; ba.p = ps; ba.n_p = 10;
+        /* Negative check: width=6 at T=16 must fail with RAD_E_SHAPE on both libref and libbw. */
+        rt[8] = make_2d(hidx6.data(), RAD_I32, N, 6);
+        const auto* r_gdp = ref.find_op("gdp_update");
+        const bool ref_reject_ok = r_gdp && (r_gdp->launch(&ra, nullptr) == RAD_E_SHAPE);
+        rt[8] = make_2d(hidx9.data(), RAD_I32, N, idx_w);
+        bt[8] = make_2d(didx6.ptr, RAD_I32, N, 6);
+        const auto* k_gdp = bw.find_kernel("bw_gdp_update");
+        const bool bw_reject_ok = g_dry_run ? (k_gdp != nullptr) : (k_gdp && (k_gdp->launch(&ba, s) == RAD_E_SHAPE));
+        bt[8] = make_2d(didx9.ptr, RAD_I32, N, idx_w);
+        ok = ok && ref_reject_ok && bw_reject_ok && launch_bw_ok(bw, "bw_gdp_update", ba, s);
+        double err = 0.0;
+        if (!g_dry_run) {
+            d_o.download(o_bw.data()); dst.download(st_bw.data());
+            err = std::max(bf16_ulp_check(o_ref, o_bw, 2.0, 5e-4),
+                           f32_rel_check(st_ref, st_bw, 5e-3, 1e-4));
+            ok = ok && (err <= 1.0);
+        }
+        report("gdp_update_anchor_16row_step1", "gdp_update", ok, err, 1.0);
+
+        /* Step 2-4: warm replay na=14 (fac0 boundary), na=15 (straddle), na=16 (straddle). */
+        for (int na_v : { 14, 15, 16 }) {
+            hna[0] = na_v;
+            hinit[0] = 1;
+            dna.upload(hna.data());
+            dinit.upload(hinit.data());
+            bool ok2 = ok && launch_ref_ok(ref, "gdp_update", ra) &&
+                       launch_bw_ok(bw, "bw_gdp_update", ba, s);
+            double err2 = 0.0;
+            if (!g_dry_run) {
+                d_o.download(o_bw.data()); dst.download(st_bw.data());
+                err2 = std::max(bf16_ulp_check(o_ref, o_bw, 2.0, 5e-4),
+                                f32_rel_check(st_ref, st_bw, 5e-3, 1e-4));
+                ok2 = ok2 && (err2 <= 1.0);
+            }
+            const char* cname = na_v == 14 ? "gdp_update_anchor_16row_na14"
+                              : (na_v == 15 ? "gdp_update_anchor_16row_na15"
+                                            : "gdp_update_anchor_16row_na16");
+            report(cname, "gdp_update", ok2, err2, 1.0);
+        }
+
+        /* Step 5: full 28-row capacity (14 in fac0 + 14 in fac1) with na=16 warm replay. */
+        {
+            const int64_t T28 = 28;
+            std::vector<uint16_t> hq28(static_cast<size_t>(T28 * H * K)),
+                                  hk28(static_cast<size_t>(T28 * H * nh * K)),
+                                  hv28(static_cast<size_t>(T28 * H * nh * V)),
+                                  ha28(static_cast<size_t>(T28 * H)),
+                                  hb28(static_cast<size_t>(T28 * H * nh)),
+                                  o28_ref(static_cast<size_t>(T28 * H * V), 0),
+                                  o28_bw(static_cast<size_t>(T28 * H * V), 0);
+            for (auto& v : hq28) v = rad_f32_to_bf16(rand_f32(0.4f));
+            for (auto& v : hk28) v = rad_f32_to_bf16(rand_f32(0.4f));
+            for (auto& v : hv28) v = rad_f32_to_bf16(rand_f32(0.4f));
+            for (auto& v : ha28) v = rad_f32_to_bf16(rand_f32(0.3f));
+            for (auto& v : hb28) v = rad_f32_to_bf16(rand_f32(0.3f));
+            std::vector<int32_t> hcu28 = { 0, static_cast<int32_t>(T28) };
+            const RadParam ps28[] = {
+                P_I("M", T28), P_I("heads", H), P_I("head_k", K), P_I("head_v", V),
+                P_I("householder", nh), P_F("scale", 1.0 / std::sqrt(static_cast<double>(K))),
+                P_F("l2_eps", 1e-6), P_S("dtype", "bf16"), P_S("mode", "verify"),
+                P_S("state_form", "anchor")
+            };
+            RadTensor rt28[13] = {
+                make_2d(hq28.data(), RAD_BF16, T28, H * K),
+                make_2d(hk28.data(), RAD_BF16, T28, H * nh * K),
+                make_2d(hv28.data(), RAD_BF16, T28, H * nh * V),
+                make_2d(ha28.data(), RAD_BF16, T28, H),
+                make_2d(hb28.data(), RAD_BF16, T28, H * nh),
+                make_1d(halog.data(), RAD_F32, H), make_1d(hdtb.data(), RAD_F32, H),
+                make_4d(st_ref.data(), RAD_F32, n_slots, H, V, K),
+                make_2d(hidx9.data(), RAD_I32, N, idx_w), make_1d(hcu28.data(), RAD_I32, N + 1),
+                make_1d(hna.data(), RAD_I32, N), make_1d(hinit.data(), RAD_I32, N),
+                make_2d(o28_ref.data(), RAD_BF16, T28, H * V)
+            };
+            RadArgs ra28{}; ra28.t = rt28; ra28.n_t = 13; ra28.p = ps28; ra28.n_p = 10;
+            DevBuf dq28(hq28.size() * 2), dk28(hk28.size() * 2), dv28(hv28.size() * 2),
+                   da28(ha28.size() * 2), db28(hb28.size() * 2), dcu28(hcu28.size() * 4),
+                   do28(o28_bw.size() * 2);
+            dq28.upload(hq28.data()); dk28.upload(hk28.data()); dv28.upload(hv28.data());
+            da28.upload(ha28.data()); db28.upload(hb28.data()); dcu28.upload(hcu28.data());
+            RadTensor bt28[13] = {
+                make_2d(dq28.ptr, RAD_BF16, T28, H * K),
+                make_2d(dk28.ptr, RAD_BF16, T28, H * nh * K),
+                make_2d(dv28.ptr, RAD_BF16, T28, H * nh * V),
+                make_2d(da28.ptr, RAD_BF16, T28, H),
+                make_2d(db28.ptr, RAD_BF16, T28, H * nh),
+                make_1d(dalog.ptr, RAD_F32, H), make_1d(ddtb.ptr, RAD_F32, H),
+                make_4d(dst.ptr, RAD_F32, n_slots, H, V, K),
+                make_2d(didx9.ptr, RAD_I32, N, idx_w), make_1d(dcu28.ptr, RAD_I32, N + 1),
+                make_1d(dna.ptr, RAD_I32, N), make_1d(dinit.ptr, RAD_I32, N),
+                make_2d(do28.ptr, RAD_BF16, T28, H * V)
+            };
+            RadArgs ba28{}; ba28.t = bt28; ba28.n_t = 13; ba28.p = ps28; ba28.n_p = 10;
+            bool ok28 = ok && launch_ref_ok(ref, "gdp_update", ra28) &&
+                        launch_bw_ok(bw, "bw_gdp_update", ba28, s);
+            double err28 = 0.0;
+            if (!g_dry_run) {
+                do28.download(o28_bw.data()); dst.download(st_bw.data());
+                err28 = std::max(bf16_ulp_check(o28_ref, o28_bw, 2.0, 5e-4),
+                                 f32_rel_check(st_ref, st_bw, 5e-3, 1e-4));
+                ok28 = ok28 && (err28 <= 1.0);
+            }
+            report("gdp_update_anchor_28row_na16", "gdp_update", ok28, err28, 1.0);
+        }
+
+        /* Step 6: 16-row fused-conv (cslen=18) cold + warm na=15 straddling parity vs libref. */
+        {
+            const int64_t conv_dim = H * K + H * nh * K + H * nh * V, cslen = 18;
+            std::vector<uint16_t> hcw(static_cast<size_t>(conv_dim * 4)),
+                                  cs_ref(static_cast<size_t>(conv_dim * cslen), 0),
+                                  cs_bw(static_cast<size_t>(conv_dim * cslen), 0);
+            for (auto& v : hcw) v = rad_f32_to_bf16(rand_f32(0.25f));
+            std::vector<int32_t> hcidx = { 0 }, hna_c = { 1 }, hinit_c = { 0 };
+            std::fill(st_ref.begin(), st_ref.end(), 0.0f);
+            std::fill(st_bw.begin(), st_bw.end(), 0.0f);
+            dst.upload(st_bw.data());
+            DevBuf dcw(hcw.size() * 2), dcs(cs_bw.size() * 2), dcidx(4);
+            dcw.upload(hcw.data()); dcs.upload(cs_bw.data()); dcidx.upload(hcidx.data());
+            dna.upload(hna_c.data()); dinit.upload(hinit_c.data());
+            RadTensor rtf[16] = {
+                rt[0], rt[1], rt[2], rt[3], rt[4], rt[5], rt[6], rt[7], rt[8], rt[9],
+                make_1d(hna_c.data(), RAD_I32, N), make_1d(hinit_c.data(), RAD_I32, N), rt[12],
+                make_2d(hcw.data(), RAD_BF16, conv_dim, 4),
+                make_3d(cs_ref.data(), RAD_BF16, 1, conv_dim, cslen),
+                make_1d(hcidx.data(), RAD_I32, N)
+            };
+            RadTensor btf[16] = {
+                bt[0], bt[1], bt[2], bt[3], bt[4], bt[5], bt[6], bt[7], bt[8], bt[9],
+                bt[10], bt[11], bt[12],
+                make_2d(dcw.ptr, RAD_BF16, conv_dim, 4),
+                make_3d(dcs.ptr, RAD_BF16, 1, conv_dim, cslen),
+                make_1d(dcidx.ptr, RAD_I32, N)
+            };
+            RadArgs raf{}; raf.t = rtf; raf.n_t = 16; raf.p = ps; raf.n_p = 10;
+            RadArgs baf{}; baf.t = btf; baf.n_t = 16; baf.p = ps; baf.n_p = 10;
+            bool okf = launch_ref_ok(ref, "gdp_update", raf) &&
+                       launch_bw_ok(bw, "bw_gdp_update", baf, s);
+            hna_c[0] = 15; hinit_c[0] = 1;
+            dna.upload(hna_c.data()); dinit.upload(hinit_c.data());
+            okf = okf && launch_ref_ok(ref, "gdp_update", raf) &&
+                  launch_bw_ok(bw, "bw_gdp_update", baf, s);
+            double errf = 0.0;
+            if (!g_dry_run) {
+                d_o.download(o_bw.data()); dst.download(st_bw.data());
+                errf = std::max(bf16_ulp_check(o_ref, o_bw, 2.0, 5e-4),
+                                f32_rel_check(st_ref, st_bw, 5e-3, 1e-4));
+                okf = okf && (errf <= 1.0);
+            }
+            report("gdp_update_anchor_16row_fused_conv_na15", "gdp_update", okf, errf, 1.0);
+        }
     }
 
     /* 7. dsa_quant (n=128 warp + n=512 CTA) */

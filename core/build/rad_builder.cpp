@@ -9,6 +9,7 @@
  * which makes fusion a selection rather than a compiler pass (spec §2.3).
  */
 #include "rad_build.h"
+#include "rad_gdn_anchor.h"
 #include "kvstream/bringup.h"
 #include "lora/lora.h"
 #include "../device/device.h"
@@ -3064,14 +3065,69 @@ void Builder::finish_kv_groups() {
                                              rad_kv_group_row_elems(&d)) * n_bound;
                 gi.bytes_per_state = 0;
                 break;
-            case RAD_KV_LINEAR:
+            case RAD_KV_LINEAR: {
                 /* Per sequence, fixed size (32 heads of 128x128 fp32 is 2 MiB a layer), so it
                  * cannot be snapshotted per block (spec §7.3). */
                 gi.bytes_per_block = 0;
                 gi.bytes_per_state = rad_dtype_bytes(
                     d.dtype, elem_n_head * (d.state_dim[0] ? d.state_dim[0] : 1)
                                          * (d.state_dim[1] ? d.state_dim[1] : 1)) * n_bound;
+                /* Derive per-group anchor capacity strictly from declared active anchor ops bound
+                 * to this KV group's layers (falling back to shape match only for weightless
+                 * synthetic test ops). Only upgraded `gdp_update` supports 2 factor copies
+                 * (state_copies = 3 at n_spec >= 14); OOT `nemo_gdp_update_rsplit` and GDN stay
+                 * strictly at 1 factor copy (state_copies = 2, tree compaction untouched). */
+                int64_t group_cap = 0;
+                auto op_matches_group = [&](const OpInfo& o) -> bool {
+                    if (!o.weights.empty() && !gi.layers.empty()) {
+                        for (rad_weight wh : o.weights) {
+                            if (wh > 0 && (size_t)wh < prog_.weights.size()) {
+                                const int32_t wl = prog_.weights[(size_t)wh].decl.group.layer;
+                                if (wl >= 0 && std::find(gi.layers.begin(), gi.layers.end(), wl) !=
+                                                   gi.layers.end())
+                                    return true;
+                            }
+                        }
+                        return false;
+                    }
+                    return true;
+                };
+                for (const OpInfo& o : prog_.ops) {
+                    if (o.optional_declined || o.lora_declined) continue;
+                    const char* form = o.base.get_s("state_form");
+                    if (!form || std::strcmp(form, "anchor") != 0) continue;
+                    if (!op_matches_group(o)) continue;
+                    if (o.op == "gdp_update" || o.op == "nemo_gdp_update_rsplit") {
+                        long long heads = 0, hk = 0, hv = 0, nh = 0;
+                        if (!o.base.get_i("head_k", &hk) || !o.base.get_i("head_v", &hv) ||
+                            !o.base.get_i("householder", &nh) || nh <= 0)
+                            continue;
+                        o.base.get_i("heads", &heads);
+                        if (hv != d.state_dim[0] || hk != d.state_dim[1]) continue;
+                        if (heads > 0 && heads != elem_n_head) continue;
+                        const int64_t rlen = 1 + nh * (hk + hv + 1);
+                        const int64_t rec = rlen > 0 ? (hv * hk) / rlen : 0;
+                        if (rec > 0) {
+                            if (gi.anchor_rec_per_slot == 0 || rec < gi.anchor_rec_per_slot)
+                                gi.anchor_rec_per_slot = rec;
+                            const int64_t op_cap = (o.op == "gdp_update") ? 2 : 1;
+                            group_cap = (group_cap == 0) ? op_cap : std::min(group_cap, op_cap);
+                        }
+                    } else if (o.op.rfind("gdn_", 0) == 0) {
+                        long long hk = 0, hv = 0;
+                        if (!o.base.get_i("head_k", &hk) || !o.base.get_i("head_v", &hv)) continue;
+                        if (hv != d.state_dim[0] || hk != d.state_dim[1]) continue;
+                        const int64_t rec = rad_gdn_anchor_tmax(hk, hv);
+                        if (rec > 0) {
+                            if (gi.anchor_rec_per_slot == 0 || rec < gi.anchor_rec_per_slot)
+                                gi.anchor_rec_per_slot = rec;
+                            group_cap = (group_cap == 0) ? 1 : std::min<int64_t>(group_cap, 1);
+                        }
+                    }
+                }
+                if (group_cap > 0) gi.anchor_max_factor_copies = group_cap;
                 break;
+            }
             case RAD_KV_CONV: {
                 /* A rolling window of conv_width-1 + max_spec entries, so a speculative rejection
                  * moves the read offset instead of recomputing (spec §10). Must be exactly

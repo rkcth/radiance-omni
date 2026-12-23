@@ -343,6 +343,12 @@ struct KVGroupInfo {
     /* Bound only at meta.n_layers and above: the drafter's own cache, which no trunk layer reads.
      * Set at declare (Builder::finish_kv_groups). */
     bool            drafter = false;
+    /* RAD_KV_LINEAR under anchor speculation: replay records held per factor copy (> 0 when
+     * matched to an anchor-form recurrent op) and maximum factor copies the kernel supports (2 for
+     * GDP anchor -> state_copies <= 3, width <= 9; 1 for GDN anchor so GDN stays at state_copies = 2
+     * and tree compaction is untouched). */
+    int64_t         anchor_rec_per_slot = 0;
+    int64_t         anchor_max_factor_copies = 1;
 };
 
 /* A RAD_KV_CONV group's window in entries: conv_width - 1 of history plus one per speculative

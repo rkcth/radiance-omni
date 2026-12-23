@@ -207,13 +207,24 @@ int KVManager::plan_groups(const std::vector<KVGroupInfo>& groups, const Config&
                       * p.n_layers;
                 /* Speculation: a verify folds 1 + n_spec tokens into the state before acceptance
                  * is known (see KVGroupPlan::state_copies). One state per candidate would cost
-                 * gigabytes a sequence. libr4d instead keeps one committed state plus each token's
-                 * rank-1 update factors (normalised k, v, decay, beta): RU_TMAX *
-                 * (4*head_k + head_v + 8) floats a head against head_v * head_k for the state, so
-                 * they fit in a second slot, and the next step replays the accepted prefix from
-                 * them. The engine zeroes both slots when handed out (a zero factor replays as the
-                 * identity) and makes state_index wide enough to name them. */
-                p.state_copies = cfg.n_spec > 0 ? 2 : 1;
+                 * gigabytes a sequence. libr4d instead keeps one committed state (copy 0) plus
+                 * each token's rank-1 update factors in copy 1 (and copy 2 strictly for GDP anchor
+                 * groups whose 1 + n_spec exceeds one copy's record capacity; GDN stays at 2
+                 * copies so tree compaction is untouched). The engine zeroes all copies when
+                 * handed out (a zero factor replays as the identity) and makes state_index wide
+                 * enough to name them. */
+                if (cfg.n_spec > 0) {
+                    int64_t fac_copies = 1;
+                    if (g.anchor_rec_per_slot > 0 && g.anchor_max_factor_copies > 1) {
+                        fac_copies = ceil_div(1 + (int64_t)cfg.n_spec, g.anchor_rec_per_slot);
+                        if (fac_copies < 1) fac_copies = 1;
+                        if (fac_copies > g.anchor_max_factor_copies)
+                            fac_copies = g.anchor_max_factor_copies;
+                    }
+                    p.state_copies = 1 + fac_copies;
+                } else {
+                    p.state_copies = 1;
+                }
             }
             if (p.bytes_per_state <= 0) {
                 RAD_ERR("KV group '%s': per-sequence state computes to 0", p.name.c_str());

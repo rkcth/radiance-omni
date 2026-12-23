@@ -911,8 +911,8 @@ __global__ __launch_bounds__(kGdpThreads) void bw_gdp_kernel(BwGdpParams p) {
     const int64_t na = p.accepted
         ? bw::ld_int(p.acc_v.dtype, p.accepted, bw::offlin(p.acc_v, s))
         : 1;
-    if (na < 1 || na > p.width) return;
-    if (p.verify && (e0 - b0) > p.width) return;
+    if (!p.anchor && (na < 1 || na > p.width)) return;
+    if (p.verify && !p.anchor && (e0 - b0) > p.width) return;
 
     const bool warm = !p.init || (bw::ld_int(p.init_v.dtype, p.init, bw::offlin(p.init_v, s)) != 0);
     const int64_t cslot = p.has_conv
@@ -924,10 +924,24 @@ __global__ __launch_bounds__(kGdpThreads) void bw_gdp_kernel(BwGdpParams p) {
             static_cast<const int32_t*>(p.idx)[s * p.idx_s0 + col * p.idx_s1]);
     };
 
+    const int64_t R = 1 + n * (K + V + 1);
+    const int64_t rmax = VK / R;
+    const int64_t fcopies = (p.width >= 7) ? 2 : 1;
+    const int64_t total_max = fcopies * rmax;
+    const int64_t slen = e0 - b0;
+    const bool need_fac1 = p.anchor && (slen > rmax || (warm && na > rmax));
+
+    const bool anchor_cap_bad = p.anchor &&
+        (p.width < 4 || rmax < 1 || slen > total_max || na < 0 || na > total_max ||
+         (need_fac1 && p.width < 7));
+
     const int64_t read_slot = p.anchor ? get_slot(0) : get_slot(p.verify ? (na - 1) : 0);
-    const int64_t fac_slot  = p.anchor ? get_slot(3) : 0;
-    const bool bad_slot = (read_slot < 0 || read_slot >= p.slots)
-                       || (p.anchor && (fac_slot < 0 || fac_slot >= p.slots))
+    const int64_t fac0_slot = (p.anchor && p.width >= 4) ? get_slot(3) : -1;
+    const int64_t fac1_slot = (p.anchor && p.width >= 7) ? get_slot(6) : -1;
+    const bool bad_slot = anchor_cap_bad
+                       || (read_slot < 0 || read_slot >= p.slots)
+                       || (p.anchor && (fac0_slot < 0 || fac0_slot >= p.slots))
+                       || (need_fac1 && (fac1_slot < 0 || fac1_slot >= p.slots))
                        || (p.has_conv && (cslot < 0 || cslot >= p.cslots));
     if (bad_slot) {
         for (int64_t t = b0; t < e0; ++t) {
@@ -948,12 +962,7 @@ __global__ __launch_bounds__(kGdpThreads) void bw_gdp_kernel(BwGdpParams p) {
     const int64_t ch_tot   = K + n * K + n * V;
     const int64_t conv_off = p.accepted ? (na - 1) : 0;
 
-    /* Validate ALL capacity invariants BEFORE any cstate/state mutation (no partial writes). */
-    if (p.anchor) {
-        const int64_t rec_len = 1 + n * (K + V + 1);
-        const int64_t rec_max = VK / rec_len;
-        if (rec_max < 1 || (e0 - b0) > rec_max || na > rec_max) return;
-    }
+    /* Validate remaining conv invariants BEFORE any cstate/state mutation (no partial writes). */
     if (p.has_conv) {
         if (conv_off < 0 || conv_off + 3 > p.cslen) return;
         if (p.accepted && (2 + (e0 - b0)) > p.cslen) return;
@@ -987,24 +996,25 @@ __global__ __launch_bounds__(kGdpThreads) void bw_gdp_kernel(BwGdpParams p) {
     }
     __syncthreads();
 
-    const int64_t R = 1 + n * (K + V + 1);
     const int64_t ch_q0 = h * K;
     const int64_t ch_k0 = p.H * K + h * n * K;
     const int64_t ch_v0 = p.H * K + p.H * n * K + h * n * V;
 
-    /* Anchor mode: replay first `na` records, commit anchor. */
+    /* Anchor mode: replay first `na` records (per-record fac0/fac1 routing), commit anchor. */
     if (p.anchor) {
         if (warm) {
             for (int64_t ri = 0; ri < na; ++ri) {
-                const int64_t base = ri * R;
-                const float alpha = expf(gdp_rec_get(p, fac_slot, h, base));
+                const int64_t fslot = (ri < rmax) ? fac0_slot : fac1_slot;
+                const int64_t loc   = (ri < rmax) ? ri : (ri - rmax);
+                const int64_t base  = loc * R;
+                const float alpha = expf(gdp_rec_get(p, fslot, h, base));
                 for (int64_t i = tid; i < VK; i += kGdpThreads) S[i] *= alpha;
                 __syncthreads();
                 for (int64_t j = 0; j < n; ++j) {
                     const int64_t kb = base + 1 + j * (K + V + 1);
-                    if (tid < K) s_qk[tid] = gdp_rec_get(p, fac_slot, h, kb + tid);
-                    if (tid < V) s_vv[tid] = gdp_rec_get(p, fac_slot, h, kb + K + tid);
-                    const float bt = gdp_rec_get(p, fac_slot, h, kb + K + V);
+                    if (tid < K) s_qk[tid] = gdp_rec_get(p, fslot, h, kb + tid);
+                    if (tid < V) s_vv[tid] = gdp_rec_get(p, fslot, h, kb + K + tid);
+                    const float bt = gdp_rec_get(p, fslot, h, kb + K + V);
                     __syncthreads();
                     gdp_rank1_update(S, s_qk, s_vv, bt, K, V);
                 }
@@ -1020,11 +1030,13 @@ __global__ __launch_bounds__(kGdpThreads) void bw_gdp_kernel(BwGdpParams p) {
     /* Main token loop over [b0, e0). */
     for (int64_t t = b0; t < e0; ++t) {
         const int64_t ti = t - b0;
+        const int64_t fslot = (ti < rmax) ? fac0_slot : fac1_slot;
+        const int64_t loc   = (ti < rmax) ? ti : (ti - rmax);
         gdp_eval_ab_block(p, t, h, s_ab);
         const float decay = s_ab[0];
         const float alpha = expf(decay);
 
-        if (p.anchor && tid == 0) gdp_rec_put(p, fac_slot, h, ti * R, decay);
+        if (p.anchor && tid == 0) gdp_rec_put(p, fslot, h, loc * R, decay);
         for (int64_t i = tid; i < VK; i += kGdpThreads) S[i] *= alpha;
         __syncthreads();
 
@@ -1066,10 +1078,10 @@ __global__ __launch_bounds__(kGdpThreads) void bw_gdp_kernel(BwGdpParams p) {
             __syncthreads();
 
             if (p.anchor) {
-                const int64_t kb = ti * R + 1 + j * (K + V + 1);
-                if (tid < K) gdp_rec_put(p, fac_slot, h, kb + tid, s_qk[tid]);
-                if (tid < V) gdp_rec_put(p, fac_slot, h, kb + K + tid, s_vv[tid]);
-                if (tid == 0) gdp_rec_put(p, fac_slot, h, kb + K + V, bt);
+                const int64_t kb = loc * R + 1 + j * (K + V + 1);
+                if (tid < K) gdp_rec_put(p, fslot, h, kb + tid, s_qk[tid]);
+                if (tid < V) gdp_rec_put(p, fslot, h, kb + K + tid, s_vv[tid]);
+                if (tid == 0) gdp_rec_put(p, fslot, h, kb + K + V, bt);
             }
             gdp_rank1_update(S, s_qk, s_vv, bt, K, V);
         }
@@ -1287,7 +1299,11 @@ static int gdp_launch_common(const RadArgs* a, RadStream s, int acc_at, bool ver
     p.slots = state.shape[0];
     if (anchor) {
         const int64_t R = 1 + n * (K + V + 1);
-        if (p.width < 4 || (V * K / R) < 1) return RAD_E_SHAPE;
+        const int64_t rmax = (V * K) / R;
+        const int64_t fcopies = (p.width >= 7) ? 2 : 1;
+        const int64_t total_max = fcopies * rmax;
+        if (p.width < 4 || rmax < 1) return RAD_E_SHAPE;
+        if (p.T > p.N * total_max) return RAD_E_SHAPE;
     }
 
     p.alog    = alog.data;

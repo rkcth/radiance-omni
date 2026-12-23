@@ -193,19 +193,58 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
     verify_rows_ = RAD_SCHED_MAX_SPEC + 1;
     for (const OpInfo& o : prog.ops) {
         if (o.optional_declined || o.lora_declined) continue;
-        if (o.op.rfind("gdn_", 0) != 0) continue;
         const char* form = o.base.get_s("state_form");
-        long long hk = 0, hv = 0;
-        if (!form || std::strcmp(form, "anchor") != 0 || !o.base.get_i("head_k", &hk) ||
-            !o.base.get_i("head_v", &hv))
-            continue;
-        const int64_t tmax = rad_gdn_anchor_tmax(hk, hv);
-        if (tmax > 0 && tmax < verify_rows_) verify_rows_ = (int)tmax;
+        if (!form || std::strcmp(form, "anchor") != 0) continue;
+        if (o.op.rfind("gdn_", 0) == 0) {
+            long long hk = 0, hv = 0;
+            if (!o.base.get_i("head_k", &hk) || !o.base.get_i("head_v", &hv)) continue;
+            const int64_t tmax = rad_gdn_anchor_tmax(hk, hv);
+            if (tmax > 0 && tmax < verify_rows_) verify_rows_ = (int)tmax;
+        } else if (o.op == "gdp_update" || o.op == "nemo_gdp_update_rsplit") {
+            long long hk = 0, hv = 0, nh = 0, heads = 0;
+            if (!o.base.get_i("head_k", &hk) || !o.base.get_i("head_v", &hv) ||
+                !o.base.get_i("householder", &nh) || nh <= 0)
+                continue;
+            const int64_t rlen = 1 + nh * (hk + hv + 1);
+            const int64_t rec_max = rlen > 0 ? (hv * hk) / rlen : 0;
+            if (rec_max <= 0) continue;
+            int64_t fac_copies = 1;
+            if (o.op == "gdp_update") {
+                o.base.get_i("heads", &heads);
+                for (size_t gi = 0; gi < prog.kv_groups.size(); ++gi) {
+                    const auto& ginfo = prog.kv_groups[gi];
+                    const auto& d = ginfo.decl;
+                    if (d.kind != RAD_KV_LINEAR) continue;
+                    if (!o.weights.empty() && !ginfo.layers.empty()) {
+                        bool layer_hit = false;
+                        for (rad_weight wh : o.weights) {
+                            if (wh > 0 && (size_t)wh < prog.weights.size()) {
+                                const int32_t wl = prog.weights[(size_t)wh].decl.group.layer;
+                                if (wl >= 0 && std::find(ginfo.layers.begin(), ginfo.layers.end(),
+                                                         wl) != ginfo.layers.end()) {
+                                    layer_hit = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!layer_hit) continue;
+                    }
+                    if (d.state_dim[0] == hv && d.state_dim[1] == hk &&
+                        (heads <= 0 || d.n_head_kv == heads)) {
+                        const int64_t w = kv ? kv->state_index_width((int32_t)gi) : 0;
+                        fac_copies = (w >= 7) ? 2 : 1;
+                        break;
+                    }
+                }
+            }
+            const int64_t tmax = fac_copies * rec_max;
+            if (tmax > 0 && tmax < verify_rows_) verify_rows_ = (int)tmax;
+        }
     }
     const int req_spec = std::max(cfg_.n_spec, cfg_.draft_suffix ? cfg_.draft_suffix_max : 0);
     if (req_spec + 1 > verify_rows_)
-        RAD_WARN("speculation: a gated-delta-net state keeps replay records for %d verified row(s) "
-                 "a sequence (abi/rad_gdn_anchor.h), so a step verifies at most %d draft(s); the "
+        RAD_WARN("speculation: a linear-attention anchor state keeps replay records for %d "
+                 "verified row(s) a sequence, so a step verifies at most %d draft(s); the "
                  "window of %d (--num-speculative-tokens, --draft-suffix-max) is cut to that",
                  verify_rows_, verify_rows_ - 1, req_spec);
 

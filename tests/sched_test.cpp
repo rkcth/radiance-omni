@@ -11855,6 +11855,50 @@ TEST(a_suffix_chain_is_cut_to_the_rows_an_anchor_state_keeps) {
     }
 }
 
+TEST(gdp_anchor_verify_rows_scales_with_factor_copies) {
+    /* GDP anchor at K=128, V=64, n=3 holds 14 records per factor copy: with 1 factor copy
+     * (width=6) verify_rows_ caps at 14 (13 drafts); with 2 factor copies (width=9) verify_rows_
+     * expands to 28 (allowing 24 drafts untouched). */
+    for (const bool two_copies : { false, true }) {
+        Fixture f;
+        suffix_setup(f, 3, 24);
+        KVGroupInfo gdp;
+        gdp.name = "gdp";
+        gdp.decl.kind = RAD_KV_LINEAR;
+        gdp.decl.dtype = RAD_F32;
+        gdp.decl.n_head_kv = 2;
+        gdp.decl.state_dim[0] = 64;
+        gdp.decl.state_dim[1] = 128;
+        gdp.layers = { 0 };
+        gdp.anchor_rec_per_slot = 14;
+        gdp.anchor_max_factor_copies = two_copies ? 2 : 1;
+        f.prog.kv_groups.push_back(gdp);
+        f.kv.setup(f.prog.kv_groups, f.cfg.max_ctx, 4096, 64);
+        f.kv.sidx_width = two_copies ? 9 : 6;
+
+        OpInfo op;
+        op.op = "gdp_update";
+        op.base.set_i("heads", 2);
+        op.base.set_i("head_k", 128);
+        op.base.set_i("head_v", 64);
+        op.base.set_i("householder", 3);
+        op.base.set_s("state_form", "anchor");
+        f.prog.ops.push_back(op);
+
+        CHECK_OK(f.start());
+        const uint64_t a = ngram_cycle_request(f);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(100);
+        CHECK_OK(f.sch.set_draft(a, kHeadDraft, 3));
+        const RadBatch* b = f.sch.step();
+        REQUIRE(b != nullptr);
+        const int want = two_copies ? 24 : 13;
+        CHECK_EQ(b->n_spec, want);
+        CHECK_EQ(b->n_tok, (int64_t)want + 1);
+        CHECK(f.sch.plan().e[0].suffix);
+    }
+}
+
 /* #1367: fail_media_item fails only the request(s) owning an unencodable media item, leaving
  * unrelated requests running cleanly. */
 TEST(fail_media_item_isolates_bad_request) {
