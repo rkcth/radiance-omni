@@ -115,6 +115,7 @@
 #define RAD_BLOCK_DFLASH2_KTQ_H
 
 #include <arch/rad_block_dflash_common.h>
+#include <arch/rad_block_hc.h>
 #include <rad_spechub.h>   /* RAD_MTP_COUPLE_*: the coupling wire (--draft-coupling) */
 #include "ktq_fuse.h"
 #include "ktq_host_table.h"
@@ -436,6 +437,14 @@ struct Dflash2 {
     /* --draft-coupling: the sampled walk after the greedy one (dflash_couple_propose), for the
      * drafter's block and its short one. 0 when the coupling is off. */
     rad_op op_couple = 0, op_couple_lo = 0;
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY -- DO NOT UPSTREAM: Activity-Routed DFlash2 `sel_h` control vector hooks
+     * (Phase 2A: strictly post-final-norm `site == g.n_layer`; 0 ops & 0 buffers when absent). */
+    rad_buf        b_draft_cast_on = 0;
+    rad_buf        b_draft_proj_on = 0;
+    HcDraftCastAdd draft_cast_add_sel{};
+    HcDraftProjAdd draft_proj_add_sel{};
+#endif
     /* The short block: kShortBlock rows (depth 3, the window that pays at many sequences), when
      * the drafter's own block is longer (rad_drafter_short_block). */
     static constexpr int64_t kShortBlock = 4;
@@ -449,7 +458,7 @@ struct Dflash2 {
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& c, int base_layer,
                  rad_kvgroup group, rad_weight tok_embd, const char* ck_prefix,
-                 const char* ck_lm, const Wire& wire);
+                 const char* ck_lm, const Wire& wire, const RadControlVector* cv = nullptr);
     /* The context pass, one row per committed token; `batch` carries those rows and the draft KV
      * group's slot mapping. */
     void context(RadCtx* c, const RadBatch* batch) const;
@@ -466,7 +475,9 @@ private:
 
 inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& c,
                             int base_layer, rad_kvgroup group, rad_weight tok_embd,
-                            const char* ck, const char* ck_lm, const Wire& wire) {
+                            const char* ck, const char* ck_lm, const Wire& wire,
+                            const RadControlVector* cv) {
+    (void) cv;
     g = geom; cfg = c; w = wire; first_layer = base_layer; kv = group; w_tok = tok_embd;
     if (!ck || (!ck_lm && !w_thead) || !w_tok) return RAD_E_INVAL;
     if (g.n_layer <= 0 || g.n_layer > MAX_LAYERS) {
@@ -1129,6 +1140,36 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
                       RAD_NOWEIGHTS),
                   {w.h}, {w.sel_h});
 
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY -- DO NOT UPSTREAM: Activity-Routed DFlash2 `sel_h` control vector hook
+     * (Phase 2A: strictly post-final-norm site == g.n_layer; preserves 100% of conv fusions).
+     * Preflight descriptor geometry before declaring derived masks so mismatches never leave
+     * orphan buffers, and propagate mask-declaration failures cleanly. */
+    b_draft_cast_on = 0;
+    b_draft_proj_on = 0;
+    draft_cast_add_sel = HcDraftCastAdd{};
+    draft_proj_add_sel = HcDraftProjAdd{};
+    if (!cfg.lili && cv) {
+        HcDraftCvecDesc dcv{};
+        if (hc_read_draft_cvec(cv, &dcv) &&
+            dcv.n_embd == g.n_embd && dcv.n_draft_layers == g.n_layer &&
+            g.n_layer >= dcv.site_first && g.n_layer <= dcv.site_last) {
+            if ((dcv.flags & 1u) != 0u) {
+                b_draft_cast_on = HcDraftCastAdd::declare_mask(b, nm.f("df_cast_on"), srows, g.n_embd, cv);
+                if (!b_draft_cast_on) return RAD_E_INVAL;
+                RAD_ARCH_TRY(draft_cast_add_sel.declare(b, nm.f("dflash.sel_cast_add"), g, srows,
+                                                        g.n_layer, cv, b_draft_cast_on, w.sel_h));
+            }
+            if ((dcv.flags & 2u) != 0u) {
+                b_draft_proj_on = HcDraftProjAdd::declare_mask(b, nm.f("df_proj_on"), srows, g.n_embd, cv);
+                if (!b_draft_proj_on) return RAD_E_INVAL;
+                RAD_ARCH_TRY(draft_proj_add_sel.declare(b, nm.f("dflash.sel_proj_add"), g, srows,
+                                                        g.n_layer, cv, b_draft_proj_on, w.sel_h));
+            }
+        }
+    }
+#endif
+
     /* Fused DFlash2 conv delta ops (dflash_conv_had_quant_i8g, dflash_conv_quant_fp8,
      * dflash_conv_add_rmsnorm). Controlled by KTQ_FUSE_DFLASH_CONV (default ON; =0 reverts to
      * unfused dflash_conv + op_qh2 / add_rmsnorm). */
@@ -1675,6 +1716,16 @@ inline void Dflash2::step(RadCtx* c, const RadBatch* batch) const {
     RAD_ISSUE_N(c, op_gather, S, RAD_B(cur_h), praw(batch->out_ids, RAD_I32, S), brows(w.sel_h, S));
     if (cfg.lili) return;   /* the plugin's correlator takes sel_h from here */
 
+#ifdef RAD_OMNI_ONLY
+    std::unique_ptr<HcDflashCapSnap> cap_snap;
+    if (__builtin_expect(hc_dflash_capture_on(), 0)) {
+        cap_snap = std::make_unique<HcDflashCapSnap>();
+        hc_dflash_capture_begin(c, batch, S, g.n_embd, g.dtype, w.sel_h, cap_snap.get());
+    }
+    draft_cast_add_sel.step(c, batch, S);
+    draft_proj_add_sel.step(c, batch, S);
+#endif
+
     dhead.step_logits(c, S, w.sel_h, w.dq, w.ds, w.dsum, w.dlog, w_thead);
     if (op_dpad) RAD_ISSUE_N(c, op_dpad, S, bcol(w.dlog, pad_lo, pad_n, S));
     if (op_dcap) RAD_ISSUE_N(c, op_dcap, S, brows(w.dlog, S), brows(w.dlog, S));
@@ -1689,6 +1740,10 @@ inline void Dflash2::step(RadCtx* c, const RadBatch* batch) const {
         } else {
             RAD_ISSUE_N(c, dhead.topk.op_topk, S, brows(w.dlog, S), brows(w.cand, S), brows(w.unary, S),
                         RAD_NONE);
+#ifdef RAD_OMNI_ONLY
+            if (cap_snap && cap_snap->active)
+                hc_dflash_capture_pre_rerank(c, S, top_w, w.cand, w.unary, cap_snap.get());
+#endif
             RAD_ISSUE_N(c, op_rr_ext, S, brows(w.sel_h, S), RAD_W(rr_w[0]), RAD_W(rr_w[1]), RAD_W(rr_w[2]),
                         brows(w.cand, S), brows(w.cand, S), brows(w.unary, S), RAD_NONE);
         }
@@ -1717,6 +1772,14 @@ inline void Dflash2::step(RadCtx* c, const RadBatch* batch) const {
                     RAD_W(w_succ), praw(batch->seq_ids, RAD_I32, batch->n_seq),
                     brows(w.couple_draws, batch->n_seq), brows(w.tokens, batch->n_seq),
                     RAD_B(w.couple_state));
+#ifdef RAD_OMNI_ONLY
+    /* Capture AFTER `op_couple` so `w.tokens` holds the actual verified proposals. */
+    if (cap_snap && cap_snap->active) {
+        const int64_t cp = (w_lm || op_rr_ext) ? top_w : cfg.sel_topk;
+        hc_dflash_capture_finish(c, S, cp, cfg.sel_topk, cfg.sel_rank, nn,
+                                 w.cand, w.unary, w.hp, w.tokens, cap_snap.get());
+    }
+#endif
 }
 
 /* Shared declaration driver for the standard DFlash2 drafter wiring: reads `draft.*` metadata,
@@ -1967,7 +2030,7 @@ inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMet
     }
 
     RAD_ARCH_TRY(df->declare(b, nm, dg, dc, o.base_layer, *kv_out, o.tok_embd, "draft",
-                             nm.ckpt("%s", o.ck_head), dw));
+                             nm.ckpt("%s", o.ck_head), dw, ctx->cvec));
     if (o.tree) {
         *o.tree = df->cfg.tree;
         if (!*o.tree && nodes != dc.steps()) {

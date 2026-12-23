@@ -1096,6 +1096,187 @@ void test_control_vector_and_cast() {
     std::printf("  -> OK\n");
 }
 
+#ifdef RAD_OMNI_ONLY
+void test_dflash2_draft_cvec_hooks() {
+    std::printf("[TEST] DFlash-2 draft_cvec sel_h hooks, CEXT+THSS coexistence, Arm Z & zero-overhead absent...\n");
+    fill_ktq_trunk(48);
+    add_dflash2_i8_weights();
+    MetaKV mk = with_dflash2(muse_meta());
+
+    const int64_t n_routes = 4, n_experts = 3, max_slots = 256;
+    const int64_t draft_layers = 2; /* matches with_dflash2() */
+    std::vector<float>   cast_dir((size_t)(kLayers * n_experts * kEmbd), 0.1f);
+    std::vector<float>   cast_router((size_t)((1 + n_routes) * kEmbd + 2 * n_routes), 0.1f);
+    std::vector<int32_t> cast_rmap((size_t)(n_routes * 3), 0);
+    std::vector<int32_t> cast_seq((size_t)(max_slots + 4096), 0);
+
+    /* 1. Absent draft_cvec (legacy CAST on trunk only): ZERO df_cast_on / df_proj_on buffers
+     *    and ZERO hc_cast_add / hc_project ops in DFlash2! */
+    {
+        RadControlVector cv{};
+        cv.n_layers          = kLayers;
+        cv.n_embd            = kEmbd;
+        cv.cast_dir          = cast_dir.data();
+        cv.cast_router       = cast_router.data();
+        cv.cast_rmap         = cast_rmap.data();
+        cv.cast_seq_route    = cast_seq.data();
+        cv.cast_router_layer = 2;
+        cv.cast_n_routes     = n_routes;
+        cv.cast_n_experts    = n_experts;
+        cv.cast_max_slots    = max_slots;
+        cv.cast_first        = 2;
+        cv.cast_last         = kLayers - 1;
+        cv.cast_min_margin   = 0.05f;
+        cv.cast_flags        = 1u;
+
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.max_spec = 15;
+        ctx.cvec = &cv;
+        assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+        const auto& m = museglimmer_ktq::g_model[0];
+        assert(m.df2.b_draft_cast_on == 0);
+        assert(m.df2.b_draft_proj_on == 0);
+        assert(!m.df2.draft_cast_add_sel.steered());
+        assert(!m.df2.draft_proj_add_sel.steered());
+        assert(count_op(b, "hc_cast_add") == kLayers - 2);
+        assert(count_op(b, "hc_project") == 0);
+    }
+
+    /* 2. CEXT trailer with BOTH SoftShield ("THSS") AND draft_cvec ("DFCV", CAST + manual slots),
+     *    plus odd-layer memcpy alignment verification! */
+    {
+        std::vector<float>   df_cast_dir((size_t)(n_experts * kEmbd), 0.0f); /* Arm Z zero test! */
+        std::vector<int32_t> df_cast_rmap((size_t)(n_routes * 3), 0);
+        std::vector<float>   df_slot_dir((size_t)(64 * kEmbd), 0.0f);
+        int64_t ss_rt[rad::arch::HC_SOFTSHIELD_TAP_RT_ELEMS] = {};
+        uint8_t dummy_tap[64] = {};
+
+        rad::arch::HcCvecExtTrailer ext{};
+        ext.magic   = rad::arch::HC_CVEC_EXT_MAGIC;
+        ext.version = 1u;
+        ext.flags   = 3u; /* bit 0 = softshield, bit 1 = draft_cvec */
+        ext.softshield.magic         = rad::arch::HC_SOFTSHIELD_TAP_MAGIC;
+        ext.softshield.layer_idx     = 2;
+        ext.softshield.max_rows      = 64;
+        ext.softshield.d_model       = (int32_t) kEmbd;
+        ext.softshield.n_embd        = kEmbd;
+        ext.softshield.max_row_bytes = kEmbd * 4;
+        ext.softshield.tap_dev       = dummy_tap;
+        ext.softshield.rt            = ss_rt;
+        ext.draft_cvec.magic          = rad::arch::HC_DRAFT_CVEC_MAGIC;
+        ext.draft_cvec.flags          = 3u; /* CAST + manual */
+        ext.draft_cvec.n_draft_layers = (int32_t) draft_layers;
+        ext.draft_cvec.site_first     = (int32_t) draft_layers;
+        ext.draft_cvec.site_last      = (int32_t) draft_layers;
+        ext.draft_cvec.n_sites        = 1;
+        ext.draft_cvec.n_routes       = (int32_t) n_routes;
+        ext.draft_cvec.n_experts      = (int32_t) n_experts;
+        ext.draft_cvec.n_slots        = 64;
+        ext.draft_cvec.n_embd         = kEmbd;
+        ext.draft_cvec.cast_dir       = df_cast_dir.data();
+        ext.draft_cvec.cast_rmap      = df_cast_rmap.data();
+        ext.draft_cvec.slot_dir       = df_slot_dir.data();
+        for (int i = 0; i < rad::arch::HC_DRAFT_MAX_STEPS; ++i)
+            ext.draft_cvec.pos_scale[i] = 1.0f;
+
+        /* Verify odd n_layers (5) memcpy coexistence without UBSan alignment fault! */
+        constexpr int64_t kOddLayers = 5;
+        std::vector<float> scales_odd((size_t) kOddLayers + (sizeof(ext) + 3) / 4, 0.0f);
+        std::memcpy(scales_odd.data() + (size_t) kOddLayers, &ext, sizeof(ext));
+        RadControlVector cv_odd{};
+        cv_odd.n_layers       = kOddLayers;
+        cv_odd.n_embd         = kEmbd;
+        cv_odd.scales         = scales_odd.data();
+        cv_odd.cast_seq_route = cast_seq.data();
+        cv_odd.cast_n_routes  = n_routes;
+        cv_odd.cast_max_slots = (int64_t)((uint64_t) max_slots | (1ull << 63));
+        rad::arch::HcSoftShieldTapDesc ss_out{};
+        rad::arch::HcDraftCvecDesc     dc_out{};
+        assert(rad::arch::hc_cast_read_softshield_tap(&cv_odd, &ss_out));
+        assert(ss_out.layer_idx == 2 && ss_out.tap_dev == dummy_tap);
+        assert(rad::arch::hc_read_draft_cvec(&cv_odd, &dc_out));
+        assert(dc_out.magic == rad::arch::HC_DRAFT_CVEC_MAGIC && dc_out.n_slots == 64);
+
+        /* Declare museglimmer_ktq with CEXT trailer (kLayers = 4) and run DFlash2 query pass! */
+        std::vector<float> scales((size_t) kLayers + (sizeof(ext) + 3) / 4, 0.0f);
+        std::memcpy(scales.data() + (size_t) kLayers, &ext, sizeof(ext));
+        RadControlVector cv{};
+        cv.n_layers          = kLayers;
+        cv.n_embd            = kEmbd;
+        cv.scales            = scales.data();
+        cv.cast_dir          = cast_dir.data();
+        cv.cast_router       = cast_router.data();
+        cv.cast_rmap         = cast_rmap.data();
+        cv.cast_seq_route    = cast_seq.data();
+        cv.cast_router_layer = 2;
+        cv.cast_n_routes     = n_routes;
+        cv.cast_n_experts    = n_experts;
+        cv.cast_max_slots    = (int64_t)((uint64_t) max_slots | (1ull << 63));
+        cv.cast_first        = 2;
+        cv.cast_last         = kLayers - 1;
+        cv.cast_min_margin   = 0.05f;
+        cv.cast_flags        = 1u;
+
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.max_spec = 15;
+        ctx.cvec = &cv;
+        assert(museglimmer_ktq::declare(&b, mk.meta(), &ctx) == RAD_OK);
+        const auto& m = museglimmer_ktq::g_model[0];
+        assert(ss_rt[rad::arch::HC_SOFTSHIELD_TAP_RT_BOUND] == 1); /* SoftShield coexists! */
+        assert(m.df2.b_draft_cast_on != 0);
+        assert(m.df2.b_draft_proj_on != 0);
+        assert(m.df2.draft_cast_add_sel.steered());
+        assert(m.df2.draft_proj_add_sel.steered());
+        /* Trunk has (kLayers - 2) hc_cast_add + DFlash2 sel_h adds 1 hc_cast_add + 1 hc_project! */
+        assert(count_op(b, "hc_cast_add") == (kLayers - 2) + 1);
+        assert(count_op(b, "hc_project") == 1);
+
+        /* Run DFlash2 query pass (draft_pass = 1, 1 seq x 16 rows, n_out = 15 predicting rows). */
+        auto run_df_query = [&](int32_t cvec_bits) {
+            auto pk = kit(b, { 16 }, {});
+            pk->b.draft_pass     = 1;
+            pk->b.n_out          = 15;
+            pk->b.control_vector = cvec_bits;
+            std::vector<int32_t> oids(15);
+            for (int i = 0; i < 15; ++i) oids[(size_t)i] = i + 1;
+            pk->b.out_ids = oids.data();
+            auto ps = run_passes(b, museglimmer_ktq::step, { pk.get() }, 0, 1);
+            assert(ps.size() == 1 && ps[0]->step_fail.empty());
+            assert(report_lint(lint_step(b, view(ps))) == 0);
+            return ps;
+        };
+
+        /* Arm 0 (control_vector == 0): zero steering ops issued! */
+        {
+            auto ps = run_df_query(0);
+            assert(count_issued(b, *ps[0], "hc_cast_add") == 0);
+            assert(count_issued(b, *ps[0], "hc_project") == 0);
+        }
+        /* CAST only (control_vector == 8): 1 hc_cast_add on sel_h, 0 hc_project! */
+        {
+            auto ps = run_df_query(8);
+            assert(count_issued(b, *ps[0], "hc_cast_add") == 1);
+            assert(count_issued(b, *ps[0], "hc_project") == 0);
+        }
+        /* Manual pass 1 (control_vector == 1): 0 hc_cast_add, 1 hc_project on sel_h! */
+        {
+            auto ps = run_df_query(1);
+            assert(count_issued(b, *ps[0], "hc_cast_add") == 0);
+            assert(count_issued(b, *ps[0], "hc_project") == 1);
+        }
+        /* Composition (auto_uncensored: control_vector == 8 | 1): BOTH issued on sel_h! */
+        {
+            auto ps = run_df_query(8 | 1);
+            assert(count_issued(b, *ps[0], "hc_cast_add") == 1);
+            assert(count_issued(b, *ps[0], "hc_project") == 1);
+        }
+    }
+    std::printf("  -> OK\n");
+}
+#endif /* RAD_OMNI_ONLY */
+
 }  /* namespace */
 
 int main() {
@@ -1110,6 +1291,9 @@ int main() {
     test_multi_instance_and_refusals();
     test_optimize_to_death_paths();
     test_control_vector_and_cast();
+#ifdef RAD_OMNI_ONLY
+    test_dflash2_draft_cvec_hooks();
+#endif
     std::printf("ALL museglimmer_ktq_test CHECKS PASSED\n");
     return 0;
 }

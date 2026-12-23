@@ -861,7 +861,7 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     }
 
     RAD_ARCH_TRY(m.df.declare(b, nm, dg, dc, base_layer, m.kv_draft, m.token, "draft",
-                              nm.ckpt("lm_head.weight"), dw));
+                              nm.ckpt("lm_head.weight"), dw, ctx->cvec));
     m.have_df = true;
 
     RadDrafterDecl drf{};

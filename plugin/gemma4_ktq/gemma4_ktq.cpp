@@ -3708,7 +3708,7 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     /* The head copy comes from the tied table, under the block's own name; the recipe makes it
      * 8-bit. */
     RAD_ARCH_TRY(m.df2.declare(b, nm, dg, dc, (int)m.n_main, m.kv_draft, m.w_tok, "draft",
-                               nm.ckpt("model.language_model.embed_tokens.weight"), dw));
+                               nm.ckpt("model.language_model.embed_tokens.weight"), dw, ctx->cvec));
     m.have_df2 = true;
     m.tree = m.df2.cfg.tree;   /* false where dflash_tree did not resolve */
     if (!m.tree && nodes != dc.steps()) {

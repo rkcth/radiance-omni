@@ -941,6 +941,34 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
             rq.cvec_cond_slot3 = (cvec3.hold && cvec3.condition_layer >= 1) ? cvec3.slot : -1;
             rq.cvec_rank2_3 = cvec3.hold && cvec3.rank2;
             rq.cvec_hold3 = cvec3.hold;
+#ifdef RAD_OMNI_ONLY
+            if (manual_on) {
+                if (deps_.control_vector.acquire) {
+                    rq.cvec_draft_slot[0]    = cvec.has_draft_cvec ? cvec.slot : -1;
+                    rq.cvec_draft_max_out[0] = cvec.has_draft_cvec ? cvec.draft_cvec_max_output_tok : 0;
+                    if (cvec.has_draft_cvec && cvec.draft_cvec_override_cast)
+                        rq.cvec_draft_override_cast = true;
+                } else if (deps_.control_vector.has_draft_cvec_manual &&
+                           deps_.control_vector.has_draft_cvec_manual()) {
+                    rq.cvec_draft_slot[0] = 0;
+                    rq.cvec_draft_max_out[0] = deps_.control_vector.draft_cvec_max_output_tok
+                                                   ? deps_.control_vector.draft_cvec_max_output_tok()
+                                                   : 0;
+                    rq.cvec_draft_override_cast = deps_.control_vector.draft_cvec_override_cast &&
+                                                  deps_.control_vector.draft_cvec_override_cast();
+                }
+            }
+            if (cvec2.hold && cvec2.has_draft_cvec) {
+                rq.cvec_draft_slot[1]    = cvec2.slot;
+                rq.cvec_draft_max_out[1] = cvec2.draft_cvec_max_output_tok;
+                if (cvec2.draft_cvec_override_cast) rq.cvec_draft_override_cast = true;
+            }
+            if (cvec3.hold && cvec3.has_draft_cvec) {
+                rq.cvec_draft_slot[2]    = cvec3.slot;
+                rq.cvec_draft_max_out[2] = cvec3.draft_cvec_max_output_tok;
+                if (cvec3.draft_cvec_override_cast) rq.cvec_draft_override_cast = true;
+            }
+#endif
             /* Distinct seeds per choice, or `n` identical completions. An offset suffices: the
              * sampler's stream is seeded, not chained. */
             rq.sp.seed = r.sp.seed + (uint64_t)k;

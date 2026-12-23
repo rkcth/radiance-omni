@@ -754,6 +754,7 @@ int BatchBuilder::run_derivations(const StepPlan& plan, Set& s, int64_t n_out,
         if (!std::strcmp(d.name, "prefill_tail") || !std::strcmp(d.name, "prefill_tail_anchors")) {
             if (d.produced <= 1) continue;  /* empty/full decision is host-only */
         }
+        if (d.produced <= 0) continue;
 
         /* Copy into every rank's arena on that rank's stream; each rank has its own slot. */
         for (const RankIO& io : ranks_) {
@@ -1257,21 +1258,50 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
          * bit 0 = pass 1, bit 1 = pass 2, bit 2 = pass 3 (manual slots); bit 3 = CAST auto-route;
          * bit 4 = conditional projection active on at least one pass. */
         if (e.req && e.n_tokens > 0) {
-            if (e.req->sp.use_control_vector) {
-                cvec_rows |= 1;
-                if (e.req->cvec_cond_slot >= 0 || e.req->cvec_rank2) cvec_rows |= 16;
-                if (e.req->cvec_on2) {
-                    cvec_rows |= 2;
-                    if (e.req->cvec_cond_slot2 >= 0 || e.req->cvec_rank2_2) cvec_rows |= 16;
+#ifdef RAD_OMNI_ONLY
+            if (plan.draft_pass > 0) {
+                /* On DFlash2 query passes (`draft_pass > 0`), set `batch->control_vector` bits
+                 * strictly from active draft_cvec slots & CAST eligibility so unsteered profiles,
+                 * expired `max_output_tok` prefixes, and `override_cast` pay 0 DMA and 0 kernels. */
+                const int64_t committed = (int64_t) e.req->output.size();
+                if (e.req->sp.use_control_vector) {
+                    const bool pass_on[3] = { true, e.req->cvec_on2, e.req->cvec_on3 };
+                    for (int p = 0; p < 3; ++p) {
+                        if (!pass_on[p]) continue;
+                        const int32_t dslot = e.req->cvec_draft_slot[p];
+                        if (dslot < 0 || dslot >= CastRuntimeConfig::kDraftCvecSlotCap) continue;
+                        const int32_t max_out = e.req->cvec_draft_max_out[p];
+                        if (max_out > 0 && committed >= (int64_t) max_out) continue;
+                        cvec_rows |= (1 << p);
+                    }
                 }
-                if (e.req->cvec_on3) {
-                    cvec_rows |= 4;
-                    if (e.req->cvec_cond_slot3 >= 0 || e.req->cvec_rank2_3) cvec_rows |= 16;
+                if (e.req->use_cast &&
+                    !cast_steer_suppressed(*e.req, cast_cfg_.suppress_steer_on_tools) &&
+                    !e.req->cvec_draft_override_cast &&
+                    e.card >= 0 && e.card < 256 &&
+                    (cast_cfg_.draft_max_output_tok <= 0 ||
+                     committed < (int64_t) cast_cfg_.draft_max_output_tok)) {
+                    cvec_rows |= 8;
                 }
-            }
-            if (e.req->use_cast &&
-                !cast_steer_suppressed(*e.req, cast_cfg_.suppress_steer_on_tools)) {
-                cvec_rows |= 8;
+            } else
+#endif
+            {
+                if (e.req->sp.use_control_vector) {
+                    cvec_rows |= 1;
+                    if (e.req->cvec_cond_slot >= 0 || e.req->cvec_rank2) cvec_rows |= 16;
+                    if (e.req->cvec_on2) {
+                        cvec_rows |= 2;
+                        if (e.req->cvec_cond_slot2 >= 0 || e.req->cvec_rank2_2) cvec_rows |= 16;
+                    }
+                    if (e.req->cvec_on3) {
+                        cvec_rows |= 4;
+                        if (e.req->cvec_cond_slot3 >= 0 || e.req->cvec_rank2_3) cvec_rows |= 16;
+                    }
+                }
+                if (e.req->use_cast &&
+                    !cast_steer_suppressed(*e.req, cast_cfg_.suppress_steer_on_tools)) {
+                    cvec_rows |= 8;
+                }
             }
         }
         /* Rotary position of each row at its own position (draft-head rows rotate at the index

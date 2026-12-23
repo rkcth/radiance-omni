@@ -4400,4 +4400,198 @@ TEST(hc_project_split_layer_dual_probe_or_latch_and_stale_reset) {
     }
 }
 
+#ifdef RAD_OMNI_ONLY
+/* OMNI-ONLY -- DO NOT UPSTREAM: Numerical end-to-end kernel verification for Activity-Routed
+ * DFlash2 Control Vectors (`draft_cvec`):
+ *   1. `d_draft_proj_on_srows` -> `hc_project` (libref + libavx, hc=1, scale=1.0, slots 3 & 63
+ *      in site-major [1, 64, n], plus BF16 Arm-Z exact bitwise identity).
+ *   2. `d_draft_cast_on_srows` -> `hc_cast_add` (libref, hc=1, inject_mode=0, pos_scale Q8,
+ *      factorized_output_route `fact_bit=0x40`, plus BF16 Arm-Z exact bitwise identity). */
+TEST(draft_cvec_numerical_ref_and_avx_parity_plus_arm_z_bit_identity) {
+    const RadKernelInfo* k_proj_ref = host_kernel("libref.so", "hc_project");
+    const RadKernelInfo* k_proj_avx = host_kernel("libavx.so", "hc_project");
+    const RadKernelInfo* k_cast_ref = host_kernel("libref.so", "hc_cast_add");
+    if (!k_proj_ref || !k_proj_ref->launch || !k_cast_ref || !k_cast_ref->launch)
+        ARTIFACT_MISSING("libref.so with hc_project and hc_cast_add");
+
+    const int idx_proj = rad::derive_index("draft_proj_on_srows");
+    const int idx_cast = rad::derive_index("draft_cast_on_srows");
+    REQUIRE(idx_proj >= 0 && idx_cast >= 0);
+
+    auto f32_to_bf16 = [](float f) -> uint16_t {
+        uint32_t u = 0; std::memcpy(&u, &f, 4);
+        const uint32_t rb = 0x7FFFu + ((u >> 16) & 1u);
+        return (uint16_t)((u + rb) >> 16);
+    };
+    auto bf16_to_f32 = [](uint16_t b) -> float {
+        uint32_t u = (uint32_t) b << 16;
+        float f = 0.0f; std::memcpy(&f, &u, 4);
+        return f;
+    };
+
+    constexpr int64_t n = 32;
+    constexpr int64_t srows = 8;
+
+    /* 1. Manual site-major [1, 64, n] table: slot 3 = +0.5, slot 63 = -0.25, slot 5 = Arm Z (0.0). */
+    std::vector<float> slot_dir((size_t)(rad::kCvecMaxSlots * n), 0.0f);
+    for (int64_t i = 0; i < n; ++i) {
+        slot_dir[(size_t)(3 * n + i)]  = 0.5f + 0.0625f * (float)(i & 3);
+        slot_dir[(size_t)(63 * n + i)] = -0.25f;
+        /* slot 5 stays exact 0.0f (Arm Z) */
+    }
+
+    rad::CastRuntimeConfig cfg{};
+    cfg.draft_n_embd = n;
+    rad::Request r0{}, r1{}, r2{};
+    r0.sp.use_control_vector = true; r0.cvec_draft_slot[0] = 3;  r0.cvec_draft_max_out[0] = 0;
+    r1.sp.use_control_vector = true; r1.cvec_draft_slot[0] = 63; r1.cvec_draft_max_out[0] = 0;
+    r2.sp.use_control_vector = true; r2.cvec_draft_slot[0] = 5;  r2.cvec_draft_max_out[0] = 0; /* Arm Z */
+
+    rad::StepPlan plan{};
+    plan.draft_pass = 1;
+    rad::StepEntry e0{}, e1{}, e2{};
+    e0.req = &r0; e0.card = 1; e0.n_tokens = 3; e0.hidden_row = 0; e0.hidden_n = 2;
+    e1.req = &r1; e1.card = 2; e1.n_tokens = 3; e1.hidden_row = 3; e1.hidden_n = 2;
+    e2.req = &r2; e2.card = 3; e2.n_tokens = 3; e2.hidden_row = 6; e2.hidden_n = 2;
+    plan.e = { e0, e1, e2 };
+
+    rad::DeriveInput din{};
+    din.plan = &plan; din.n_seq = 3; din.n_out = 6; din.cast_cfg = &cfg;
+    std::vector<int32_t> mask_p((size_t)(3 * srows), 0);
+    int64_t n_p = 0;
+    REQUIRE_EQ(rad::derive_row(idx_proj)->fn(din, mask_p.data(), 3 * srows, &n_p), RAD_OK);
+    REQUIRE_EQ(n_p, 6);
+
+    std::vector<uint16_t> h_bf16_orig((size_t)(6 * n));
+    for (size_t i = 0; i < h_bf16_orig.size(); ++i)
+        h_bf16_orig[i] = f32_to_bf16(-1.5f + 0.125f * (float)(i % 29));
+
+    for (const RadKernelInfo* kp : { k_proj_ref, k_proj_avx }) {
+        if (!kp || !kp->launch) continue;
+        std::vector<uint16_t> h = h_bf16_orig;
+        RadTensor t[3]{};
+        t[0].data = h.data(); t[0].dtype = RAD_BF16; t[0].rank = 2;
+        t[0].shape[0] = 6; t[0].shape[1] = n; t[0].stride[0] = n; t[0].stride[1] = 1;
+        t[1].data = slot_dir.data(); t[1].dtype = RAD_F32; t[1].rank = 1;
+        t[1].shape[0] = n; t[1].stride[0] = 1;
+        t[2].data = mask_p.data(); t[2].dtype = RAD_I32; t[2].rank = 1;
+        t[2].shape[0] = 6; t[2].stride[0] = 1;
+        const RadParam ps[] = {
+            RAD_INT("M", 6), RAD_INT("n", n), RAD_INT("hc", 1),
+            RAD_F64("scale", 1.0), RAD_INT("layer_idx", 0), RAD_INT("cond_slots", 0),
+            RAD_STR("dtype", "bf16"),
+        };
+        RadArgs a{ t, 3, ps, 7, nullptr, 0 };
+        CHECK_OK(kp->launch(&a, nullptr));
+
+        for (int64_t r = 0; r < 2; ++r) {
+            for (int64_t i = 0; i < n; ++i) {
+                const float want = bf16_to_f32(h_bf16_orig[(size_t)(r * n + i)]) + slot_dir[(size_t)(3 * n + i)];
+                CHECK_NEAR(bf16_to_f32(h[(size_t)(r * n + i)]), want, 2e-2);
+            }
+        }
+        for (int64_t r = 2; r < 4; ++r) {
+            for (int64_t i = 0; i < n; ++i) {
+                const float want = bf16_to_f32(h_bf16_orig[(size_t)(r * n + i)]) + slot_dir[(size_t)(63 * n + i)];
+                CHECK_NEAR(bf16_to_f32(h[(size_t)(r * n + i)]), want, 2e-2);
+            }
+        }
+        /* Arm Z (slot 5 == exact zeros): MUST be bit-for-bit identical in BF16! */
+        for (int64_t r = 4; r < 6; ++r)
+            for (int64_t i = 0; i < n; ++i)
+                CHECK_EQ(h[(size_t)(r * n + i)], h_bf16_orig[(size_t)(r * n + i)]);
+    }
+
+    /* 2. CAST `d_draft_cast_on_srows` -> `ref_hc_cast_add` (pos_scale + factorized_output_route + Arm Z). */
+    constexpr int64_t R = 2, E = 2;
+    const int64_t max_slots = rad::kCastMaxSeqSlots + rad::kCastPerTokCap + rad::kCastMaxSeqSlots + 16;
+    std::vector<float> cast_dir((size_t)(E * n), 0.0f);
+    for (int64_t i = 0; i < n; ++i) {
+        cast_dir[(size_t)(0 * n + i)] = 0.5f;   /* expert 0 */
+        cast_dir[(size_t)(1 * n + i)] = -1.0f;  /* expert 1 */
+    }
+    const int32_t rmap[R * 3] = { 0, 0, 0, 1, 1, 1 };
+    std::vector<int32_t> seq_route((size_t) max_slots, -1);
+    seq_route[1] = 0; /* THINK route for card 1 = route 0 (expert 0 = +0.5) */
+    /* Factorized OUTPUT route for card 1 = route 1 (expert 1 = -1.0), plus HAT2 magic in meta. */
+    const int64_t out_off = rad::kCastMaxSeqSlots + rad::kCastPerTokCap;
+    seq_route[(size_t)(out_off + 1)] = 1;
+    const int64_t meta_off = out_off + rad::kCastMaxSeqSlots;
+    seq_route[(size_t)(meta_off + 0)] = 0x48415432; /* "HAT2" BE constant expected by ref_hc_cast_add */
+    seq_route[(size_t)(meta_off + 4)] = (int32_t) rad::kCastMaxSeqSlots;
+
+    rad::CastRuntimeConfig ccfg{};
+    ccfg.draft_n_embd = n;
+    ccfg.draft_n_routes = (int32_t) R;
+    ccfg.draft_n_experts = (int32_t) E;
+    ccfg.draft_phase_agnostic = true;
+    ccfg.factorized_output_route = true;
+    ccfg.draft_pos_scale[0] = 1.0f;
+    ccfg.draft_pos_scale[1] = 0.5f;
+    ccfg.draft_pos_scale[2] = 0.0f;
+    ccfg.draft_pos_scale[3] = 1.5f;
+
+    rad::Request rc{};
+    rc.use_cast = true;
+    rad::StepPlan cplan{};
+    cplan.draft_pass = 1;
+    rad::StepEntry ec{};
+    ec.req = &rc; ec.card = 1; ec.n_tokens = 5; ec.hidden_row = 0; ec.hidden_n = 4;
+    cplan.e = { ec };
+    rad::DeriveInput cdin{};
+    cdin.plan = &cplan; cdin.n_seq = 1; cdin.n_out = 4; cdin.cast_cfg = &ccfg;
+    std::vector<int32_t> mask_c(4, 0);
+    int64_t n_c = 0;
+    REQUIRE_EQ(rad::derive_row(idx_cast)->fn(cdin, mask_c.data(), 4, &n_c), RAD_OK);
+    REQUIRE_EQ(n_c, 4);
+
+    auto run_cast = [&](std::vector<uint16_t>& hb, const float* dptr) {
+        RadTensor t[8]{};
+        t[0].data = hb.data(); t[0].dtype = RAD_BF16; t[0].rank = 2;
+        t[0].shape[0] = 4; t[0].shape[1] = n; t[0].stride[0] = n; t[0].stride[1] = 1;
+        t[1].data = const_cast<float*>(dptr); t[1].dtype = RAD_F32; t[1].rank = 1;
+        t[1].shape[0] = E * n; t[1].stride[0] = 1;
+        t[2].data = const_cast<int32_t*>(rmap); t[2].dtype = RAD_I32; t[2].rank = 1;
+        t[2].shape[0] = R * 3; t[2].stride[0] = 1;
+        t[3].data = seq_route.data(); t[3].dtype = RAD_I32; t[3].rank = 1;
+        t[3].shape[0] = max_slots; t[3].stride[0] = 1;
+        t[4].data = mask_c.data(); t[4].dtype = RAD_I32; t[4].rank = 1;
+        t[4].shape[0] = 4; t[4].stride[0] = 1;
+        t[5].data = seq_route.data(); t[5].dtype = RAD_I32; t[5].rank = 1;
+        t[5].shape[0] = 0; t[5].stride[0] = 1;
+        const RadParam ps[] = {
+            RAD_INT("M", 4), RAD_INT("n", n), RAD_INT("hc", 1),
+            RAD_INT("n_routes", R), RAD_INT("n_experts", E),
+            RAD_INT("max_slots", max_slots), RAD_INT("post_router", 1),
+            RAD_INT("inject_mode", 0), RAD_F64("target_proj", 0.0),
+            RAD_INT("layer_idx", 0), RAD_INT("n_gates", 0),
+            RAD_STR("dtype", "bf16"),
+        };
+        RadArgs a{ t, 8, ps, 12, nullptr, 0 };
+        CHECK_OK(k_cast_ref->launch(&a, nullptr));
+    };
+
+    std::vector<uint16_t> hc_orig(h_bf16_orig.begin(), h_bf16_orig.begin() + 4 * n);
+    std::vector<uint16_t> hc_steered = hc_orig;
+    run_cast(hc_steered, cast_dir.data());
+    /* Factorized OUTPUT reads seq_out_route[1] == 1 -> expert 1 (-1.0) scaled by pos_scale [1.0, 0.5, 0.0, 1.5]! */
+    const float exp_deltas[4] = { -1.0f, -0.5f, 0.0f, -1.5f };
+    for (int64_t r = 0; r < 4; ++r) {
+        for (int64_t i = 0; i < n; ++i) {
+            if (r == 2) {
+                CHECK_EQ(hc_steered[(size_t)(r * n + i)], hc_orig[(size_t)(r * n + i)]);
+            } else {
+                const float want = bf16_to_f32(hc_orig[(size_t)(r * n + i)]) + exp_deltas[r];
+                CHECK_NEAR(bf16_to_f32(hc_steered[(size_t)(r * n + i)]), want, 2e-2);
+            }
+        }
+    }
+    /* Arm Z for CAST (present-but-zero cast_dir): exact BF16 bitwise identity! */
+    std::vector<float> zero_cast_dir((size_t)(E * n), 0.0f);
+    std::vector<uint16_t> hc_armz = hc_orig;
+    run_cast(hc_armz, zero_cast_dir.data());
+    CHECK(hc_armz == hc_orig);
+}
+#endif /* RAD_OMNI_ONLY */
+
 RAD_TEST_MAIN()

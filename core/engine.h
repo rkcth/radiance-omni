@@ -1330,6 +1330,49 @@ private:
     ControlVector                  cvec_;
     std::vector<RadControlVector>  cvec_views_;
     std::vector<CastDevice>        cast_devs_;
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY -- DO NOT UPSTREAM: Activity-Routed DFlash2 Control Vectors (`draft_cvec`). */
+    int                              lookup_meta_draft_layers() const;
+    std::vector<DraftCvecDevice>     draft_cvec_devs_;
+    std::vector<std::vector<float>>  cvec_ext_scales_host_;
+    std::vector<float>               cvec_draft_slot_init_;
+    bool                             cvec_slots_explicit_   = false;
+    bool                             cvec_draft_any_manual_ = false;
+    int                              cvec_draft_layers_     = 0;
+    /* Generic opt-in verify-side capture staging (`RADIANCE_DFLASH_CAPTURE_FILE`, 0% when unset). */
+    struct DflashRankLogitsSnap {
+        bool               valid   = false;
+        int32_t            step    = -1;
+        int64_t            n_rows  = 0;
+        int64_t            shard_w = 0;
+        std::vector<float> logits;
+    };
+    struct DflashVerifySnap {
+        bool                 valid          = false;
+        int32_t              step           = 0;
+        uint64_t             seq_id         = 0;
+        int32_t              base_pos       = 0;
+        int32_t              n_spec         = 0;
+        int32_t              hout_dtype     = 0;
+        size_t               hout_row_bytes = 0;
+        int64_t              hout_rows      = 0;
+        int32_t              latched_route  = -1;
+        int32_t              in_think       = 0;
+        int32_t              anchor_tok     = -1;
+        float                temp           = 0.0f;
+        std::vector<int32_t> draft_tokens;
+        std::vector<uint8_t> hout_raw;
+        std::vector<float>   logits_f32;
+        int64_t              vocab_size     = 0;
+    };
+    std::vector<DflashRankLogitsSnap> dflash_rank_logits_;
+    DflashVerifySnap                  dflash_verify_snap_{};
+    int64_t                           dflash_last_file_end_      = 0;
+    bool                              dflash_capture_write_fail_ = false;
+    void dflash_capture_rank_pre_sampler(Rank& r, const RadBatch* b);
+    void dflash_capture_snapshot_verify(const StepPlan& plan, const RadBatch* b);
+    void dflash_capture_emit_verify(const StepPlan& plan, const StepOut& so);
+#endif
     CastRuntimeConfig              cast_cfg_{};
     /* Commit-only Leaky-PID token gate host buffers (allocated lazily only when cvec_.has_cast_gates()). */
     float*                         cast_pid_scores_h_ = nullptr; /* pinned [kCastPerTokCap * kCastMaxTokenGates] */
@@ -1570,6 +1613,10 @@ private:
     int  cvec_copy(int slot, const std::vector<float>& rows, const std::vector<float>& rows2,
                    const std::vector<float>& cond_rec, const std::vector<float>& probe2_rec,
                    std::string* err);
+#ifdef RAD_OMNI_ONLY
+    int  cvec_write_draft(int slot, const std::vector<float>& draft_dir, std::string* err);
+    int  cvec_copy_draft(int slot, const std::vector<float>& draft_dir, std::string* err);
+#endif
     CvecSlots::Writer cvec_writer() {
         return [this](int slot, const std::vector<float>& rows, std::string* err) {
             return cvec_write(slot, rows, {}, {}, {}, err);

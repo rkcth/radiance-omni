@@ -9,6 +9,7 @@
 #include "format/omni.h"
 #include "format/radfile.h"
 #include "rad_core.h"
+#include "../arch/common/rad_block_hc.h"
 
 #include <cmath>
 #include <cstdlib>
@@ -1174,5 +1175,465 @@ TEST(hats_split_layer_dual_probe_manifest_validation_and_slots) {
 
     std::filesystem::remove_all(dir);
 }
+
+#ifdef RAD_OMNI_ONLY
+TEST(hats_draft_cvec_roundtrip_and_hostile_validation) {
+    const std::string dir = radtest::tmpdir() + "/hats_draft_cvec_test";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+
+    constexpr int64_t n = 16;
+    constexpr int64_t n_layers = 8;
+    constexpr int R = 4;
+    constexpr int E = 4;
+    constexpr int L_D = 5;
+    std::string err;
+
+    auto write_hats_case = [&](const std::string& path, const Json& man,
+                               const std::vector<std::tuple<std::string, uint16_t, std::vector<uint8_t>, std::vector<uint64_t>>>& ts) {
+        std::vector<HatsTensorWrite> wts;
+        wts.reserve(ts.size());
+        for (const auto& [nm, dt, bytes, shp] : ts) {
+            HatsTensorWrite tw{};
+            tw.name      = nm;
+            tw.dtype     = dt;
+            tw.shape     = shp;
+            tw.data      = bytes.data();
+            tw.byte_size = bytes.size();
+            wts.push_back(std::move(tw));
+        }
+        CHECK_EQ(hats_write_file(path, man, wts, 2, "3.2.0", &err), RAD_OK);
+    };
+    auto f32_bytes = [](const std::vector<float>& v) {
+        std::vector<uint8_t> b(v.size() * sizeof(float));
+        std::memcpy(b.data(), v.data(), b.size());
+        return b;
+    };
+    auto bf16_bytes = [](const std::vector<float>& v) {
+        std::vector<uint8_t> b(v.size() * 2u);
+        for (size_t i = 0; i < v.size(); ++i) {
+            uint32_t u = 0;
+            std::memcpy(&u, &v[i], 4);
+            uint16_t bf = (uint16_t)(u >> 16);
+            std::memcpy(b.data() + i * 2u, &bf, 2u);
+        }
+        return b;
+    };
+
+    /* 1. Valid CAST .hats with draft_cvec (sel_h site == L_D, F32 & BF16, pos_scale, pre-scaled). */
+    auto make_cast_man = [&]() {
+        Json m = Json::object();
+        m["mode"] = "cast";
+        m["scale"] = 2.0; /* trunk scale must NOT be applied to draft_cvec! */
+        m["model_hint"] = "museglimmer";
+        m["layer_range"] = Json::array({ 2, 6 });
+        Json c = Json::object();
+        c["router_layer"] = 2;
+        c["n_routes"] = R;
+        c["n_experts"] = E;
+        c["router_bias"] = Json::array({ 0.0, 0.0, 0.0, 0.0 });
+        c["route_map"] = Json::array({
+            Json::array({ 0, 0, 0 }), Json::array({ 1, 1, 1 }),
+            Json::array({ 2, 2, 2 }), Json::array({ -1, -1, -1 })
+        });
+        m["cast"] = c;
+        Json dc = Json::object();
+        dc["drafter_arch"] = "dflash2";
+        dc["n_draft_layers"] = L_D;
+        dc["n_embd"] = n;
+        dc["site_range"] = Json::array({ L_D, L_D });
+        dc["scale"] = 0.5;
+        dc["pos_scale"] = Json::array({ 1.0, 0.75, 0.5 });
+        dc["n_experts"] = 3;
+        dc["expert_names"] = Json::array({ "df_code", "df_tools", "df_prose" });
+        dc["route_map"] = Json::array({
+            Json::array({ 0, 0, 0 }), Json::array({ 1, 1, 1 }),
+            Json::array({ 2, 2, 2 }), Json::array({ -1, -1, -1 })
+        });
+        m["draft_cvec"] = dc;
+        return m;
+    };
+    auto make_cast_ts = [&](uint16_t draft_dt, const std::vector<float>& draft_vals,
+                            const std::string& draft_name = "draft.direction.5",
+                            std::vector<uint64_t> draft_shape = {}) {
+        if (draft_shape.empty()) draft_shape = { 3, (uint64_t) n };
+        std::vector<std::tuple<std::string, uint16_t, std::vector<uint8_t>, std::vector<uint64_t>>> ts;
+        ts.push_back({ "router.mu", HATS_DTYPE_F32, f32_bytes(std::vector<float>((size_t)n, 0.0f)), { (uint64_t)n } });
+        ts.push_back({ "router.w",  HATS_DTYPE_F32, f32_bytes(std::vector<float>((size_t)(R * n), 0.1f)), { (uint64_t)R, (uint64_t)n } });
+        for (int l = 2; l <= 6; ++l) {
+            ts.push_back({ "direction." + std::to_string(l), HATS_DTYPE_F32,
+                           f32_bytes(std::vector<float>((size_t)(E * n), 0.2f)), { (uint64_t)E, (uint64_t)n } });
+        }
+        if (!draft_name.empty()) {
+            std::vector<uint8_t> db = (draft_dt == HATS_DTYPE_BF16) ? bf16_bytes(draft_vals) : f32_bytes(draft_vals);
+            ts.push_back({ draft_name, draft_dt, std::move(db), std::move(draft_shape) });
+        }
+        return ts;
+    };
+
+    std::vector<float> df_raw((size_t)(3 * n), 0.0f);
+    for (size_t i = 0; i < df_raw.size(); ++i) df_raw[i] = 2.0f + (float)(i % 5);
+
+    const std::string p_cast = dir + "/cast_draft.hats";
+    write_hats_case(p_cast, make_cast_man(), make_cast_ts(HATS_DTYPE_BF16, df_raw));
+    HatsFile hf_chk;
+    CHECK_EQ(hf_chk.open(p_cast, true, true, &err), RAD_OK);
+    CHECK((hf_chk.header().flags & HATS_FLAG_HAS_DRAFT_CVEC) != 0u);
+
+    ControlVector cv_cast;
+    CHECK_EQ(control_vector_load(p_cast, "museglimmer", n, n_layers, &cv_cast, &err, {}, 1), RAD_OK);
+    CHECK(cv_cast.has_draft_cvec_cast());
+    CHECK(!cv_cast.has_draft_cvec_manual());
+    CHECK(cv_cast.draft_cvec_phase_agnostic());
+    CHECK_EQ(cv_cast.draft_cvec_n_layers, L_D);
+    CHECK_EQ(cv_cast.draft_cvec_site_first, L_D);
+    CHECK_EQ(cv_cast.draft_cvec_site_last, L_D);
+    CHECK_EQ(cv_cast.draft_cvec_n_experts, 3);
+    CHECK_NEAR(cv_cast.draft_cvec_pos_scale[0], 1.0f, 1e-6);
+    CHECK_NEAR(cv_cast.draft_cvec_pos_scale[1], 0.75f, 1e-6);
+    CHECK_NEAR(cv_cast.draft_cvec_pos_scale[2], 0.5f, 1e-6);
+    CHECK_NEAR(cv_cast.draft_cvec_pos_scale[3], 1.0f, 1e-6);
+    REQUIRE_EQ(cv_cast.draft_cvec_cast_dir.size(), (size_t)(3 * n));
+    /* Pre-scaled strictly by draft_cvec.scale (0.5), NOT trunk scale (2.0)! */
+    CHECK_NEAR(cv_cast.draft_cvec_cast_dir[0], 1.0f, 1e-2);
+    CHECK_NEAR(cv_cast.draft_cvec_cast_dir[1], 1.5f, 1e-2);
+
+    /* 2. Manual mode="add" .hats with draft_cvec + Arm Z (scale=0.0 present-but-zero). */
+    auto make_man = [&](double dscale, int max_out, bool ov_cast) {
+        Json m = Json::object();
+        m["mode"] = "add";
+        m["scale"] = 1.0;
+        m["model_hint"] = "museglimmer";
+        m["layer_range"] = Json::array({ 2, 4 });
+        Json dc = Json::object();
+        dc["drafter_arch"] = "dflash2";
+        dc["n_draft_layers"] = L_D;
+        dc["n_embd"] = n;
+        dc["site_range"] = Json::array({ L_D, L_D });
+        dc["scale"] = dscale;
+        dc["max_output_tok"] = max_out;
+        dc["override_cast"] = ov_cast;
+        m["draft_cvec"] = dc;
+        return m;
+    };
+    auto make_man_ts = [&](const std::vector<float>& dv, const std::string& dname = "draft.direction.5") {
+        std::vector<std::tuple<std::string, uint16_t, std::vector<uint8_t>, std::vector<uint64_t>>> ts;
+        for (int l = 2; l <= 4; ++l) {
+            ts.push_back({ "direction." + std::to_string(l), HATS_DTYPE_F32,
+                           f32_bytes(std::vector<float>((size_t)n, 0.25f)), { (uint64_t)n } });
+        }
+        if (!dname.empty()) {
+            ts.push_back({ dname, HATS_DTYPE_F32, f32_bytes(dv), { (uint64_t)n } });
+        }
+        return ts;
+    };
+
+    const std::string p_man = dir + "/man_draft.hats";
+    write_hats_case(p_man, make_man(0.25, 32, true), make_man_ts(std::vector<float>((size_t)n, 4.0f)));
+    ControlVector cv_man;
+    CHECK_EQ(control_vector_load(p_man, "museglimmer", n, n_layers, &cv_man, &err, {}, 1), RAD_OK);
+    CHECK(cv_man.has_draft_cvec_manual());
+    CHECK_EQ(cv_man.draft_cvec_max_output_tok, 32);
+    CHECK(cv_man.draft_cvec_override_cast);
+    REQUIRE_EQ(cv_man.draft_cvec_dir.size(), (size_t) n);
+    CHECK_NEAR(cv_man.draft_cvec_dir[0], 1.0f, 1e-6);
+
+    /* 2b. Manual mode="add" .hats with F16 draft.direction.5 round-trip. */
+    {
+        auto f32_to_f16 = [](float f) -> uint16_t {
+            uint32_t u = 0; std::memcpy(&u, &f, 4);
+            uint32_t sign = (u >> 16) & 0x8000u;
+            int32_t exp = (int32_t)((u >> 23) & 0xFFu) - 127 + 15;
+            uint32_t mant = u & 0x007FFFFFu;
+            if (exp <= 0) return (uint16_t) sign;
+            if (exp >= 31) return (uint16_t)(sign | 0x7C00u);
+            return (uint16_t)(sign | ((uint32_t) exp << 10) | (mant >> 13));
+        };
+        std::vector<uint8_t> f16_b((size_t) n * 2u);
+        for (int64_t i = 0; i < n; ++i) {
+            const uint16_t h = f32_to_f16(2.0f + 0.5f * (float)(i & 3));
+            std::memcpy(f16_b.data() + (size_t) i * 2u, &h, 2);
+        }
+        std::vector<std::tuple<std::string, uint16_t, std::vector<uint8_t>, std::vector<uint64_t>>> ts;
+        for (int l = 2; l <= 4; ++l)
+            ts.push_back({ "direction." + std::to_string(l), HATS_DTYPE_F32,
+                           f32_bytes(std::vector<float>((size_t)n, 0.25f)), { (uint64_t)n } });
+        ts.push_back({ "draft.direction.5", HATS_DTYPE_F16, f16_b, { (uint64_t)n } });
+        const std::string p_f16 = dir + "/man_f16.hats";
+        write_hats_case(p_f16, make_man(0.5, 16, false), ts);
+        ControlVector cv_f16;
+        CHECK_EQ(control_vector_load(p_f16, "museglimmer", n, n_layers, &cv_f16, &err, {}, 1), RAD_OK);
+        CHECK(cv_f16.has_draft_cvec_manual());
+        REQUIRE_EQ(cv_f16.draft_cvec_dir.size(), (size_t) n);
+        CHECK_NEAR(cv_f16.draft_cvec_dir[0], 1.0f, 1e-2);
+        CHECK_NEAR(cv_f16.draft_cvec_dir[1], 1.25f, 1e-2);
+    }
+
+    /* Arm Z: present-but-zero (scale == 0.0 AND all-zero tensor) loads cleanly with exact zeros! */
+    const std::string p_armz = dir + "/armz_draft.hats";
+    write_hats_case(p_armz, make_man(0.0, 0, false), make_man_ts(std::vector<float>((size_t)n, 0.0f)));
+    ControlVector cv_armz;
+    CHECK_EQ(control_vector_load(p_armz, "museglimmer", n, n_layers, &cv_armz, &err, {}, 1), RAD_OK);
+    CHECK(cv_armz.has_draft_cvec_manual());
+    for (float v : cv_armz.draft_cvec_dir) CHECK_EQ(v, 0.0f);
+
+    /* 3. Hostile / malformed manifests and tensors MUST all fail closed! */
+    auto check_bad = [&](const std::string& tag, const Json& m,
+                         const std::vector<std::tuple<std::string, uint16_t, std::vector<uint8_t>, std::vector<uint64_t>>>& ts) {
+        const std::string p = dir + "/" + tag + ".hats";
+        write_hats_case(p, m, ts);
+        ControlVector tmp;
+        CHECK(control_vector_load(p, "museglimmer", n, n_layers, &tmp, &err, {}, 1) < 0);
+    };
+
+    /* Mid-layer site_range rejected in Phase 2A */
+    { Json m = make_cast_man(); m["draft_cvec"]["site_range"] = Json::array({ 0, L_D }); check_bad("mid_site", m, make_cast_ts(HATS_DTYPE_F32, df_raw)); }
+    /* OOB site tensor */
+    check_bad("oob_site_tensor", make_cast_man(), make_cast_ts(HATS_DTYPE_F32, df_raw, "draft.direction.3"));
+    /* Missing required draft.direction.5 */
+    check_bad("missing_tensor", make_cast_man(), make_cast_ts(HATS_DTYPE_F32, df_raw, ""));
+    /* Oversized n_draft_layers = 9 */
+    { Json m = make_cast_man(); m["draft_cvec"]["n_draft_layers"] = 9; m["draft_cvec"]["site_range"] = Json::array({ 9, 9 }); check_bad("nl_9", m, make_cast_ts(HATS_DTYPE_F32, df_raw, "draft.direction.9")); }
+    /* Oversized n_experts = 17 */
+    { Json m = make_cast_man(); m["draft_cvec"]["n_experts"] = 17; check_bad("ne_17", m, make_cast_ts(HATS_DTYPE_F32, df_raw)); }
+    /* Out-of-bounds pos_scale (8.5 > 7.99 and >32 entries) */
+    { Json m = make_cast_man(); m["draft_cvec"]["pos_scale"] = Json::array({ 8.5 }); check_bad("ps_hi", m, make_cast_ts(HATS_DTYPE_F32, df_raw)); }
+    { Json m = make_cast_man(); Json arr = Json::array(); for (int i = 0; i < 33; ++i) arr.push_back(1.0); m["draft_cvec"]["pos_scale"] = arr; check_bad("ps_33", m, make_cast_ts(HATS_DTYPE_F32, df_raw)); }
+    /* Non-uniform / non-1.0 pos_scale on manual slot (including 1-element [2.0] whose tail is 1.0!) */
+    { Json m = make_man(1.0, 0, false); m["draft_cvec"]["pos_scale"] = Json::array({ 1.0, 0.5 }); check_bad("man_pos_scale", m, make_man_ts(std::vector<float>((size_t)n, 1.0f))); }
+    { Json m = make_man(1.0, 0, false); m["draft_cvec"]["pos_scale"] = Json::array({ 2.0 }); check_bad("man_pos_scale_1", m, make_man_ts(std::vector<float>((size_t)n, 1.0f))); }
+    /* override_cast on CAST manifest rejected */
+    { Json m = make_cast_man(); m["draft_cvec"]["override_cast"] = true; check_bad("cast_ov", m, make_cast_ts(HATS_DTYPE_F32, df_raw)); }
+    /* Conditional projection (condition_layer >= 1) + draft_cvec rejected in Phase 2A */
+    {
+        Json m = make_man(1.0, 0, false);
+        m["mode"] = "project";
+        m["condition_layer"] = 2;
+        m["condition_threshold"] = 0.2;
+        std::vector<float> u((size_t)n, 0.0f); u[0] = 1.0f;
+        check_bad("man_cond_draft", m, make_man_ts(u));
+    }
+    /* Post-scaling F32 overflow rejected by loader (`1e38 * 100.0 -> inf`) */
+    check_bad("scale_overflow", make_man(100.0, 0, false), make_man_ts(std::vector<float>((size_t)n, 1e38f)));
+    /* route_map on manual slot */
+    { Json m = make_man(1.0, 0, false); m["draft_cvec"]["route_map"] = Json::array({ Json::array({ 0, 0, 0 }) }); check_bad("man_rmap", m, make_man_ts(std::vector<float>((size_t)n, 1.0f))); }
+    /* OOB route_map expert */
+    { Json m = make_cast_man(); m["draft_cvec"]["route_map"][0][0] = 3; check_bad("rmap_oob", m, make_cast_ts(HATS_DTYPE_F32, df_raw)); }
+    /* n_embd mismatch */
+    { Json m = make_cast_man(); m["draft_cvec"]["n_embd"] = n + 4; check_bad("nembd_mis", m, make_cast_ts(HATS_DTYPE_F32, df_raw)); }
+    /* Unsupported drafter_arch */
+    { Json m = make_cast_man(); m["draft_cvec"]["drafter_arch"] = "mtp"; check_bad("arch_mtp", m, make_cast_ts(HATS_DTYPE_F32, df_raw)); }
+    /* Tensor without draft_cvec manifest section */
+    { Json m = make_cast_man(); m.erase("draft_cvec"); check_bad("no_sec", m, make_cast_ts(HATS_DTYPE_F32, df_raw)); }
+    /* Truncated / wrong shape draft tensor */
+    check_bad("bad_shape", make_cast_man(), make_cast_ts(HATS_DTYPE_F32, std::vector<float>((size_t)(2 * n), 1.0f), "draft.direction.5", { 2, (uint64_t) n }));
+    /* Non-finite NaN tensor rejected by hats_serialize AND by control_vector_load_memory
+     * when raw tensor bytes inside an already-serialized .hats blob are corrupted to NaN! */
+    {
+        std::vector<float> bad_nan((size_t) n, 1.0f);
+        bad_nan[3] = std::numeric_limits<float>::quiet_NaN();
+        std::vector<uint8_t> blob;
+        std::vector<HatsTensorWrite> wts;
+        std::vector<uint8_t> nb = f32_bytes(bad_nan);
+        HatsTensorWrite tw{ "draft.direction.5", HATS_DTYPE_F32, { (uint64_t)n }, nb.data(), nb.size() };
+        wts.push_back(tw);
+        CHECK(hats_serialize(make_man(1.0, 0, false), wts, 2, "3.2.0", &blob, &err) < 0);
+
+        /* Now serialize a valid bundle with a unique sentinel value (7.75f) in draft.direction.5,
+         * patch that exact F32 word to quiet NaN inside the binary blob, and prove the loader
+         * itself fails closed! */
+        std::vector<uint8_t> good_blob;
+        std::vector<float> dir_l((size_t) n, 0.25f);
+        std::vector<float> dir_d((size_t) n, 7.75f);
+        std::vector<uint8_t> bl = f32_bytes(dir_l), bd = f32_bytes(dir_d);
+        std::vector<HatsTensorWrite> gw;
+        for (int l = 2; l <= 4; ++l)
+            gw.push_back({ "direction." + std::to_string(l), HATS_DTYPE_F32, { (uint64_t)n }, bl.data(), bl.size() });
+        gw.push_back({ "draft.direction.5", HATS_DTYPE_F32, { (uint64_t)n }, bd.data(), bd.size() });
+        REQUIRE_EQ(hats_serialize(make_man(1.0, 0, false), gw, 2, "3.2.0", &good_blob, &err), RAD_OK);
+        uint32_t sent_bits = 0, nan_bits = 0x7FC00000u;
+        float sent_f = 7.75f;
+        std::memcpy(&sent_bits, &sent_f, 4);
+        bool patched = false;
+        for (size_t off = sizeof(HatsHeader); off + 4 <= good_blob.size(); off += 4) {
+            uint32_t w = 0;
+            std::memcpy(&w, good_blob.data() + off, 4);
+            if (w == sent_bits) {
+                std::memcpy(good_blob.data() + off, &nan_bits, 4);
+                patched = true;
+                break;
+            }
+        }
+        REQUIRE(patched);
+        ControlVector corrupt_cv;
+        CHECK(control_vector_load_memory(good_blob.data(), good_blob.size(), "corrupt_nan.hats",
+                                         "museglimmer", n, n_layers, &corrupt_cv, &err, {}, 1) < 0);
+    }
+
+    std::filesystem::remove_all(dir);
+}
+
+TEST(draft_cvec_cext_fourcc_and_synthetic_causal_capture_indexing) {
+    using namespace rad::arch;
+    /* 1. Cross-header ABI parity between core (cvec.h) and arch (rad_block_hc.h). */
+    static_assert(sizeof(DraftCvecDesc) == sizeof(HcDraftCvecDesc), "DraftCvecDesc size parity");
+    static_assert(sizeof(CvecExtTrailer) == sizeof(HcCvecExtTrailer), "CvecExtTrailer size parity");
+    static_assert(offsetof(CvecExtTrailer, magic) == offsetof(HcCvecExtTrailer, magic));
+    static_assert(offsetof(CvecExtTrailer, version) == offsetof(HcCvecExtTrailer, version));
+    static_assert(offsetof(CvecExtTrailer, flags) == offsetof(HcCvecExtTrailer, flags));
+    static_assert(offsetof(CvecExtTrailer, softshield) == offsetof(HcCvecExtTrailer, softshield));
+    static_assert(offsetof(CvecExtTrailer, draft_cvec) == offsetof(HcCvecExtTrailer, draft_cvec));
+    static_assert(offsetof(DraftCvecDesc, cast_dir) == offsetof(HcDraftCvecDesc, cast_dir));
+    static_assert(offsetof(DraftCvecDesc, slot_dir) == offsetof(HcDraftCvecDesc, slot_dir));
+    static_assert(offsetof(DraftCvecDesc, pos_scale) == offsetof(HcDraftCvecDesc, pos_scale));
+    static_assert(kCvecExtMagic == HC_CVEC_EXT_MAGIC);
+    static_assert(kDraftCvecMagic == HC_DRAFT_CVEC_MAGIC);
+    static_assert(kSoftShieldTapMagic == HC_SOFTSHIELD_TAP_MAGIC);
+    static_assert(kDraftCvecMaxSteps == HC_DRAFT_MAX_STEPS);
+
+    /* Verify exact little-endian FourCC byte encodings: "CEXT", "DFCV", "THSS". */
+    {
+        char cext[4], dfcv[4], thss[4];
+        std::memcpy(cext, &kCvecExtMagic, 4);
+        std::memcpy(dfcv, &kDraftCvecMagic, 4);
+        std::memcpy(thss, &kSoftShieldTapMagic, 4);
+        CHECK_EQ(std::memcmp(cext, "CEXT", 4), 0);
+        CHECK_EQ(std::memcmp(dfcv, "DFCV", 4), 0);
+        CHECK_EQ(std::memcmp(thss, "THSS", 4), 0);
+    }
+
+    /* 2. Pack CvecExtTrailer on BOTH even (52) and odd (53) n_layers via core helper and read
+     *    back through BOTH arch readers (`hc_read_draft_cvec` + `hc_cast_read_softshield_tap`). */
+    float dummy_dir[4] = {};
+    int32_t dummy_rmap[6] = {};
+    int32_t dummy_seq[8] = {};
+    int64_t dummy_rt[4] = {};
+    for (int64_t nl : { int64_t(52), int64_t(53) }) {
+        std::vector<float> base((size_t) nl, 1.25f);
+        CvecExtTrailer ext{};
+        ext.magic   = kCvecExtMagic;
+        ext.version = 1u;
+        ext.flags   = kCvecExtFlagSoftShield | kCvecExtFlagDraftCvec;
+        ext.softshield.magic     = kSoftShieldTapMagic;
+        ext.softshield.layer_idx = 15;
+        ext.softshield.tap_dev   = dummy_dir;
+        ext.softshield.rt        = dummy_rt;
+        ext.draft_cvec.magic          = kDraftCvecMagic;
+        ext.draft_cvec.flags          = kDraftCvecFlagCast | kDraftCvecFlagManual;
+        ext.draft_cvec.n_draft_layers = 5;
+        ext.draft_cvec.site_first     = 5;
+        ext.draft_cvec.site_last      = 5;
+        ext.draft_cvec.n_sites        = 1;
+        ext.draft_cvec.n_routes       = 2;
+        ext.draft_cvec.n_experts      = 2;
+        ext.draft_cvec.n_slots        = kCvecMaxSlots;
+        ext.draft_cvec.n_embd         = 6656;
+        ext.draft_cvec.cast_dir       = dummy_dir;
+        ext.draft_cvec.cast_rmap      = dummy_rmap;
+        ext.draft_cvec.slot_dir       = dummy_dir;
+        ext.draft_cvec.pos_scale[0]   = 1.0f;
+        ext.draft_cvec.pos_scale[1]   = 0.5f;
+
+        std::vector<float> packed;
+        cvec_pack_ext_trailer(base, nl, ext, &packed);
+        REQUIRE_EQ(packed.size(), (size_t) nl + kCvecExtTrailerFloats);
+
+        RadControlVector view{};
+        view.n_layers       = nl;
+        view.n_embd         = 6656;
+        view.scales         = packed.data();
+        view.cast_n_routes  = 2;
+        view.cast_seq_route = dummy_seq;
+        view.cast_max_slots = (int64_t)((1ull << 63) | 4352ull);
+
+        HcDraftCvecDesc arch_dcv{};
+        CHECK(hc_read_draft_cvec(&view, &arch_dcv));
+        CHECK_EQ(arch_dcv.magic, HC_DRAFT_CVEC_MAGIC);
+        CHECK_EQ(arch_dcv.n_draft_layers, 5);
+        CHECK_EQ(arch_dcv.n_embd, 6656);
+        CHECK_EQ(arch_dcv.cast_dir, dummy_dir);
+        CHECK_EQ(arch_dcv.slot_dir, dummy_dir);
+        CHECK_NEAR(arch_dcv.pos_scale[1], 0.5f, 1e-6);
+
+        HcSoftShieldTapDesc arch_ss{};
+        CHECK(hc_cast_read_softshield_tap(&view, &arch_ss));
+        CHECK_EQ(arch_ss.magic, HC_SOFTSHIELD_TAP_MAGIC);
+        CHECK_EQ(arch_ss.layer_idx, 15);
+        CHECK_EQ(arch_ss.tap_dev, dummy_dir);
+    }
+
+    /* 3. Mandatory synthetic known-token causal indexing test:
+     *    In verify step [anchor, d_1, d_2, d_3, d_4, d_5] (d = 5, A_t = 3, bonus = 99):
+     *    - b_hout[k - 1] (NOT b_hout[k]) predicts y_k!
+     *    - logits[k - 1] has argmax == y_k for every valid on-policy k in 1..min(A_t + 1, d)! */
+    {
+        constexpr int32_t d = 5;
+        constexpr int32_t A_t = 3;
+        constexpr int32_t bonus_tok = 99;
+        constexpr int64_t D = 8;
+        constexpr int64_t V = 128;
+        constexpr int32_t top_k = 4;
+        const int32_t draft_tokens[d] = { 10, 20, 30, 40, 50 };
+        const int32_t expected_y[d]   = { 10, 20, 30, 99, 77 };
+
+        /* 1 + d rows of b_hout and logits; row r predicts token y_{r+1} (row d is bonus). */
+        std::vector<float> b_hout((size_t)(d + 1) * (size_t) D, 0.0f);
+        std::vector<float> logits((size_t)(d + 1) * (size_t) V, -5.0f);
+        for (int32_t r = 0; r <= d; ++r) {
+            b_hout[(size_t) r * (size_t) D + 0] = 1000.0f + (float) r;
+            b_hout[(size_t) r * (size_t) D + 1] = (float)(r < d ? expected_y[r] : 123);
+            if (r < d) {
+                logits[(size_t) r * (size_t) V + (size_t) expected_y[r]] = 12.0f + (float) r;
+                logits[(size_t) r * (size_t) V + (size_t)((expected_y[r] + 1) % V)] = 4.0f;
+            }
+        }
+
+        int32_t n_valid = 0;
+        std::vector<int32_t> target_toks, top_ids;
+        std::vector<uint8_t> hout_valid;
+        std::vector<float> z_tgt, top_logits;
+        CHECK(dflash_capture_extract_verify_rows(
+            b_hout.data(), (size_t) D * sizeof(float), d + 1,
+            logits.data(), V, V,
+            draft_tokens, d, A_t, bonus_tok, top_k,
+            &n_valid, &target_toks, &hout_valid, &z_tgt, &top_ids, &top_logits));
+        REQUIRE_EQ(n_valid, 4); /* min(3 + 1, 5) == 4 */
+        REQUIRE_EQ(target_toks.size(), 4u);
+        REQUIRE_EQ(hout_valid.size(), 4u * (size_t) D * sizeof(float));
+        for (int32_t r = 0; r < n_valid; ++r) {
+            /* Exact causal check: row r == k - 1 predicts y_k == expected_y[r]. */
+            CHECK_EQ(target_toks[(size_t) r], expected_y[r]);
+            CHECK_EQ(top_ids[(size_t) r * (size_t) top_k + 0], expected_y[r]);
+            CHECK_NEAR(top_logits[(size_t) r * (size_t) top_k + 0], 12.0f + (float) r, 1e-5);
+            float h0 = 0.0f, h1 = 0.0f;
+            std::memcpy(&h0, hout_valid.data() + (size_t) r * (size_t) D * sizeof(float), 4);
+            std::memcpy(&h1, hout_valid.data() + (size_t) r * (size_t) D * sizeof(float) + 4, 4);
+            /* Must be b_hout[k - 1] (1000 + r), NEVER b_hout[k] (1000 + r + 1)! */
+            CHECK_NEAR(h0, 1000.0f + (float) r, 1e-6);
+            CHECK_NEAR(h1, (float) expected_y[r], 1e-6);
+            /* Verify exact full-vocab logsumexp Z_tgt. */
+            double m = 12.0 + (double) r;
+            double se = 1.0 + std::exp(4.0 - m) + (double)(V - 2) * std::exp(-5.0 - m);
+            CHECK_NEAR(z_tgt[(size_t) r], (float)(m + std::log(se)), 1e-4);
+        }
+
+        /* Boundary case: A_t == 0 -> n_valid == 1 (row 0 predicts bonus_tok). */
+        CHECK(dflash_capture_extract_verify_rows(
+            b_hout.data(), (size_t) D * sizeof(float), d + 1,
+            nullptr, 0, 0, draft_tokens, d, 0, bonus_tok, 0,
+            &n_valid, &target_toks, &hout_valid, nullptr, nullptr, nullptr));
+        CHECK_EQ(n_valid, 1);
+        CHECK_EQ(target_toks[0], bonus_tok);
+
+        /* Boundary case: A_t == d -> n_valid == d (rows 0..d-1, never row d!). */
+        CHECK(dflash_capture_extract_verify_rows(
+            b_hout.data(), (size_t) D * sizeof(float), d + 1,
+            nullptr, 0, 0, draft_tokens, d, d, bonus_tok, 0,
+            &n_valid, &target_toks, &hout_valid, nullptr, nullptr, nullptr));
+        CHECK_EQ(n_valid, d);
+        for (int32_t r = 0; r < d; ++r) CHECK_EQ(target_toks[(size_t) r], draft_tokens[r]);
+    }
+}
+#endif /* RAD_OMNI_ONLY */
 
 RAD_TEST_MAIN()

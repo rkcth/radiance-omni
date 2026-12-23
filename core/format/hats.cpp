@@ -126,6 +126,17 @@ uint32_t derive_hats_flags(const Json& m, const std::vector<HatsTensorWrite>& te
             }
         }
     }
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY -- DO NOT UPSTREAM: Activity-Routed DFlash2 Control Vectors (`draft_cvec`). */
+    if (m.contains("draft_cvec") && m["draft_cvec"].is_object())
+        flags |= HATS_FLAG_HAS_DRAFT_CVEC;
+    for (const auto& t : tensors) {
+        if (t.name.rfind("draft.direction.", 0) == 0) {
+            flags |= HATS_FLAG_HAS_DRAFT_CVEC;
+            break;
+        }
+    }
+#endif
     return flags;
 }
 

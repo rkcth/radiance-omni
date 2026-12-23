@@ -30,6 +30,7 @@ extern "C" {
 #define HATS_FLAG_HAS_CONDITIONAL  (1u << 3)
 #define HATS_FLAG_HAS_THINK_EXIT   (1u << 4)
 #define HATS_FLAG_HAS_TTC_ROUTE_N  (1u << 5)
+#define HATS_FLAG_HAS_DRAFT_CVEC   (1u << 6)  /* OMNI-ONLY -- DO NOT UPSTREAM */
 
 /* HatsTensorDesc::dtype codes */
 enum HatsDtype {

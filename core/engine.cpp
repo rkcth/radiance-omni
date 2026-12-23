@@ -28,6 +28,9 @@
 #include "gen_config.h"
 #include "kvstream/bringup.h"
 #include "kvstream/stage.h"
+#ifdef __linux__
+#include <sys/file.h>
+#endif
 #include "sample/accept.h"
 #include "sched/scheduler.h"
 #include "server/bridges.h"
@@ -1380,6 +1383,10 @@ Engine::~Engine() {
         }
         if ((size_t) r->index < cast_devs_.size() && cast_devs_[(size_t) r->index].base)
             control_vector_free_cast(&cast_devs_[(size_t) r->index]);
+#ifdef RAD_OMNI_ONLY
+        if ((size_t) r->index < draft_cvec_devs_.size() && draft_cvec_devs_[(size_t) r->index].base)
+            control_vector_free_draft_cvec(&draft_cvec_devs_[(size_t) r->index]);
+#endif
     }
     if (softshield_tap_dev_ && !ranks_.empty() && ranks_[0] &&
         rad_dev_set(ranks_[0]->device) >= 0) {
@@ -1391,6 +1398,9 @@ Engine::~Engine() {
     sched_.clear_coproc_runtime();
     coproc_rt_.clear();
     coproc_tok_.reset();
+    draft_cvec_devs_.clear();
+    cvec_ext_scales_host_.clear();
+    cvec_draft_slot_init_.clear();
 #endif
     cvec_views_.clear();
     cast_devs_.clear();
@@ -1546,6 +1556,11 @@ int Engine::declare_sampler(int rank, RadBuilder* b, int64_t logits_width, bool 
         sc.multilingual_guard_n_classes = mguard_.n_classes();
         static_cast<Builder*>(b)->set_keep_logits_hidden(true);
     }
+#ifdef RAD_OMNI_ONLY
+    if (dflash_capture_on()) {
+        static_cast<Builder*>(b)->set_keep_logits_hidden(true);
+    }
+#endif
     if (loop_breaker_mode_ != LoopBreakerMode::Off) {
         sc.logit_bias_per_row = (int64_t)LoopBreakerSeqState::kMaxBiasesPerRow;
     }
@@ -1854,6 +1869,13 @@ void Engine::rank_loop(int index) {
                 /* The sampler chain goes on the same stream behind the model with no host sync
                  * (spec §13). */
                 if (bst >= 0) {
+#ifdef RAD_OMNI_ONLY
+                    /* Opt-in DFlash2 verify capture: snapshot raw pre-sampler logits on each rank
+                     * BEFORE mguard / think_exit / Sampler::run() mutate `logits_buf` in-place
+                     * (0% overhead when RADIANCE_DFLASH_CAPTURE_FILE is unset). */
+                    if (s >= 0 && b->draft_pass == 0 && b->enc == 0 && dflash_capture_on())
+                        dflash_capture_rank_pre_sampler(r, b);
+#endif
                     /* The scored rows first: the sampler may rewrite a row in place. */
                     if (b->draft_pass == 0 && !score_rows_.empty()) s = issue_scored_rows(r);
                     /* Opt-in HATS v3 Zero-KL Gated Rank-2 Margin Multilingual Guard (0 overhead when off). */
@@ -1947,6 +1969,11 @@ int Engine::prepare_release(const RadBatch* b) {
 int Engine::issue_ahead(const RadBatch** out) {
     *out = nullptr;
     if (!pipelining_) return RAD_OK;
+#ifdef RAD_OMNI_ONLY
+    /* Auto-disable issue-ahead pipelining during opt-in RADIANCE_DFLASH_CAPTURE_FILE so draft
+     * and verify records pair 1:1 deterministically by (step, seq_id, base_pos). */
+    if (dflash_capture_on()) return RAD_OK;
+#endif
     /* Commit-only CAST PID token gates and Stage-2 </think> / Muse <|eom|> exit read committed
      * state after sched_.commit(res) + think_exit_commit_step(). Note issue_ahead() only issues
      * kIssueModel (never stage_think_exit_rows()), and still bails whenever think_exit_any_active_,
@@ -2550,6 +2577,9 @@ int Engine::step_loop() {
         /* Queue the drafter's passes behind the step before waiting: the card computes acceptance
          * itself and every pass reads it there (sched/advance.h), so one wait covers the whole
          * step. */
+#ifdef RAD_OMNI_ONLY
+        if (dflash_capture_on()) dflash_capture_snapshot_verify(plan, b);
+#endif
         st = block_drafting() ? issue_block_drafter(b->step, so)
                               : issue_serial_drafter(b->step, so);
         if (st < 0) return fail_loop(st);
@@ -2646,6 +2676,9 @@ int Engine::step_loop() {
         /* Complete deferred CAST route readback BEFORE sched_.commit(res) publishes tokens/done
          * to Request::sink (server TTC waits on cast_route() != -2 || n_produced() > 0). */
         finish_cast_route_readback();
+#ifdef RAD_OMNI_ONLY
+        if (dflash_capture_on()) dflash_capture_emit_verify(plan, so);
+#endif
         Scheduler::StepResult res{};
         res.n_seq      = (int)plan.e.size();
         res.n_accepted = so.accepted.data();
@@ -7322,7 +7355,11 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
                                            : 0;
         enc_cache_.set_max_bytes(enc_cache_bytes);
         sched_.set_encoder_cache(enc_cache_bytes > 0 ? &enc_cache_ : nullptr);
+#ifdef RAD_OMNI_ONLY
+        if (cvec_.has_cast() || !draft_cvec_devs_.empty()) sched_.set_cast_config(cast_cfg_);
+#else
         if (cvec_.has_cast()) sched_.set_cast_config(cast_cfg_);
+#endif
         if (npack_rt_.socket_loaded()) sched_.set_npack_runtime(&npack_rt_);
 #ifdef RAD_OMNI_ONLY
         if (coproc_rt_.enabled() && coproc_tok_) {
@@ -7574,6 +7611,462 @@ int Engine::cvec_write(int slot, const std::vector<float>& rows,
     }
     return rc;
 }
+
+#ifdef RAD_OMNI_ONLY
+int Engine::cvec_copy_draft(int slot, const std::vector<float>& draft_dir, std::string* err) {
+    if (slot < 0 || slot >= kCvecMaxSlots) {
+        if (err) *err = "draft_cvec slot index out of range";
+        return RAD_E_INVAL;
+    }
+    const int64_t n_embd = cvec_.n_embd;
+    if (n_embd <= 0) {
+        if (err) *err = "draft_cvec: invalid model n_embd";
+        return RAD_E_STATE;
+    }
+    if (draft_cvec_devs_.empty()) {
+        if (draft_dir.empty()) return RAD_OK;
+        if (err) *err = "draft_cvec slot table was not allocated at bringup "
+                        "(start with --control-vector-slots on a DFlash2 model)";
+        return RAD_E_UNSUPPORTED;
+    }
+    std::vector<float> zero_row;
+    const float* src = nullptr;
+    if (draft_dir.empty()) {
+        zero_row.assign((size_t) n_embd, 0.0f);
+        src = zero_row.data();
+    } else if ((int64_t) draft_dir.size() == n_embd) {
+        src = draft_dir.data();
+    } else {
+        if (err) *err = "draft_cvec direction width mismatch";
+        return RAD_E_INVAL;
+    }
+    const int64_t bytes = n_embd * (int64_t) sizeof(float);
+    for (const auto& r : ranks_) {
+        const size_t ri = (size_t) r->index;
+        if (ri >= draft_cvec_devs_.size() || !draft_cvec_devs_[ri].slot_dir ||
+            slot >= draft_cvec_devs_[ri].n_slots) {
+            if (draft_dir.empty()) continue;
+            if (err) *err = fmt("rank %zu: no draft_cvec slot table available", ri);
+            return RAD_E_UNSUPPORTED;
+        }
+        if (rad_dev_set(r->device) < 0) {
+            if (err) *err = fmt("rank %zu: could not bind device for draft_cvec slot write", ri);
+            return RAD_E_DEVICE;
+        }
+        float* dst = draft_cvec_devs_[ri].slot_dir + (size_t) slot * (size_t) n_embd;
+        RadStream st{};
+        if (rad_stream_create(&st, 0) < 0) {
+            if (err) *err = fmt("rank %zu: no copy stream for draft_cvec", ri);
+            return RAD_E_DEVICE;
+        }
+        dev_page_invalidate(dst, bytes);
+        const int rc = rad_memcpy_async(dst, src, bytes, st);
+        const int sy = rad_stream_sync(st);
+        rad_stream_destroy(st);
+        dev_page_invalidate(dst, bytes);
+        if (rc < 0 || sy < 0) {
+            if (err) *err = fmt("rank %zu: draft_cvec slot %d copy failed: %s", ri, slot,
+                                rad_dev_last_error());
+            if (ranks_.size() > 1 && ranks_[0]) (void) rad_dev_set(ranks_[0]->device);
+            return RAD_E_DEVICE;
+        }
+    }
+    if (ranks_.size() > 1 && ranks_[0]) (void) rad_dev_set(ranks_[0]->device);
+    return RAD_OK;
+}
+
+int Engine::cvec_write_draft(int slot, const std::vector<float>& draft_dir, std::string* err) {
+    if (draft_dir.empty() && (draft_cvec_devs_.empty() || !draft_cvec_devs_[0].slot_dir))
+        return RAD_OK;
+    if (parked() || hold_req_.load(std::memory_order_acquire)) {
+        if (err) *err = "the model is parked or parking; retry once a request has woken it";
+        return RAD_E_STATE;
+    }
+    if (stopping() || !serving()) {
+        if (err) *err = "the engine is not serving; nothing was written";
+        return RAD_E_STATE;
+    }
+    bool touched = false;
+    const int rc = run_quiet([&]() -> int {
+        touched = true;
+        return cvec_copy_draft(slot, draft_dir, err);
+    });
+    if (rc < 0 && !touched) {
+        if (err) *err = "the engine is stopping or its device fence failed; nothing was written";
+        return RAD_E_STATE;
+    }
+    return rc;
+}
+
+void Engine::dflash_capture_rank_pre_sampler(Rank& r, const RadBatch* b) {
+    const size_t ri = (size_t) r.index;
+    if (ri >= dflash_rank_logits_.size()) return;
+    DflashRankLogitsSnap& dst = dflash_rank_logits_[ri];
+    dst.valid = false;
+    if (!b || b->draft_pass != 0 || b->enc != 0 || b->n_out <= 0) return;
+    if (r.program.logits_buf == RAD_NULL_HANDLE ||
+        (size_t) r.program.logits_buf >= r.program.buffers.size())
+        return;
+    const BufferInfo& lbi = r.program.buffers[r.program.logits_buf];
+    const void* l_ptr = r.ctx.buf_ptr(r.program.logits_buf);
+    if (!l_ptr || lbi.decl.rank < 2 || lbi.decl.dtype != RAD_F32) return;
+    const int64_t n_rows  = b->n_out;
+    const int64_t shard_w = lbi.decl.shape[1];
+    if (n_rows <= 0 || shard_w <= 0 || lbi.decl.shape[0] < n_rows) return;
+    const size_t need_elems = (size_t) n_rows * (size_t) shard_w;
+    dst.logits.resize(need_elems);
+    if (rad_memcpy_async(dst.logits.data(), l_ptr,
+                         (int64_t)(need_elems * sizeof(float)), r.ctx.stream()) < 0 ||
+        rad_stream_sync(r.ctx.stream()) < 0) {
+        dst.logits.clear();
+        return;
+    }
+    dst.step    = b->step;
+    dst.n_rows  = n_rows;
+    dst.shard_w = shard_w;
+    dst.valid   = true;
+}
+
+void Engine::dflash_capture_snapshot_verify(const StepPlan& plan, const RadBatch* b) {
+    dflash_verify_snap_.valid = false;
+    if (!dflash_capture_on() || !b || b->draft_pass != 0 || b->enc != 0) return;
+    if (plan.spec_is_tree || plan.e.size() != 1u || ranks_.empty() || !ranks_[0]) return;
+    const StepEntry& e = plan.e[0];
+    if (!e.req || e.is_prefill || !e.produces_token || e.n_spec <= 0) return;
+    if (e.dev) return; /* issue_ahead is auto-disabled during capture */
+
+    Rank& r0 = *ranks_[0];
+    if (r0.program.logits_hidden_buf == RAD_NULL_HANDLE ||
+        (size_t) r0.program.logits_hidden_buf >= r0.program.buffers.size())
+        return;
+    const BufferInfo& hbi = r0.program.buffers[r0.program.logits_hidden_buf];
+    const void* h_ptr = r0.ctx.buf_ptr(r0.program.logits_hidden_buf);
+    if (!h_ptr || meta_.n_embd <= 0) return;
+    if (hbi.decl.rank < 2 ||
+        (hbi.decl.dtype != RAD_F32 && hbi.decl.dtype != RAD_F16 && hbi.decl.dtype != RAD_BF16))
+        return;
+    const int64_t n_rows = (int64_t) e.n_spec; /* rows 0..d-1 = b_hout[k-1] for k=1..d */
+    if (b->n_out < n_rows || hbi.decl.shape[0] < n_rows || hbi.decl.shape[1] != meta_.n_embd)
+        return;
+    const size_t elem_b = (hbi.decl.dtype == RAD_F32) ? 4u : 2u;
+    const size_t row_b  = (size_t) meta_.n_embd * elem_b;
+
+    /* Compute `in_think` first so factorized_output_route selects `seq_out_route` on OUTPUT. */
+    bool in_think = false;
+    {
+        ReasoningSpan rspan = e.req->sp.reasoning;
+        if (cast_cfg_.explicit_reasoning.has_close_seq())
+            rspan.copy_close_from(cast_cfg_.explicit_reasoning, true);
+        else if (!rspan.has_close_seq() && cast_cfg_.default_reasoning.has_close_seq())
+            rspan.copy_close_from(cast_cfg_.default_reasoning, true);
+        if (cast_cfg_.explicit_reasoning.effective_open_len() > 0)
+            rspan.copy_open_from(cast_cfg_.explicit_reasoning, true);
+        else if (rspan.effective_open_len() <= 0 && cast_cfg_.default_reasoning.effective_open_len() > 0)
+            rspan.copy_open_from(cast_cfg_.default_reasoning, true);
+        if (rspan.has_close_seq()) {
+            if (!rspan.starts_open && !reasoning_prompt_closed_think(e.req->prompt, rspan) &&
+                reasoning_prompt_starts_open(e.req->prompt, rspan))
+                rspan.starts_open = true;
+            ReasoningCount rc;
+            rc.start(rspan);
+            for (int32_t tok : e.req->output) {
+                rc.push(rspan, tok);
+                if (rc.st == ReasoningCount::Done) break;
+            }
+            in_think = (rc.st == ReasoningCount::Think) ||
+                       (rc.st == ReasoningCount::Lead && e.req->output.empty() && rspan.starts_open);
+        }
+    }
+
+    if (rad_dev_set(r0.device) < 0) return;
+    dflash_verify_snap_.hout_raw.resize((size_t) n_rows * row_b);
+    if (rad_memcpy_async(dflash_verify_snap_.hout_raw.data(), h_ptr,
+                         (int64_t)((size_t) n_rows * row_b), r0.ctx.stream()) < 0)
+        return;
+    int32_t latched = -1;
+    if (cvec_.has_cast() && !cast_devs_.empty() && e.card >= 0 && e.card < kCastMaxSeqSlots) {
+        const int32_t* route_ptr =
+            (cvec_.cast_factorized_output_route && !in_think && cast_devs_[0].seq_out_route)
+                ? cast_devs_[0].seq_out_route
+                : cast_devs_[0].seq_route;
+        if (route_ptr)
+            (void) rad_memcpy_async(&latched, route_ptr + e.card, sizeof(int32_t), r0.ctx.stream());
+    }
+    if (rad_stream_sync(r0.ctx.stream()) < 0) return;
+
+    /* Assemble full-vocab raw pre-sampler target logits from per-rank snapshots taken on each
+     * rank's own thread BEFORE Sampler::run() mutated `logits_buf` (no device switches here!). */
+    const int64_t V = meta_.n_vocab;
+    dflash_verify_snap_.logits_f32.clear();
+    dflash_verify_snap_.vocab_size = 0;
+    if (V > 0 && dflash_rank_logits_.size() == ranks_.size()) {
+        dflash_verify_snap_.logits_f32.assign((size_t) n_rows * (size_t) V, -INFINITY);
+        bool logits_ok = true;
+        int64_t col_off = 0;
+        for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+            DflashRankLogitsSnap& rs = dflash_rank_logits_[ri];
+            if (!rs.valid || rs.step != b->step || rs.n_rows < n_rows || rs.shard_w <= 0) {
+                logits_ok = false;
+                break;
+            }
+            const int64_t take_w = std::min<int64_t>(rs.shard_w, V - col_off);
+            if (take_w <= 0) break;
+            for (int64_t r = 0; r < n_rows; ++r) {
+                std::memcpy(dflash_verify_snap_.logits_f32.data() + (size_t) r * (size_t) V +
+                                (size_t) col_off,
+                            rs.logits.data() + (size_t) r * (size_t) rs.shard_w,
+                            (size_t) take_w * sizeof(float));
+            }
+            rs.valid = false;
+            col_off += take_w;
+        }
+        if (logits_ok && col_off == V) {
+            dflash_verify_snap_.vocab_size = V;
+        } else {
+            dflash_verify_snap_.logits_f32.clear();
+        }
+    }
+
+    const int32_t* dtoks = e.draft ? e.draft : e.req->draft;
+    dflash_verify_snap_.draft_tokens.assign((size_t) e.n_spec, -1);
+    if (dtoks) {
+        for (int32_t j = 0; j < e.n_spec; ++j)
+            dflash_verify_snap_.draft_tokens[(size_t) j] = dtoks[j];
+    }
+    int32_t anchor = -1;
+    if (!e.req->output.empty()) anchor = e.req->output.back();
+    else if (!e.req->prompt.empty()) anchor = e.req->prompt.back();
+
+    dflash_verify_snap_.step           = b->step;
+    dflash_verify_snap_.seq_id         = e.seq;
+    dflash_verify_snap_.base_pos       = e.ctx_len;
+    dflash_verify_snap_.n_spec         = e.n_spec;
+    dflash_verify_snap_.hout_dtype     = (int32_t) hbi.decl.dtype;
+    dflash_verify_snap_.hout_row_bytes = row_b;
+    dflash_verify_snap_.hout_rows      = n_rows;
+    dflash_verify_snap_.latched_route  = latched;
+    dflash_verify_snap_.in_think       = in_think ? 1 : 0;
+    dflash_verify_snap_.anchor_tok     = anchor;
+    dflash_verify_snap_.temp           = e.req->sp.temp;
+    dflash_verify_snap_.valid          = true;
+}
+
+static void dflash_collect_next_dfdr_candidates(const char* path, int64_t* scan_off,
+                                                int32_t expect_anchor, int32_t expect_base_pos,
+                                                int64_t vocab_size,
+                                                std::vector<int32_t>* out_ids) {
+    if (!path || !*path || !scan_off || vocab_size <= 0 || !out_ids) return;
+    out_ids->clear();
+    FILE* fp = std::fopen(path, "rb");
+    if (!fp) return;
+    if (*scan_off > 0 && std::fseek(fp, (long) *scan_off, SEEK_SET) != 0) {
+        std::fclose(fp);
+        return;
+    }
+    struct DfdrHdrMirror {
+        uint32_t magic;
+        uint32_t version;
+        int32_t  step;
+        int32_t  S;
+        int32_t  n_embd;
+        int32_t  top_w;
+        int32_t  sel_topk;
+        int32_t  sel_rank;
+        int32_t  n_tokens_proposed;
+        int32_t  dtype;
+        int32_t  anchor_token;
+        int32_t  base_pos;
+        uint32_t flags;
+        int32_t  reserved[3];
+    };
+    static_assert(sizeof(DfdrHdrMirror) == 64, "DfdrHdrMirror size");
+
+    /* Scan forward in FIFO order, skipping interleaved DFVR records until the next DFDR. */
+    for (int iter = 0; iter < 16; ++iter) {
+        const long rec_start = std::ftell(fp);
+        uint32_t magic = 0u;
+        if (std::fread(&magic, sizeof(magic), 1, fp) != 1u) break;
+        if (std::fseek(fp, rec_start, SEEK_SET) != 0) break;
+
+        if (magic == kDflashCapVerifyMagic) {
+            DflashCaptureVerifyHeader vh{};
+            if (std::fread(&vh, sizeof(vh), 1, fp) != 1u) break;
+            if (vh.n_spec < 0 || vh.n_valid < 0 || vh.n_embd <= 0 ||
+                vh.top_k < 0 || vh.shortlist_n < 0)
+                break;
+            const size_t eb = (vh.hout_dtype == RAD_F32) ? 4u : 2u;
+            size_t skip = (size_t) vh.n_spec * sizeof(int32_t) +
+                          (size_t) vh.n_valid * sizeof(int32_t) +
+                          (size_t) vh.n_valid * (size_t) vh.n_embd * eb;
+            if (vh.top_k > 0) {
+                skip += (size_t) vh.n_valid * sizeof(float) +
+                        (size_t) vh.n_valid * (size_t) vh.top_k * (sizeof(int32_t) + sizeof(float));
+                if (vh.shortlist_n > 0) {
+                    skip += (size_t) vh.shortlist_n * sizeof(int32_t) +
+                            (size_t) vh.n_valid * (size_t) vh.shortlist_n * sizeof(float);
+                }
+            }
+            if (std::fseek(fp, (long) skip, SEEK_CUR) != 0) break;
+            *scan_off = (int64_t) std::ftell(fp);
+            continue;
+        }
+        if (magic != kDflashCapDraftMagic) break;
+
+        DfdrHdrMirror dh{};
+        if (std::fread(&dh, sizeof(dh), 1, fp) != 1u) break;
+        if (dh.version != 1u || dh.S <= 0 || dh.S > 64 || dh.n_embd <= 0 ||
+            dh.sel_topk <= 0 || dh.sel_topk > 64 || dh.top_w < 0 || dh.top_w > 128 ||
+            dh.sel_rank <= 0 || dh.n_tokens_proposed <= 0)
+            break;
+        const size_t eb = (dh.dtype == RAD_F32) ? 4u : 2u;
+        const size_t sel_h_bytes = (size_t) dh.S * (size_t) dh.n_embd * eb;
+        if (std::fseek(fp, (long) sel_h_bytes, SEEK_CUR) != 0) break;
+        std::vector<int32_t> cand_ids;
+        if ((dh.flags & 1u) != 0u && dh.top_w > 0) {
+            const size_t cnt = (size_t) dh.S * (size_t) dh.top_w;
+            std::vector<int32_t> pre_c(cnt);
+            if (std::fread(pre_c.data(), sizeof(int32_t), cnt, fp) != cnt ||
+                std::fseek(fp, (long)(cnt * sizeof(float)), SEEK_CUR) != 0)
+                break;
+            cand_ids.insert(cand_ids.end(), pre_c.begin(), pre_c.end());
+        }
+        const size_t kcnt = (size_t) dh.S * (size_t) dh.sel_topk;
+        std::vector<int32_t> post_c(kcnt);
+        if (std::fread(post_c.data(), sizeof(int32_t), kcnt, fp) != kcnt) break;
+        cand_ids.insert(cand_ids.end(), post_c.begin(), post_c.end());
+        const size_t tail = kcnt * sizeof(float) +
+                            (size_t) dh.S * (size_t) dh.sel_rank * eb +
+                            (size_t) dh.n_tokens_proposed * sizeof(int32_t);
+        if (std::fseek(fp, (long) tail, SEEK_CUR) != 0) break;
+        *scan_off = (int64_t) std::ftell(fp);
+
+        if ((expect_base_pos >= 0 && dh.base_pos != expect_base_pos) ||
+            (expect_anchor >= 0 && dh.anchor_token >= 0 && dh.anchor_token != expect_anchor))
+            continue;
+        std::sort(cand_ids.begin(), cand_ids.end());
+        cand_ids.erase(std::unique(cand_ids.begin(), cand_ids.end()), cand_ids.end());
+        for (int32_t id : cand_ids) {
+            if (id >= 0 && (int64_t) id < vocab_size) out_ids->push_back(id);
+        }
+        break;
+    }
+    std::fclose(fp);
+}
+
+void Engine::dflash_capture_emit_verify(const StepPlan& plan, const StepOut& so) {
+    if (!dflash_verify_snap_.valid) return;
+    dflash_verify_snap_.valid = false;
+    if (dflash_capture_write_fail_) return;
+    const char* path = dflash_capture_file();
+    if (!path || plan.e.size() != 1u || so.accepted.empty() || so.token.empty()) return;
+    const int32_t n_acc = std::clamp<int32_t>(so.accepted[0], 0, dflash_verify_snap_.n_spec);
+    const int32_t bonus = so.token[0];
+    const int32_t top_k = dflash_verify_snap_.vocab_size > 0
+                              ? (int32_t) std::min<int64_t>(32, dflash_verify_snap_.vocab_size)
+                              : 0;
+    int32_t n_valid = 0;
+    std::vector<int32_t> target_toks, top_ids;
+    std::vector<uint8_t> hout_valid;
+    std::vector<float>   z_tgt, top_logits;
+    if (!dflash_capture_extract_verify_rows(
+            dflash_verify_snap_.hout_raw.data(), dflash_verify_snap_.hout_row_bytes,
+            dflash_verify_snap_.hout_rows,
+            dflash_verify_snap_.logits_f32.empty() ? nullptr : dflash_verify_snap_.logits_f32.data(),
+            dflash_verify_snap_.vocab_size, dflash_verify_snap_.vocab_size,
+            dflash_verify_snap_.draft_tokens.data(), dflash_verify_snap_.n_spec, n_acc, bonus,
+            top_k, &n_valid, &target_toks, &hout_valid,
+            top_k > 0 ? &z_tgt : nullptr,
+            top_k > 0 ? &top_ids : nullptr,
+            top_k > 0 ? &top_logits : nullptr))
+        return;
+
+    /* Evaluate raw pre-sampler target logits on the union of draft candidate IDs from the
+     * matching preceding DFDR record (FIFO scan skipping interleaved DFVR records). */
+    std::vector<int32_t> shortlist_ids;
+    std::vector<float>   shortlist_logits;
+    if (top_k > 0 && !dflash_verify_snap_.logits_f32.empty()) {
+        dflash_collect_next_dfdr_candidates(path, &dflash_last_file_end_,
+                                            dflash_verify_snap_.anchor_tok,
+                                            dflash_verify_snap_.base_pos,
+                                            dflash_verify_snap_.vocab_size, &shortlist_ids);
+        if (!shortlist_ids.empty()) {
+            const int64_t V = dflash_verify_snap_.vocab_size;
+            shortlist_logits.resize((size_t) n_valid * shortlist_ids.size());
+            for (int32_t r = 0; r < n_valid; ++r) {
+                const float* row = dflash_verify_snap_.logits_f32.data() + (size_t) r * (size_t) V;
+                for (size_t ci = 0; ci < shortlist_ids.size(); ++ci)
+                    shortlist_logits[(size_t) r * shortlist_ids.size() + ci] = row[shortlist_ids[ci]];
+            }
+        }
+    }
+
+    DflashCaptureVerifyHeader hdr{};
+    hdr.magic         = kDflashCapVerifyMagic;
+    hdr.version       = 1u;
+    hdr.step          = dflash_verify_snap_.step;
+    hdr.seq_id        = dflash_verify_snap_.seq_id;
+    hdr.base_pos      = dflash_verify_snap_.base_pos;
+    hdr.n_spec        = dflash_verify_snap_.n_spec;
+    hdr.n_accepted    = n_acc;
+    hdr.n_valid       = n_valid;
+    hdr.n_embd        = (int32_t) meta_.n_embd;
+    hdr.hout_dtype    = dflash_verify_snap_.hout_dtype;
+    hdr.latched_route = dflash_verify_snap_.latched_route;
+    hdr.in_think      = dflash_verify_snap_.in_think;
+    hdr.top_k         = top_k;
+    hdr.anchor_tok    = dflash_verify_snap_.anchor_tok;
+    hdr.bonus_tok     = bonus;
+    hdr.shortlist_n   = (int32_t) shortlist_ids.size();
+    hdr.temp          = dflash_verify_snap_.temp;
+    hdr.flags         = 1u; /* bit 0 = raw_pre_sampler_logits */
+
+    std::vector<uint8_t> pkt;
+    auto append_bytes = [&pkt](const void* src, size_t n) {
+        if (n == 0) return;
+        const auto* p = static_cast<const uint8_t*>(src);
+        pkt.insert(pkt.end(), p, p + n);
+    };
+    append_bytes(&hdr, sizeof(hdr));
+    append_bytes(dflash_verify_snap_.draft_tokens.data(),
+                 (size_t) dflash_verify_snap_.n_spec * sizeof(int32_t));
+    append_bytes(target_toks.data(), (size_t) n_valid * sizeof(int32_t));
+    append_bytes(hout_valid.data(), hout_valid.size());
+    if (top_k > 0) {
+        append_bytes(z_tgt.data(), (size_t) n_valid * sizeof(float));
+        append_bytes(top_ids.data(), top_ids.size() * sizeof(int32_t));
+        append_bytes(top_logits.data(), top_logits.size() * sizeof(float));
+        if (!shortlist_ids.empty()) {
+            append_bytes(shortlist_ids.data(), shortlist_ids.size() * sizeof(int32_t));
+            append_bytes(shortlist_logits.data(), shortlist_logits.size() * sizeof(float));
+        }
+    }
+
+    static std::mutex cap_mu;
+    std::lock_guard<std::mutex> lk(cap_mu);
+    FILE* fp = std::fopen(path, "ab");
+    if (!fp) {
+        RAD_ERR("RADIANCE_DFLASH_CAPTURE_FILE: fopen('%s') failed: %s; disabling further writes",
+                path, std::strerror(errno));
+        dflash_capture_write_fail_ = true;
+        return;
+    }
+#ifdef __linux__
+    (void) flock(fileno(fp), LOCK_EX);
+#endif
+    const size_t nw = std::fwrite(pkt.data(), 1, pkt.size(), fp);
+    const int fl = std::fflush(fp);
+#ifdef __linux__
+    (void) flock(fileno(fp), LOCK_UN);
+#endif
+    const int cl = std::fclose(fp);
+    if (nw != pkt.size() || fl != 0 || cl != 0) {
+        RAD_ERR("RADIANCE_DFLASH_CAPTURE_FILE: write('%s', %zu B) failed; disabling further writes",
+                path, pkt.size());
+        dflash_capture_write_fail_ = true;
+        return;
+    }
+}
+#endif
 
 std::string Engine::cvec_list_json() const {
     if (!cvec_slots_) return "{}";

@@ -11004,4 +11004,59 @@ TEST(cast_with_embedded_auto_uncensored_slot_handles_all_request_forms) {
     }
 }
 
+#ifdef RAD_OMNI_ONLY
+TEST(server_submit_all_propagates_draft_cvec_slot_fields_to_request) {
+    FakeCvecSlots cv;
+    cv.def = false;
+    std::string why;
+    cv.slots.set_draft_layers_hint(5);
+    cv.slots.set_draft_writer([](int, const std::vector<float>&, std::string*) { return RAD_OK; });
+
+    auto make_df = [](float v, int max_out, bool ov_cast) {
+        ControlVector c = FakeCvecSlots::vector(v);
+        c.draft_cvec_loaded         = true;
+        c.draft_cvec_is_cast        = false;
+        c.draft_cvec_n_layers       = 5;
+        c.draft_cvec_site_first     = 5;
+        c.draft_cvec_site_last      = 5;
+        c.draft_cvec_max_output_tok = max_out;
+        c.draft_cvec_override_cast  = ov_cast;
+        c.draft_cvec_dir.assign((size_t) c.n_embd, 0.25f);
+        return c;
+    };
+    REQUIRE_EQ(cv.slots.remove("default", &why), RAD_OK);
+    REQUIRE_EQ(cv.slots.remove("b", &why), RAD_OK);
+    REQUIRE_EQ(cv.slots.seed("prose_en", make_df(2.0f, 32, true), &why), RAD_OK);
+    REQUIRE_EQ(cv.slots.seed("plain", FakeCvecSlots::vector(1.5f), &why), RAD_OK);
+
+    Fixture f(Fixture::Tweak{ [&](ServerOptions&, Deps& d) {
+        cv.wire(d);
+        d.control_vector.has_cast         = [] { return true; };
+        d.control_vector.has_auto_refusal = [] { return false; };
+        d.control_vector.cast_salt        = [] { return uint64_t{ 0xCAFE1234ull }; };
+    } });
+    const auto last = [&f] { return f.sched.seen.back(); };
+
+    /* Single manual slot with draft_cvec -> populates cvec_draft_slot[0], max_out[0], override_cast. */
+    CHECK_EQ(cvec_chat(f, R"("control_vector":"prose_en")").status, 200);
+    CHECK(last().cvec_draft_slot[0] >= 0);
+    CHECK_EQ(last().cvec_draft_max_out[0], 32);
+    CHECK(last().cvec_draft_override_cast);
+    CHECK_EQ(last().cvec_draft_slot[1], -1);
+
+    /* Non-draft manual slot "plain" -> cvec_draft_slot[0] == -1, override_cast == false. */
+    CHECK_EQ(cvec_chat(f, R"("control_vector":"plain")").status, 200);
+    CHECK_EQ(last().cvec_draft_slot[0], -1);
+    CHECK_EQ(last().cvec_draft_max_out[0], 0);
+    CHECK(!last().cvec_draft_override_cast);
+
+    /* Stacked ["plain", "prose_en"] -> pass 0 has no draft_cvec (-1), pass 1 has prose_en's slot & max_out! */
+    CHECK_EQ(cvec_chat(f, R"("control_vector":["plain","prose_en"])").status, 200);
+    CHECK_EQ(last().cvec_draft_slot[0], -1);
+    CHECK(last().cvec_draft_slot[1] >= 0);
+    CHECK_EQ(last().cvec_draft_max_out[1], 32);
+    CHECK(last().cvec_draft_override_cast);
+}
+#endif
+
 RAD_TEST_MAIN()

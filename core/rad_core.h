@@ -1220,6 +1220,13 @@ struct Request {
     int32_t              cvec_cond_slot3 = -1;
     bool                 cvec_rank2_3 = false;
     std::shared_ptr<void> cvec_hold3;
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY -- DO NOT UPSTREAM: per-pass DFlash2 `draft_cvec` slot indices [0..63] (-1 = none),
+     * optional output-token prefix gate (`max_output_tok`, 0 = unlimited), and CAST override flag. */
+    int32_t              cvec_draft_slot[3]    = { -1, -1, -1 };
+    int32_t              cvec_draft_max_out[3] = { 0, 0, 0 };
+    bool                 cvec_draft_override_cast = false;
+#endif
     /* Sequence-latched CAST auto-routing (mode="cast"); independent of manual slots above so
      * manual overrides like ["refusal", "prose-spare", "custom"] never trigger CAST, while
      * ["refusal", "auto"] composes both. */

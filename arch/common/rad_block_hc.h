@@ -42,7 +42,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <mutex>
+#ifdef __linux__
+#include <sys/file.h>
+#endif
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -720,13 +724,535 @@ static_assert(sizeof(void*) != 8 || offsetof(HcSoftShieldTapDesc, rt) == 40);
 inline bool hc_cast_read_softshield_tap(const RadControlVector* cv, HcSoftShieldTapDesc* out) {
     if (!cv || !out || !cv->scales || cv->n_layers <= 0) return false;
     if ((((uint64_t) cv->cast_max_slots) & (1ull << 63)) == 0ull) return false;
-    HcSoftShieldTapDesc desc{};
-    std::memcpy(&desc, cv->scales + (size_t) cv->n_layers, sizeof(desc));
-    if (desc.magic != HC_SOFTSHIELD_TAP_MAGIC || desc.layer_idx < 1 || desc.layer_idx >= cv->n_layers)
+    uint32_t magic = 0u;
+    std::memcpy(&magic, cv->scales + (size_t) cv->n_layers, sizeof(magic));
+    if (magic == HC_SOFTSHIELD_TAP_MAGIC) {
+        HcSoftShieldTapDesc desc{};
+        std::memcpy(&desc, cv->scales + (size_t) cv->n_layers, sizeof(desc));
+        if (desc.layer_idx < 1 || desc.layer_idx >= cv->n_layers) return false;
+        *out = desc;
+        return true;
+    }
+#ifdef RAD_OMNI_ONLY
+    if (magic == 0x54584543u /* "CEXT" LE */) {
+        uint32_t hdr[4] = {};
+        std::memcpy(hdr, cv->scales + (size_t) cv->n_layers, sizeof(hdr));
+        if (hdr[1] != 1u || (hdr[2] & 1u) == 0u) return false;
+        HcSoftShieldTapDesc desc{};
+        std::memcpy(&desc,
+                    reinterpret_cast<const char*>(cv->scales + (size_t) cv->n_layers) + 16,
+                    sizeof(desc));
+        if (desc.magic != HC_SOFTSHIELD_TAP_MAGIC || desc.layer_idx < 1 ||
+            desc.layer_idx >= cv->n_layers)
+            return false;
+        *out = desc;
+        return true;
+    }
+#endif
+    return false;
+}
+
+#ifdef RAD_OMNI_ONLY
+/* OMNI-ONLY -- DO NOT UPSTREAM: Activity-Routed DFlash2 Control Vectors (`draft_cvec`)
+ * Zero-ABI-break extension trailer ("CEXT" + "DFCV") mirroring `DraftCvecDesc` / `CvecExtTrailer`
+ * in `core/cvec.h`. Always read via `std::memcpy` (zero alignment UB regardless of `n_layers`). */
+inline constexpr uint32_t HC_CVEC_EXT_MAGIC   = 0x54584543u; /* "CEXT" LE */
+inline constexpr uint32_t HC_DRAFT_CVEC_MAGIC = 0x56434644u; /* "DFCV" LE */
+inline constexpr int      HC_DRAFT_MAX_STEPS  = 32;
+
+struct alignas(8) HcDraftCvecDesc {
+    uint32_t       magic;                            /* HC_DRAFT_CVEC_MAGIC ("DFCV") */
+    uint32_t       flags;                            /* bit 0=has_cast, bit 1=has_manual */
+    int32_t        n_draft_layers;                   /* L_D in [1, 8]; sel_h site == L_D */
+    int32_t        site_first;                       /* Phase 2A: L_D */
+    int32_t        site_last;                        /* Phase 2A: L_D */
+    int32_t        n_sites;                          /* site_last - site_first + 1 (Phase 2A: 1) */
+    int32_t        n_routes;                         /* CAST trunk routes R (0 if manual-only) */
+    int32_t        n_experts;                        /* CAST draft experts E_d (0 if manual-only) */
+    int32_t        n_slots;                          /* fixed slot table capacity S_d */
+    int32_t        pad0;
+    int64_t        n_embd;                           /* must equal drafter g.n_embd */
+    const float*   cast_dir;                         /* device [n_sites, E_d, n_embd] f32 */
+    const int32_t* cast_rmap;                        /* device [R * 3] i32 */
+    const float*   slot_dir;                         /* device [n_sites, n_slots, n_embd] f32 (site-major) */
+    float          pos_scale[HC_DRAFT_MAX_STEPS];    /* inline host copy, never dangling */
+};
+static_assert(std::is_trivial<HcDraftCvecDesc>::value &&
+              std::is_standard_layout<HcDraftCvecDesc>::value,
+              "HcDraftCvecDesc must be trivial standard-layout POD");
+static_assert(sizeof(void*) != 8 || sizeof(HcDraftCvecDesc) == 200,
+              "HcDraftCvecDesc layout must be 200 bytes on 64-bit");
+static_assert(offsetof(HcDraftCvecDesc, magic)          == 0);
+static_assert(offsetof(HcDraftCvecDesc, flags)          == 4);
+static_assert(offsetof(HcDraftCvecDesc, n_draft_layers) == 8);
+static_assert(offsetof(HcDraftCvecDesc, site_first)     == 12);
+static_assert(offsetof(HcDraftCvecDesc, site_last)      == 16);
+static_assert(offsetof(HcDraftCvecDesc, n_sites)        == 20);
+static_assert(offsetof(HcDraftCvecDesc, n_routes)       == 24);
+static_assert(offsetof(HcDraftCvecDesc, n_experts)      == 28);
+static_assert(offsetof(HcDraftCvecDesc, n_slots)        == 32);
+static_assert(offsetof(HcDraftCvecDesc, pad0)           == 36);
+static_assert(offsetof(HcDraftCvecDesc, n_embd)         == 40);
+static_assert(offsetof(HcDraftCvecDesc, cast_dir)       == 48);
+static_assert(sizeof(void*) != 8 || offsetof(HcDraftCvecDesc, cast_rmap) == 56);
+static_assert(sizeof(void*) != 8 || offsetof(HcDraftCvecDesc, slot_dir)  == 64);
+static_assert(sizeof(void*) != 8 || offsetof(HcDraftCvecDesc, pos_scale) == 72);
+
+struct alignas(8) HcCvecExtTrailer {
+    uint32_t            magic;      /* HC_CVEC_EXT_MAGIC ("CEXT") */
+    uint32_t            version;    /* 1 */
+    uint32_t            flags;      /* bit 0=has_softshield, bit 1=has_draft_cvec */
+    uint32_t            pad0;
+    HcSoftShieldTapDesc softshield; /* 48 B */
+    HcDraftCvecDesc     draft_cvec; /* 200 B */
+};
+static_assert(std::is_trivial<HcCvecExtTrailer>::value &&
+              std::is_standard_layout<HcCvecExtTrailer>::value,
+              "HcCvecExtTrailer must be trivial standard-layout POD");
+static_assert(sizeof(void*) != 8 || sizeof(HcCvecExtTrailer) == 264,
+              "HcCvecExtTrailer layout must be 264 bytes on 64-bit");
+static_assert(offsetof(HcCvecExtTrailer, magic)      == 0);
+static_assert(offsetof(HcCvecExtTrailer, version)    == 4);
+static_assert(offsetof(HcCvecExtTrailer, flags)      == 8);
+static_assert(offsetof(HcCvecExtTrailer, pad0)       == 12);
+static_assert(offsetof(HcCvecExtTrailer, softshield) == 16);
+static_assert(sizeof(void*) != 8 || offsetof(HcCvecExtTrailer, draft_cvec) == 64);
+
+inline bool hc_read_draft_cvec(const RadControlVector* cv, HcDraftCvecDesc* out) {
+    if (!cv || !out || !cv->scales || cv->n_layers <= 0) return false;
+    if ((((uint64_t) cv->cast_max_slots) & (1ull << 63)) == 0ull) return false;
+    uint32_t magic = 0u;
+    std::memcpy(&magic, cv->scales + (size_t) cv->n_layers, sizeof(magic));
+    if (magic != HC_CVEC_EXT_MAGIC) return false;
+    HcCvecExtTrailer ext{};
+    std::memcpy(&ext, cv->scales + (size_t) cv->n_layers, sizeof(ext));
+    if (ext.version != 1u || (ext.flags & 2u) == 0u) return false;
+    const HcDraftCvecDesc& d = ext.draft_cvec;
+    if (d.magic != HC_DRAFT_CVEC_MAGIC) return false;
+    if ((d.flags & ~3u) != 0u || (d.flags & 3u) == 0u) return false;
+    if (d.n_draft_layers < 1 || d.n_draft_layers > 8) return false;
+    if (d.site_first != d.n_draft_layers || d.site_last != d.n_draft_layers || d.n_sites != 1)
         return false;
-    *out = desc;
+    if (d.n_embd <= 0) return false;
+    if (d.n_routes < 0 || d.n_routes > 16 || d.n_experts < 0 || d.n_experts > 16) return false;
+    if (d.n_slots < 0 || d.n_slots > 64) return false;
+    if ((d.flags & 1u) != 0u) {
+        const int64_t max_slots = cv->cast_max_slots & 0xFFFFFFFFll;
+        if (d.n_routes <= 0 || d.n_experts <= 0 || !d.cast_dir || !d.cast_rmap ||
+            !cv->cast_seq_route || max_slots <= 0 ||
+            (cv->cast_n_routes > 0 && d.n_routes != cv->cast_n_routes))
+            return false;
+    }
+    if ((d.flags & 2u) != 0u) {
+        if (d.n_slots <= 0 || !d.slot_dir) return false;
+    }
+    *out = d;
     return true;
 }
+
+/* DFlash2 post-final-norm `sel_h` CAST route-steered injection reusing existing `hc_cast_add`
+ * (`hc = 1`, `inject_mode = 0`, `n_gates = 0`, `post_router = 1`, zero new GPU kernels). */
+struct HcDraftCastAdd {
+    rad_op         op         = 0;
+    const float*   dir        = nullptr;
+    const int32_t* rmap       = nullptr;
+    const int32_t* seq_route  = nullptr;
+    rad_buf        on         = 0;
+    rad_buf        h          = 0;
+    int64_t        n          = 0;
+    int64_t        n_routes   = 0;
+    int64_t        n_experts  = 0;
+    int64_t        max_slots  = 0;
+    int64_t        rmap_elems = 0;
+
+    bool steered() const { return op != 0; }
+
+    static rad_buf declare_mask(RadBuilder* b, const char* name, int64_t srows, int64_t n_embd,
+                                const RadControlVector* cv) {
+        if (!b || srows <= 0 || n_embd <= 0) return 0;
+        HcDraftCvecDesc dcv{};
+        if (!hc_read_draft_cvec(cv, &dcv)) return 0;
+        if ((dcv.flags & 1u) == 0u || dcv.n_embd != n_embd ||
+            !dcv.cast_dir || !dcv.cast_rmap || !cv->cast_seq_route ||
+            dcv.n_routes <= 0 || dcv.n_experts <= 0)
+            return 0;
+        RadBufDecl d{};
+        d.dtype    = RAD_I32;
+        d.rank     = 1;
+        d.shape[0] = srows;
+        d.kind     = RAD_BUF_DERIVED;
+        d.domain   = RAD_DOMAIN_DEVICE;
+        d.derive   = "draft_cast_on_srows";
+        return rad_decl_buffer(b, name, &d);
+    }
+
+    int declare(RadBuilder* b, const char* name, const Geom& g, int64_t srows, int64_t site,
+                const RadControlVector* cv, rad_buf mask, rad_buf sel_h) {
+        if (!b || !mask || !sel_h || !cv || srows <= 0) return RAD_OK;
+        HcDraftCvecDesc dcv{};
+        if (!hc_read_draft_cvec(cv, &dcv) || (dcv.flags & 1u) == 0u) return RAD_OK;
+        if (dcv.n_embd != g.n_embd || dcv.n_draft_layers != g.n_layer) return RAD_OK;
+        if (site < dcv.site_first || site > dcv.site_last) return RAD_OK;
+        if (!dcv.cast_dir || !dcv.cast_rmap || !cv->cast_seq_route ||
+            dcv.n_routes <= 0 || dcv.n_experts <= 0)
+            return RAD_OK;
+
+        const int64_t site_off = site - dcv.site_first;
+        n          = g.n_embd;
+        n_routes   = dcv.n_routes;
+        n_experts  = dcv.n_experts;
+        max_slots  = cv->cast_max_slots & 0xFFFFFFFFll;
+        dir        = dcv.cast_dir + (size_t) site_off * (size_t)(n_experts * n);
+        rmap       = dcv.cast_rmap;
+        rmap_elems = n_routes * 3;
+        seq_route  = cv->cast_seq_route;
+        on         = mask;
+        h          = sel_h;
+
+        op = rw(b, RAD_OP(b, "hc_cast_add",
+                   RAD_PARAMS(RAD_RANGE("M", 1, srows), RAD_INT("n", n), RAD_INT("hc", 1),
+                              RAD_INT("n_routes", n_routes), RAD_INT("n_experts", n_experts),
+                              RAD_INT("max_slots", max_slots), RAD_INT("post_router", 1),
+                              RAD_INT("inject_mode", 0), RAD_F64("target_proj", 0.0),
+                              RAD_INT("layer_idx", 0), RAD_INT("n_gates", 0),
+                              RAD_STR("dtype", g.dtype)),
+                   RAD_NOWEIGHTS),
+               {h, mask}, {h});
+        if (!op) {
+            fprintf(stderr, "radiance: %s: hc_cast_add resolves to no kernel for draft_cvec\n", name);
+            return RAD_E_INVAL;
+        }
+        return RAD_OK;
+    }
+
+    void step(RadCtx* c_, const RadBatch* batch, int64_t S) const {
+        if (!op || !batch || !(batch->control_vector & 8) || S <= 0) return;
+        const int32_t* mask = (const int32_t*) rad_buf_ptr(c_, on);
+        RAD_ISSUE_N(c_, op, S,
+                    brows(h, S),
+                    praw(dir, RAD_F32, n_experts * n),
+                    praw(rmap, RAD_I32, rmap_elems),
+                    praw(seq_route, RAD_I32, max_slots),
+                    praw(mask, RAD_I32, S),
+                    praw(seq_route, RAD_I32, 0),
+                    RAD_NONE,
+                    RAD_NONE);
+    }
+};
+
+/* DFlash2 post-final-norm `sel_h` manual-profile injection reusing existing `hc_project`
+ * (`hc = 1`, additive mode `on = -(1 + slot * n_embd)`, `cond_slots = 0`, `scale = 1.0`). */
+struct HcDraftProjAdd {
+    rad_op       op      = 0;
+    const float* dir     = nullptr; /* site-major `slot_dir + (site - site_first) * n_slots * n` */
+    rad_buf      on      = 0;       /* [3, srows] int32 */
+    rad_buf      h       = 0;       /* sel_h */
+    int64_t      n       = 0;
+    int64_t      max_tok = 0;       /* == srows (pass stride in `on`) */
+
+    bool steered() const { return op != 0; }
+
+    static rad_buf declare_mask(RadBuilder* b, const char* name, int64_t srows, int64_t n_embd,
+                                const RadControlVector* cv) {
+        if (!b || srows <= 0 || n_embd <= 0) return 0;
+        HcDraftCvecDesc dcv{};
+        if (!hc_read_draft_cvec(cv, &dcv)) return 0;
+        if ((dcv.flags & 2u) == 0u || dcv.n_embd != n_embd ||
+            !dcv.slot_dir || dcv.n_slots <= 0)
+            return 0;
+        RadBufDecl d{};
+        d.dtype    = RAD_I32;
+        d.rank     = 2;
+        d.shape[0] = 3;
+        d.shape[1] = srows;
+        d.kind     = RAD_BUF_DERIVED;
+        d.domain   = RAD_DOMAIN_DEVICE;
+        d.derive   = "draft_proj_on_srows";
+        return rad_decl_buffer(b, name, &d);
+    }
+
+    int declare(RadBuilder* b, const char* name, const Geom& g, int64_t srows, int64_t site,
+                const RadControlVector* cv, rad_buf mask, rad_buf sel_h) {
+        if (!b || !mask || !sel_h || !cv || srows <= 0) return RAD_OK;
+        HcDraftCvecDesc dcv{};
+        if (!hc_read_draft_cvec(cv, &dcv) || (dcv.flags & 2u) == 0u) return RAD_OK;
+        if (dcv.n_embd != g.n_embd || dcv.n_draft_layers != g.n_layer) return RAD_OK;
+        if (site < dcv.site_first || site > dcv.site_last) return RAD_OK;
+        if (!dcv.slot_dir || dcv.n_slots <= 0) return RAD_OK;
+
+        const int64_t site_off = site - dcv.site_first;
+        n       = g.n_embd;
+        max_tok = srows;
+        dir     = dcv.slot_dir + (size_t) site_off * (size_t) dcv.n_slots * (size_t) n;
+        on      = mask;
+        h       = sel_h;
+
+        op = rw(b, RAD_OP(b, "hc_project",
+                   RAD_PARAMS(RAD_RANGE("M", 1, srows), RAD_INT("n", n), RAD_INT("hc", 1),
+                              RAD_F64("scale", 1.0), RAD_INT("layer_idx", 0),
+                              RAD_INT("cond_slots", 0), RAD_STR("dtype", g.dtype)),
+                   RAD_NOWEIGHTS),
+               {h, mask}, {h});
+        if (!op) {
+            fprintf(stderr, "radiance: %s: hc_project resolves to no kernel for draft_cvec\n", name);
+            return RAD_E_INVAL;
+        }
+        return RAD_OK;
+    }
+
+    void step(RadCtx* c_, const RadBatch* batch, int64_t S) const {
+        if (!op || !batch || !(batch->control_vector & 7) || S <= 0) return;
+        const int32_t* mask = (const int32_t*) rad_buf_ptr(c_, on);
+        for (int p = 0; p < 3; ++p) {
+            if (!(batch->control_vector & (1 << p))) continue;
+            /* Matches trunk HcProject::step() & hc_project operand-1 shape contract ({n}):
+             * kernels with RAD_KERNEL_CAP_CVEC_ROW_OFFSET | RAD_KERNEL_CAP_CVEC_ADD index
+             * `dir + (-on[r] - 1)` across the contiguous `[1, n_slots, n]` site-major table. */
+            RAD_ISSUE_N(c_, op, S,
+                        brows(h, S),
+                        praw(dir, RAD_F32, n),
+                        praw(mask + (int64_t) p * max_tok, RAD_I32, S));
+        }
+    }
+};
+
+/* Env-gated drafter-side capture for `RADIANCE_DFLASH_CAPTURE_FILE` (0% overhead when unset).
+ * Captures pre-steering `sel_h`, optional global pre-rerank top-R candidates/logits, post-rerank
+ * `cand`/`unary`, `hp`, and final proposed `tokens` (post-`op_couple` when coupling is on) on
+ * rank 0 (`n_seq == 1`). */
+inline bool hc_dflash_capture_on() {
+    static const bool on = []() -> bool {
+        const char* s = std::getenv("RADIANCE_DFLASH_CAPTURE_FILE");
+        return s != nullptr && *s != '\0';
+    }();
+    return on;
+}
+
+inline constexpr uint32_t HC_DFLASH_CAP_DRAFT_MAGIC = 0x52444644u; /* "DFDR" LE */
+inline constexpr uint32_t HC_DFLASH_CAP_FLAG_HAS_PRE_RERANK = 1u << 0;
+
+struct alignas(8) HcDflashCapDraftHeader {
+    uint32_t magic;             /* HC_DFLASH_CAP_DRAFT_MAGIC ("DFDR") */
+    uint32_t version;           /* 1 */
+    int32_t  step;
+    int32_t  S;
+    int32_t  n_embd;
+    int32_t  top_w;             /* global pre-rerank width (0 when !(flags & HAS_PRE_RERANK)) */
+    int32_t  sel_topk;          /* post-rerank candidate width (up to 32) */
+    int32_t  sel_rank;          /* selector hidden projection width (e.g. 256) */
+    int32_t  n_tokens_proposed; /* proposed token count */
+    int32_t  dtype;             /* RAD_BF16 / RAD_F16 / RAD_F32 */
+    int32_t  anchor_token;      /* batch->token_ids[0] */
+    int32_t  base_pos;          /* batch->positions[0] for deterministic DFDR<->DFVR pairing */
+    uint32_t flags;             /* bit 0 = HC_DFLASH_CAP_FLAG_HAS_PRE_RERANK */
+    int32_t  reserved[3];
+};
+static_assert(sizeof(HcDflashCapDraftHeader) == 64, "HcDflashCapDraftHeader size");
+
+struct HcDflashCapSnap {
+    bool                 active         = false;
+    bool                 has_pre_rerank = false;
+    int32_t              step           = 0;
+    int32_t              base_pos       = 0;
+    int32_t              S              = 0;
+    int32_t              n_embd         = 0;
+    int32_t              dtype          = RAD_BF16;
+    size_t               elem_bytes     = 2;
+    int32_t              anchor_token   = -1;
+    int32_t              pre_top_w      = 0;
+    std::vector<uint8_t> sel_h_raw;
+    std::vector<int32_t> pre_cand;
+    std::vector<float>   pre_unary;
+};
+
+inline bool hc_dflash_capture_write_atomic(const char* path, const void* data, size_t bytes) {
+    static std::mutex mu;
+    static bool failed = false;
+    std::lock_guard<std::mutex> lk(mu);
+    if (failed || !path || !*path || !data || bytes == 0) return false;
+    FILE* fp = std::fopen(path, "ab");
+    if (!fp) {
+        fprintf(stderr, "radiance: RADIANCE_DFLASH_CAPTURE_FILE: fopen('%s') failed: %s\n",
+                path, std::strerror(errno));
+        failed = true;
+        return false;
+    }
+#ifdef __linux__
+    (void) flock(fileno(fp), LOCK_EX);
+#endif
+    const size_t nw = std::fwrite(data, 1, bytes, fp);
+    const int fl = std::fflush(fp);
+#ifdef __linux__
+    (void) flock(fileno(fp), LOCK_UN);
+#endif
+    const int cl = std::fclose(fp);
+    if (nw != bytes || fl != 0 || cl != 0) {
+        fprintf(stderr, "radiance: RADIANCE_DFLASH_CAPTURE_FILE: write('%s', %zu B) failed "
+                "(wrote=%zu, fflush=%d, fclose=%d, errno=%s); disabling further capture writes\n",
+                path, bytes, nw, fl, cl, std::strerror(errno));
+        failed = true;
+        return false;
+    }
+    return true;
+}
+
+inline void hc_dflash_capture_begin(RadCtx* c_, const RadBatch* batch, int64_t S, int64_t n_embd,
+                                    const char* dtype_s, rad_buf sel_h, HcDflashCapSnap* snap) {
+    if (!snap) return;
+    snap->active = false;
+    snap->has_pre_rerank = false;
+    snap->pre_top_w = 0;
+    if (!hc_dflash_capture_on() || !c_ || !batch || S <= 0 || n_embd <= 0) return;
+    if (rad_rank(c_) != 0 || batch->n_seq != 1) return;
+    const void* p = rad_buf_ptr(c_, sel_h);
+    if (!p) return;
+    int32_t dt = RAD_BF16;
+    size_t eb = 2u;
+    if (dtype_s && std::strcmp(dtype_s, "f32") == 0)      { dt = RAD_F32; eb = 4u; }
+    else if (dtype_s && std::strcmp(dtype_s, "f16") == 0) { dt = RAD_F16; eb = 2u; }
+    const size_t nbytes = (size_t) S * (size_t) n_embd * eb;
+    snap->sel_h_raw.resize(nbytes);
+    if (rad_memcpy_async(snap->sel_h_raw.data(), p, (int64_t) nbytes, rad_stream(c_)) < 0)
+        return;
+    int32_t anchor = -1;
+    int32_t bpos = 0;
+    if (batch->token_ids)
+        (void) rad_memcpy_async(&anchor, batch->token_ids, sizeof(int32_t), rad_stream(c_));
+    if (batch->positions)
+        (void) rad_memcpy_async(&bpos, batch->positions, sizeof(int32_t), rad_stream(c_));
+    if (rad_stream_sync(rad_stream(c_)) < 0) return;
+    snap->active       = true;
+    snap->step         = batch->step;
+    snap->base_pos     = bpos;
+    snap->S            = (int32_t) S;
+    snap->n_embd       = (int32_t) n_embd;
+    snap->dtype        = dt;
+    snap->elem_bytes   = eb;
+    snap->anchor_token = anchor;
+}
+
+inline void hc_dflash_capture_pre_rerank(RadCtx* c_, int64_t S, int64_t top_w,
+                                         rad_buf cand, rad_buf unary, HcDflashCapSnap* snap) {
+    if (!snap || !snap->active || !c_ || S <= 0 || top_w <= 0) return;
+    snap->has_pre_rerank = false;
+    snap->pre_top_w = 0;
+    const void* pc = rad_buf_ptr(c_, cand);
+    const void* pu = rad_buf_ptr(c_, unary);
+    if (!pc || !pu) return;
+    const size_t cnt = (size_t) S * (size_t) top_w;
+    snap->pre_cand.resize(cnt);
+    snap->pre_unary.resize(cnt);
+    const int r1 = rad_memcpy_async(snap->pre_cand.data(), pc, (int64_t)(cnt * sizeof(int32_t)),
+                                    rad_stream(c_));
+    const int r2 = (r1 >= 0)
+                       ? rad_memcpy_async(snap->pre_unary.data(), pu, (int64_t)(cnt * sizeof(float)),
+                                          rad_stream(c_))
+                       : -1;
+    const int sy = (r1 >= 0) ? rad_stream_sync(rad_stream(c_)) : 0;
+    if (r1 < 0 || r2 < 0 || sy < 0) {
+        snap->pre_cand.clear();
+        snap->pre_unary.clear();
+        snap->pre_top_w = 0;
+        snap->has_pre_rerank = false;
+        return;
+    }
+    snap->pre_top_w = (int32_t) top_w;
+    snap->has_pre_rerank = true;
+}
+
+inline void hc_dflash_capture_finish(RadCtx* c_, int64_t S, int64_t cand_pitch, int64_t sel_topk,
+                                     int64_t sel_rank, int64_t n_tokens,
+                                     rad_buf cand, rad_buf unary, rad_buf hp, rad_buf tokens,
+                                     HcDflashCapSnap* snap) {
+    if (!snap || !snap->active || !c_ || S <= 0 || sel_topk <= 0 || sel_rank <= 0 || n_tokens <= 0)
+        return;
+    snap->active = false;
+    static const char* const cap_path = std::getenv("RADIANCE_DFLASH_CAPTURE_FILE");
+    if (!cap_path || !*cap_path) return;
+    const void* pc = rad_buf_ptr(c_, cand);
+    const void* pu = rad_buf_ptr(c_, unary);
+    const void* ph = rad_buf_ptr(c_, hp);
+    const void* pt = rad_buf_ptr(c_, tokens);
+    if (!pc || !pu || !ph || !pt) return;
+
+    const int64_t cp = cand_pitch >= sel_topk ? cand_pitch : sel_topk;
+    std::vector<int32_t> cand_all((size_t) S * (size_t) cp);
+    std::vector<float>   unary_all((size_t) S * (size_t) cp);
+    std::vector<uint8_t> hp_raw((size_t) S * (size_t) sel_rank * snap->elem_bytes);
+    std::vector<int32_t> toks((size_t) n_tokens);
+    const int r1 = rad_memcpy_async(cand_all.data(), pc,
+                                    (int64_t)(cand_all.size() * sizeof(int32_t)), rad_stream(c_));
+    const int r2 = (r1 >= 0)
+                       ? rad_memcpy_async(unary_all.data(), pu,
+                                          (int64_t)(unary_all.size() * sizeof(float)), rad_stream(c_))
+                       : -1;
+    const int r3 = (r2 >= 0)
+                       ? rad_memcpy_async(hp_raw.data(), ph, (int64_t) hp_raw.size(), rad_stream(c_))
+                       : -1;
+    const int r4 = (r3 >= 0)
+                       ? rad_memcpy_async(toks.data(), pt, (int64_t)(toks.size() * sizeof(int32_t)),
+                                          rad_stream(c_))
+                       : -1;
+    const int sy = (r1 >= 0) ? rad_stream_sync(rad_stream(c_)) : 0;
+    if (r1 < 0 || r2 < 0 || r3 < 0 || r4 < 0 || sy < 0)
+        return;
+
+    std::vector<int32_t> cand_k((size_t) S * (size_t) sel_topk);
+    std::vector<float>   unary_k((size_t) S * (size_t) sel_topk);
+    for (int64_t r = 0; r < S; ++r) {
+        std::memcpy(cand_k.data() + (size_t) r * (size_t) sel_topk,
+                    cand_all.data() + (size_t) r * (size_t) cp,
+                    (size_t) sel_topk * sizeof(int32_t));
+        std::memcpy(unary_k.data() + (size_t) r * (size_t) sel_topk,
+                    unary_all.data() + (size_t) r * (size_t) cp,
+                    (size_t) sel_topk * sizeof(float));
+    }
+    const bool have_pre = snap->has_pre_rerank && snap->pre_top_w > 0 &&
+                          snap->pre_cand.size() == (size_t) S * (size_t) snap->pre_top_w &&
+                          snap->pre_unary.size() == (size_t) S * (size_t) snap->pre_top_w;
+    const int32_t top_w = have_pre ? snap->pre_top_w : 0;
+
+    HcDflashCapDraftHeader hdr{};
+    hdr.magic             = HC_DFLASH_CAP_DRAFT_MAGIC;
+    hdr.version           = 1u;
+    hdr.step              = snap->step;
+    hdr.S                 = snap->S;
+    hdr.n_embd            = snap->n_embd;
+    hdr.top_w             = top_w;
+    hdr.sel_topk          = (int32_t) sel_topk;
+    hdr.sel_rank          = (int32_t) sel_rank;
+    hdr.n_tokens_proposed = (int32_t) n_tokens;
+    hdr.dtype             = snap->dtype;
+    hdr.anchor_token      = snap->anchor_token;
+    hdr.base_pos          = snap->base_pos;
+    hdr.flags             = have_pre ? HC_DFLASH_CAP_FLAG_HAS_PRE_RERANK : 0u;
+
+    const size_t pre_c_bytes = have_pre ? (snap->pre_cand.size() * sizeof(int32_t)) : 0u;
+    const size_t pre_u_bytes = have_pre ? (snap->pre_unary.size() * sizeof(float)) : 0u;
+    const size_t ck_bytes    = cand_k.size() * sizeof(int32_t);
+    const size_t uk_bytes    = unary_k.size() * sizeof(float);
+    const size_t tok_bytes   = toks.size() * sizeof(int32_t);
+    std::vector<uint8_t> pkt;
+    pkt.reserve(sizeof(hdr) + snap->sel_h_raw.size() + pre_c_bytes + pre_u_bytes +
+                ck_bytes + uk_bytes + hp_raw.size() + tok_bytes);
+    auto append_bytes = [&pkt](const void* src, size_t n) {
+        if (n == 0) return;
+        const auto* p = static_cast<const uint8_t*>(src);
+        pkt.insert(pkt.end(), p, p + n);
+    };
+    append_bytes(&hdr, sizeof(hdr));
+    append_bytes(snap->sel_h_raw.data(), snap->sel_h_raw.size());
+    if (have_pre) {
+        append_bytes(snap->pre_cand.data(), pre_c_bytes);
+        append_bytes(snap->pre_unary.data(), pre_u_bytes);
+    }
+    append_bytes(cand_k.data(), ck_bytes);
+    append_bytes(unary_k.data(), uk_bytes);
+    append_bytes(hp_raw.data(), hp_raw.size());
+    append_bytes(toks.data(), tok_bytes);
+    (void) hc_dflash_capture_write_atomic(cap_path, pkt.data(), pkt.size());
+}
+#endif /* RAD_OMNI_ONLY */
 
 inline int64_t hc_cast_softshield_layer(const RadControlVector* cv) {
     HcSoftShieldTapDesc desc{};

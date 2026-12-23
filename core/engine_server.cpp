@@ -365,6 +365,17 @@ int Engine::run_server() {
         d.control_vector.is_add      = [this] { return !cvec_slotted() && cvec_.mode == CvecMode::Add; };
         d.control_vector.has_cond_proj = [this] { return !cvec_slotted() && cvec_.has_condition(); };
         d.control_vector.has_rank2   = [this] { return !cvec_slotted() && cvec_.has_rank2(); };
+#ifdef RAD_OMNI_ONLY
+        d.control_vector.has_draft_cvec_manual = [this] {
+            return !cvec_slotted() && cvec_.has_draft_cvec_manual();
+        };
+        d.control_vector.draft_cvec_max_output_tok = [this] {
+            return cvec_.draft_cvec_max_output_tok;
+        };
+        d.control_vector.draft_cvec_override_cast = [this] {
+            return cvec_.draft_cvec_override_cast;
+        };
+#endif
         d.control_vector.has_cast    = [this] { return cvec_.has_cast(); };
         d.control_vector.has_auto_refusal = [this] { return cvec_.has_auto_refusal(); };
         d.control_vector.cast_suppress_steer_on_tools = [this] {

@@ -685,6 +685,254 @@ static int d_prefill_tail(const DeriveInput& in, int32_t* out, int64_t cap, int6
     return RAD_OK;
 }
 
+/* ------------------------------------------------------- draft_cvec srows derivations (OMNI-ONLY) */
+#ifdef RAD_OMNI_ONLY
+static_assert(CastRuntimeConfig::kDraftCvecSlotCap == kCvecMaxSlots,
+              "CastRuntimeConfig::kDraftCvecSlotCap must match kCvecMaxSlots");
+/* OMNI-ONLY -- DO NOT UPSTREAM: [srows] derived mask for Activity-Routed DFlash2 CAST steering.
+ * Separate contiguous buffer sized strictly to `srows` (never concatenated with `qrows`).
+ * Early-exits on non-query passes (`draft_pass <= 0`) with zero DMA (`*n_out = 0`).
+ * Respects Guard 1 (`suppress_steer_on_tools`), Guard 2 (`suspend_in_code_fences`),
+ * Cognitive SoftShield (`softshield_by_card`), `factorized_output_route` (`fact_bit = 0x40`
+ * on OUTPUT so `hc_cast_add` reads `seq_out_route[card]`, `0` inside `<think>`),
+ * `override_cast`, `pos_scale`, and per-row `draft_max_output_tok` prefix gating. */
+static int d_draft_cast_on_srows(const DeriveInput& in, int32_t* out, int64_t cap, int64_t* n_out) {
+    if (cap <= 0) { *n_out = 0; return RAD_OK; }
+    if (!in.plan || in.plan->draft_pass <= 0) {
+        std::memset(out, 0, (size_t) cap * sizeof(int32_t));
+        *n_out = 0;
+        return RAD_OK;
+    }
+    const int64_t S = in.n_out;
+    if (S < 0 || S > cap) return RAD_E_FULL;
+    if (S == 0) { *n_out = 0; return RAD_OK; }
+    std::memset(out, 0, (size_t) S * sizeof(int32_t));
+
+    CastRuntimeConfig cfg = in.cast_cfg ? *in.cast_cfg : CastRuntimeConfig{};
+    cfg.sanitize();
+
+    bool any_batch_eligible = false;
+    int64_t out_pos = 0;
+    for (int64_t i = 0; i < in.n_seq; ++i) {
+        const StepEntry& e = in.plan->e[(size_t) i];
+        int64_t nr = 0;
+        if (e.hidden_row >= 0) nr = e.hidden_n > 0 ? (int64_t) e.hidden_n : (int64_t) e.n_tokens;
+        else if (e.produces_token) nr = (int64_t) e.n_spec + 1;
+        if (nr <= 0) continue;
+        if (out_pos + nr > S) return RAD_E_FULL;
+
+        const Request* r = e.req;
+        if (!r || !r->use_cast || cast_steer_suppressed(*r, cfg.suppress_steer_on_tools) ||
+            r->cvec_draft_override_cast || e.card < 0 || e.card >= 256) {
+            out_pos += nr;
+            continue;
+        }
+        const int64_t committed_out_len = (int64_t) r->output.size();
+        if (cfg.draft_max_output_tok > 0 && committed_out_len >= (int64_t) cfg.draft_max_output_tok) {
+            out_pos += nr;
+            continue;
+        }
+        any_batch_eligible = true;
+
+        /* Determine phase (2=THINK_EARLY, 3=THINK_LATE, 4=OUTPUT) and OUTPUT-phase guards
+         * whenever phase-specific experts, factorized_output_route, Guard 2 code-fence
+         * suspension, or Cognitive SoftShield are active. */
+        const bool need_think_state = !cfg.draft_phase_agnostic || cfg.factorized_output_route ||
+                                      cfg.suspend_in_code_fences ||
+                                      (cfg.softshield_by_card != nullptr);
+        bool in_think = false;
+        int64_t think_body = 0;
+        size_t output_start = 0;
+        if (need_think_state) {
+            ReasoningSpan rspan = effective_cast_reasoning(r, cfg);
+            if (rspan.has_close_seq()) {
+                if (!rspan.starts_open && !reasoning_prompt_closed_think(r->prompt, rspan) &&
+                    reasoning_prompt_starts_open(r->prompt, rspan))
+                    rspan.starts_open = true;
+                ReasoningCount rc;
+                rc.start(rspan);
+                size_t lead_frame_end = 0;
+                for (size_t oi = 0; oi < r->output.size(); ++oi) {
+                    const auto prev_st = rc.st;
+                    const uint8_t prev_om = rc.open_matched;
+                    rc.push(rspan, r->output[oi]);
+                    if (prev_st == ReasoningCount::Lead && prev_om == 0 &&
+                        rspan.frame >= 0 && r->output[oi] == rspan.frame) {
+                        lead_frame_end = oi + 1;
+                    }
+                    if (rc.st == ReasoningCount::Done) {
+                        output_start = (prev_st == ReasoningCount::Think) ? (oi + 1) : lead_frame_end;
+                        break;
+                    }
+                }
+                if (rc.st == ReasoningCount::Think) {
+                    in_think = true;
+                    think_body = rc.body;
+                } else if (rc.st == ReasoningCount::Lead && r->output.empty() && rspan.starts_open) {
+                    in_think = true;
+                    think_body = 0;
+                }
+            }
+        }
+        if (e.dev && in_think && (!cfg.draft_phase_agnostic || cfg.factorized_output_route)) {
+            /* Fail closed on device-ahead think steps when phase or route head could flip
+             * mid-block on `<|eom|>` / `</think>`. */
+            out_pos += nr;
+            continue;
+        }
+
+        int32_t phase = 4;
+        if (!cfg.draft_phase_agnostic) {
+            phase = in_think ? ((think_body < cfg.think_after) ? 2 : 3) : 4;
+        }
+
+        /* Guard 2: suspend OUTPUT draft steering inside markdown code fences & `<tool_call>`. */
+        if (!in_think && cfg.suspend_in_code_fences &&
+            cfg.fence_vocab && !cfg.fence_vocab->flags.empty()) {
+            CastFenceState committed_fence{};
+            if (!r->cast_continued_text.empty())
+                committed_fence.feed_text(r->cast_continued_text);
+            for (size_t oi = output_start; oi < r->output.size(); ++oi)
+                committed_fence.feed_token(r->output[oi], *cfg.fence_vocab);
+            if (committed_fence.suspended()) {
+                out_pos += nr;
+                continue;
+            }
+        }
+
+        /* Cognitive SoftShield conservative attenuation on OUTPUT decode rows. */
+        float softshield_mult = 1.0f;
+        if (!e.is_prefill && !in_think && cfg.softshield_by_card && cfg.softshield_card_seq &&
+            cfg.softshield_card_seq[e.card] == e.seq) {
+            const float raw_s = cfg.softshield_by_card[e.card];
+            if (std::isfinite(raw_s) && raw_s > 0.0f) {
+                const float clamped_s = std::min(raw_s, 1.0f);
+                if (clamped_s >= 1.0f - (0.5f / 128.0f)) {
+                    out_pos += nr;
+                    continue;
+                }
+                softshield_mult = 1.0f - clamped_s;
+            }
+        }
+
+        /* Use trunk's factorized OUTPUT_ROUTE table (`fact_bit = 0x40`) during OUTPUT when
+         * factorized_output_route is enabled; otherwise read `seq_route[card]` (`fact_bit = 0`). */
+        const uint32_t fact_bit = (!in_think && cfg.factorized_output_route) ? 0x40u : 0u;
+
+        for (int64_t j = 0; j < nr; ++j) {
+            if (cfg.draft_max_output_tok > 0 &&
+                committed_out_len + j >= (int64_t) cfg.draft_max_output_tok)
+                continue;
+            const float base_ps = (j < 32) ? cfg.draft_pos_scale[(size_t) j] : 1.0f;
+            if (!std::isfinite(base_ps) || !(base_ps > 0.0f)) continue;
+            const float ps = base_ps * softshield_mult;
+            if (!std::isfinite(ps) || !(ps > 0.0f)) continue;
+            uint32_t scale_q8 = 0u;
+            if (std::fabs(ps - 1.0f) > 1e-4f) {
+                const long long q = std::llround((double) ps * 128.0);
+                if (q <= 0) continue;
+                scale_q8 = (uint32_t) std::clamp<long long>(q, 1, 1023);
+            }
+            const uint32_t word = ((scale_q8 & 0x3FFu) << 20) |
+                                  ((uint32_t)(e.card & 0xFF) << 8) |
+                                  fact_bit |
+                                  (uint32_t)(phase & 0xF);
+            out[out_pos + j] = (int32_t) word;
+        }
+        out_pos += nr;
+    }
+    /* Skip H2D DMA only when no entry is eligible for `batch->control_vector & 8`; when bit 3
+     * is set (e.g. Guard 2 or SoftShield suppressed all rows), upload the S zero words so the
+     * GPU buffer never retains stale non-zero words from the previous step. */
+    *n_out = any_batch_eligible ? S : 0;
+    return RAD_OK;
+}
+
+/* OMNI-ONLY -- DO NOT UPSTREAM: [3, srows] derived mask for manual-profile DFlash2 steering
+ * (`prose_en`, `prose_de`, `auto_uncensored`). Separate contiguous `[3, srows]` buffer
+ * (`pass_stride == srows`) with additive `hc_project` element offsets `-(1 + slot * n_embd)`
+ * and per-row `max_output_tok` prefix gating (`committed_out_len + j < max_out`). */
+static int d_draft_proj_on_srows(const DeriveInput& in, int32_t* out, int64_t cap, int64_t* n_out) {
+    if (cap == 0) { *n_out = 0; return RAD_OK; }
+    if (cap < 0 || (cap % 3) != 0) return RAD_E_FULL;
+    const int64_t stride = cap / 3;
+    if (!in.plan || in.plan->draft_pass <= 0) {
+        std::memset(out, 0, (size_t) cap * sizeof(int32_t));
+        *n_out = 0;
+        return RAD_OK;
+    }
+    const int64_t S = in.n_out;
+    if (S < 0 || S > stride) return RAD_E_FULL;
+    if (S == 0) { *n_out = 0; return RAD_OK; }
+
+    int max_pass = 0;
+    for (int64_t i = 0; i < in.n_seq; ++i) {
+        const StepEntry& e = in.plan->e[(size_t) i];
+        const Request* r = e.req;
+        if (!r || !r->sp.use_control_vector) continue;
+        const int64_t committed = (int64_t) r->output.size();
+        const bool pass_on[3] = { true, r->cvec_on2, r->cvec_on3 };
+        for (int p = 0; p < 3; ++p) {
+            if (!pass_on[p]) continue;
+            const int32_t slot = r->cvec_draft_slot[p];
+            if (slot < 0 || slot >= kCvecMaxSlots) continue;
+            const int32_t max_out = r->cvec_draft_max_out[p];
+            if (max_out > 0 && committed >= (int64_t) max_out) continue;
+            if (p + 1 > max_pass) max_pass = p + 1;
+        }
+    }
+    if (max_pass == 0) {
+        *n_out = 0;
+        return RAD_OK;
+    }
+    const int64_t total_out = (int64_t)(max_pass - 1) * stride + S;
+    std::memset(out, 0, (size_t) total_out * sizeof(int32_t));
+
+    const int64_t n_embd = in.cast_cfg ? in.cast_cfg->draft_n_embd : 0;
+    if (n_embd <= 0) {
+        *n_out = total_out;
+        return RAD_OK;
+    }
+
+    int64_t out_pos = 0;
+    for (int64_t i = 0; i < in.n_seq; ++i) {
+        const StepEntry& e = in.plan->e[(size_t) i];
+        int64_t nr = 0;
+        if (e.hidden_row >= 0) nr = e.hidden_n > 0 ? (int64_t) e.hidden_n : (int64_t) e.n_tokens;
+        else if (e.produces_token) nr = (int64_t) e.n_spec + 1;
+        if (nr <= 0) continue;
+        if (out_pos + nr > S) return RAD_E_FULL;
+
+        const Request* r = e.req;
+        if (!r || !r->sp.use_control_vector) {
+            out_pos += nr;
+            continue;
+        }
+        const int64_t committed_out_len = (int64_t) r->output.size();
+        const bool pass_on[3] = { true, r->cvec_on2, r->cvec_on3 };
+        for (int p = 0; p < max_pass; ++p) {
+            if (!pass_on[p]) continue;
+            const int32_t slot = r->cvec_draft_slot[p];
+            if (slot < 0 || slot >= kCvecMaxSlots) continue;
+            const int32_t max_out = r->cvec_draft_max_out[p];
+            if (max_out > 0 && committed_out_len >= (int64_t) max_out) continue;
+            const int64_t elem_off = (int64_t) slot * n_embd;
+            if (elem_off >= (int64_t) INT32_MAX - 1) continue;
+            /* Additive hc_project encoding: negative `-(1 + elem_off)` indexes
+             * `slot_dir + slot * n_embd` inside site-major `[1, n_slots, n_embd]`. */
+            const int32_t sw = -(int32_t)(1 + elem_off);
+            for (int64_t j = 0; j < nr; ++j) {
+                if (max_out > 0 && committed_out_len + j >= (int64_t) max_out) continue;
+                out[(int64_t) p * stride + out_pos + j] = sw;
+            }
+        }
+        out_pos += nr;
+    }
+    *n_out = total_out;
+    return RAD_OK;
+}
+#endif
+
 /* ------------------------------------------------------- npack v1 derivations (OMNI-ONLY) */
 static int d_npack_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int64_t* n_out) {
     if (in.npack_rt) return in.npack_rt->derive_on_rows(in, out, cap, n_out);
@@ -723,6 +971,12 @@ static const DeriveRow g_rows[] = {
       "[6, max_tok] rows 0..2 = projection_on_rows; rows 3..5 = conditional projection (slot<<16)|(card<<8)|phase" },
     { "cast_on_rows", d_cast_on_rows,
       "[n_tok] 0 for non-CAST or early prefill; (card<<8)|phase for sequence-latched CAST" },
+#ifdef RAD_OMNI_ONLY
+    { "draft_cast_on_srows", d_draft_cast_on_srows,
+      "[srows] OMNI-ONLY DFlash2 sel_h CAST route-steered mask (fact_bit=0x40 on factorized OUTPUT, pos_scale)" },
+    { "draft_proj_on_srows", d_draft_proj_on_srows,
+      "[3, srows] OMNI-ONLY DFlash2 sel_h manual profile mask (-(1 + slot*n_embd), max_output_tok)" },
+#endif
     { "npack_on_rows", d_npack_on_rows,
       "[n_tok, 2] OMNI-ONLY npack v1 per-row active/bypass ring bitmask & (seq_slot<<8)|phase" },
     { "npack_probe_keys", d_npack_probe_keys,

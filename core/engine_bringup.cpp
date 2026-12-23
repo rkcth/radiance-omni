@@ -1540,6 +1540,27 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
         }
         return RAD_OK;
     };
+#ifdef RAD_OMNI_ONLY
+    const int bringup_meta_dl = lookup_meta_draft_layers();
+    cvec_draft_any_manual_ = false;
+    cvec_draft_layers_     = bringup_meta_dl;
+    cvec_draft_slot_init_.clear();
+    if (bringup_meta_dl > 0) slots->set_draft_layers_hint(bringup_meta_dl);
+    slots->set_draft_writer([this](int slot, const std::vector<float>& dvec, std::string* serr) -> int {
+        if (slot < 0 || slot >= kCvecMaxSlots) return RAD_E_INVAL;
+        if (dvec.empty()) return RAD_OK;
+        if ((int64_t) dvec.size() != meta_.n_embd) {
+            if (serr) *serr = "draft_cvec direction width mismatch";
+            return RAD_E_INVAL;
+        }
+        if (cvec_draft_slot_init_.empty())
+            cvec_draft_slot_init_.assign((size_t) kCvecMaxSlots * (size_t) meta_.n_embd, 0.0f);
+        std::copy(dvec.begin(), dvec.end(),
+                  cvec_draft_slot_init_.begin() + (size_t) slot * (size_t) meta_.n_embd);
+        cvec_draft_any_manual_ = true;
+        return RAD_OK;
+    });
+#endif
     if (have_primary) {
         if (cv.mode == CvecMode::Cast) {
             /* CAST lives in its own device allocation alongside the N manual slots, so manual
@@ -1600,6 +1621,32 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
             table.cast_think_route_mask        = cv.cast_think_route_mask;
             table.cast_output_route_mask       = cv.cast_output_route_mask;
             table.cast_output_min_margin       = cv.cast_output_min_margin;
+#ifdef RAD_OMNI_ONLY
+            table.draft_cvec_loaded            = cv.draft_cvec_loaded;
+            table.draft_cvec_is_cast           = cv.draft_cvec_is_cast;
+            table.draft_cvec_n_layers          = cv.draft_cvec_n_layers;
+            table.draft_cvec_site_first        = cv.draft_cvec_site_first;
+            table.draft_cvec_site_last         = cv.draft_cvec_site_last;
+            table.draft_cvec_n_routes          = cv.draft_cvec_n_routes;
+            table.draft_cvec_n_experts         = cv.draft_cvec_n_experts;
+            table.draft_cvec_scale             = cv.draft_cvec_scale;
+            table.draft_cvec_max_output_tok    = cv.draft_cvec_max_output_tok;
+            table.draft_cvec_override_cast     = cv.draft_cvec_override_cast;
+            table.draft_cvec_pos_scale         = cv.draft_cvec_pos_scale;
+            table.draft_cvec_pos_scale_len     = cv.draft_cvec_pos_scale_len;
+            table.draft_cvec_expert_names      = std::move(cv.draft_cvec_expert_names);
+            table.draft_cvec_rmap              = std::move(cv.draft_cvec_rmap);
+            table.draft_cvec_cast_dir          = std::move(cv.draft_cvec_cast_dir);
+            if (table.draft_cvec_n_layers > 0) {
+                if (bringup_meta_dl > 0 && table.draft_cvec_n_layers != bringup_meta_dl) {
+                    RAD_ERR("draft_cvec: primary CAST n_draft_layers (%d) != model drafter layers (%d)",
+                            table.draft_cvec_n_layers, bringup_meta_dl);
+                    return RAD_E_INVAL;
+                }
+                cvec_draft_layers_ = table.draft_cvec_n_layers;
+                slots->set_draft_layers_hint(cvec_draft_layers_);
+            }
+#endif
             table.n_dirs            = cv.n_dirs;
             table.path              = primary_label;
             /* Built-in auto_refusal inside a single .hats CAST bundle: seed into slot "auto-refusal"
@@ -1639,6 +1686,12 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
                 RAD_ERR("--control-vector-slots: %s: %s", primary_label.c_str(), why.c_str());
                 return RAD_E_INVAL;
             }
+#ifdef RAD_OMNI_ONLY
+            if (cv.has_draft_cvec_manual() && cv.draft_cvec_n_layers > 0) {
+                cvec_draft_layers_ = cv.draft_cvec_n_layers;
+                slots->set_draft_layers_hint(cvec_draft_layers_);
+            }
+#endif
             table.artifact_version = cv.artifact_version;
             table.artifact_semver  = cv.artifact_semver;
             table.n_dirs = cv.n_dirs;
@@ -1653,14 +1706,45 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
             RAD_WARN("omni: could not register embedded HATS slot '%s': %s",
                      sec_name.c_str(), serr.c_str());
         } else {
+#ifdef RAD_OMNI_ONLY
+            if (extra_cv.has_draft_cvec_manual() && extra_cv.draft_cvec_n_layers > 0 &&
+                cvec_draft_layers_ == 0) {
+                cvec_draft_layers_ = extra_cv.draft_cvec_n_layers;
+                slots->set_draft_layers_hint(cvec_draft_layers_);
+            }
+#endif
             RAD_INFO("omni: registered embedded HATS profile '%s' (v%u) as control-vector slot",
                      sec_name.c_str(), extra_cv.artifact_version);
         }
     }
+#ifdef RAD_OMNI_ONLY
+    /* Detach bringup staging callback before storing cvec_slots_; live GPU writer is wired
+     * after DraftCvecDevice upload in declare(). */
+    slots->set_draft_writer({});
+#endif
     cvec_ = std::move(table);
     cvec_slots_ = std::move(slots);
     return RAD_OK;
 }
+
+#ifdef RAD_OMNI_ONLY
+int Engine::lookup_meta_draft_layers() const {
+    auto lookup_meta_i = [&](const char* key) -> int {
+        if (!meta_.kv_key || !meta_.kv_val) return 0;
+        for (int i = 0; i < meta_.n_kv; ++i) {
+            if (meta_.kv_key[i] && std::strcmp(meta_.kv_key[i], key) == 0 && meta_.kv_val[i]) {
+                char* end = nullptr;
+                const long long v = std::strtoll(meta_.kv_val[i], &end, 10);
+                if (end && *end == '\0' && v >= 1 && v <= kDraftCvecMaxLayers) return (int) v;
+            }
+        }
+        return 0;
+    };
+    int dl = lookup_meta_i("draft.num_hidden_layers");
+    if (dl == 0) dl = lookup_meta_i("draft.transformer_layer_config.num_hidden_layers");
+    return dl;
+}
+#endif
 
 /* Timed 256 MiB D2D copy for load-time sharding decisions (driver clock reads idle). The best of
  * kTimed copies: an idle card's memory clock ramps over the first few, and one copy finishes
@@ -3107,10 +3191,18 @@ int Engine::declare() {
                 return RAD_E_INVAL;
             }
             use_omni_cv = true;
+#ifdef RAD_OMNI_ONLY
+            cvec_slots_explicit_ = (cfg_.control_vector_slots > 0);
+#endif
             if (cfg_.control_vector_slots == 0 && omni_ && omni_->hats_sections().size() > 1) {
                 (void)promote_omni_cvec_slots(omni_def_hats, omni_cv);
             }
         }
+#ifdef RAD_OMNI_ONLY
+        else {
+            cvec_slots_explicit_ = (cfg_.control_vector_slots > 0);
+        }
+#endif
         if (cfg_.control_vector_slots > 0) {
             /* A table of slots, uploaded to while serving. */
             RAD_TRY(cvec_slots_bringup(proj_path, tried, use_omni_cv ? &omni_cv : nullptr));
@@ -3149,6 +3241,11 @@ int Engine::declare() {
     if (cvec_.loaded()) {
         cvec_views_.assign(ranks_.size(), RadControlVector{});
         cast_devs_.assign(ranks_.size(), CastDevice{});
+#ifdef RAD_OMNI_ONLY
+        draft_cvec_devs_.clear();
+        cvec_ext_scales_host_.clear();
+        cast_cfg_.draft_n_embd = meta_.n_embd;
+#endif
         if (cvec_.has_cast()) {
             CastRuntimeConfig cfg;
             cfg.think_after = cvec_.cast_think_after;
@@ -3308,6 +3405,17 @@ int Engine::declare() {
             cfg.sanitize();
             cast_cfg_ = cfg;
         }
+#ifdef RAD_OMNI_ONLY
+        cast_cfg_.draft_n_embd = meta_.n_embd;
+        if (cvec_.has_draft_cvec_cast()) {
+            cast_cfg_.draft_n_routes       = (int32_t) cvec_.draft_cvec_n_routes;
+            cast_cfg_.draft_n_experts      = (int32_t) cvec_.draft_cvec_n_experts;
+            cast_cfg_.draft_max_output_tok = cvec_.draft_cvec_max_output_tok;
+            cast_cfg_.draft_phase_agnostic = cvec_.draft_cvec_phase_agnostic();
+            for (int pi = 0; pi < kDraftCvecMaxSteps; ++pi)
+                cast_cfg_.draft_pos_scale[pi] = cvec_.draft_cvec_pos_scale[(size_t) pi];
+        }
+#endif
         /* With slots each request carries its slot's salt (Request::cvec_salt). Compute the
          * single-vector salt before appending any conditional projection tail arena. */
         cvec_salt_ = cvec_slots_ ? 0 : control_vector_salt(cvec_);
@@ -3422,6 +3530,31 @@ int Engine::declare() {
     } else {
         cvec_default_.store(false);
     }
+#ifdef RAD_OMNI_ONLY
+    /* For stock (`--control-vector disabled`) Stage-0 DFlash2 capture runs, still resolve
+     * default `<think>`/`</think>` sequences so `in_think` metadata is accurate on baseline captures. */
+    if (dflash_capture_on() && !cast_cfg_.default_reasoning.has_close_seq() && vocab_) {
+        std::string open_tag = "<think>";
+        std::string close_tag = "</think>";
+        const RadChatFormat* dfmt = rad_tools_chat_format(plugins_, meta_);
+        if (dfmt) {
+            if (dfmt->reasoning_open && *dfmt->reasoning_open)   open_tag = dfmt->reasoning_open;
+            if (dfmt->reasoning_close && *dfmt->reasoning_close) close_tag = dfmt->reasoning_close;
+        } else if (!vocab_->chat_template().empty()) {
+            ChatFormat tf{};
+            std::string tr, tw;
+            const std::string bos = vocab_->bos() >= 0 ? vocab_->text(vocab_->bos()) : "";
+            const std::string eos = vocab_->eos() >= 0 ? vocab_->text(vocab_->eos()) : "";
+            if (chat_format_from_template(vocab_->chat_template(), bos, eos, &tf, &tr, &tw) == RAD_OK) {
+                if (!tf.reasoning_open.empty())  open_tag = tf.reasoning_open;
+                if (!tf.reasoning_close.empty()) close_tag = tf.reasoning_close;
+            }
+        }
+        ReasoningSpan cap_span{};
+        cast_resolve_think_sequences(vocab_, open_tag, close_tag, &cap_span);
+        if (cap_span.has_close_seq()) cast_cfg_.default_reasoning = cap_span;
+    }
+#endif
 
     /* Opt-in HATS v3 Zero-KL Gated Rank-2 Margin Multilingual Vocab Guard (--multilingual-guard).
      * Loaded before rad_tools_declare so declare_sampler enables Builder::set_keep_logits_hidden
@@ -3802,11 +3935,49 @@ int Engine::declare() {
     std::vector<int> st(ranks_.size(), RAD_OK);
     auto run_declare_pass = [&](bool upload_cvec) {
         std::fill(st.begin(), st.end(), RAD_OK);
+#ifdef RAD_OMNI_ONLY
+        const int meta_draft_layers = lookup_meta_draft_layers();
+        const bool spec_active       = (cfg_.n_spec > 0);
+        const bool want_draft_cast   = upload_cvec && spec_active && cvec_.loaded() &&
+                                       cvec_.has_draft_cvec_cast();
+        const bool want_draft_slots  = upload_cvec && spec_active && cvec_.loaded() &&
+                                       (cvec_slots_ != nullptr) &&
+                                       (cvec_draft_any_manual_ ||
+                                        (cvec_slots_explicit_ && meta_draft_layers >= 1));
+        const bool want_draft_single = upload_cvec && spec_active && cvec_.loaded() &&
+                                       (cvec_slots_ == nullptr) &&
+                                       cvec_.has_draft_cvec_manual();
+        const int  eff_draft_layers  =
+            (cvec_.draft_cvec_n_layers > 0)
+                ? cvec_.draft_cvec_n_layers
+                : (cvec_draft_layers_ > 0 ? cvec_draft_layers_ : meta_draft_layers);
+        bool want_draft_cvec = (want_draft_cast || want_draft_slots || want_draft_single);
+        if (want_draft_cvec && meta_draft_layers == 0) {
+            RAD_WARN("draft_cvec: model container has no DFlash2 drafter metadata; disabling "
+                     "draft_cvec (0%% overhead)");
+            want_draft_cvec = false;
+        } else if (want_draft_cvec && eff_draft_layers != meta_draft_layers) {
+            RAD_ERR("draft_cvec: bundle n_draft_layers (%d) != model drafter layers (%d)",
+                    eff_draft_layers, meta_draft_layers);
+            if (!st.empty()) st[0] = RAD_E_INVAL;
+            return;
+        }
+        if (want_draft_cvec) {
+            draft_cvec_devs_.assign(ranks_.size(), DraftCvecDevice{});
+            cvec_ext_scales_host_.assign(ranks_.size(), {});
+            if (cvec_slots_) cvec_slots_->set_draft_layers_hint(eff_draft_layers);
+        }
+#endif
         std::vector<std::thread> th;
         th.reserve(ranks_.size());
         for (auto& rp : ranks_) {
             Rank* r = rp.get();
+#ifdef RAD_OMNI_ONLY
+            th.emplace_back([this, r, &st, upload_cvec, want_draft_cvec, want_draft_slots,
+                             want_draft_single, eff_draft_layers] {
+#else
             th.emplace_back([this, r, &st, upload_cvec] {
+#endif
                 EngineScope es(owner_, cfg_.served_model_name.c_str());
                 rad_deterministic_set(cfg_.deterministic ? 1 : 0);
                 const int ri = r->index;
@@ -3834,6 +4005,64 @@ int Engine::declare() {
                     }
                     cvec_views_[(size_t)ri] = control_vector_view(
                         cvec_, d, cvec_.has_cast() ? &cast_devs_[(size_t)ri] : nullptr);
+#ifdef RAD_OMNI_ONLY
+                    if (want_draft_cvec) {
+                        const int n_dslots = want_draft_slots ? kCvecMaxSlots
+                                                              : (want_draft_single ? 1 : 0);
+                        const std::vector<float>* init_sd =
+                            (want_draft_slots && !cvec_draft_slot_init_.empty())
+                                ? &cvec_draft_slot_init_
+                                : nullptr;
+                        if (!control_vector_upload_draft_cvec(cvec_, n_dslots, init_sd,
+                                                              eff_draft_layers, ri,
+                                                              &draft_cvec_devs_[(size_t)ri])) {
+                            if (cvec_.has_cast()) control_vector_free_cast(&cast_devs_[(size_t)ri]);
+                            rad_dev_free((void*) d, RAD_MEM_DEVICE);
+                            cvec_views_[(size_t)ri] = RadControlVector{};
+                            st[(size_t)ri] = RAD_E_DEVICE;
+                            return;
+                        }
+                        const DraftCvecDevice& dd = draft_cvec_devs_[(size_t)ri];
+                        CvecExtTrailer ext{};
+                        ext.magic   = kCvecExtMagic;
+                        ext.version = 1u;
+                        ext.flags   = kCvecExtFlagDraftCvec;
+                        if (softshield_.loaded() && cvec_.has_cast()) {
+                            const int64_t n_hc = model_hc_streams(meta_);
+                            const int64_t max_row_bytes = n_hc * meta_.n_embd * 4ll;
+                            ext.flags |= kCvecExtFlagSoftShield;
+                            ext.softshield.magic         = kSoftShieldTapMagic;
+                            ext.softshield.layer_idx     = softshield_.layer_idx();
+                            ext.softshield.max_rows      = (int32_t) softshield_tap_max_rows_;
+                            ext.softshield.d_model       = softshield_.d_model();
+                            ext.softshield.n_embd        = meta_.n_embd;
+                            ext.softshield.max_row_bytes = max_row_bytes;
+                            ext.softshield.tap_dev       = (ri == 0) ? softshield_tap_dev_ : nullptr;
+                            ext.softshield.rt            = (ri == 0) ? softshield_tap_rt_.data() : nullptr;
+                        }
+                        ext.draft_cvec.magic          = kDraftCvecMagic;
+                        ext.draft_cvec.flags          = (dd.cast_dir ? kDraftCvecFlagCast : 0u) |
+                                                        (dd.slot_dir ? kDraftCvecFlagManual : 0u);
+                        ext.draft_cvec.n_draft_layers = dd.n_draft_layers;
+                        ext.draft_cvec.site_first     = dd.site_first;
+                        ext.draft_cvec.site_last      = dd.site_last;
+                        ext.draft_cvec.n_sites        = dd.n_sites;
+                        ext.draft_cvec.n_routes       = dd.n_routes;
+                        ext.draft_cvec.n_experts      = dd.n_experts;
+                        ext.draft_cvec.n_slots        = dd.n_slots;
+                        ext.draft_cvec.n_embd         = dd.n_embd;
+                        ext.draft_cvec.cast_dir       = dd.cast_dir;
+                        ext.draft_cvec.cast_rmap      = dd.cast_rmap;
+                        ext.draft_cvec.slot_dir       = dd.slot_dir;
+                        for (int pi = 0; pi < kDraftCvecMaxSteps; ++pi)
+                            ext.draft_cvec.pos_scale[pi] = cvec_.draft_cvec_pos_scale[(size_t) pi];
+                        cvec_pack_ext_trailer(cvec_.scales, cvec_.n_layers, ext,
+                                              &cvec_ext_scales_host_[(size_t)ri]);
+                        cvec_views_[(size_t)ri].scales = cvec_ext_scales_host_[(size_t)ri].data();
+                        cvec_views_[(size_t)ri].cast_max_slots =
+                            (int64_t)(((uint64_t) cvec_views_[(size_t)ri].cast_max_slots) | (1ull << 63));
+                    } else
+#endif
                     if (softshield_.loaded() && cvec_.has_cast()) {
                         const int64_t n_hc = model_hc_streams(meta_);
                         const int64_t max_row_bytes = n_hc * meta_.n_embd * 4ll;
@@ -3885,6 +4114,27 @@ int Engine::declare() {
                      (long long)cfg_.tp_wire_min_kb, (long long)exact_rows);
         }
         for (auto& t : th) t.join();
+#ifdef RAD_OMNI_ONLY
+        if (upload_cvec && cvec_slots_) {
+            /* Always bind the live draft writer and readiness flag so runtime `/admin/control-vectors`
+             * uploads carrying manual `draft_cvec` fail closed with RAD_E_UNSUPPORTED when
+             * `slot_dir` was not allocated at bringup (e.g. auto-promoted .omni without startup
+             * draft_cvec) instead of silently succeeding and suppressing CAST. */
+            cvec_slots_->set_draft_writer(
+                [this](int slot, const std::vector<float>& dvec, std::string* serr) {
+                    return cvec_write_draft(slot, dvec, serr);
+                });
+            cvec_slots_->set_draft_slots_ready(want_draft_cvec && want_draft_slots);
+        }
+        if (want_draft_cvec) {
+            cvec_draft_slot_init_.clear();
+            cvec_draft_slot_init_.shrink_to_fit();
+            RAD_INFO("draft_cvec: ACTIVE (sel_h site=L%d, cast=%s[%d experts], manual_slots=%d)",
+                     eff_draft_layers, want_draft_cast ? "ON" : "off",
+                     want_draft_cast ? cvec_.draft_cvec_n_experts : 0,
+                     want_draft_slots ? kCvecMaxSlots : (want_draft_single ? 1 : 0));
+        }
+#endif
     };
     /* OMNI-ONLY: optional opt-in npack v1 Universal Ring Socket + Rings bringup via env vars
      * (RADIANCE_NPACK_SOCKET, RADIANCE_NPACK_RINGS, RADIANCE_NPACK_DEFAULT_ON). Completely inert
@@ -4166,18 +4416,29 @@ int Engine::declare() {
             }
         }
         cvec_slots_->set_allow_add(add_ok);
+#ifdef RAD_OMNI_ONLY
+        if (!add_ok) cvec_slots_->set_draft_slots_ready(false);
+#endif
         int first = 0, last = 0;
         float strength = 0.0f;
         std::string source;
         CvecMode def_mode = CvecMode::Project;
         if (!add_ok &&
-            cvec_slots_->info(kCvecDefaultSlot, &first, &last, &strength, &source, &def_mode) &&
-            def_mode == CvecMode::Add) {
-            RAD_ERR("--control-vector-slots %d: startup additive vector: %s",
+            ((cvec_slots_->info(kCvecDefaultSlot, &first, &last, &strength, &source, &def_mode) &&
+              def_mode == CvecMode::Add)
+#ifdef RAD_OMNI_ONLY
+             || cvec_draft_any_manual_
+#endif
+             )) {
+            RAD_ERR("--control-vector-slots %d: startup additive / draft_cvec vector: %s",
                     cfg_.control_vector_slots, add_why.c_str());
             return RAD_E_UNSUPPORTED;
         }
-    } else if (cvec_.loaded() && cvec_.mode == CvecMode::Add) {
+    } else if (cvec_.loaded() && (cvec_.mode == CvecMode::Add
+#ifdef RAD_OMNI_ONLY
+                                  || cvec_.has_draft_cvec_manual()
+#endif
+                                  )) {
         for (auto& r : ranks_) {
             std::string why;
             if (control_vector_check_kernels(r->program, &why, RAD_KERNEL_CAP_CVEC_ADD) != RAD_OK) {
@@ -4219,6 +4480,19 @@ int Engine::declare() {
                      "disabling soft-shield so issue-ahead stays active",
                      softshield_.layer_idx());
             for (size_t ri = 0; ri < cvec_views_.size(); ++ri) {
+#ifdef RAD_OMNI_ONLY
+                if (ri < cvec_ext_scales_host_.size() &&
+                    cvec_ext_scales_host_[ri].size() >= (size_t) cvec_.n_layers + kCvecExtTrailerFloats) {
+                    CvecExtTrailer ext{};
+                    std::memcpy(&ext, cvec_ext_scales_host_[ri].data() + (size_t) cvec_.n_layers,
+                                sizeof(ext));
+                    ext.flags &= ~kCvecExtFlagSoftShield;
+                    ext.softshield = SoftShieldTapDesc{};
+                    std::memcpy(cvec_ext_scales_host_[ri].data() + (size_t) cvec_.n_layers, &ext,
+                                sizeof(ext));
+                    continue;
+                }
+#endif
                 cvec_views_[ri].cast_max_slots =
                     (int64_t)(((uint64_t) cvec_views_[ri].cast_max_slots) & ~(1ull << 63));
                 cvec_views_[ri].scales = cvec_.scales.data();
@@ -4296,6 +4570,29 @@ int Engine::declare() {
     /* A tree drafter (rad_drafter_tree): its parents plane rides with the proposal. */
     tree_         = drafter_.kind == RAD_DRAFT_BLOCK && drafter_.depth > 0 && p0.drafter_tree;
     tree_parents_ = tree_ ? p0.drafter_parents : 0;
+#ifdef RAD_OMNI_ONLY
+    if (dflash_capture_on()) {
+        if (cfg_.effective_slot_seqs() != 1) {
+            RAD_ERR("RADIANCE_DFLASH_CAPTURE_FILE requires --max-num-seqs 1 with TTC disabled "
+                    "(got effective slot_seqs=%lld)",
+                    (long long) cfg_.effective_slot_seqs());
+            return RAD_E_INVAL;
+        }
+        if (tree_) {
+            RAD_ERR("RADIANCE_DFLASH_CAPTURE_FILE requires linear-chain speculation (disable "
+                    "tree drafting; got tree_=1)");
+            return RAD_E_INVAL;
+        }
+        dflash_rank_logits_.assign(ranks_.size(), DflashRankLogitsSnap{});
+        dflash_last_file_end_ = 0;
+        if (const char* cap_p = dflash_capture_file()) {
+            struct stat st_cap {};
+            if (stat(cap_p, &st_cap) == 0 && st_cap.st_size > 0)
+                dflash_last_file_end_ = (int64_t) st_cap.st_size;
+        }
+        dflash_capture_write_fail_ = false;
+    }
+#endif
     /* --draft-short-from auto: a chain keeps its own block, a tree runs its short block from two
      * decoding sequences on. Its nodes are verify rows every drafting sequence pays for, which a
      * wide tree's extra nodes repay at one sequence and not at many. */
@@ -4442,16 +4739,39 @@ void Engine::probe_arena_levels() {
                     if (bc.cvec && ((((uint64_t) bc.cvec->cast_max_slots) & (1ull << 63)) != 0ull) &&
                         bc.cvec->scales && bc.cvec->n_layers > 0) {
                         probe_cv = *bc.cvec;
-                        probe_scales.assign(
-                            bc.cvec->scales,
-                            bc.cvec->scales + (size_t) bc.cvec->n_layers + kSoftShieldTapTrailerFloats);
-                        SoftShieldTapDesc desc{};
-                        std::memcpy(&desc, probe_scales.data() + (size_t) bc.cvec->n_layers, sizeof(desc));
-                        desc.tap_dev = nullptr;
-                        desc.rt      = nullptr;
-                        std::memcpy(probe_scales.data() + (size_t) bc.cvec->n_layers, &desc, sizeof(desc));
-                        probe_cv.scales = probe_scales.data();
-                        bc.cvec = &probe_cv;
+                        uint32_t tmagic = 0u;
+                        std::memcpy(&tmagic, bc.cvec->scales + (size_t) bc.cvec->n_layers,
+                                    sizeof(tmagic));
+#ifdef RAD_OMNI_ONLY
+                        if (tmagic == kCvecExtMagic) {
+                            probe_scales.assign(
+                                bc.cvec->scales,
+                                bc.cvec->scales + (size_t) bc.cvec->n_layers + kCvecExtTrailerFloats);
+                            CvecExtTrailer ext{};
+                            std::memcpy(&ext, probe_scales.data() + (size_t) bc.cvec->n_layers,
+                                        sizeof(ext));
+                            ext.softshield.tap_dev = nullptr;
+                            ext.softshield.rt      = nullptr;
+                            std::memcpy(probe_scales.data() + (size_t) bc.cvec->n_layers, &ext,
+                                        sizeof(ext));
+                            probe_cv.scales = probe_scales.data();
+                            bc.cvec = &probe_cv;
+                        } else
+#endif
+                        if (tmagic == kSoftShieldTapMagic) {
+                            probe_scales.assign(
+                                bc.cvec->scales,
+                                bc.cvec->scales + (size_t) bc.cvec->n_layers + kSoftShieldTapTrailerFloats);
+                            SoftShieldTapDesc desc{};
+                            std::memcpy(&desc, probe_scales.data() + (size_t) bc.cvec->n_layers,
+                                        sizeof(desc));
+                            desc.tap_dev = nullptr;
+                            desc.rt      = nullptr;
+                            std::memcpy(probe_scales.data() + (size_t) bc.cvec->n_layers, &desc,
+                                        sizeof(desc));
+                            probe_cv.scales = probe_scales.data();
+                            bc.cvec = &probe_cv;
+                        }
                     }
                     Program probe;
                     LoraDeclare ld;

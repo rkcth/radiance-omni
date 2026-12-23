@@ -106,6 +106,11 @@ struct Deps {
         std::function<bool()>        is_add;
         std::function<bool()>        has_cond_proj;
         std::function<bool()>        has_rank2;
+#ifdef RAD_OMNI_ONLY
+        std::function<bool()>        has_draft_cvec_manual;
+        std::function<int32_t()>     draft_cvec_max_output_tok;
+        std::function<bool()>        draft_cvec_override_cast;
+#endif
         std::function<bool()>        has_cast;
         std::function<bool()>        has_auto_refusal;
         std::function<bool()>        cast_suppress_steer_on_tools;

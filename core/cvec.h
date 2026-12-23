@@ -30,8 +30,12 @@
 #pragma once
 #include "rad_core.h"
 #include "rad_internal.h"
+#ifdef RAD_OMNI_ONLY
+#include "cvec_softshield.h"
+#endif
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -74,6 +78,157 @@ inline constexpr int     kCastMaxOodRank     = 128;
 inline constexpr int32_t kCastFactMetaMagic      = 0x48415432; /* "HAT2" */
 inline constexpr int     kCastFactMetaElems      = 16;         /* 64B aligned */
 inline constexpr size_t  kCastOutRouteCacheCap   = 4096;
+
+#ifdef RAD_OMNI_ONLY
+/* OMNI-ONLY -- DO NOT UPSTREAM: Activity-Routed DFlash2 Control Vectors (`draft_cvec`)
+ * Zero-ABI-break extension trailer placed past `RadControlVector::scales[n_layers]` under
+ * bit 63 of `cast_max_slots`. Coexists cleanly with legacy SoftShield ("THSS").
+ * Exact byte-for-byte layout mirrored by `HcDraftCvecDesc` / `HcCvecExtTrailer` in
+ * `arch/common/rad_block_hc.h` and always accessed via `std::memcpy` (zero alignment UB). */
+inline constexpr uint32_t kCvecExtMagic           = 0x54584543u; /* "CEXT" LE */
+inline constexpr uint32_t kDraftCvecMagic         = 0x56434644u; /* "DFCV" LE */
+inline constexpr int      kDraftCvecMaxLayers     = 8;
+inline constexpr int      kDraftCvecMaxSteps      = 32;
+inline constexpr int      kDraftCvecMaxExperts    = 16;
+inline constexpr float    kDraftCvecMaxPosScale   = 7.99f;
+
+inline constexpr uint32_t kCvecExtFlagSoftShield  = 1u << 0;
+inline constexpr uint32_t kCvecExtFlagDraftCvec   = 1u << 1;
+inline constexpr uint32_t kDraftCvecFlagCast      = 1u << 0;
+inline constexpr uint32_t kDraftCvecFlagManual    = 1u << 1;
+
+struct alignas(8) DraftCvecDesc {
+    uint32_t       magic;                            /* kDraftCvecMagic ("DFCV") */
+    uint32_t       flags;                            /* bit 0=has_cast, bit 1=has_manual */
+    int32_t        n_draft_layers;                   /* L_D in [1, 8]; sel_h site == L_D */
+    int32_t        site_first;                       /* Phase 2A: L_D */
+    int32_t        site_last;                        /* Phase 2A: L_D */
+    int32_t        n_sites;                          /* site_last - site_first + 1 (Phase 2A: 1) */
+    int32_t        n_routes;                         /* CAST trunk routes R (0 if manual-only) */
+    int32_t        n_experts;                        /* CAST draft experts E_d (0 if manual-only) */
+    int32_t        n_slots;                          /* fixed slot table capacity S_d (0, 1, or kCvecMaxSlots) */
+    int32_t        pad0;
+    int64_t        n_embd;                           /* must equal drafter g.n_embd */
+    const float*   cast_dir;                         /* device [n_sites, E_d, n_embd] f32 */
+    const int32_t* cast_rmap;                        /* device [R * 3] i32 */
+    const float*   slot_dir;                         /* device [n_sites, n_slots, n_embd] f32 (site-major) */
+    float          pos_scale[kDraftCvecMaxSteps];    /* inline host copy, never dangling */
+};
+static_assert(std::is_trivial<DraftCvecDesc>::value &&
+              std::is_standard_layout<DraftCvecDesc>::value,
+              "DraftCvecDesc must be trivial standard-layout POD");
+static_assert(sizeof(void*) != 8 || sizeof(DraftCvecDesc) == 200,
+              "DraftCvecDesc layout must be 200 bytes on 64-bit");
+static_assert(offsetof(DraftCvecDesc, magic)          == 0);
+static_assert(offsetof(DraftCvecDesc, flags)          == 4);
+static_assert(offsetof(DraftCvecDesc, n_draft_layers) == 8);
+static_assert(offsetof(DraftCvecDesc, site_first)     == 12);
+static_assert(offsetof(DraftCvecDesc, site_last)      == 16);
+static_assert(offsetof(DraftCvecDesc, n_sites)        == 20);
+static_assert(offsetof(DraftCvecDesc, n_routes)       == 24);
+static_assert(offsetof(DraftCvecDesc, n_experts)      == 28);
+static_assert(offsetof(DraftCvecDesc, n_slots)        == 32);
+static_assert(offsetof(DraftCvecDesc, pad0)           == 36);
+static_assert(offsetof(DraftCvecDesc, n_embd)         == 40);
+static_assert(offsetof(DraftCvecDesc, cast_dir)       == 48);
+static_assert(sizeof(void*) != 8 || offsetof(DraftCvecDesc, cast_rmap) == 56);
+static_assert(sizeof(void*) != 8 || offsetof(DraftCvecDesc, slot_dir)  == 64);
+static_assert(sizeof(void*) != 8 || offsetof(DraftCvecDesc, pos_scale) == 72);
+
+struct alignas(8) CvecExtTrailer {
+    uint32_t          magic;       /* kCvecExtMagic ("CEXT") */
+    uint32_t          version;     /* 1 */
+    uint32_t          flags;       /* bit 0=has_softshield, bit 1=has_draft_cvec */
+    uint32_t          pad0;
+    SoftShieldTapDesc softshield;  /* 48 B */
+    DraftCvecDesc     draft_cvec;  /* 200 B */
+};
+static_assert(std::is_trivial<CvecExtTrailer>::value &&
+              std::is_standard_layout<CvecExtTrailer>::value,
+              "CvecExtTrailer must be trivial standard-layout POD");
+static_assert(sizeof(void*) != 8 || sizeof(CvecExtTrailer) == 264,
+              "CvecExtTrailer layout must be 264 bytes on 64-bit");
+static_assert(offsetof(CvecExtTrailer, magic)      == 0);
+static_assert(offsetof(CvecExtTrailer, version)    == 4);
+static_assert(offsetof(CvecExtTrailer, flags)      == 8);
+static_assert(offsetof(CvecExtTrailer, pad0)       == 12);
+static_assert(offsetof(CvecExtTrailer, softshield) == 16);
+static_assert(sizeof(void*) != 8 || offsetof(CvecExtTrailer, draft_cvec) == 64);
+
+inline constexpr size_t kCvecExtTrailerFloats =
+    (sizeof(CvecExtTrailer) + sizeof(float) - 1) / sizeof(float);
+
+/* Pack `scales[0..n_layers)` followed by an `CvecExtTrailer` via `std::memcpy` (safe for both
+ * even and odd `n_layers` under UBSan/LTO). */
+inline void cvec_pack_ext_trailer(const std::vector<float>& base_scales, int64_t n_layers,
+                                  const CvecExtTrailer& ext, std::vector<float>* out) {
+    if (!out || n_layers <= 0) return;
+    out->assign((size_t) n_layers + kCvecExtTrailerFloats, 0.0f);
+    const size_t n_copy = std::min<size_t>((size_t) n_layers, base_scales.size());
+    if (n_copy > 0) std::copy_n(base_scales.data(), n_copy, out->data());
+    std::memcpy(out->data() + (size_t) n_layers, &ext, sizeof(ext));
+}
+
+/* Binary capture framing for opt-in `RADIANCE_DFLASH_CAPTURE_FILE` (0% overhead when unset). */
+inline constexpr uint32_t kDflashCapDraftMagic  = 0x52444644u; /* "DFDR" LE */
+inline constexpr uint32_t kDflashCapVerifyMagic = 0x52564644u; /* "DFVR" LE */
+
+struct alignas(8) DflashCaptureVerifyHeader {
+    uint32_t magic;         /* kDflashCapVerifyMagic ("DFVR") */
+    uint32_t version;       /* 1 */
+    int32_t  step;
+    int32_t  pad0;
+    uint64_t seq_id;
+    int32_t  base_pos;      /* anchor position in sequence */
+    int32_t  n_spec;        /* number of draft tokens verified (d) */
+    int32_t  n_accepted;    /* accepted draft count A_t in [0, d] */
+    int32_t  n_valid;       /* min(A_t + 1, d): on-policy prefix length */
+    int32_t  n_embd;
+    int32_t  hout_dtype;    /* RAD_BF16 / RAD_F16 / RAD_F32 */
+    int32_t  latched_route; /* latched seq_route[card] (or seq_out_route on factorized OUTPUT) or -1 */
+    int32_t  in_think;      /* 0 or 1 */
+    int32_t  top_k;         /* target top-K logits stored (default 32) */
+    int32_t  anchor_tok;    /* committed anchor token at base_pos */
+    int32_t  bonus_tok;     /* sampled target token at row A_t */
+    int32_t  shortlist_n;   /* unique draft candidate IDs scored under raw target logits (0 if none) */
+    float    temp;          /* request sampling temperature (0.0 = greedy) */
+    uint32_t flags;         /* bit 0 = raw_pre_sampler_logits */
+};
+static_assert(sizeof(DflashCaptureVerifyHeader) == 80, "DflashCaptureVerifyHeader size");
+
+inline bool dflash_capture_on() {
+    static const bool on = []() -> bool {
+        const char* s = std::getenv("RADIANCE_DFLASH_CAPTURE_FILE");
+        return s != nullptr && *s != '\0';
+    }();
+    return on;
+}
+
+inline const char* dflash_capture_file() {
+    static const char* const p = std::getenv("RADIANCE_DFLASH_CAPTURE_FILE");
+    return (p && *p) ? p : nullptr;
+}
+
+/* Pure causal verify-row extractor (exact `b_hout[k - 1]` <-> `y_k` <-> `sel_h[k - 1]` alignment).
+ * Given a verify pass of `1 + n_spec` rows (`[anchor, d_1, ..., d_d]`):
+ *   - Row `r = k - 1` (`0 <= r < n_valid`, `n_valid = min(n_accepted + 1, n_spec)`) has consumed
+ *     `[anchor, d_1, ..., d_{k-1}]` and predicts token `k` (`y_k`).
+ *   - `out_target_toks[r]` receives `(r < n_accepted) ? draft_tokens[r] : bonus_tok`.
+ *   - `out_hout` receives exact rows `0..n_valid-1` (`b_hout[0..n_valid-1]`, `row_bytes` each).
+ *   - `out_z_tgt[r]` receives full-vocab `logsumexp(logits[r])`.
+ *   - `out_top_ids[r * top_k ..]` & `out_top_logits[r * top_k ..]` receive descending top-K. */
+bool dflash_capture_extract_verify_rows(
+    const void* b_hout_base, size_t row_bytes, int64_t hout_rows,
+    const float* logits_f32, int64_t vocab_size, int64_t logits_pitch,
+    const int32_t* draft_tokens, int32_t n_spec, int32_t n_accepted, int32_t bonus_tok,
+    int32_t top_k,
+    int32_t* out_n_valid,
+    std::vector<int32_t>* out_target_toks,
+    std::vector<uint8_t>* out_hout,
+    std::vector<float>*   out_z_tgt,
+    std::vector<int32_t>* out_top_ids,
+    std::vector<float>*   out_top_logits);
+#endif /* RAD_OMNI_ONLY */
 
 /* Conditional projection (Lee et al. 2024 CAST-style gating on any mode="project" slot).
  * Tail arena appended inside `cv->dir` past `cond_n_slots * n_layers * dir_w` floats (zero ABI
@@ -485,6 +640,50 @@ struct ControlVector {
     uint16_t                         cast_think_route_mask  = 0;  /* bitmask of routes competing in THINK head */
     uint16_t                         cast_output_route_mask = 0;  /* bitmask of routes competing in OUTPUT head */
     float                            cast_output_min_margin = -1.0f; /* < 0 => inherit cast_min_margin */
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY -- DO NOT UPSTREAM: Activity-Routed DFlash2 Control Vectors (`draft_cvec`).
+     * Phase 2A strictly steers post-final-norm `sel_h` (`site_first == site_last == n_draft_layers`).
+     * Directions are stored in F32, pre-scaled by `draft_cvec_scale` once at load. */
+    bool                             draft_cvec_loaded        = false;
+    bool                             draft_cvec_is_cast       = false;
+    int                              draft_cvec_n_layers      = 0;    /* L_D in [1, 8] */
+    int                              draft_cvec_site_first    = -1;   /* Phase 2A: L_D */
+    int                              draft_cvec_site_last     = -1;   /* Phase 2A: L_D */
+    int                              draft_cvec_n_routes      = 0;    /* CAST R (0 for manual) */
+    int                              draft_cvec_n_experts     = 0;    /* CAST E_d (0 for manual) */
+    float                            draft_cvec_scale         = 1.0f;
+    int32_t                          draft_cvec_max_output_tok = 0;   /* 0 = unlimited; >0 prefix gate */
+    bool                             draft_cvec_override_cast = false;
+    std::array<float, kDraftCvecMaxSteps> draft_cvec_pos_scale = {
+        1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,
+        1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f
+    };
+    int                              draft_cvec_pos_scale_len = 0;
+    std::vector<std::string>         draft_cvec_expert_names;
+    std::vector<int32_t>             draft_cvec_rmap;     /* CAST: [R * 3] i32 */
+    std::vector<float>               draft_cvec_cast_dir; /* CAST: [n_sites, E_d, n_embd] f32 pre-scaled */
+    std::vector<float>               draft_cvec_dir;      /* manual: [n_sites, n_embd] f32 pre-scaled */
+
+    bool has_draft_cvec() const { return draft_cvec_loaded; }
+    bool has_draft_cvec_cast() const {
+        return draft_cvec_loaded && draft_cvec_is_cast && draft_cvec_n_experts > 0 &&
+               !draft_cvec_cast_dir.empty();
+    }
+    bool has_draft_cvec_manual() const {
+        return draft_cvec_loaded && !draft_cvec_is_cast && !draft_cvec_dir.empty();
+    }
+    bool draft_cvec_phase_agnostic() const {
+        if (!has_draft_cvec_cast()) return true;
+        for (int r = 0; r < draft_cvec_n_routes; ++r) {
+            const size_t base = (size_t) r * 3u;
+            if (base + 2u >= draft_cvec_rmap.size()) return false;
+            if (draft_cvec_rmap[base] != draft_cvec_rmap[base + 1] ||
+                draft_cvec_rmap[base] != draft_cvec_rmap[base + 2])
+                return false;
+        }
+        return true;
+    }
+#endif
 
     bool loaded() const { return n_layers > 0 && n_embd > 0; }
     bool has_condition() const {
@@ -1613,6 +1812,34 @@ const float* control_vector_upload(const ControlVector& cv, int rank);
 bool control_vector_upload_cast(const ControlVector& cv, int rank, CastDevice* out);
 void control_vector_free_cast(CastDevice* cd);
 
+#ifdef RAD_OMNI_ONLY
+/* OMNI-ONLY -- DO NOT UPSTREAM: One rank's contiguous GPU allocation for DFlash2 `draft_cvec`:
+ * [cast_dir (optional) | cast_rmap (optional) | slot_dir (optional site-major [1, n_slots, n_embd])].
+ * Pre-allocated at fixed capacity (`kCvecMaxSlots = 64`) when `cvec_slots_` is active so
+ * dynamic uploads/reloads write rows in-place with zero pointer reallocation and zero UAF. */
+struct DraftCvecDevice {
+    void*          base           = nullptr;
+    const float*   cast_dir       = nullptr; /* device [n_sites, E_d, n_embd] f32 */
+    const int32_t* cast_rmap      = nullptr; /* device [R * 3] i32 */
+    float*         slot_dir       = nullptr; /* device [n_sites, n_slots, n_embd] f32 (site-major) */
+    int32_t        n_draft_layers = 0;
+    int32_t        site_first     = 0;
+    int32_t        site_last      = 0;
+    int32_t        n_sites        = 0;
+    int32_t        n_routes       = 0;
+    int32_t        n_experts      = 0;
+    int32_t        n_slots        = 0;
+    int64_t        n_embd         = 0;
+    int64_t        bytes          = 0;
+};
+
+bool control_vector_upload_draft_cvec(const ControlVector& cv, int n_slots,
+                                      const std::vector<float>* init_slot_dir,
+                                      int draft_layers_hint, int rank,
+                                      DraftCvecDevice* out);
+void control_vector_free_draft_cvec(DraftCvecDevice* dd);
+#endif
+
 /* The layer salt a cache uses so that blocks and linear-state snapshots computed with the mode on
  * are never handed to a request with it off (or to another vector's). 0 for "off", which is also
  * the value the engine uses with no vector loaded, so a deployment without the feature hashes
@@ -1678,6 +1905,12 @@ public:
                                             const std::vector<float>& cond_rec,
                                             const std::vector<float>& probe2_rec,
                                             std::string* err)>;
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY -- DO NOT UPSTREAM: in-place updater for fixed-capacity site-major
+     * `DraftCvecDevice::slot_dir` row `slot` (`draft_dir` is `[n_embd]` f32 or empty to zero). */
+    using DraftWriter   = std::function<int(int slot, const std::vector<float>& draft_dir,
+                                            std::string* err)>;
+#endif
 
     /* A request's claim on a slot. `offset` is the block's first element in the table. */
     struct Lease {
@@ -1687,6 +1920,11 @@ public:
         CvecMode              mode = CvecMode::Project;
         int                   condition_layer = -1; /* -1 = unconditional; >=1 = conditional project */
         bool                  rank2 = false;        /* true when slot carries a rank-2 dir2 basis */
+#ifdef RAD_OMNI_ONLY
+        bool                  has_draft_cvec = false;
+        int32_t               draft_cvec_max_output_tok = 0;
+        bool                  draft_cvec_override_cast = false;
+#endif
         std::shared_ptr<void> hold;
     };
 
@@ -1711,6 +1949,11 @@ public:
     void    set_allow_add(bool ok);
     bool    allow_add() const;
     bool    cond_ext() const;
+#ifdef RAD_OMNI_ONLY
+    void    set_draft_writer(DraftWriter w);
+    void    set_draft_layers_hint(int n_draft_layers);
+    void    set_draft_slots_ready(bool ready);
+#endif
 
     /* Fill slot 0 before anything is served, the card already holding `rows`. */
     int seed(const std::string& name, const ControlVector& cv, std::string* err);

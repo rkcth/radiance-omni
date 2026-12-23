@@ -14,6 +14,7 @@
 
 #include "cvec.h"
 #include "rad_core.h"
+#include "sched/derive.h"
 #include "text/tokenizer.h"
 
 #include <atomic>
@@ -3715,5 +3716,335 @@ TEST(u10_companion_json_size_type_bounds_and_subnormal_inv_rejected) {
         CHECK(m == rad::CvecMode::Cast);
     }
 }
+
+#ifdef RAD_OMNI_ONLY
+TEST(draft_cvec_srows_derivations_and_slot_lifecycle) {
+    using namespace rad;
+
+    const int idx_cast = derive_index("draft_cast_on_srows");
+    const int idx_proj = derive_index("draft_proj_on_srows");
+    REQUIRE(idx_cast >= 0);
+    REQUIRE(idx_proj >= 0);
+    const DeriveRow* row_cast = derive_row(idx_cast);
+    const DeriveRow* row_proj = derive_row(idx_proj);
+    REQUIRE(row_cast && row_proj);
+
+    constexpr int64_t n_embd = 64;
+    constexpr int64_t srows  = 32;
+
+    CastRuntimeConfig cfg{};
+    cfg.draft_n_embd         = n_embd;
+    cfg.draft_n_routes       = 4;
+    cfg.draft_n_experts      = 3;
+    cfg.draft_phase_agnostic = true;
+    cfg.draft_pos_scale[0]   = 1.0f;
+    cfg.draft_pos_scale[1]   = 0.5f;  /* scale_q8 == 64 */
+    cfg.draft_pos_scale[2]   = 0.0f;  /* disabled position -> 0 */
+
+    /* 1. Trunk (draft_pass == 0) and context (draft_pass == -1) early-exit with n_out == 0. */
+    {
+        StepPlan plan{};
+        plan.draft_pass = 0;
+        DeriveInput in{};
+        in.plan = &plan;
+        in.cast_cfg = &cfg;
+        in.n_out = 4;
+        std::vector<int32_t> out_c((size_t) srows, 123);
+        std::vector<int32_t> out_p((size_t)(3 * srows), 123);
+        int64_t n_c = -1, n_p = -1;
+        CHECK_EQ(row_cast->fn(in, out_c.data(), srows, &n_c), RAD_OK);
+        CHECK_EQ(n_c, 0);
+        CHECK_EQ(out_c[0], 0);
+        CHECK_EQ(row_proj->fn(in, out_p.data(), 3 * srows, &n_p), RAD_OK);
+        CHECK_EQ(n_p, 0);
+        CHECK_EQ(out_p[0], 0);
+
+        plan.draft_pass = -1;
+        CHECK_EQ(row_cast->fn(in, out_c.data(), srows, &n_c), RAD_OK);
+        CHECK_EQ(n_c, 0);
+        CHECK_EQ(row_proj->fn(in, out_p.data(), 3 * srows, &n_p), RAD_OK);
+        CHECK_EQ(n_p, 0);
+    }
+
+    /* 2. Query pass (draft_pass == 1): mixed sequences (CAST + manual + override_cast + prefix gate). */
+    {
+        Request r0{}; /* CAST active, card=5, hidden_n=4 */
+        r0.use_cast = true;
+        r0.prompt = { 1, 2, 3 };
+        r0.output = { 10, 11 };
+
+        Request r1{}; /* CAST + manual pass 0 with override_cast=true & max_output_tok=5 (output=2 < 5 -> ON) */
+        r1.use_cast = true;
+        r1.sp.use_control_vector = true;
+        r1.cvec_draft_slot[0] = 3;
+        r1.cvec_draft_max_out[0] = 5;
+        r1.cvec_draft_override_cast = true;
+        r1.cvec_on2 = true;
+        r1.cvec_draft_slot[1] = 7;
+        r1.cvec_draft_max_out[1] = 2; /* output=2 >= 2 -> prefix gate expires pass 1! */
+        r1.prompt = { 1, 2, 3 };
+        r1.output = { 10, 11 };
+
+        Request r2{}; /* Short-block (hidden_n=3), phase-agnostic under e.dev=true inside <think> */
+        r2.use_cast = true;
+        r2.sp.reasoning.open = 100;
+        r2.sp.reasoning.close = 101;
+        r2.prompt = { 1, 100 };
+        r2.output = { 55 };
+
+        StepPlan plan{};
+        plan.draft_pass = 1;
+        StepEntry e0{}; e0.req = &r0; e0.card = 5; e0.n_tokens = 5; e0.hidden_row = 1; e0.hidden_n = 4;
+        StepEntry e1{}; e1.req = &r1; e1.card = 6; e1.n_tokens = 4; e1.hidden_row = 6; e1.hidden_n = 3;
+        StepEntry e2{}; e2.req = &r2; e2.card = 7; e2.n_tokens = 4; e2.hidden_row = 10; e2.hidden_n = 3; e2.dev = true;
+        plan.e = { e0, e1, e2 };
+
+        DeriveInput in{};
+        in.plan     = &plan;
+        in.n_seq    = 3;
+        in.n_out    = 4 + 3 + 3;
+        in.cast_cfg = &cfg;
+
+        /* 2a. draft_cast_on_srows */
+        std::vector<int32_t> out_c((size_t) srows, -1);
+        int64_t n_c = 0;
+        CHECK_EQ(row_cast->fn(in, out_c.data(), srows, &n_c), RAD_OK);
+        CHECK_EQ(n_c, 10);
+        /* Seq 0 (card=5): j=0 scale_q8=0, j=1 scale_q8=64, j=2 disabled(0), j=3 scale_q8=0; fact_bit(0x40)==0! */
+        CHECK_EQ((uint32_t) out_c[0], (0u << 20)  | (5u << 8) | 4u);
+        CHECK_EQ((uint32_t) out_c[1], (64u << 20) | (5u << 8) | 4u);
+        CHECK_EQ((uint32_t) out_c[2], 0u);
+        CHECK_EQ((uint32_t) out_c[3], (0u << 20)  | (5u << 8) | 4u);
+        CHECK_EQ(((uint32_t) out_c[0]) & 0x40u, 0u); /* fact_bit MUST be 0! */
+        /* Seq 1 (override_cast=true): all 3 rows == 0! */
+        CHECK_EQ(out_c[4], 0);
+        CHECK_EQ(out_c[5], 0);
+        CHECK_EQ(out_c[6], 0);
+        /* Seq 2 (phase-agnostic, e.dev=true, in_think): active! */
+        CHECK_EQ((uint32_t) out_c[7], (0u << 20) | (7u << 8) | 4u);
+
+        /* Phase-dependent mode + e.dev=true inside <think> MUST fail closed to 0! */
+        CastRuntimeConfig cfg_ph = cfg;
+        cfg_ph.draft_phase_agnostic = false;
+        in.cast_cfg = &cfg_ph;
+        CHECK_EQ(row_cast->fn(in, out_c.data(), srows, &n_c), RAD_OK);
+        CHECK_EQ(out_c[7], 0);
+        CHECK_EQ(out_c[8], 0);
+        CHECK_EQ(out_c[9], 0);
+
+        /* Factorized output route: sets fact_bit (0x40) on OUTPUT (seq 0) and fails closed
+         * on e.dev && in_think (seq 2)! */
+        CastRuntimeConfig cfg_fact = cfg;
+        cfg_fact.factorized_output_route = true;
+        in.cast_cfg = &cfg_fact;
+        CHECK_EQ(row_cast->fn(in, out_c.data(), srows, &n_c), RAD_OK);
+        CHECK_EQ((uint32_t) out_c[0], (0u << 20) | (5u << 8) | 0x40u | 4u);
+        CHECK_EQ(out_c[7], 0);
+
+        /* CAST draft_max_output_tok per-row prefix gate: seq 0 has committed_out_len=2;
+         * with draft_max_output_tok=4, only j=0 (tok 2) and j=1 (tok 3) steer, j=3 (tok 5) is 0! */
+        CastRuntimeConfig cfg_mo = cfg;
+        cfg_mo.draft_max_output_tok = 4;
+        in.cast_cfg = &cfg_mo;
+        CHECK_EQ(row_cast->fn(in, out_c.data(), srows, &n_c), RAD_OK);
+        CHECK(out_c[0] != 0);
+        CHECK(out_c[1] != 0);
+        CHECK_EQ(out_c[2], 0);
+        CHECK_EQ(out_c[3], 0);
+
+        /* Cognitive SoftShield attenuation (s = 0.5 -> scales ps=1.0 to 0.5 -> q8=64) and
+         * full suppression (s = 1.0 -> 0) on OUTPUT decode rows. */
+        float ss_fac[256] = {};
+        uint64_t ss_seq[256] = {};
+        ss_fac[5] = 0.5f;
+        ss_seq[5] = 42;
+        plan.e[0].seq = 42;
+        CastRuntimeConfig cfg_ss = cfg;
+        cfg_ss.softshield_by_card  = ss_fac;
+        cfg_ss.softshield_card_seq = ss_seq;
+        in.cast_cfg = &cfg_ss;
+        CHECK_EQ(row_cast->fn(in, out_c.data(), srows, &n_c), RAD_OK);
+        CHECK_EQ((uint32_t) out_c[0], (64u << 20) | (5u << 8) | 4u); /* 1.0 * 0.5 -> 64 */
+        ss_fac[5] = 1.0f;
+        CHECK_EQ(row_cast->fn(in, out_c.data(), srows, &n_c), RAD_OK);
+        CHECK_EQ(out_c[0], 0);
+        CHECK_EQ(out_c[1], 0);
+        CHECK_EQ(out_c[3], 0);
+
+        /* Guard 2: suspend_in_code_fences suspends OUTPUT draft steering inside open code fence. */
+        {
+            auto fv = CastFenceVocab::build(32, [](int32_t id) -> std::string {
+                return (id == 20) ? "```\n" : "x";
+            });
+            Request r0_saved = r0;
+            r0.output = { 20, 10 }; /* inside open markdown fence */
+            CastRuntimeConfig cfg_g2 = cfg;
+            cfg_g2.suspend_in_code_fences = true;
+            cfg_g2.fence_vocab = fv;
+            in.cast_cfg = &cfg_g2;
+            CHECK_EQ(row_cast->fn(in, out_c.data(), srows, &n_c), RAD_OK);
+            CHECK_EQ(out_c[0], 0);
+            CHECK_EQ(out_c[1], 0);
+            CHECK_EQ(out_c[3], 0);
+            r0 = r0_saved;
+        }
+        in.cast_cfg = &cfg;
+
+        /* 2b. draft_proj_on_srows: cap==0 returns RAD_OK (n_out==0), separate [3, srows]
+         * pass-stride with -(1 + slot * n_embd) and per-row prefix gate `committed + j < max_out`. */
+        {
+            int64_t n0 = -1;
+            CHECK_EQ(row_proj->fn(in, nullptr, 0, &n0), RAD_OK);
+            CHECK_EQ(n0, 0);
+        }
+        std::vector<int32_t> out_p((size_t)(3 * srows), -1);
+        int64_t n_p = 0;
+        CHECK_EQ(row_proj->fn(in, out_p.data(), 3 * srows, &n_p), RAD_OK);
+        CHECK_EQ(n_p, 10); /* pass 1 expired (output=2 >= 2), so max_pass == 1 -> S == 10! */
+        /* Seq 0: no manual cvec -> 0 */
+        CHECK_EQ(out_p[0], 0);
+        /* Seq 1: pass 0 slot=3 (output=2, max_out=5 -> j=0,1,2 have pos 2,3,4 < 5) -> -193! */
+        const int32_t want_sw = -(int32_t)(1 + 3 * n_embd);
+        CHECK_EQ(out_p[4], want_sw);
+        CHECK_EQ(out_p[5], want_sw);
+        CHECK_EQ(out_p[6], want_sw);
+
+        /* Per-row prefix gate mid-block: output.size()==3, max_out==5, hidden_n==3 ->
+         * j=0 (pos 3) and j=1 (pos 4) steer, j=2 (pos 5 >= 5) is gated OFF! */
+        r1.output.resize(3, 10);
+        CHECK_EQ(row_proj->fn(in, out_p.data(), 3 * srows, &n_p), RAD_OK);
+        CHECK_EQ(out_p[4], want_sw);
+        CHECK_EQ(out_p[5], want_sw);
+        CHECK_EQ(out_p[6], 0);
+
+        /* Once r1 reaches output.size() == 5 >= max_out(5), zero active passes -> n_p == 0 (0 DMA)! */
+        r1.output.resize(5, 10);
+        CHECK_EQ(row_proj->fn(in, out_p.data(), 3 * srows, &n_p), RAD_OK);
+        CHECK_EQ(n_p, 0);
+    }
+
+    /* 3. CvecSlots fixed-capacity draft_cvec reload/evict lifecycle (zero-UAF in-place updates). */
+    {
+        constexpr int64_t D = 16;
+        constexpr int64_t L = 4;
+        std::vector<float> fake_gpu_slots((size_t)(kCvecMaxSlots * D), -9.0f);
+        int draft_writes = 0;
+        CvecSlots slots(4, "museglimmer", D, L, {}, /*allow_add=*/true, /*n_hc=*/1, /*cond_ext=*/true);
+        slots.set_draft_layers_hint(5);
+        slots.set_draft_writer([&](int slot, const std::vector<float>& dvec, std::string*) -> int {
+            ++draft_writes;
+            float* dst = fake_gpu_slots.data() + (size_t) slot * (size_t) D;
+            if (dvec.empty()) std::fill_n(dst, (size_t) D, 0.0f);
+            else              std::copy(dvec.begin(), dvec.end(), dst);
+            return RAD_OK;
+        });
+
+        auto noop_write = [](int, const std::vector<float>&, const std::vector<float>&,
+                             const std::vector<float>&, const std::vector<float>&, std::string*) {
+            return RAD_OK;
+        };
+        auto make_cv = [&](float val, int d_layers, bool with_draft, int max_out) {
+            ControlVector cv{};
+            cv.n_embd = D;
+            cv.n_layers = L;
+            cv.dir_streams = 1;
+            cv.first = 1;
+            cv.last = 2;
+            cv.user_scale = 1.0f;
+            cv.mode = CvecMode::Add;
+            cv.dir.assign((size_t)(L * D), 0.25f);
+            cv.norms.assign((size_t) L, 1.0f);
+            cv.scales.assign((size_t) L, 1.0f);
+            cv.scales[0] = 0.0f;
+            if (with_draft) {
+                cv.draft_cvec_loaded = true;
+                cv.draft_cvec_is_cast = false;
+                cv.draft_cvec_n_layers = d_layers;
+                cv.draft_cvec_site_first = d_layers;
+                cv.draft_cvec_site_last = d_layers;
+                cv.draft_cvec_max_output_tok = max_out;
+                cv.draft_cvec_override_cast = true;
+                cv.draft_cvec_dir.assign((size_t) D, val);
+            }
+            return cv;
+        };
+
+        std::string err;
+        /* Mismatched n_draft_layers (3 != 5) MUST be rejected! */
+        CHECK_EQ(slots.install_cond_ext("bad_dl", make_cv(1.0f, 3, true, 0), noop_write, &err), RAD_E_INVAL);
+
+        /* Install slot with draft_cvec -> writes in-place to slot 0! */
+        CHECK_EQ(slots.install_cond_ext("prose_en", make_cv(2.5f, 5, true, 32), noop_write, &err), RAD_OK);
+        CHECK_EQ(draft_writes, 1);
+        CHECK_NEAR(fake_gpu_slots[0], 2.5f, 1e-6);
+
+        {
+            CvecSlots::Lease l{};
+            CHECK_EQ(slots.acquire("prose_en", &l, &err), RAD_OK);
+            CHECK_EQ(l.slot, 0);
+            CHECK(l.has_draft_cvec);
+            CHECK_EQ(l.draft_cvec_max_output_tok, 32);
+            CHECK(l.draft_cvec_override_cast);
+        }
+
+        /* Replace slot with non-draft_cvec vector -> zeroes GPU row in-place! */
+        CHECK_EQ(slots.install_cond_ext("prose_en", make_cv(0.0f, 5, false, 0), noop_write, &err), RAD_OK);
+        CHECK_EQ(draft_writes, 2);
+        CHECK_EQ(fake_gpu_slots[0], 0.0f);
+
+        /* Re-install with draft_cvec then remove -> remove zeroes GPU row cleanly! */
+        CHECK_EQ(slots.install_cond_ext("prose_en", make_cv(3.5f, 5, true, 0), noop_write, &err), RAD_OK);
+        CHECK_NEAR(fake_gpu_slots[0], 3.5f, 1e-6);
+        CHECK_EQ(slots.remove("prose_en", &err), RAD_OK);
+        CHECK_EQ(fake_gpu_slots[0], 0.0f);
+
+        /* Fail-closed checks: CAST draft_cvec in runtime manual slot -> RAD_E_UNSUPPORTED! */
+        {
+            ControlVector cast_df = make_cv(1.0f, 5, false, 0);
+            cast_df.draft_cvec_loaded = true;
+            cast_df.draft_cvec_is_cast = true;
+            cast_df.draft_cvec_n_layers = 5;
+            cast_df.draft_cvec_n_experts = 1;
+            cast_df.draft_cvec_cast_dir.assign((size_t) D, 1.0f);
+            CHECK_EQ(slots.install_cond_ext("bad_cast_df", cast_df, noop_write, &err), RAD_E_UNSUPPORTED);
+        }
+        /* Fail-closed when draft_slots_ready is false (auto-promoted .omni without draft table):
+         * rejects BEFORE invoking trunk writer! */
+        {
+            slots.set_draft_slots_ready(false);
+            int trunk_calls = 0;
+            auto count_write = [&](int, const std::vector<float>&, const std::vector<float>&,
+                                   const std::vector<float>&, const std::vector<float>&, std::string*) {
+                ++trunk_calls;
+                return RAD_OK;
+            };
+            CHECK_EQ(slots.install_cond_ext("no_table", make_cv(1.0f, 5, true, 0), count_write, &err),
+                     RAD_E_UNSUPPORTED);
+            CHECK_EQ(trunk_calls, 0);
+            /* Even when slot table is ready, lack of RAD_KERNEL_CAP_CVEC_ADD rejects manual draft_cvec! */
+            slots.set_draft_slots_ready(true);
+            slots.set_allow_add(false);
+            ControlVector proj_df = make_cv(1.0f, 5, true, 0);
+            proj_df.mode = CvecMode::Project;
+            CHECK_EQ(slots.install_cond_ext("no_add_cap", proj_df, count_write, &err),
+                     RAD_E_UNSUPPORTED);
+            CHECK_EQ(trunk_calls, 0);
+            slots.set_allow_add(true);
+        }
+        /* Two-fence desync guard: if trunk write succeeds and draft_writer returns RAD_E_STATE,
+         * slot MUST be marked failed (never leaving stale metadata with mutated trunk GPU rows). */
+        {
+            CHECK_EQ(slots.install_cond_ext("desync_slot", make_cv(1.0f, 5, false, 0), noop_write, &err), RAD_OK);
+            slots.set_draft_writer([](int, const std::vector<float>&, std::string*) {
+                return RAD_E_STATE;
+            });
+            CHECK_EQ(slots.install_cond_ext("desync_slot", make_cv(2.0f, 5, true, 0), noop_write, &err),
+                     RAD_E_STATE);
+            CvecSlots::Lease l{};
+            CHECK_EQ(slots.acquire("desync_slot", &l, &err), RAD_E_STATE);
+        }
+    }
+}
+#endif /* RAD_OMNI_ONLY */
 
 RAD_TEST_MAIN()

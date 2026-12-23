@@ -479,6 +479,27 @@ struct PackageJson {
     bool                     auto_refusal_invert2    = false;
     bool                     auto_refusal_invert2_set = false;
     bool                     auto_refusal_has_mu2    = false;
+
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY -- DO NOT UPSTREAM: optional top-level "draft_cvec" section in .hats v1.0. */
+    bool                     has_draft_cvec            = false;
+    int                      draft_cvec_n_layers       = 0;
+    int64_t                  draft_cvec_n_embd         = 0;
+    int                      draft_cvec_site_first     = -1;
+    int                      draft_cvec_site_last      = -1;
+    float                    draft_cvec_scale          = 1.0f;
+    std::array<float, kDraftCvecMaxSteps> draft_cvec_pos_scale = {
+        1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,
+        1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f
+    };
+    int                      draft_cvec_pos_scale_len  = 0;
+    bool                     draft_cvec_pos_scale_non_uniform = false;
+    int32_t                  draft_cvec_max_output_tok = 0;
+    bool                     draft_cvec_override_cast  = false;
+    int                      draft_cvec_n_experts      = 0;
+    std::vector<std::string> draft_cvec_expert_names;
+    std::vector<int32_t>     draft_cvec_rmap;          /* CAST: [R * 3] i32 */
+#endif
 };
 
 static bool parse_cast_inject_mode(const Json& v, int32_t* out) {
@@ -1811,6 +1832,231 @@ int parse_package_json(const Json& j, const std::string& path, PackageJson* out,
                 }
             }
         }
+#ifdef RAD_OMNI_ONLY
+        /* OMNI-ONLY -- DO NOT UPSTREAM: optional top-level "draft_cvec" section (Phase 2A: sel_h only). */
+        if (const auto dcj = j.find("draft_cvec"); dcj != j.end() && !dcj->is_null()) {
+            if (!dcj->is_object()) {
+                *why = "control vector " + path + ": 'draft_cvec' must be a JSON object";
+                return RAD_E_INVAL;
+            }
+            out->has_draft_cvec = true;
+            if (const auto da = dcj->find("drafter_arch"); da != dcj->end() && !da->is_null()) {
+                if (!da->is_string() || da->get<std::string>() != "dflash2") {
+                    *why = "control vector " + path +
+                           ": draft_cvec.drafter_arch must be 'dflash2'";
+                    return RAD_E_UNSUPPORTED;
+                }
+            }
+            const auto nl = dcj->find("n_draft_layers");
+            if (nl == dcj->end() || !nl->is_number_integer()) {
+                *why = "control vector " + path +
+                       ": draft_cvec.n_draft_layers is required and must be an integer in [1, " +
+                       std::to_string(kDraftCvecMaxLayers) + "]";
+                return RAD_E_INVAL;
+            }
+            const int64_t nlv = nl->get<int64_t>();
+            if (nlv < 1 || nlv > kDraftCvecMaxLayers) {
+                *why = "control vector " + path +
+                       ": draft_cvec.n_draft_layers out of range [1, " +
+                       std::to_string(kDraftCvecMaxLayers) + "]";
+                return RAD_E_INVAL;
+            }
+            out->draft_cvec_n_layers   = (int) nlv;
+            out->draft_cvec_site_first = (int) nlv;
+            out->draft_cvec_site_last  = (int) nlv;
+
+            if (const auto ne = dcj->find("n_embd"); ne != dcj->end() && !ne->is_null()) {
+                if (!ne->is_number_integer() || ne->get<int64_t>() <= 0) {
+                    *why = "control vector " + path + ": draft_cvec.n_embd must be a positive integer";
+                    return RAD_E_INVAL;
+                }
+                out->draft_cvec_n_embd = ne->get<int64_t>();
+            }
+            if (const auto sr = dcj->find("site_range"); sr != dcj->end() && !sr->is_null()) {
+                if (!sr->is_array() || sr->size() != 2 ||
+                    !(*sr)[0].is_number_integer() || !(*sr)[1].is_number_integer()) {
+                    *why = "control vector " + path +
+                           ": draft_cvec.site_range must be a 2-element integer array [lo, hi]";
+                    return RAD_E_INVAL;
+                }
+                const int64_t s0 = (*sr)[0].get<int64_t>();
+                const int64_t s1 = (*sr)[1].get<int64_t>();
+                if (s0 < 0 || s1 < s0 || s1 > nlv) {
+                    *why = "control vector " + path +
+                           ": draft_cvec.site_range out of bounds [0, n_draft_layers]";
+                    return RAD_E_INVAL;
+                }
+                /* Phase 2A is strictly sel_h-only (site_first == site_last == n_draft_layers). */
+                if (s0 != nlv || s1 != nlv) {
+                    *why = "control vector " + path +
+                           ": draft_cvec mid-layer sites (< n_draft_layers) are unsupported in Phase 2A "
+                           "(only sel_h site_range=[n_draft_layers, n_draft_layers] is supported)";
+                    return RAD_E_UNSUPPORTED;
+                }
+                out->draft_cvec_site_first = (int) s0;
+                out->draft_cvec_site_last  = (int) s1;
+            }
+            if (const auto sc = dcj->find("scale"); sc != dcj->end() && !sc->is_null()) {
+                if (!sc->is_number()) {
+                    *why = "control vector " + path + ": draft_cvec.scale must be a finite number";
+                    return RAD_E_INVAL;
+                }
+                const double sv = sc->get<double>();
+                if (!std::isfinite(sv) || std::fabs(sv) > (double) kCvecMaxStrength) {
+                    *why = "control vector " + path +
+                           ": draft_cvec.scale must be finite and within [-" +
+                           std::to_string((int) kCvecMaxStrength) + ", " +
+                           std::to_string((int) kCvecMaxStrength) + "]";
+                    return RAD_E_INVAL;
+                }
+                out->draft_cvec_scale = (float) sv;
+            }
+            if (const auto ps = dcj->find("pos_scale"); ps != dcj->end() && !ps->is_null()) {
+                if (!ps->is_array() || ps->empty() || ps->size() > (size_t) kDraftCvecMaxSteps) {
+                    *why = "control vector " + path +
+                           ": draft_cvec.pos_scale must be an array of 1.." +
+                           std::to_string(kDraftCvecMaxSteps) + " numbers";
+                    return RAD_E_INVAL;
+                }
+                out->draft_cvec_pos_scale.fill(1.0f);
+                out->draft_cvec_pos_scale_len = (int) ps->size();
+                for (size_t pi = 0; pi < ps->size(); ++pi) {
+                    if (!(*ps)[pi].is_number()) {
+                        *why = "control vector " + path +
+                               ": draft_cvec.pos_scale[" + std::to_string(pi) + "] must be a number";
+                        return RAD_E_INVAL;
+                    }
+                    const double pv = (*ps)[pi].get<double>();
+                    if (!std::isfinite(pv) || pv < 0.0 || pv > (double) kDraftCvecMaxPosScale) {
+                        *why = "control vector " + path +
+                               ": draft_cvec.pos_scale[" + std::to_string(pi) +
+                               "] must be finite and in [0.0, 7.99]";
+                        return RAD_E_INVAL;
+                    }
+                    out->draft_cvec_pos_scale[pi] = (float) pv;
+                    if (std::fabs(pv - 1.0) > 1e-6)
+                        out->draft_cvec_pos_scale_non_uniform = true;
+                }
+            }
+            if (const auto mo = dcj->find("max_output_tok"); mo != dcj->end() && !mo->is_null()) {
+                if (!mo->is_number_integer()) {
+                    *why = "control vector " + path + ": draft_cvec.max_output_tok must be an integer >= 0";
+                    return RAD_E_INVAL;
+                }
+                const int64_t mov = mo->get<int64_t>();
+                if (mov < 0 || mov > 10000000) {
+                    *why = "control vector " + path + ": draft_cvec.max_output_tok out of range [0, 10000000]";
+                    return RAD_E_INVAL;
+                }
+                out->draft_cvec_max_output_tok = (int32_t) mov;
+            }
+            if (const auto oc = dcj->find("override_cast"); oc != dcj->end() && !oc->is_null()) {
+                if (!oc->is_boolean()) {
+                    *why = "control vector " + path + ": draft_cvec.override_cast must be a boolean";
+                    return RAD_E_INVAL;
+                }
+                out->draft_cvec_override_cast = oc->get<bool>();
+            }
+            if (out->mode == CvecMode::Cast) {
+                if (out->draft_cvec_override_cast) {
+                    *why = "control vector " + path +
+                           ": draft_cvec.override_cast is only valid for manual profiles, not mode 'cast'";
+                    return RAD_E_INVAL;
+                }
+                const auto ne_exp = dcj->find("n_experts");
+                if (ne_exp == dcj->end() || !ne_exp->is_number_integer()) {
+                    *why = "control vector " + path +
+                           ": CAST draft_cvec.n_experts is required and must be in [1, " +
+                           std::to_string(kDraftCvecMaxExperts) + "]";
+                    return RAD_E_INVAL;
+                }
+                const int64_t ed = ne_exp->get<int64_t>();
+                if (ed < 1 || ed > kDraftCvecMaxExperts) {
+                    *why = "control vector " + path +
+                           ": draft_cvec.n_experts out of range [1, " +
+                           std::to_string(kDraftCvecMaxExperts) + "]";
+                    return RAD_E_INVAL;
+                }
+                out->draft_cvec_n_experts = (int) ed;
+                if (const auto en = dcj->find("expert_names"); en != dcj->end() && !en->is_null()) {
+                    if (!en->is_array() || (int64_t) en->size() != ed) {
+                        *why = "control vector " + path +
+                               ": draft_cvec.expert_names must be an array of n_experts strings";
+                        return RAD_E_INVAL;
+                    }
+                    for (const auto& s : *en) {
+                        if (!s.is_string()) {
+                            *why = "control vector " + path +
+                                   ": draft_cvec.expert_names entries must be strings";
+                            return RAD_E_INVAL;
+                        }
+                        out->draft_cvec_expert_names.push_back(s.get<std::string>());
+                    }
+                }
+                const auto rm = dcj->find("route_map");
+                if (rm == dcj->end() || !rm->is_array() || rm->empty()) {
+                    *why = "control vector " + path +
+                           ": CAST draft_cvec.route_map is required and must be an array of [e0, e1, e2]";
+                    return RAD_E_INVAL;
+                }
+                out->draft_cvec_rmap.reserve(rm->size() * 3);
+                for (size_t ri = 0; ri < rm->size(); ++ri) {
+                    const auto& row = (*rm)[ri];
+                    if (!row.is_array() || row.size() != 3) {
+                        *why = "control vector " + path +
+                               ": draft_cvec.route_map[" + std::to_string(ri) + "] must have 3 entries";
+                        return RAD_E_INVAL;
+                    }
+                    for (size_t p = 0; p < 3; ++p) {
+                        if (!row[p].is_number_integer()) {
+                            *why = "control vector " + path +
+                                   ": draft_cvec.route_map[" + std::to_string(ri) + "][" +
+                                   std::to_string(p) + "] must be an integer";
+                            return RAD_E_INVAL;
+                        }
+                        const int64_t ev = row[p].get<int64_t>();
+                        if (ev < -1 || ev >= ed) {
+                            *why = "control vector " + path +
+                                   ": draft_cvec.route_map[" + std::to_string(ri) + "][" +
+                                   std::to_string(p) + "] out of range [-1, n_experts)";
+                            return RAD_E_INVAL;
+                        }
+                        out->draft_cvec_rmap.push_back((int32_t) ev);
+                    }
+                }
+            } else {
+                /* Manual slots support uniform scale + max_output_tok (reject any pos_scale
+                 * differing from 1.0 across all 32 effective entries — tail defaults to 1.0 —
+                 * and CAST-only route_map to prevent silent manifest ambiguity). */
+                bool manual_ps_bad = out->draft_cvec_pos_scale_non_uniform;
+                for (int pi = 0; pi < kDraftCvecMaxSteps; ++pi) {
+                    if (std::fabs((double) out->draft_cvec_pos_scale[(size_t) pi] - 1.0) > 1e-6) {
+                        manual_ps_bad = true;
+                        break;
+                    }
+                }
+                if (manual_ps_bad) {
+                    *why = "control vector " + path +
+                           ": manual draft_cvec does not support non-1.0 pos_scale "
+                           "(use draft_cvec.scale for uniform scaling and omit pos_scale or set all entries to 1.0)";
+                    return RAD_E_INVAL;
+                }
+                if (dcj->contains("route_map") && !(*dcj)["route_map"].is_null()) {
+                    *why = "control vector " + path +
+                           ": draft_cvec.route_map is only valid in mode 'cast'";
+                    return RAD_E_INVAL;
+                }
+                if (const auto ne_exp = dcj->find("n_experts");
+                    ne_exp != dcj->end() && !ne_exp->is_null()) {
+                    if (!ne_exp->is_number_integer() || ne_exp->get<int64_t>() != 1) {
+                        *why = "control vector " + path +
+                               ": manual draft_cvec supports only 1 direction (omit n_experts or set 1)";
+                        return RAD_E_INVAL;
+                    }
+                }
+            }
+        }
+#endif
     } catch (const std::exception& e) {
         *why = "control vector " + path + ": not readable JSON (" + e.what() + ")";
         return RAD_E_INVAL;
@@ -2012,6 +2258,67 @@ bool decode_dir_tensor(const CvecSource& f, const CvecTensor& t, size_t want,
     }
     return true;
 }
+
+#ifdef RAD_OMNI_ONLY
+/* Decode a `draft.direction.<site>` tensor (F32, F16, or BF16) to finite F32 and pre-scale once
+ * by `draft_scale` (trunk scale is NEVER applied to draft_cvec). */
+bool decode_draft_dir_f32(const CvecSource& f, const CvecTensor& t, size_t want,
+                          float draft_scale, std::vector<float>* out, std::string* why) {
+    const void* raw = f.tensor_data(t);
+    if (!raw) {
+        if (why) *why = t.name + " lies outside the file";
+        return false;
+    }
+    if (t.rad_dtype != RAD_F32 && t.rad_dtype != RAD_F16 && t.rad_dtype != RAD_BF16) {
+        if (why) *why = t.name + " must be F32, F16, or BF16";
+        return false;
+    }
+    size_t n = 1;
+    for (uint32_t d = 0; d < t.n_dims; ++d) {
+        if (t.ne[d] <= 0) {
+            if (why) *why = t.name + " has non-positive dimension";
+            return false;
+        }
+        const size_t dim = (size_t) t.ne[d];
+        if (n > want / dim) {
+            if (why) *why = t.name + " element count overflow";
+            return false;
+        }
+        n *= dim;
+    }
+    if (n != want) {
+        if (why) *why = t.name + " element count mismatch";
+        return false;
+    }
+    out->resize(n);
+    const uint8_t* bytes = static_cast<const uint8_t*>(raw);
+    for (size_t i = 0; i < n; ++i) {
+        float v = 0.0f;
+        if (t.rad_dtype == RAD_F32) {
+            std::memcpy(&v, bytes + i * sizeof(float), sizeof(float));
+        } else if (t.rad_dtype == RAD_F16) {
+            uint16_t bits = 0;
+            std::memcpy(&bits, bytes + i * sizeof(uint16_t), sizeof(uint16_t));
+            v = rad_f16_to_f32(bits);
+        } else {
+            uint16_t bits = 0;
+            std::memcpy(&bits, bytes + i * sizeof(uint16_t), sizeof(uint16_t));
+            v = rad_bf16_to_f32(bits);
+        }
+        if (!std::isfinite(v)) {
+            if (why) *why = t.name + " contains non-finite value";
+            return false;
+        }
+        const float sv = v * draft_scale;
+        if (!std::isfinite(sv)) {
+            if (why) *why = t.name + " overflowed f32 after applying draft_cvec.scale";
+            return false;
+        }
+        (*out)[i] = sv;
+    }
+    return true;
+}
+#endif
 
 int read_vector(const CvecSource& f, const std::string& path, const PackageJson& pj,
                 const std::string& pj_why, bool upload, const std::string& arch, int64_t n_embd,
@@ -2298,6 +2605,32 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
                 has_gate_dirs = true;
                 continue;
             }
+#ifdef RAD_OMNI_ONLY
+            if (t.name.rfind("draft.direction.", 0) == 0) {
+                if (!pj.has_draft_cvec)
+                    return fail("control vector " + path + ": " + t.name +
+                                " requires a 'draft_cvec' manifest section");
+                const std::string num = t.name.substr(16);
+                int64_t site = -1;
+                if (!parse_plain_layer_index(num, &site))
+                    return fail("control vector " + path + ": tensor name '" + t.name +
+                                "' does not end in a valid site index");
+                if (site != pj.draft_cvec_n_layers)
+                    return fail("control vector " + path + ": " + t.name +
+                                " site " + std::to_string(site) +
+                                " outside Phase 2A sel_h site " +
+                                std::to_string(pj.draft_cvec_n_layers));
+                const int E_d = pj.draft_cvec_n_experts;
+                const bool shape_ok =
+                    (t.n_dims == 2 && t.ne[0] == n_embd && t.ne[1] == E_d) ||
+                    (t.n_dims == 1 && E_d == 1 && t.ne[0] == n_embd);
+                if (!shape_ok ||
+                    (t.rad_dtype != RAD_F32 && t.rad_dtype != RAD_F16 && t.rad_dtype != RAD_BF16))
+                    return fail("control vector " + path + ": " + t.name +
+                                " must be F32/F16/BF16 [n_experts, n_embd]");
+                continue;
+            }
+#endif
             if (t.name.rfind("direction.", 0) != 0)
                 return fail("control vector " + path + ": unexpected tensor '" + t.name + "'");
             const std::string num = t.name.substr(10);
@@ -3545,6 +3878,44 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
                         ": refusal.dir2 / refusal.condition.w2 / mu2 require auto_refusal.enabled=true");
         }
 
+#ifdef RAD_OMNI_ONLY
+        if (pj.has_draft_cvec) {
+            if (pj.draft_cvec_n_embd > 0 && pj.draft_cvec_n_embd != n_embd)
+                return fail("control vector " + path + ": draft_cvec.n_embd (" +
+                            std::to_string(pj.draft_cvec_n_embd) + ") != model n_embd (" +
+                            std::to_string(n_embd) + ")");
+            if ((int) pj.draft_cvec_rmap.size() != R * 3)
+                return fail("control vector " + path +
+                            ": draft_cvec.route_map length != cast.n_routes");
+            const std::string dname = "draft.direction." + std::to_string(pj.draft_cvec_n_layers);
+            const CvecTensor* td = f.tensor(dname);
+            if (!td)
+                return fail("control vector " + path + ": draft_cvec missing required tensor '" +
+                            dname + "'");
+            const int E_d = pj.draft_cvec_n_experts;
+            const size_t want_elems = (size_t) E_d * (size_t) n_embd;
+            std::vector<float> dvec;
+            std::string dwhy;
+            if (!decode_draft_dir_f32(f, *td, want_elems, pj.draft_cvec_scale, &dvec, &dwhy))
+                return fail("control vector " + path + ": " + dwhy);
+            out->draft_cvec_loaded         = true;
+            out->draft_cvec_is_cast        = true;
+            out->draft_cvec_n_layers       = pj.draft_cvec_n_layers;
+            out->draft_cvec_site_first     = pj.draft_cvec_site_first;
+            out->draft_cvec_site_last      = pj.draft_cvec_site_last;
+            out->draft_cvec_n_routes       = R;
+            out->draft_cvec_n_experts      = E_d;
+            out->draft_cvec_scale          = pj.draft_cvec_scale;
+            out->draft_cvec_max_output_tok = pj.draft_cvec_max_output_tok;
+            out->draft_cvec_override_cast  = pj.draft_cvec_override_cast;
+            out->draft_cvec_pos_scale      = pj.draft_cvec_pos_scale;
+            out->draft_cvec_pos_scale_len  = pj.draft_cvec_pos_scale_len;
+            out->draft_cvec_expert_names   = pj.draft_cvec_expert_names;
+            out->draft_cvec_rmap           = pj.draft_cvec_rmap;
+            out->draft_cvec_cast_dir       = std::move(dvec);
+        }
+#endif
+
         out->artifact_version = f.artifact_version;
         out->artifact_semver  = f.artifact_semver;
         out->cast_salt = ch | 1ull;
@@ -3618,6 +3989,31 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
             ++n_dir2;
             continue;
         }
+#ifdef RAD_OMNI_ONLY
+        if (t.name.rfind("draft.direction.", 0) == 0) {
+            if (!pj.has_draft_cvec)
+                return fail("control vector " + path + ": " + t.name +
+                            " requires a 'draft_cvec' manifest section");
+            const std::string num = t.name.substr(16);
+            int64_t site = -1;
+            if (!parse_plain_layer_index(num, &site))
+                return fail("control vector " + path + ": tensor name '" + t.name +
+                            "' does not end in a valid site index");
+            if (site != pj.draft_cvec_n_layers)
+                return fail("control vector " + path + ": " + t.name +
+                            " site " + std::to_string(site) +
+                            " outside Phase 2A sel_h site " +
+                            std::to_string(pj.draft_cvec_n_layers));
+            const bool shape_ok =
+                (t.n_dims == 1 && t.ne[0] == n_embd) ||
+                (t.n_dims == 2 && t.ne[0] == n_embd && t.ne[1] == 1);
+            if (!shape_ok ||
+                (t.rad_dtype != RAD_F32 && t.rad_dtype != RAD_F16 && t.rad_dtype != RAD_BF16))
+                return fail("control vector " + path + ": " + t.name +
+                            " must be F32/F16/BF16 [n_embd]");
+            continue;
+        }
+#endif
         if (t.name.rfind("direction.", 0) != 0)
             return fail("control vector " + path + ": tensor '" + t.name +
                         "' is not a direction.<layer> entry");
@@ -3988,6 +4384,40 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
 
     out->artifact_version = f.artifact_version;
     out->artifact_semver  = f.artifact_semver;
+#ifdef RAD_OMNI_ONLY
+    if (pj.has_draft_cvec) {
+        if (cond_layer >= 0)
+            return fail("control vector " + path +
+                        ": draft_cvec cannot be combined with conditional projection "
+                        "(condition_layer >= 1) in Phase 2A");
+        if (pj.draft_cvec_n_embd > 0 && pj.draft_cvec_n_embd != n_embd)
+            return fail("control vector " + path + ": draft_cvec.n_embd (" +
+                        std::to_string(pj.draft_cvec_n_embd) + ") != model n_embd (" +
+                        std::to_string(n_embd) + ")");
+        const std::string dname = "draft.direction." + std::to_string(pj.draft_cvec_n_layers);
+        const CvecTensor* td = f.tensor(dname);
+        if (!td)
+            return fail("control vector " + path + ": draft_cvec missing required tensor '" +
+                        dname + "'");
+        std::vector<float> dvec;
+        std::string dwhy;
+        if (!decode_draft_dir_f32(f, *td, (size_t) n_embd, pj.draft_cvec_scale, &dvec, &dwhy))
+            return fail("control vector " + path + ": " + dwhy);
+        out->draft_cvec_loaded         = true;
+        out->draft_cvec_is_cast        = false;
+        out->draft_cvec_n_layers       = pj.draft_cvec_n_layers;
+        out->draft_cvec_site_first     = pj.draft_cvec_site_first;
+        out->draft_cvec_site_last      = pj.draft_cvec_site_last;
+        out->draft_cvec_n_routes       = 0;
+        out->draft_cvec_n_experts      = 0;
+        out->draft_cvec_scale          = pj.draft_cvec_scale;
+        out->draft_cvec_max_output_tok = pj.draft_cvec_max_output_tok;
+        out->draft_cvec_override_cast  = pj.draft_cvec_override_cast;
+        out->draft_cvec_pos_scale      = pj.draft_cvec_pos_scale;
+        out->draft_cvec_pos_scale_len  = pj.draft_cvec_pos_scale_len;
+        out->draft_cvec_dir            = std::move(dvec);
+    }
+#endif
     if (f.is_hats) {
         RAD_INFO("hats: loaded %s (v%u%s, mode=%s, layers=%d..%d, cond_layer=%d)",
                  path.c_str(), f.artifact_version,
@@ -4568,6 +4998,191 @@ void control_vector_free_cast(CastDevice* cd) {
     }
 }
 
+#ifdef RAD_OMNI_ONLY
+bool control_vector_upload_draft_cvec(const ControlVector& cv, int n_slots,
+                                      const std::vector<float>* init_slot_dir,
+                                      int draft_layers_hint, int rank,
+                                      DraftCvecDevice* out) {
+    if (!out) return false;
+    *out = DraftCvecDevice{};
+    const bool has_cast   = cv.has_draft_cvec_cast();
+    const bool has_manual = (n_slots > 0) || cv.has_draft_cvec_manual();
+    if (!has_cast && !has_manual) return false;
+    const int64_t n_embd = cv.n_embd;
+    if (n_embd <= 0) return false;
+    const int eff_layers = cv.draft_cvec_n_layers > 0 ? cv.draft_cvec_n_layers : draft_layers_hint;
+    if (eff_layers < 1 || eff_layers > kDraftCvecMaxLayers) return false;
+    const int eff_slots = has_manual ? (n_slots > 0 ? std::min(n_slots, kCvecMaxSlots) : 1) : 0;
+    const int32_t n_sites = 1; /* Phase 2A: sel_h only (site == L_D) */
+
+    auto align64 = [](int64_t x) { return (x + 63ll) & ~63ll; };
+    const int64_t b_cdir  = has_cast ? (int64_t) cv.draft_cvec_cast_dir.size() * 4ll : 0ll;
+    const int64_t b_crmap = has_cast ? (int64_t) cv.draft_cvec_rmap.size() * 4ll : 0ll;
+    const int64_t b_sdir  = has_manual ? ((int64_t) n_sites * (int64_t) eff_slots * n_embd * 4ll) : 0ll;
+    const int64_t off_cdir  = 0;
+    const int64_t off_crmap = align64(off_cdir + b_cdir);
+    const int64_t off_sdir  = align64(off_crmap + b_crmap);
+    const int64_t total     = align64(off_sdir + b_sdir);
+    if (total <= 0) return false;
+
+    std::vector<uint8_t> staging((size_t) total, 0u);
+    if (has_cast) {
+        std::memcpy(staging.data() + off_cdir, cv.draft_cvec_cast_dir.data(), (size_t) b_cdir);
+        std::memcpy(staging.data() + off_crmap, cv.draft_cvec_rmap.data(), (size_t) b_crmap);
+    }
+    if (has_manual) {
+        if (init_slot_dir && !init_slot_dir->empty()) {
+            const size_t n_cp = std::min<size_t>((size_t) b_sdir,
+                                                 init_slot_dir->size() * sizeof(float));
+            std::memcpy(staging.data() + off_sdir, init_slot_dir->data(), n_cp);
+        } else if (cv.has_draft_cvec_manual() && (int64_t) cv.draft_cvec_dir.size() == n_embd) {
+            std::memcpy(staging.data() + off_sdir, cv.draft_cvec_dir.data(),
+                        (size_t) n_embd * sizeof(float));
+        }
+    }
+
+    void* d = rad_dev_alloc(total, RAD_MEM_DEVICE);
+    if (!d) {
+        RAD_ERR("control vector draft_cvec: rank %d: could not allocate %.2f MiB", rank,
+                (double) total / (1024.0 * 1024.0));
+        return false;
+    }
+    RadStream s = nullptr;
+    if (rad_stream_create(&s, 0) < 0) {
+        rad_dev_free(d, RAD_MEM_DEVICE);
+        return false;
+    }
+    const int rc = rad_memcpy_async(d, staging.data(), total, s);
+    const int sy = rad_stream_sync(s);
+    rad_stream_destroy(s);
+    if (rc < 0 || sy < 0) {
+        RAD_ERR("control vector draft_cvec: rank %d: upload failed: %s", rank,
+                rad_dev_last_error());
+        rad_dev_free(d, RAD_MEM_DEVICE);
+        return false;
+    }
+
+    uint8_t* p = static_cast<uint8_t*>(d);
+    out->base           = d;
+    out->cast_dir       = has_cast ? reinterpret_cast<const float*>(p + off_cdir) : nullptr;
+    out->cast_rmap      = has_cast ? reinterpret_cast<const int32_t*>(p + off_crmap) : nullptr;
+    out->slot_dir       = has_manual ? reinterpret_cast<float*>(p + off_sdir) : nullptr;
+    out->n_draft_layers = (int32_t) eff_layers;
+    out->site_first     = (int32_t) eff_layers;
+    out->site_last      = (int32_t) eff_layers;
+    out->n_sites        = n_sites;
+    out->n_routes       = has_cast ? (int32_t) cv.draft_cvec_n_routes : 0;
+    out->n_experts      = has_cast ? (int32_t) cv.draft_cvec_n_experts : 0;
+    out->n_slots        = (int32_t) eff_slots;
+    out->n_embd         = n_embd;
+    out->bytes          = total;
+    return true;
+}
+
+void control_vector_free_draft_cvec(DraftCvecDevice* dd) {
+    if (dd && dd->base) {
+        rad_dev_free(dd->base, RAD_MEM_DEVICE);
+        *dd = DraftCvecDevice{};
+    }
+}
+
+bool dflash_capture_extract_verify_rows(
+    const void* b_hout_base, size_t row_bytes, int64_t hout_rows,
+    const float* logits_f32, int64_t vocab_size, int64_t logits_pitch,
+    const int32_t* draft_tokens, int32_t n_spec, int32_t n_accepted, int32_t bonus_tok,
+    int32_t top_k,
+    int32_t* out_n_valid,
+    std::vector<int32_t>* out_target_toks,
+    std::vector<uint8_t>* out_hout,
+    std::vector<float>*   out_z_tgt,
+    std::vector<int32_t>* out_top_ids,
+    std::vector<float>*   out_top_logits) {
+    if (!b_hout_base || row_bytes == 0 || !draft_tokens || n_spec <= 0 ||
+        n_accepted < 0 || n_accepted > n_spec || top_k < 0)
+        return false;
+    const int32_t n_valid = std::min<int32_t>(n_accepted + 1, n_spec);
+    if (hout_rows < (int64_t) n_valid) return false;
+    if (logits_f32 && (vocab_size <= 0 || logits_pitch < vocab_size)) return false;
+
+    if (out_n_valid) *out_n_valid = n_valid;
+    if (out_target_toks) {
+        out_target_toks->resize((size_t) n_valid);
+        /* Causal alignment: verify row r = k - 1 (having consumed [anchor, d_1..d_{k-1}])
+         * predicts token y_k: for r < n_accepted, y_k == draft_tokens[r]; for r == n_accepted,
+         * y_k == bonus_tok (the target's corrective token). */
+        for (int32_t r = 0; r < n_valid; ++r) {
+            (*out_target_toks)[(size_t) r] = (r < n_accepted) ? draft_tokens[r] : bonus_tok;
+        }
+    }
+    if (out_hout) {
+        out_hout->resize((size_t) n_valid * row_bytes);
+        /* Exact b_hout[0..n_valid-1] = b_hout[k - 1] for k = 1..n_valid! */
+        std::memcpy(out_hout->data(), b_hout_base, (size_t) n_valid * row_bytes);
+    }
+    if (logits_f32 && vocab_size > 0) {
+        const int32_t eff_k = (int32_t) std::min<int64_t>((int64_t) top_k, vocab_size);
+        if (out_z_tgt)      out_z_tgt->assign((size_t) n_valid, 0.0f);
+        if (out_top_ids)    out_top_ids->assign((size_t) n_valid * (size_t) eff_k, -1);
+        if (out_top_logits) out_top_logits->assign((size_t) n_valid * (size_t) eff_k, -INFINITY);
+        std::vector<std::pair<float, int32_t>> top_buf;
+        top_buf.reserve((size_t) eff_k + 1u);
+        for (int32_t r = 0; r < n_valid; ++r) {
+            const float* row = logits_f32 + (int64_t) r * logits_pitch;
+            double m = -std::numeric_limits<double>::infinity();
+            for (int64_t v = 0; v < vocab_size; ++v) {
+                const double x = (double) row[v];
+                if (x > m) m = x;
+            }
+            double sum_exp = 0.0;
+            if (std::isfinite(m)) {
+                for (int64_t v = 0; v < vocab_size; ++v)
+                    sum_exp += std::exp((double) row[v] - m);
+            }
+            if (out_z_tgt)
+                (*out_z_tgt)[(size_t) r] = (sum_exp > 0.0) ? (float)(m + std::log(sum_exp)) : 0.0f;
+            if (eff_k > 0 && out_top_ids && out_top_logits) {
+                top_buf.clear();
+                for (int64_t v = 0; v < vocab_size; ++v) {
+                    const float val = row[v];
+                    if ((int32_t) top_buf.size() < eff_k) {
+                        top_buf.emplace_back(val, (int32_t) v);
+                        if ((int32_t) top_buf.size() == eff_k) {
+                            std::make_heap(top_buf.begin(), top_buf.end(),
+                                           [](const auto& a, const auto& b) {
+                                               return a.first > b.first ||
+                                                      (a.first == b.first && a.second < b.second);
+                                           });
+                        }
+                    } else if (val > top_buf.front().first) {
+                        std::pop_heap(top_buf.begin(), top_buf.end(),
+                                      [](const auto& a, const auto& b) {
+                                          return a.first > b.first ||
+                                                 (a.first == b.first && a.second < b.second);
+                                      });
+                        top_buf.back() = { val, (int32_t) v };
+                        std::push_heap(top_buf.begin(), top_buf.end(),
+                                       [](const auto& a, const auto& b) {
+                                           return a.first > b.first ||
+                                                  (a.first == b.first && a.second < b.second);
+                                       });
+                    }
+                }
+                std::sort(top_buf.begin(), top_buf.end(),
+                          [](const auto& a, const auto& b) {
+                              return a.first > b.first ||
+                                     (a.first == b.first && a.second < b.second);
+                          });
+                for (int32_t j = 0; j < eff_k; ++j) {
+                    (*out_top_ids)[(size_t) r * (size_t) eff_k + (size_t) j]    = top_buf[(size_t) j].second;
+                    (*out_top_logits)[(size_t) r * (size_t) eff_k + (size_t) j] = top_buf[(size_t) j].first;
+                }
+            }
+        }
+    }
+    return true;
+}
+#endif
+
 const float* control_vector_upload(const ControlVector& cv, int rank) {
     if (!cv.loaded()) return nullptr;
     const int64_t bytes = (int64_t) cv.dir.size() * 4;
@@ -4772,6 +5387,11 @@ struct CvecSlots::State {
     bool                    cond_ext = false; /* device table carries extended cond_tbl + dir2 arena */
     int64_t                 dir2_off = 0;     /* float offset from u1 to u2 when cond_ext */
     bool                    closed = false;
+#ifdef RAD_OMNI_ONLY
+    DraftWriter             draft_writer;
+    int                     draft_layers_hint = 0;
+    bool                    draft_slots_ready = false;
+#endif
 
     int find(const std::string& name) const {
         for (size_t i = 0; i < slots.size(); ++i)
@@ -4790,12 +5410,27 @@ struct CvecSlots::State {
         const bool fresh = x.name.empty();
         x.name = name;
         x.busy = true;                /* from here a request naming it waits */
+#ifdef RAD_OMNI_ONLY
+        const bool run_draft = draft_slots_ready && (bool) draft_writer;
+        DraftWriter dw_local = run_draft ? draft_writer : DraftWriter{};
+#endif
         lk.unlock();
         int rc = RAD_E_DEVICE;
+        bool trunk_written = false;
         try {
             rc = write(slot, rows, rows2, cond_rec, probe2_rec, err);
+            trunk_written = (rc == RAD_OK);
+#ifdef RAD_OMNI_ONLY
+            if (rc == RAD_OK && run_draft) {
+                const std::vector<float> empty_draft;
+                const std::vector<float>& dvec =
+                    next.has_draft_cvec_manual() ? next.draft_cvec_dir : empty_draft;
+                rc = dw_local(slot, dvec, err);
+            }
+#endif
         } catch (const std::exception& e) {
             if (err) *err = std::string("control vector: writing the slot failed: ") + e.what();
+            rc = RAD_E_DEVICE;
         }
         ControlVector keep;
         uint64_t salt = 0;
@@ -4824,7 +5459,7 @@ struct CvecSlots::State {
             x.cv = std::move(keep);
             x.salt = salt;
             x.failed = false;
-        } else if (rc == RAD_E_STATE) {
+        } else if (rc == RAD_E_STATE && !trunk_written) {
             if (fresh) x = Slot{};    /* nothing was written: as it was */
         } else {
             x.failed = true;
@@ -4902,6 +5537,23 @@ bool CvecSlots::cond_ext() const {
     std::lock_guard<std::mutex> lk(s_->mu);
     return s_->cond_ext;
 }
+#ifdef RAD_OMNI_ONLY
+void CvecSlots::set_draft_writer(DraftWriter w) {
+    std::lock_guard<std::mutex> one(s_->change);
+    std::lock_guard<std::mutex> lk(s_->mu);
+    s_->draft_slots_ready = (bool) w;
+    s_->draft_writer = std::move(w);
+}
+void CvecSlots::set_draft_layers_hint(int n_draft_layers) {
+    std::lock_guard<std::mutex> lk(s_->mu);
+    s_->draft_layers_hint = n_draft_layers;
+}
+void CvecSlots::set_draft_slots_ready(bool ready) {
+    std::lock_guard<std::mutex> one(s_->change);
+    std::lock_guard<std::mutex> lk(s_->mu);
+    s_->draft_slots_ready = ready;
+}
+#endif
 
 int CvecSlots::seed(const std::string& name, const ControlVector& cv, std::string* err) {
     return install_cond_ext(name, cv,
@@ -4922,6 +5574,11 @@ int CvecSlots::acquire(const std::string& name, Lease* out, std::string* err,
     CvecMode mode = CvecMode::Project;
     int cond_layer = -1;
     bool rank2 = false;
+#ifdef RAD_OMNI_ONLY
+    bool has_draft_cvec = false;
+    int32_t draft_max_out = 0;
+    bool draft_override_cast = false;
+#endif
     {
         std::unique_lock<std::mutex> lk(s->mu);
         for (;;) {
@@ -4955,6 +5612,11 @@ int CvecSlots::acquire(const std::string& name, Lease* out, std::string* err,
         mode = x.cv.mode;
         cond_layer = x.cv.has_condition() ? x.cv.condition_layer : -1;
         rank2 = x.cv.has_rank2();
+#ifdef RAD_OMNI_ONLY
+        has_draft_cvec      = x.cv.has_draft_cvec_manual();
+        draft_max_out       = x.cv.draft_cvec_max_output_tok;
+        draft_override_cast = x.cv.draft_cvec_override_cast;
+#endif
     }
     out->slot = slot;
     out->offset = (int32_t) ((int64_t) slot * block_elems());
@@ -4962,6 +5624,11 @@ int CvecSlots::acquire(const std::string& name, Lease* out, std::string* err,
     out->mode = mode;
     out->condition_layer = cond_layer;
     out->rank2 = rank2;
+#ifdef RAD_OMNI_ONLY
+    out->has_draft_cvec            = has_draft_cvec;
+    out->draft_cvec_max_output_tok = draft_max_out;
+    out->draft_cvec_override_cast  = draft_override_cast;
+#endif
     /* Made outside the lock: the deleter takes it, and runs at once if the allocation fails. The
      * pointer is not null, so that a held claim tests true (Scheduler::add_locked asks). */
     out->hold = std::shared_ptr<void>(s.get(), [s, slot](void*) {
@@ -5011,7 +5678,11 @@ int CvecSlots::install_cond_ext(const std::string& name, const ControlVector& cv
         if (err) *err = "control vector: its shape is not this model's";
         return RAD_E_INVAL;
     }
-    if (cv.mode == CvecMode::Add && !allow_add()) {
+    if ((cv.mode == CvecMode::Add
+#ifdef RAD_OMNI_ONLY
+         || cv.has_draft_cvec_manual()
+#endif
+         ) && !allow_add()) {
         if (err) *err = "additive control-vector steering is not supported by the loaded kernel "
                         "libraries; rebuild the kernel plugins with this engine";
         return RAD_E_UNSUPPORTED;
@@ -5021,6 +5692,33 @@ int CvecSlots::install_cond_ext(const std::string& name, const ControlVector& cv
                         "slots (load a rank-2 or dual-probe bundle at startup, or start slots without a legacy primary)";
         return RAD_E_UNSUPPORTED;
     }
+#ifdef RAD_OMNI_ONLY
+    if (cv.has_draft_cvec_cast()) {
+        if (err) *err = "CAST draft_cvec is only supported on the primary CAST bundle, not runtime manual slots";
+        return RAD_E_UNSUPPORTED;
+    }
+    if (cv.has_draft_cvec_manual() && cv.has_condition()) {
+        if (err) *err = "draft_cvec cannot be combined with conditional projection (condition_layer >= 1) in Phase 2A";
+        return RAD_E_INVAL;
+    }
+    {
+        std::lock_guard<std::mutex> lk(s_->mu);
+        if (cv.has_draft_cvec_manual()) {
+            if (!s_->draft_slots_ready || !s_->draft_writer) {
+                if (err) *err = "draft_cvec slot table was not allocated at bringup "
+                                "(start with --control-vector-slots on a DFlash2 model)";
+                return RAD_E_UNSUPPORTED;
+            }
+            if (s_->draft_layers_hint > 0 && cv.draft_cvec_n_layers != s_->draft_layers_hint) {
+                if (err) *err = "control vector draft_cvec.n_draft_layers (" +
+                                std::to_string(cv.draft_cvec_n_layers) +
+                                ") does not match model drafter layers (" +
+                                std::to_string(s_->draft_layers_hint) + ")";
+                return RAD_E_INVAL;
+            }
+        }
+    }
+#endif
     std::vector<float> rows;
     if (const int rc = control_vector_fold(cv, &rows, err, &s_->base, s_->n_hc); rc != RAD_OK) return rc;
     std::vector<float> rows2;
@@ -5162,11 +5860,22 @@ int CvecSlots::retune_cond_ext(const std::string& name, const CvecTune& tune,
         }
         if (tune.condition_invert2) next.condition_invert2 = *tune.condition_invert2;
     }
-    if (next.mode == CvecMode::Add && !s_->allow_add) {
+    if ((next.mode == CvecMode::Add
+#ifdef RAD_OMNI_ONLY
+         || next.has_draft_cvec_manual()
+#endif
+         ) && !s_->allow_add) {
         if (err) *err = "additive control-vector steering is not supported by the loaded kernel "
                         "libraries; rebuild the kernel plugins with this engine";
         return RAD_E_UNSUPPORTED;
     }
+#ifdef RAD_OMNI_ONLY
+    if (next.has_draft_cvec_manual() && next.condition_layer >= 0) {
+        if (err) *err = "control vector '" + name +
+                        "': draft_cvec cannot be combined with conditional projection (condition_layer >= 1) in Phase 2A";
+        return RAD_E_INVAL;
+    }
+#endif
     if (tune.strength) {
         const float s = *tune.strength;
         const bool ok = next.mode == CvecMode::Add
@@ -5300,7 +6009,7 @@ int CvecSlots::enable_default(std::atomic<bool>* flag, std::string* err) {
 int CvecSlots::remove(const std::string& name, std::string* err,
                       const std::atomic<bool>* default_on) {
     std::lock_guard<std::mutex> one(s_->change);
-    std::lock_guard<std::mutex> lk(s_->mu);
+    std::unique_lock<std::mutex> lk(s_->mu);
     const int slot = s_->find(name);
     if (slot < 0) {
         if (err) *err = "no control vector named '" + name + "' is loaded";
@@ -5314,8 +6023,22 @@ int CvecSlots::remove(const std::string& name, std::string* err,
                         "deleting it";
         return RAD_E_STATE;
     }
+#ifdef RAD_OMNI_ONLY
+    const bool had_draft = s_->slots[(size_t) slot].cv.has_draft_cvec_manual();
+    DraftWriter dw = (had_draft && s_->draft_slots_ready) ? s_->draft_writer : DraftWriter{};
+#endif
     s_->slots[(size_t) slot] = State::Slot{};
     s_->cv.notify_all();
+    lk.unlock();
+#ifdef RAD_OMNI_ONLY
+    if (dw) {
+        /* Best-effort zeroing of the evicted slot's draft_cvec row outside `mu` while `change`
+         * serializes any subsequent install into this slot. */
+        std::string ignored;
+        const std::vector<float> empty_draft;
+        (void) dw(slot, empty_draft, &ignored);
+    }
+#endif
     return RAD_OK;
 }
 

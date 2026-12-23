@@ -248,7 +248,7 @@ inline int InkDflash2::declare(RadBuilder* b, Names& nm, const RadModelMeta* met
     df.w_thead = head;
     if (!op_tap || !op_tap_out || !df.op_post_embed) return RAD_E_INVAL;
 
-    RAD_ARCH_TRY(df.declare(b, nm, dg, dc, base_layer, kv, embed, "draft", nullptr, w));
+    RAD_ARCH_TRY(df.declare(b, nm, dg, dc, base_layer, kv, embed, "draft", nullptr, w, ctx->cvec));
 
     RadDrafterDecl drf{};
     drf.name           = "dflash2";

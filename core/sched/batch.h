@@ -538,6 +538,20 @@ struct CastRuntimeConfig {
     std::vector<CastOutRouteSeed>*   out_route_seeds         = nullptr; /* per-step pending seeds */
     ReasoningSpan explicit_reasoning{};     /* explicit bundle-level <think>/<\/think> override (beats req span) */
     ReasoningSpan default_reasoning{};      /* auto-resolved <think>/<\/think> fallback for multi-token BPE models */
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY -- DO NOT UPSTREAM: Activity-Routed DFlash2 Control Vectors (`draft_cvec`)
+     * read-only parameters for `draft_cast_on_srows` and `draft_proj_on_srows`. */
+    static constexpr int kDraftCvecSlotCap = 64; /* must equal kCvecMaxSlots (checked in derive.cpp) */
+    int64_t        draft_n_embd         = 0;
+    int32_t        draft_n_routes       = 0;
+    int32_t        draft_n_experts      = 0;
+    int32_t        draft_max_output_tok = 0;    /* 0 = unlimited; >0 = per-token prefix gate */
+    bool           draft_phase_agnostic = true; /* true iff rmap[r][0]==rmap[r][1]==rmap[r][2] for all r */
+    float          draft_pos_scale[32]  = {
+        1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,
+        1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f
+    };
+#endif
 
     void sanitize() {
         think_after = std::max<int64_t>(0, think_after);
