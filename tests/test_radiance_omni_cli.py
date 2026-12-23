@@ -570,6 +570,32 @@ class TestDoctorProbes(unittest.TestCase):
             self.assertEqual(rc_r, 0)
             m_ghcr.assert_not_called()
 
+    def test_linux_mint_both_broken_apt_sources_reported_and_fixed_together(self) -> None:
+        probe = self._mint_rtx5070ti_probe(with_ctk=True)
+        probe._files["/etc/apt/sources.list.d/nvidia-container-toolkit.list"] = (
+            "deb https://nvidia.github.io/libnvidia-container/ubuntu24.04/wilma /\n"
+        )
+        probe._files["/etc/apt/sources.list.d/libnvidia-container.list"] = (
+            "deb https://nvidia.github.io/libnvidia-container/ubuntu24.04/xia /\n"
+        )
+        rc, out, _ = _run_cli(["doctor", "--json"], probe)
+        self.assertEqual(rc, 1)
+        data = json.loads(out)
+        apt_chks = [c for c in data["checks"] if c["name"] == "nvidia_apt_source"]
+        self.assertEqual(len(apt_chks), 1)
+        apt_chk = apt_chks[0]
+        self.assertIn("/etc/apt/sources.list.d/nvidia-container-toolkit.list", apt_chk["message"])
+        self.assertIn("/etc/apt/sources.list.d/libnvidia-container.list", apt_chk["message"])
+        self.assertIn("'wilma'", apt_chk["message"])
+        self.assertIn("'xia'", apt_chk["message"])
+        self.assertIn(
+            "sudo rm -f /etc/apt/sources.list.d/nvidia-container-toolkit.list "
+            "/etc/apt/sources.list.d/libnvidia-container.list &&",
+            apt_chk["fix"],
+        )
+        sh_chk = subprocess.run(["sh", "-n", "-c", apt_chk["fix"]], capture_output=True, text=True, check=False)
+        self.assertEqual(sh_chk.returncode, 0, msg=sh_chk.stderr)
+
     def test_real_check_ghcr_tag_status_mapping_and_http_exception(self) -> None:
         import http.client
         import urllib.error
@@ -1113,6 +1139,25 @@ class TestInstallScript(unittest.TestCase):
             )
             self.assertNotEqual(res_nh.returncode, 0)
             self.assertIn("HOME is unset", res_nh.stderr)
+
+    def test_install_rejects_empty_option_values(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cases = [
+                (["--from-dir=", "--bin-dir", td, "--no-doctor"], "--from-dir cannot be empty"),
+                (["--from-dir", "", "--bin-dir", td, "--no-doctor"], "--from-dir cannot be empty"),
+                (["--bin-dir=", "--from-dir", str(REPO_ROOT), "--no-doctor"], "--bin-dir cannot be empty"),
+                (["--bin-dir", "", "--from-dir", str(REPO_ROOT), "--no-doctor"], "--bin-dir cannot be empty"),
+                (["--version=", "--from-dir", str(REPO_ROOT), "--bin-dir", td, "--no-doctor"], "--version cannot be empty"),
+            ]
+            for extra_args, expected_err in cases:
+                res = subprocess.run(
+                    ["sh", str(INSTALL_SH)] + extra_args,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(res.returncode, 0, msg=f"args={extra_args}")
+                self.assertIn(expected_err, res.stderr, msg=f"args={extra_args}")
 
 
 if __name__ == "__main__":

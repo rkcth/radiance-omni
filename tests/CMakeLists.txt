@@ -930,7 +930,8 @@ if(TARGET declare_matrix_test)
   target_link_libraries(declare_matrix_test PRIVATE ktq_import_headers)
   set_target_properties(declare_matrix_test PROPERTIES ENABLE_EXPORTS ON)
   foreach(_dm_dep libref libquant libgeneric libr4d libr3d libhalo libbw ktqi qwen4exp_fp8 qwen35_fp8
-                  qwen35_bf16 gemma4 gemma4_bf16 gemma4_ktq museglimmer museglimmer_ktq ernie55 mistrallarge5)
+                  qwen35_bf16 qwen35_ktq qwen4_ktq nemochonk_ktq gemma4 gemma4_bf16 gemma4_ktq
+                  museglimmer museglimmer_ktq ernie55 mistrallarge5)
     if(TARGET ${_dm_dep})
       add_dependencies(declare_matrix_test ${_dm_dep})
     endif()
@@ -1213,6 +1214,9 @@ if(RAD_PYTHON3)
   add_test(NAME gpu_kernel_audit
            COMMAND ${RAD_PYTHON3} ${CMAKE_CURRENT_SOURCE_DIR}/gpu_kernel_audit.py ${CMAKE_SOURCE_DIR})
   set_tests_properties(gpu_kernel_audit PROPERTIES LABELS "fast;unit" TIMEOUT ${RAD_TEST_TIMEOUT})
+  add_test(NAME chain_scalar_audit_unit_test
+           COMMAND ${RAD_PYTHON3} ${CMAKE_CURRENT_SOURCE_DIR}/test_chain_scalar_audit.py)
+  set_tests_properties(chain_scalar_audit_unit_test PROPERTIES LABELS "fast;unit" TIMEOUT ${RAD_TEST_TIMEOUT})
   add_test(NAME vhead_test COMMAND ${RAD_PYTHON3} ${CMAKE_CURRENT_SOURCE_DIR}/vhead_test.py)
   set_tests_properties(vhead_test PROPERTIES LABELS "unit;fast" SKIP_RETURN_CODE 77 TIMEOUT ${RAD_TEST_TIMEOUT})
   add_test(NAME rad_export_test COMMAND ${RAD_PYTHON3} ${CMAKE_CURRENT_SOURCE_DIR}/rad_export_test.py)

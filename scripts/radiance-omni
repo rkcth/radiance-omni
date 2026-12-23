@@ -257,7 +257,7 @@ EMBEDDED_MANIFEST: Dict[str, Any] = {
             "id": "gemma4",
             "aliases": ["gemma4", "gemma-4", "gemma4-31b", "gemma-4-31b-it"],
             "name": "Gemma-4-31B-it",
-            "highlights": "Dense 31B W4A8 + DFlash (d=15) + Vision; engine support ships in v3.1.0, public HF .omni bundle queued for v3.2.0",
+            "highlights": "Dense 31B W4A8 + DFlash (d=15) + Vision (W4A8 runs on engine >= 3.0.0; gemma4_ktq EXL3 engine support starts in v3.1.0); public HF .omni bundle queued for v3.2.0",
             "recommended_for": "Gemma 4 dense 31B on 32 GB (or 16 GB layer-tiered); pass a local .omni path today",
             "default_variant": "w4a8",
             "variants": {
@@ -1126,6 +1126,7 @@ def run_doctor_probe(probe: SystemProbe, models_dir: Path, *, check_registry: bo
                     "zara",
                 }
                 mint_codenames.discard("")
+                bad_apt_files: List[Tuple[str, str]] = []
                 for apt_list in (
                     "/etc/apt/sources.list.d/nvidia-container-toolkit.list",
                     "/etc/apt/sources.list.d/libnvidia-container.list",
@@ -1145,13 +1146,21 @@ def run_doctor_probe(probe: SystemProbe, models_dir: Path, *, check_registry: bo
                         if bad_code:
                             break
                     if bad_code:
-                        add_check(
-                            "nvidia_apt_source",
-                            "FIX",
-                            f"{apt_list} references Linux Mint codename '{bad_code}' (causes apt 404 errors)",
-                            f"sudo rm -f {apt_list} && {_nvidia_ctk_fix('debian', os_info)}",
-                        )
-                        break
+                        bad_apt_files.append((apt_list, bad_code))
+                if bad_apt_files:
+                    rm_paths = " ".join(p for p, _ in bad_apt_files)
+                    if len(bad_apt_files) == 1:
+                        p0, c0 = bad_apt_files[0]
+                        msg = f"{p0} references Linux Mint codename '{c0}' (causes apt 404 errors)"
+                    else:
+                        detail = ", ".join(f"{p} ('{c}')" for p, c in bad_apt_files)
+                        msg = f"Multiple apt source files reference Linux Mint codenames: {detail} (causes apt 404 errors)"
+                    add_check(
+                        "nvidia_apt_source",
+                        "FIX",
+                        msg,
+                        f"sudo rm -f {rm_paths} && {_nvidia_ctk_fix('debian', os_info)}",
+                    )
 
             ctk_bin = probe.which("nvidia-ctk")
             daemon_json = probe.read_text("/etc/docker/daemon.json") or ""
@@ -2386,8 +2395,9 @@ def build_docker_run_command(
         proxy_cmd_str = " ".join(shlex.quote(a) for a in proxy_args)
         missing_tools_msg = (
             "radiance-omni: error: --with-tools requires python3 and radiance-omni-proxy inside the container "
-            f"(included in :blackwell-v3.1.0; slim AMD :v3.1.0 omits python3 — run host radiance-omni-proxy "
-            f"--upstream http://{upstream_host}:{port} --port {tools_port} --mode omni_5 instead)."
+            f"(included in :blackwell-v3.1.0; slim AMD :v3.1.0 omits python3 — from a built source checkout "
+            f"with cos_exec_cli and unpacked coproc_kb, run: python3 tools/radiance-omni-proxy "
+            f"--upstream http://{upstream_host}:{port} --port {tools_port} --mode omni_5)."
         )
         wrapper = (
             "if ! command -v python3 >/dev/null 2>&1 || ! command -v radiance-omni-proxy >/dev/null 2>&1; then "
@@ -2679,8 +2689,9 @@ def cmd_run(args: argparse.Namespace, probe: SystemProbe) -> int:
             upstream_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else (f"[{host}]" if ":" in host else host)
             print(
                 f"radiance-omni run: error: container image '{image}' does not bundle python3 + radiance-omni-proxy "
-                f"(the FROM scratch slim AMD image omits python3). Run without `--with-tools` and launch "
-                f"`radiance-omni-proxy --upstream http://{upstream_host}:{port} --port {tools_port} --mode omni_5` on the host.",
+                f"(the FROM scratch slim AMD image omits python3). Run without `--with-tools`, or from a built source "
+                f"checkout (with cos_exec_cli and unpacked coproc_kb) run "
+                f"`python3 tools/radiance-omni-proxy --upstream http://{upstream_host}:{port} --port {tools_port} --mode omni_5`.",
                 file=sys.stderr,
             )
             return 1

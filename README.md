@@ -21,12 +21,15 @@ Install the self-contained `radiance-omni` Linux CLI (`~/.local/bin/radiance-omn
 ```bash
 # 1. Install the CLI and check GPU / driver / Docker readiness (Linux Mint, Ubuntu, Fedora, Arch)
 curl -fsSL https://raw.githubusercontent.com/rkcth/radiance-omni/main/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
 
 # 2. Browse curated .omni bundles & VRAM tiers, then run your chosen model
 radiance-omni list
 radiance-omni run qwen3.8-27b                 # auto-picks 16gb vs 32gb variant, verifies SHA-256!
 # Optional: add `--with-tools` on `:blackwell-v3.1.0` to also start the bundled omni_5 KB/tool proxy
-#           (slim FROM-scratch AMD `:v3.1.0` omits python3; run `radiance-omni-proxy` on the host)
+#           (slim FROM-scratch AMD `:v3.1.0` omits python3; for host omni_5 tools, run
+#            `python3 tools/radiance-omni-proxy --upstream http://127.0.0.1:8000` from a built source checkout
+#            with `cos_exec_cli` and unpacked `coproc_kb`)
 ```
 
 Helpful CLI commands:

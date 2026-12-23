@@ -13,6 +13,7 @@ Want the fastest setup on Linux Mint / Ubuntu / Fedora / Arch without memorizing
 ```bash
 # 1. Install CLI & check NVIDIA driver (>= 570), Blackwell sm_120, and container toolkit readiness
 curl -fsSL https://raw.githubusercontent.com/rkcth/radiance-omni/main/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
 
 # 2. Pick a model and launch (auto-selects 16 GB vs 32 GB variant, verifies SHA-256, pulls pinned :blackwell-v3.1.0)
 radiance-omni doctor
