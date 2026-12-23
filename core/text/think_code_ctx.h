@@ -486,6 +486,31 @@ struct ThinkCloseLook {
     bool          pending_sq_open = false; /* pending `'` started at opening-quote position */
     bool          nested_sq = false;       /* consuming balanced `'word'` inside answer prose */
     unsigned char prev_ch = '>';           /* last byte seen; starts at '>' (end of `</think>`) */
+    unsigned char prev2_ch = '>';          /* byte before `prev_ch` (for `https://` vs `//`) */
+    bool          tight_guard = false;     /* Tekken `[THINK]`/`[/THINK]` byte-0 tight-close guard */
+    bool          fence_open_cand = false; /* Tekken: ` ```lang\n` opener at byte 0 under `ticks>=3` */
+    bool          fence_lang_ws = false;   /* trailing spaces/tabs after ` ```lang` before `\n` */
+    uint8_t       fence_lang_len = 0;      /* length of language tag after ` ``` ` */
+    uint8_t       dq_start = 0;            /* Tekken byte-0 `"`: 0=off, 1=expect start, 2=`*` prefix,
+                                            * 3=first word, 4=line-1 prose, 5=after closing `"`,
+                                            * 6=2nd byte of `0xE3`, 7=post-`\n` ws/fence,
+                                            * 8=`[TOOL_CALLS]`, 9=`</s>`, 10=`[/THINK]`,
+                                            * 11/12=UTF-8 `’` in state 3, 13=line-2+ prose,
+                                            * 14=tentative closing fence */
+    bool          dq_word_lower = false;   /* first word in `dq_start` began with `[a-z]` */
+    bool          dq_need_post_nl = false; /* lowercase single word + `\n`: needs non-ws prose */
+    uint8_t       dq_after_sep = 0;        /* 1=lowercase `.` (reject ident), 2=1-char `)` (need ws) */
+    bool          dq_closed_dq = false;    /* outer `"` already closed via `dq_start == 5` */
+    uint8_t       dq_inner_len = 0;        /* run len of active inner ` ```lang ` block (`14`) */
+    bool          dq_l1_bracket = false;   /* `[` scan (`8`/`10`) originated in line-1 `dq_start==4` */
+    bool          dq_require_close = false;/* no-space CJK/Hangul requires closing `"` on same line */
+    bool          dq_inner_dq = false;     /* inside balanced inner `"..."` within prose body */
+    bool          dq_closed_punct = false; /* closing `"` in `dq_start = 5` followed `,`/`.`/`!`/`?` */
+    uint8_t       dq_star_pend = 0;        /* 0=none, 1=saw single `*` awaiting boundary, 2=in `**+` */
+    uint8_t       dq_stars = 0;            /* 1 if single leading `*` still needs closing `*` */
+    uint8_t       dq_word_len = 0;         /* length of first word / `*` count in `dq_start` */
+    uint8_t       tc_pos = 0;              /* match offset into `[TOOL_CALLS]`(8)/`</s>`(9)/`[/THINK]`(10) */
+    uint32_t      dq_word = 0;             /* packed first 4 bytes of first word in `dq_start` */
     bool          fence = false;
     bool          fence_fallback = false;
     char          fence_ch = 0;
@@ -495,14 +520,43 @@ struct ThinkCloseLook {
     uint8_t       f_indent = 0, f_run = 0, f_phase = 0;
     size_t        seen = 0;
 
+    static bool is_fence_lang_start(unsigned char c) {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+    }
+    static bool is_fence_lang_char(unsigned char c) {
+        return is_fence_lang_start(c) || (c >= '0' && c <= '9') ||
+               c == '_' || c == '+' || c == '#' || c == '.' || c == '-';
+    }
+    static bool is_py_kw_word(uint32_t w, uint8_t len) {
+        if (len == 2)
+            return w == (('i' << 8) | 'n') || w == (('o' << 8) | 'r') ||
+                   w == (('i' << 8) | 's') || w == (('i' << 8) | 'f') ||
+                   w == (('a' << 8) | 's');
+        if (len == 3)
+            return w == (('a' << 16) | ('n' << 8) | 'd') ||
+                   w == (('n' << 16) | ('o' << 8) | 't') ||
+                   w == (('f' << 16) | ('o' << 8) | 'r');
+        if (len == 4)
+            return w == (((uint32_t)'e' << 24) | ('l' << 16) | ('s' << 8) | 'e') ||
+                   w == (((uint32_t)'e' << 24) | ('l' << 16) | ('i' << 8) | 'f');
+        return false;
+    }
+    static bool is_std_str_udl(uint32_t w, uint8_t len) {
+        return (len == 1 && w == 's') || (len == 2 && w == (('s' << 8) | 'v'));
+    }
+
     /* Initialize from `ctx` right at `reasoning_close`. Checks `in_fence && saw_open_on_line`
      * BEFORE inline ticks/quotes so an unclosed quote/backtick inside a fenced block (e.g.
      * Python triple-quoted `"""<think>foo</think>\nbar"""`) cannot shadow `in_fence`.
      * When `skip_single_quote` is true (Layer 1 already confirmed the dedicated special close
      * token), single-quote lookahead is skipped while backtick, double-quote, and fence guards
-     * remain active. */
-    Decision init(const ThinkCodeCtx& ctx, bool skip_single_quote = false) {
+     * remain active. When `tight_close_guard` is true (Tekken `[THINK]`/`[/THINK]` only), byte-0
+     * tight closes immediately opening a fenced code block (` ```python\n`) or double-quoted
+     * prose answer (`"RUBRIC...`) are disambiguated from closing backticks/quotes. */
+    Decision init(const ThinkCodeCtx& ctx, bool skip_single_quote = false,
+                  bool tight_close_guard = false) {
         *this = ThinkCloseLook{};
+        tight_guard = tight_close_guard;
         const bool in_f = ctx.effective_in_fence();
         if (in_f && ctx.saw_open_on_line) return Decision::Literal;
         ticks = ctx.effective_inline_ticks();
@@ -528,9 +582,27 @@ struct ThinkCloseLook {
     Decision enter_fence_line1(unsigned char c) {
         ticks = 0;
         tick_run = 0;
+        fence_open_cand = false;
+        fence_lang_ws = false;
+        fence_lang_len = 0;
         quote = 0;
         quote_len = 0;
         quote_run = 0;
+        dq_start = 0;
+        dq_word_lower = false;
+        dq_need_post_nl = false;
+        dq_after_sep = 0;
+        dq_closed_dq = false;
+        dq_inner_len = 0;
+        dq_l1_bracket = false;
+        dq_require_close = false;
+        dq_inner_dq = false;
+        dq_closed_punct = false;
+        dq_star_pend = 0;
+        dq_stars = 0;
+        dq_word_len = 0;
+        tc_pos = 0;
+        dq_word = 0;
         esc = false;
         pending_sq = false;
         pending_sq_open = false;
@@ -545,24 +617,596 @@ struct ThinkCloseLook {
     Decision step(unsigned char c) {
         ++seen;
         if (ticks > 0) {
+            if (fence_open_cand) {
+                /* Tekken byte-0 ` ```lang\n`: confirm fenced code block opener vs inline close. */
+                if (c == '\n' || c == '\r') {
+                    if ((fence_lang_len == 1 && (prev_ch == 's' || prev_ch == 'S')) ||
+                        prev_ch == '.')
+                        return Decision::Literal;
+                    return fence_fallback ? enter_fence_line1(c) : Decision::Close;
+                }
+                if (c == ' ' || c == '\t') {
+                    if ((fence_lang_len == 1 && (prev_ch == 's' || prev_ch == 'S')) ||
+                        prev_ch == '.')
+                        return Decision::Literal;
+                    fence_lang_ws = true;
+                } else if (!fence_lang_ws && is_fence_lang_char(c)) {
+                    if (fence_lang_len < 64) ++fence_lang_len;
+                    prev2_ch = prev_ch;
+                    prev_ch = c;
+                } else {
+                    return Decision::Literal;
+                }
+                return seen >= kThinkCloseLookMax ? Decision::Literal : Decision::Pending;
+            }
             if (c == '`') {
                 if (tick_run < 255) ++tick_run;
+                prev2_ch = prev_ch;
                 prev_ch = c;
                 if (seen >= kThinkCloseLookMax)
                     return tick_run == ticks ? Decision::Literal : Decision::Close;
                 return Decision::Pending;
             }
-            if (tick_run == ticks) return Decision::Literal;
+            if (tick_run == ticks) {
+                if (tight_guard && ticks >= 3 && seen == (size_t)ticks + 1 &&
+                    is_fence_lang_start(c)) {
+                    fence_open_cand = true;
+                    fence_lang_ws = false;
+                    fence_lang_len = 1;
+                    tick_run = 0;
+                    prev2_ch = prev_ch;
+                    prev_ch = c;
+                    return seen >= kThinkCloseLookMax ? Decision::Literal : Decision::Pending;
+                }
+                return Decision::Literal;
+            }
             tick_run = 0;
+            prev2_ch = prev_ch;
             prev_ch = c;
             if (c == '\n' || c == '\r')
                 return fence_fallback ? enter_fence_line1(c) : Decision::Close;
             return seen >= kThinkCloseLookMax ? Decision::Close : Decision::Pending;
         }
         if (quote != 0) {
+            if (dq_start != 0) {
+                /* Tekken byte-0 `"`: disambiguate a new double-quoted prose answer
+                 * (`[/THINK]"RUBRIC...`, `[/THINK]"Why...`, `[/THINK]"polite\n...`) from a closing
+                 * quote (`"[/THINK]"`, `"foo [/THINK]"sv`, `"foo [/THINK]"in x`, bash concat). */
+                if (dq_start == 1) {
+                    if (c >= 'A' && c <= 'Z') {
+                        dq_start = 3;
+                        dq_word_lower = false;
+                        dq_word = c;
+                        dq_word_len = 1;
+                    } else if (c >= 'a' && c <= 'z') {
+                        dq_start = 3;
+                        dq_word_lower = true;
+                        dq_word = c;
+                        dq_word_len = 1;
+                    } else if (c == '*') {
+                        dq_start = 2;
+                        dq_word_len = 1;
+                    } else if (c == 0xE3) {
+                        dq_start = 6;
+                    } else if ((c >= 0xC3 && c <= 0xDF) || c == 0xE0 || c == 0xE1) {
+                        /* Space-separated UTF-8 scripts (Latin accented, Greek, Cyrillic, Hebrew,
+                         * Arabic, Indic/Devanagari, Vietnamese, etc.). Excludes 0xC2 (NBSP/punct)
+                         * and 0xE2 (em-dash/curly quotes). */
+                        dq_start = 4;
+                    } else if (c >= 0xE4 && c <= 0xEE) {
+                        /* No-space CJK/Hangul scripts: require a matching closing `"` on line 1
+                         * so `"foo [/THINK]"는...` / `"foo [/THINK]"是...` never phantom-close.
+                         * Excludes 0xEF (CJK fullwidth punctuation `，`/`：`/`！`). */
+                        dq_start = 4;
+                        dq_require_close = true;
+                    } else {
+                        return Decision::Literal;
+                    }
+                    prev2_ch = prev_ch;
+                    prev_ch = c;
+                    return seen >= kThinkCloseLookMax ? Decision::Literal : Decision::Pending;
+                }
+                if (dq_start == 6) {
+                    /* Byte 2 of `0xE3`: Hiragana/Katakana (`0x81..0xBF`) requires closing `"`;
+                     * `0x80` (`。`/`、`/`」`) is closing punctuation. */
+                    if (c >= 0x81 && c <= 0xBF) {
+                        dq_start = 4;
+                        dq_require_close = true;
+                        prev2_ch = prev_ch;
+                        prev_ch = c;
+                        return seen >= kThinkCloseLookMax ? Decision::Literal : Decision::Pending;
+                    }
+                    return Decision::Literal;
+                }
+                if (dq_start == 2) {
+                    /* Leading `*` run for markdown bold/italic (`"**RUBRIC**"` vs `"foo"*n`):
+                     * only single `*` can be Python string repetition, so require a closing
+                     * right-flanking `*` when `dq_word_len == 1`; `**`/`***` bold headings are
+                     * already confirmed by the following letter (not space/EOF). */
+                    if (c == '*' && dq_word_len < 3) {
+                        ++dq_word_len;
+                    } else if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                               (c >= 0xC3 && c <= 0xDF) || c == 0xE0 || c == 0xE1) {
+                        dq_stars = (dq_word_len == 1) ? 1 : 0;
+                        dq_star_pend = 0;
+                        dq_start = 4;
+                    } else if (c >= 0xE4 && c <= 0xEE) {
+                        dq_stars = (dq_word_len == 1) ? 1 : 0;
+                        dq_star_pend = 0;
+                        dq_require_close = true;
+                        dq_start = 4;
+                    } else if (c == 0xE3) {
+                        dq_stars = (dq_word_len == 1) ? 1 : 0;
+                        dq_star_pend = 0;
+                        dq_start = 6;
+                    } else {
+                        return Decision::Literal;
+                    }
+                    prev2_ch = prev_ch;
+                    prev_ch = c;
+                    return seen >= kThinkCloseLookMax ? Decision::Literal : Decision::Pending;
+                }
+                if (dq_start == 3) {
+                    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                        (c >= '0' && c <= '9') || c == '_') {
+                        if (c == '_' && dq_word_lower) return Decision::Literal;
+                        if (dq_word_len < 4) dq_word = (dq_word << 8) | c;
+                        if (dq_word_len < 8) ++dq_word_len;
+                        prev2_ch = prev_ch;
+                        prev_ch = c;
+                        return seen >= kThinkCloseLookMax ? Decision::Literal : Decision::Pending;
+                    }
+                    if ((c >= 0xC3 && c <= 0xDF) || c == 0xE0 || c == 0xE1) {
+                        /* Non-ASCII Latin/Indic/Vietnamese letter inside first word (`"Réponse"`,
+                         * `"Sí"`, `"Für"`, `"Olá"`, `"Chào"`): cannot be ASCII Python kw / UDL. */
+                        dq_start = 4;
+                        prev2_ch = prev_ch;
+                        prev_ch = c;
+                        return seen >= kThinkCloseLookMax ? Decision::Close : Decision::Pending;
+                    }
+                    if (c == 0xE2) {
+                        /* Allow UTF-8 curly apostrophe `’` (`0xE2 0x80 0x99`, e.g. `"I’m..."`)
+                         * while rejecting em-dash `—` (`0xE2 0x80 0x94`) and other `0xE2` punct. */
+                        dq_start = 11;
+                        prev2_ch = prev_ch;
+                        prev_ch = c;
+                        return seen >= kThinkCloseLookMax ? Decision::Literal : Decision::Pending;
+                    }
+                    if (dq_word_lower &&
+                        (is_py_kw_word(dq_word, dq_word_len) ||
+                         is_std_str_udl(dq_word, dq_word_len)))
+                        return Decision::Literal;
+                    prev2_ch = prev_ch;
+                    prev_ch = c;
+                    if (c == '\n' || c == '\r') {
+                        dq_need_post_nl = dq_word_lower;
+                        dq_start = 7;
+                        f_indent = 0;
+                        return seen >= kThinkCloseLookMax
+                                   ? (dq_need_post_nl ? Decision::Literal : Decision::Close)
+                                   : Decision::Pending;
+                    }
+                    if (c == '"') {
+                        if (dq_word_lower) return Decision::Literal;
+                        dq_need_post_nl = false;
+                        dq_closed_punct = false;
+                        dq_start = 5;
+                        return seen >= kThinkCloseLookMax ? Decision::Close : Decision::Pending;
+                    }
+                    if (c == ' ' || c == '\t' || c == ',' || c == '.' || c == ':' ||
+                        c == '?' || c == '!' || c == '-' || c == ')' || c == '\'') {
+                        if (c == ')' && dq_word_len > 1)
+                            return Decision::Literal;
+                        dq_after_sep = (c == ')') ? 2 : ((dq_word_lower && c == '.') ? 1 : 0);
+                        dq_start = 4;
+                        return seen >= kThinkCloseLookMax
+                                   ? (dq_after_sep == 2 ? Decision::Literal : Decision::Close)
+                                   : Decision::Pending;
+                    }
+                    return Decision::Literal;
+                }
+                if (dq_start == 11) {
+                    prev2_ch = prev_ch;
+                    prev_ch = c;
+                    if (c == 0x80) {
+                        dq_start = 12;
+                        return seen >= kThinkCloseLookMax ? Decision::Literal : Decision::Pending;
+                    }
+                    return Decision::Literal;
+                }
+                if (dq_start == 12) {
+                    prev2_ch = prev_ch;
+                    prev_ch = c;
+                    if (c == 0x99 &&
+                        !(dq_word_lower &&
+                          (is_py_kw_word(dq_word, dq_word_len) ||
+                           is_std_str_udl(dq_word, dq_word_len)))) {
+                        dq_start = 4;
+                        return seen >= kThinkCloseLookMax ? Decision::Close : Decision::Pending;
+                    }
+                    return Decision::Literal;
+                }
+                if (dq_start == 8) {
+                    static constexpr char kToolCalls[13] = "[TOOL_CALLS]";
+                    if (tc_pos == 1 && c == '/') {
+                        prev2_ch = prev_ch;
+                        prev_ch = c;
+                        dq_start = 10;
+                        tc_pos = 2;
+                        return seen >= kThinkCloseLookMax ? Decision::Literal : Decision::Pending;
+                    }
+                    if (c == (unsigned char)kToolCalls[tc_pos]) {
+                        prev2_ch = prev_ch;
+                        prev_ch = c;
+                        if (++tc_pos == 12) return Decision::Literal;
+                        return seen >= kThinkCloseLookMax ? Decision::Literal : Decision::Pending;
+                    }
+                    if (dq_l1_bracket) {
+                        dq_l1_bracket = false;
+                        dq_start = 4;
+                        /* Fall through to `dq_start == 4` to process `c` under line-1 rules. */
+                    } else {
+                        prev2_ch = prev_ch;
+                        prev_ch = c;
+                        if (c == '[') {
+                            dq_start = 8;
+                            tc_pos = 1;
+                            return seen >= kThinkCloseLookMax
+                                       ? (dq_need_post_nl ? Decision::Literal : Decision::Close)
+                                       : Decision::Pending;
+                        }
+                        dq_need_post_nl = false;
+                        if (c == '\n' || c == '\r') {
+                            dq_start = 7;
+                            f_indent = 0;
+                        } else {
+                            dq_start = 13;
+                        }
+                        return seen >= kThinkCloseLookMax ? Decision::Close : Decision::Pending;
+                    }
+                }
+                if (dq_start == 10) {
+                    static constexpr char kCloseThink[9] = "[/THINK]";
+                    if (c == (unsigned char)kCloseThink[tc_pos]) {
+                        prev2_ch = prev_ch;
+                        prev_ch = c;
+                        if (++tc_pos == 8) return Decision::Literal;
+                        return seen >= kThinkCloseLookMax ? Decision::Literal : Decision::Pending;
+                    }
+                    if (dq_l1_bracket) {
+                        dq_l1_bracket = false;
+                        dq_start = 4;
+                        /* Fall through to `dq_start == 4` to process `c` under line-1 rules. */
+                    } else {
+                        prev2_ch = prev_ch;
+                        prev_ch = c;
+                        if (c == '[') {
+                            dq_start = 8;
+                            tc_pos = 1;
+                            return seen >= kThinkCloseLookMax
+                                       ? (dq_need_post_nl ? Decision::Literal : Decision::Close)
+                                       : Decision::Pending;
+                        }
+                        dq_need_post_nl = false;
+                        if (c == '\n' || c == '\r') {
+                            dq_start = 7;
+                            f_indent = 0;
+                        } else {
+                            dq_start = 13;
+                        }
+                        return seen >= kThinkCloseLookMax ? Decision::Close : Decision::Pending;
+                    }
+                }
+                if (dq_start == 4) {
+                    if (dq_after_sep == 2) {
+                        dq_after_sep = 0;
+                        if (c != ' ' && c != '\t') return Decision::Literal;
+                    }
+                    if (dq_star_pend == 1) {
+                        if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '"' ||
+                            c == ',' || c == '.' || c == ':' || c == '?' || c == '!' ||
+                            c == ')' || c == '\'') {
+                            /* Confirmed right-flanking closing markdown `*`. */
+                            dq_stars = 0;
+                            dq_star_pend = 0;
+                        } else if (c == '*') {
+                            /* Multi-star run (`**` / `***` like `*n**2`): not a single-`*` closer. */
+                            dq_star_pend = 2;
+                        } else {
+                            /* Operator or alnum (`*n*(m+1)`, `*n*+m`, `*n*m`): keep unclosed. */
+                            dq_star_pend = 0;
+                        }
+                    } else if (dq_star_pend == 2) {
+                        if (c != '*') dq_star_pend = 0;
+                    }
+                    /* Newline ALWAYS ends the same-line quote guard (even after a trailing `\`). */
+                    if (c == '\n' || c == '\r') {
+                        esc = false;
+                        dq_after_sep = 0;
+                        prev2_ch = prev_ch;
+                        prev_ch = c;
+                        if (dq_stars > 0 || dq_require_close) return Decision::Literal;
+                        dq_need_post_nl = false;
+                        dq_start = 7;
+                        f_indent = 0;
+                        return seen >= kThinkCloseLookMax ? Decision::Close : Decision::Pending;
+                    }
+                    if (dq_after_sep == 1) {
+                        dq_after_sep = 0;
+                        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_')
+                            return Decision::Literal;
+                    }
+                    if (c == '[') {
+                        /* Guard `[TOOL_CALLS]` / `[/THINK]` (even after `\`, e.g. `\[TOOL_CALLS]`)
+                         * without trapping ordinary line-1 prose brackets (`"Dear [Name],"`,
+                         * `"See [1]"`). */
+                        esc = false;
+                        dq_l1_bracket = true;
+                        dq_start = 8;
+                        tc_pos = 1;
+                        prev2_ch = prev_ch;
+                        prev_ch = c;
+                        if (seen >= kThinkCloseLookMax) {
+                            return ((dq_stars > 0 && dq_star_pend != 1) || dq_require_close)
+                                       ? Decision::Literal
+                                       : Decision::Close;
+                        }
+                        return Decision::Pending;
+                    }
+                    if (esc) {
+                        esc = false;
+                    } else if (c == '\\') {
+                        esc = true;
+                    } else if (c == '"') {
+                        if (!dq_inner_dq &&
+                            (prev_ch == ' ' || prev_ch == '\t' || prev_ch == '(')) {
+                            /* Inner double-quoted phrase (`"The word "hello" ..."`). */
+                            dq_inner_dq = true;
+                        } else if (dq_inner_dq) {
+                            dq_inner_dq = false;
+                        } else {
+                            if (dq_stars > 0 || dq_closed_dq) return Decision::Literal;
+                            dq_require_close = false;
+                            dq_word_lower = false;
+                            dq_need_post_nl = false;
+                            dq_closed_punct =
+                                (prev_ch == ',' || prev_ch == '.' ||
+                                 prev_ch == '!' || prev_ch == '?');
+                            dq_start = 5;
+                        }
+                    } else if (c == ';' || c == '{' || c == '|') {
+                        return Decision::Literal;
+                    } else if ((c == '&' && prev_ch == '&') ||
+                               (c == '=' && (prev_ch == '=' || prev_ch == '!')) ||
+                               (c == '>' && prev_ch == '-') ||
+                               (c == '/' && prev_ch == '/' &&
+                                prev2_ch != ':' && prev2_ch != '/')) {
+                        return Decision::Literal;
+                    } else if (dq_stars > 0 && c == '*' && dq_star_pend == 0 &&
+                               prev_ch != ' ' && prev_ch != '\t') {
+                        dq_star_pend = 1;
+                    }
+                    prev2_ch = prev_ch;
+                    prev_ch = c;
+                    if (seen >= kThinkCloseLookMax) {
+                        if (dq_start == 5) return Decision::Close;
+                        return ((dq_stars > 0 && dq_star_pend != 1) || dq_require_close)
+                                   ? Decision::Literal
+                                   : Decision::Close;
+                    }
+                    return Decision::Pending;
+                }
+                if (dq_start == 5) {
+                    const unsigned char p1 = prev_ch;
+                    prev2_ch = prev_ch;
+                    prev_ch = c;
+                    if (c == '\n' || c == '\r') {
+                        dq_closed_dq = true;
+                        dq_need_post_nl = false;
+                        dq_start = 7;
+                        f_indent = 0;
+                        return seen >= kThinkCloseLookMax ? Decision::Close : Decision::Pending;
+                    }
+                    if (c == ' ' || c == '\t')
+                        return seen >= kThinkCloseLookMax ? Decision::Close : Decision::Pending;
+                    if (c == '<') {
+                        /* Tekken end-of-turn terminator `</s>` right after closed quoted answer. */
+                        dq_start = 9;
+                        tc_pos = 1;
+                        return seen >= kThinkCloseLookMax ? Decision::Close : Decision::Pending;
+                    }
+                    if (dq_closed_punct && (p1 == ' ' || p1 == '\t') &&
+                        ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))) {
+                        /* Dialogue continuation (`"Yes," she said, "that is correct."`). */
+                        dq_closed_punct = false;
+                        dq_closed_dq = true;
+                        dq_start = 4;
+                        return seen >= kThinkCloseLookMax ? Decision::Close : Decision::Pending;
+                    }
+                    return Decision::Literal;
+                }
+                if (dq_start == 9) {
+                    static constexpr char kEos[5] = "</s>";
+                    prev2_ch = prev_ch;
+                    prev_ch = c;
+                    if (c == (unsigned char)kEos[tc_pos]) {
+                        if (++tc_pos == 4)
+                            return dq_need_post_nl ? Decision::Literal : Decision::Close;
+                        return seen >= kThinkCloseLookMax
+                                   ? (dq_need_post_nl ? Decision::Literal : Decision::Close)
+                                   : Decision::Pending;
+                    }
+                    if (dq_need_post_nl) {
+                        dq_need_post_nl = false;
+                        if (c == '\n' || c == '\r') {
+                            dq_start = 7;
+                            f_indent = 0;
+                        } else if (c == '[') {
+                            dq_start = 8;
+                            tc_pos = 1;
+                        } else {
+                            dq_start = 13;
+                        }
+                        return seen >= kThinkCloseLookMax ? Decision::Close : Decision::Pending;
+                    }
+                    return Decision::Literal;
+                }
+                if (dq_start == 13) {
+                    /* Post-newline prose body: allow ordinary prose (`;`, `[Name]`, `"SECTION 1"`,
+                     * `|`, `->`, `{}`, trailing `</s>` at end of answer) while scanning lines 2+
+                     * for `[TOOL_CALLS]`, `[/THINK]`, and closing fences within 48 bytes. */
+                    prev2_ch = prev_ch;
+                    prev_ch = c;
+                    if (c == '\n' || c == '\r') {
+                        dq_start = 7;
+                        f_indent = 0;
+                        return seen >= kThinkCloseLookMax ? Decision::Close : Decision::Pending;
+                    }
+                    if (c == '[') {
+                        dq_start = 8;
+                        tc_pos = 1;
+                        return seen >= kThinkCloseLookMax ? Decision::Close : Decision::Pending;
+                    }
+                    return seen >= kThinkCloseLookMax ? Decision::Close : Decision::Pending;
+                }
+                if (dq_start == 14) {
+                    /* Tentative closing-fence validation: validate inner ` ```lang\n ` openers
+                     * (`f_phase` 3=lang tag, 4=trailing ws) and commit `dq_inner_len = f_run` only
+                     * at `\n`/`\r`, so nested 4-tick/3-tick blocks stay balanced while inline spans
+                     * (` ```code``` `) or invalid info lines never disarm the outer closing fence. */
+                    prev2_ch = prev_ch;
+                    prev_ch = c;
+                    if (c == '\n' || c == '\r') {
+                        if (f_phase == 3 || f_phase == 4) {
+                            dq_inner_len = f_run;
+                        } else if (f_run >= fence_len) {
+                            if (dq_inner_len == 0) return Decision::Literal;
+                            if (f_run >= dq_inner_len) dq_inner_len = 0;
+                        }
+                        dq_need_post_nl = false;
+                        dq_start = 7;
+                        f_indent = 0;
+                        return seen >= kThinkCloseLookMax ? Decision::Close : Decision::Pending;
+                    }
+                    if (f_phase == 1) {
+                        if ((char)c == fence_ch) {
+                            if (f_run < 16) ++f_run;
+                        } else if ((c == ' ' || c == '\t') && f_run >= fence_len) {
+                            f_phase = 2;
+                        } else if (dq_inner_len == 0 && f_run >= fence_len &&
+                                   is_fence_lang_start(c)) {
+                            f_phase = 3;
+                            dq_need_post_nl = false;
+                        } else {
+                            if (c == '"' && dq_inner_len > 0 && f_run >= dq_inner_len)
+                                dq_inner_len = 0;
+                            dq_need_post_nl = false;
+                            if (c == '[') {
+                                dq_start = 8;
+                                tc_pos = 1;
+                            } else {
+                                dq_start = 13;
+                            }
+                            return seen >= kThinkCloseLookMax ? Decision::Close : Decision::Pending;
+                        }
+                    } else if (f_phase == 2) {
+                        if (c == ' ' || c == '\t') {
+                            /* stay in f_phase == 2 */
+                        } else if (dq_inner_len == 0 && is_fence_lang_start(c)) {
+                            f_phase = 3;
+                            dq_need_post_nl = false;
+                        } else {
+                            if (c == '"' && dq_inner_len > 0 && f_run >= dq_inner_len)
+                                dq_inner_len = 0;
+                            dq_need_post_nl = false;
+                            if (c == '[') {
+                                dq_start = 8;
+                                tc_pos = 1;
+                            } else {
+                                dq_start = 13;
+                            }
+                            return seen >= kThinkCloseLookMax ? Decision::Close : Decision::Pending;
+                        }
+                    } else if (f_phase == 3) {
+                        if (is_fence_lang_char(c)) {
+                            /* stay in f_phase == 3 */
+                        } else if (c == ' ' || c == '\t') {
+                            f_phase = 4;
+                        } else {
+                            if (c == '[') {
+                                dq_start = 8;
+                                tc_pos = 1;
+                            } else {
+                                dq_start = 13;
+                            }
+                            return seen >= kThinkCloseLookMax ? Decision::Close : Decision::Pending;
+                        }
+                    } else if (c != ' ' && c != '\t') {
+                        if (c == '[') {
+                            dq_start = 8;
+                            tc_pos = 1;
+                        } else {
+                            dq_start = 13;
+                        }
+                        return seen >= kThinkCloseLookMax ? Decision::Close : Decision::Pending;
+                    }
+                    return seen >= kThinkCloseLookMax
+                               ? (((f_phase <= 2 && f_run >= fence_len && dq_inner_len == 0) ||
+                                   dq_need_post_nl)
+                                      ? Decision::Literal
+                                      : Decision::Close)
+                               : Decision::Pending;
+                }
+                /* dq_start == 7: post-`\n` ws/blank-line/fence guard for `[TOOL_CALLS]` / `[/THINK]` / `</s>`. */
+                prev2_ch = prev_ch;
+                prev_ch = c;
+                if (c == '\n' || c == '\r') {
+                    f_indent = 0;
+                    return seen >= kThinkCloseLookMax
+                               ? (dq_need_post_nl ? Decision::Literal : Decision::Close)
+                               : Decision::Pending;
+                }
+                if (c == ' ') {
+                    if (f_indent < 4) ++f_indent;
+                    return seen >= kThinkCloseLookMax
+                               ? (dq_need_post_nl ? Decision::Literal : Decision::Close)
+                               : Decision::Pending;
+                }
+                if (c == '\t') {
+                    f_indent = 4;
+                    return seen >= kThinkCloseLookMax
+                               ? (dq_need_post_nl ? Decision::Literal : Decision::Close)
+                               : Decision::Pending;
+                }
+                if (fence_fallback && f_indent <= 3 && (char)c == fence_ch) {
+                    dq_start = 14;
+                    f_phase = 1;
+                    f_run = 1;
+                    return seen >= kThinkCloseLookMax
+                               ? ((f_run >= fence_len || dq_need_post_nl) ? Decision::Literal
+                                                                          : Decision::Close)
+                               : Decision::Pending;
+                }
+                if (c == '[') {
+                    dq_start = 8;
+                    tc_pos = 1;
+                    return seen >= kThinkCloseLookMax
+                               ? (dq_need_post_nl ? Decision::Literal : Decision::Close)
+                               : Decision::Pending;
+                }
+                if (c == '<' && dq_need_post_nl) {
+                    dq_start = 9;
+                    tc_pos = 1;
+                    return seen >= kThinkCloseLookMax ? Decision::Literal : Decision::Pending;
+                }
+                dq_need_post_nl = false;
+                dq_start = 13;
+                return seen >= kThinkCloseLookMax ? Decision::Close : Decision::Pending;
+            }
             if (quote_len == 3) {
                 /* Triple-quoted string (`"""` / `'''`): only 3 consecutive quotes confirm Literal. */
                 if (c == '\n' || c == '\r') {
+                    prev2_ch = prev_ch;
                     prev_ch = c;
                     return fence_fallback ? enter_fence_line1(c) : Decision::Close;
                 }
@@ -577,6 +1221,7 @@ struct ThinkCloseLook {
                 } else {
                     quote_run = 0;
                 }
+                prev2_ch = prev_ch;
                 prev_ch = c;
                 return seen >= kThinkCloseLookMax ? Decision::Close : Decision::Pending;
             }
@@ -595,6 +1240,7 @@ struct ThinkCloseLook {
             /* Newline ALWAYS ends the same-line quote guard (even after a trailing `\`). */
             if (c == '\n' || c == '\r') {
                 nested_sq = false;
+                prev2_ch = prev_ch;
                 prev_ch = c;
                 return fence_fallback ? enter_fence_line1(c) : Decision::Close;
             }
@@ -606,6 +1252,7 @@ struct ThinkCloseLook {
                 } else if (c == '\'') {
                     nested_sq = false;
                 }
+                prev2_ch = prev_ch;
                 prev_ch = c;
                 return seen >= kThinkCloseLookMax ? Decision::Close : Decision::Pending;
             }
@@ -614,6 +1261,26 @@ struct ThinkCloseLook {
             } else if (c == '\\') {
                 esc = true;
             } else if ((char)c == quote) {
+                if (tight_guard && quote == '"' && seen == 1) {
+                    dq_start = 1;
+                    dq_word_lower = false;
+                    dq_need_post_nl = false;
+                    dq_after_sep = 0;
+                    dq_closed_dq = false;
+                    dq_inner_len = 0;
+                    dq_l1_bracket = false;
+                    dq_require_close = false;
+                    dq_inner_dq = false;
+                    dq_closed_punct = false;
+                    dq_star_pend = 0;
+                    dq_stars = 0;
+                    dq_word_len = 0;
+                    tc_pos = 0;
+                    dq_word = 0;
+                    prev2_ch = prev_ch;
+                    prev_ch = c;
+                    return Decision::Pending;
+                }
                 if (quote == '\'') {
                     const bool is_open_pos =
                         prev_ch == ' ' || prev_ch == '\t' ||
@@ -622,6 +1289,7 @@ struct ThinkCloseLook {
                         is_open_pos) {
                         pending_sq = true;
                         pending_sq_open = is_open_pos;
+                        prev2_ch = prev_ch;
                         prev_ch = c;
                         /* Fail open if budget expires before confirming next byte is !is_ident. */
                         return seen >= kThinkCloseLookMax ? Decision::Close : Decision::Pending;
@@ -629,6 +1297,7 @@ struct ThinkCloseLook {
                 }
                 return Decision::Literal;
             }
+            prev2_ch = prev_ch;
             prev_ch = c;
             return seen >= kThinkCloseLookMax ? Decision::Close : Decision::Pending;
         }
@@ -673,7 +1342,31 @@ struct ThinkCloseLook {
     }
 
     Decision finish_eof() const {
-        if (ticks > 0 && tick_run == ticks) return Decision::Literal;
+        if (ticks > 0 && (fence_open_cand || tick_run == ticks)) return Decision::Literal;
+        if (quote == '"' && dq_start != 0) {
+            if (dq_start == 5 || dq_start == 13) return Decision::Close;
+            if (dq_start == 7 || dq_start == 9)
+                return dq_need_post_nl ? Decision::Literal : Decision::Close;
+            if (dq_start == 8 || dq_start == 10) {
+                if (tc_pos >= 2) return Decision::Literal;
+                if (dq_l1_bracket)
+                    return ((dq_stars > 0 && dq_star_pend != 1) || dq_require_close)
+                               ? Decision::Literal
+                               : Decision::Close;
+                return dq_need_post_nl ? Decision::Literal : Decision::Close;
+            }
+            if (dq_start == 14)
+                return ((f_phase <= 2 && f_run >= fence_len && dq_inner_len == 0) ||
+                        dq_need_post_nl)
+                           ? Decision::Literal
+                           : Decision::Close;
+            if (dq_start == 4)
+                return (dq_after_sep == 2 || (dq_stars > 0 && dq_star_pend != 1) ||
+                        dq_require_close)
+                           ? Decision::Literal
+                           : Decision::Close;
+            return Decision::Literal;
+        }
         if (quote == '\'' && pending_sq) return Decision::Literal;
         if (fence && ticks == 0 && quote == 0 && nl == 1 && f_phase >= 1 && f_run >= fence_len)
             return Decision::Literal;

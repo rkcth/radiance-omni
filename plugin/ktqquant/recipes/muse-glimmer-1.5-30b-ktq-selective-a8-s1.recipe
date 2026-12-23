@@ -1,0 +1,107 @@
+# muse-glimmer-1.5-30b-ktq-selective-a8-s1.recipe -- Selective a8g128 variant S1 (early-8 ffn_down in f16).
+#
+# Activation mode split (ktq_act_of() exact-before-wildcard precedence):
+# - f16:    8 / 364 logical .rad weights (8 / 416 source projections): blk.{0..7}.ffn_down.weight
+#           (early attention-sink bifurcation zone, text kurtosis 3,548..20,870, max_abs 129..354).
+# - a8g128: 356 / 364 logical .rad weights (408 / 416 source projections = 95.77% of trunk GEMM FLOPs),
+#           preserving 52/52 aq_attn, 52/52 aq_o, 52/52 aq_ffn, and 44/52 aq_down KtqAq fusions.
+#
+# Validate recipe and activation metadata overrides (CPU-only):
+#   python3 -B -I tools/ktq_recipe_check.py --arch museglimmer --strict \
+#       --recipe plugins/ktquant/recipes/muse-glimmer-1.5-30b-ktq-selective-a8-s1.recipe \
+#       --act-set ktq.act.*=a8g128 \
+#       --act-set ktq.act.blk.0.ffn_down.weight=f16 --act-set ktq.act.blk.1.ffn_down.weight=f16 \
+#       --act-set ktq.act.blk.2.ffn_down.weight=f16 --act-set ktq.act.blk.3.ffn_down.weight=f16 \
+#       --act-set ktq.act.blk.4.ffn_down.weight=f16 --act-set ktq.act.blk.5.ffn_down.weight=f16 \
+#       --act-set ktq.act.blk.6.ffn_down.weight=f16 --act-set ktq.act.blk.7.ffn_down.weight=f16 \
+#       <level> <checkpoint>
+#
+# Fast metadata restamp from an existing .rad (zero re-quantization; omit --reuse for a fresh build):
+#   rad-convert <checkpoint> [--draft-model <dflash2-assistant-checkpoint>] \
+#       [--reuse <existing-f16.rad> --reuse-only] \
+#       --recipe plugins/ktquant/recipes/muse-glimmer-1.5-30b-ktq-selective-a8-s1.recipe \
+#       --set quantization_config.quant_method=ktq \
+#       --set ktq.act.*=a8g128 \
+#       --set ktq.act.blk.0.ffn_down.weight=f16 --set ktq.act.blk.1.ffn_down.weight=f16 \
+#       --set ktq.act.blk.2.ffn_down.weight=f16 --set ktq.act.blk.3.ffn_down.weight=f16 \
+#       --set ktq.act.blk.4.ffn_down.weight=f16 --set ktq.act.blk.5.ffn_down.weight=f16 \
+#       --set ktq.act.blk.6.ffn_down.weight=f16 --set ktq.act.blk.7.ffn_down.weight=f16 \
+#       --max-ctx 1048576 -o muse-glimmer-1.5-30b-ktq-v1-a8s1.rad
+
+# -- KTQ trunk attention (all 52 layers use a8g128 via ktq.act.*=a8g128)
+blk.*.attn_q.weight                  ktqi  src=<level> codebook=mad
+blk.*.attn_gate.weight               ktqi  src=<level> codebook=mad
+blk.*.attn_k.weight                  ktqi  src=<level> codebook=mad
+blk.*.attn_v.weight                  ktqi  src=<level> codebook=mad
+blk.*.attn_output.weight             ktqi  src=<level> codebook=mad
+
+# -- KTQ trunk MLP gate+up (all 52 layers use a8g128; peak kurtosis 718.6)
+blk.*.ffn_gate_up.weight             ktqi  src=<level> codebook=mad
+
+# -- S1 protected early ffn_down outliers (L00..L07; pair with --set ktq.act.blk.<L>.ffn_down.weight=f16)
+blk.0.ffn_down.weight                ktqi  src=<level> codebook=mad
+blk.1.ffn_down.weight                ktqi  src=<level> codebook=mad
+blk.2.ffn_down.weight                ktqi  src=<level> codebook=mad
+blk.3.ffn_down.weight                ktqi  src=<level> codebook=mad
+blk.4.ffn_down.weight                ktqi  src=<level> codebook=mad
+blk.5.ffn_down.weight                ktqi  src=<level> codebook=mad
+blk.6.ffn_down.weight                ktqi  src=<level> codebook=mad
+blk.7.ffn_down.weight                ktqi  src=<level> codebook=mad
+
+# -- Remaining 44 ffn_down layers (L08..L51; inherit ktq.act.*=a8g128)
+blk.*.ffn_down.weight                ktqi  src=<level> codebook=mad
+
+# -- Vocabulary edges and layer norms (BF16 from checkpoint)
+token_embd.weight                    cast  dtype=bf16
+output.weight                        cast  dtype=bf16
+output_norm.weight                   cast  dtype=bf16
+blk.*.attn_norm.weight               cast  dtype=bf16
+blk.*.attn_post.weight               cast  dtype=bf16
+blk.*.ffn_norm.weight                cast  dtype=bf16
+blk.*.ffn_post.weight                cast  dtype=bf16
+
+# -- Complete 50-layer InternViT vision/video tower (BF16, rad_block_museglimmer_vision_ktq.h)
+v.patch.weight                       cast  dtype=bf16
+v.pos.weight                         cast  dtype=bf16
+v.lnpre.weight                       cast  dtype=bf16
+v.lnpre.bias                         cast  dtype=bf16
+v.blk.*.norm1.weight                 cast  dtype=bf16
+v.blk.*.norm1.bias                   cast  dtype=bf16
+v.blk.*.qkv.weight                   cast  dtype=bf16
+v.blk.*.qkv.bias                     cast  dtype=bf16
+v.blk.*.proj.weight                  cast  dtype=bf16
+v.blk.*.proj.bias                    cast  dtype=bf16
+v.blk.*.norm2.weight                 cast  dtype=bf16
+v.blk.*.norm2.bias                   cast  dtype=bf16
+v.blk.*.fc1.weight                   cast  dtype=bf16
+v.blk.*.fc1.bias                     cast  dtype=bf16
+v.blk.*.fc2.weight                   cast  dtype=bf16
+v.blk.*.fc2.bias                     cast  dtype=bf16
+v.lnpost.weight                      cast  dtype=bf16
+v.lnpost.bias                        cast  dtype=bf16
+v.mlp.fc1.weight                     cast  dtype=bf16
+v.mlp.fc2.weight                     cast  dtype=bf16
+v.proj.weight                        cast  dtype=bf16
+
+# -- Official Muse Glimmer 1.5 DFlash-2 assistant (when --draft-model is passed)
+dflash.draft_head.weight             rtn   codes=u2 zero=u8 group=128 scale=f16 rule=search
+dflash.fc.weight                     rtn   codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.hidden_norm.weight            cast  dtype=f32
+dflash.norm.weight                   cast  dtype=f32
+dflash.sel_proj.weight               cast  dtype=bf16
+dflash.sel_pred                      cast  dtype=bf16
+dflash.sel_succ                      cast  dtype=bf16
+dflash.blk.*.attn_norm.weight        cast  dtype=f32
+dflash.blk.*.ffn_norm.weight         cast  dtype=f32
+dflash.blk.*.attn_q_norm.weight      cast  dtype=f32
+dflash.blk.*.attn_k_norm.weight      cast  dtype=f32
+dflash.blk.*.attn_q.weight           rtn   codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.attn_k.weight           rtn   codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.attn_v.weight           rtn   codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.attn_output.weight      rtn   codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.ffn_gate_up.weight      rtn   codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.ffn_down.weight         rtn   codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.attn_conv_proj.weight   cast  dtype=bf16
+dflash.blk.*.attn_conv_base          cast  dtype=f32
+dflash.blk.*.ffn_conv_proj.weight    cast  dtype=bf16
+dflash.blk.*.ffn_conv_base           cast  dtype=f32

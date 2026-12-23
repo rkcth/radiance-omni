@@ -289,45 +289,134 @@ static inline TensorView make_view(const RadTensor* t) {
 }
 
 __host__ __device__ __forceinline__ int64_t laststride(const TensorView& t) {
-    return t.rank > 0 ? t.stride[t.rank - 1] : 1;
+    if (t.rank == 1u) return t.stride[0];
+    if (t.rank == 2u) return t.stride[1];
+    if (t.rank == 3u) return t.stride[2];
+    if (t.rank == 4u) return t.stride[3];
+    if (t.rank == 5u) return t.stride[4];
+    if (t.rank == 6u) return t.stride[5];
+    return 1;
 }
 
-/* Verbatim libref/ref_common.h:359-373 rowoff, plus strided rank-2 sub-row support when a
- * [T, H*cols] slice has stride[0] > H*cols. */
+/* Verbatim libref/ref_common.h:359-373 rowoff with constant-index unrolling across all
+ * RAD_MAX_RANK (1..6) so nvcc keeps TensorView in constant param memory / registers
+ * (0 B local stack frame on sm_120). */
 __host__ __device__ __forceinline__ int64_t rowoff(const TensorView& t, int64_t r, int64_t cols) {
-    if (t.rank >= 2 && t.shape[t.rank - 1] == cols) {
-        int64_t off = 0;
-        for (int i = static_cast<int>(t.rank) - 2; i >= 0; --i) {
-            const int64_t s = t.shape[i];
-            if (s <= 0) return 0;
-            off += (r % s) * t.stride[i];
-            r /= s;
+    if (t.rank == 1u) return r * cols * t.stride[0];
+    if (t.rank == 2u) {
+        if (t.shape[1] == cols) {
+            return (t.shape[0] > 0) ? ((r % t.shape[0]) * t.stride[0]) : 0;
         }
-        return off;
-    }
-    if (t.rank == 2 && t.shape[1] > cols && (t.shape[1] % cols) == 0) {
-        const int64_t inner = t.shape[1] / cols;
-        return (r / inner) * t.stride[0] + (r % inner) * cols * t.stride[1];
-    }
-    if (t.rank >= 2) {
-        /* Fold trailing dims that span `cols` (e.g., [T, H, D] read as [T, H*D]). */
-        int64_t span = 1;
-        for (int i = static_cast<int>(t.rank) - 1; i >= 0; --i) {
-            span *= t.shape[i];
-            if (span == cols) {
-                int64_t off = 0;
-                for (int j = i - 1; j >= 0; --j) {
-                    const int64_t s = t.shape[j];
-                    if (s <= 0) return 0;
-                    off += (r % s) * t.stride[j];
-                    r /= s;
-                }
-                return off;
-            }
-            if (span > cols) break;
+        if (t.shape[1] > cols && (t.shape[1] % cols) == 0) {
+            const int64_t inner = t.shape[1] / cols;
+            return (r / inner) * t.stride[0] + (r % inner) * cols * t.stride[1];
         }
+        if (t.shape[0] * t.shape[1] == cols) return 0;
+        return r * cols;
     }
-    if (t.rank == 1) return r * cols * t.stride[0];
+    if (t.rank == 3u) {
+        if (t.shape[2] == cols) {
+            if (t.shape[1] <= 0 || t.shape[0] <= 0) return 0;
+            int64_t off = (r % t.shape[1]) * t.stride[1];
+            r /= t.shape[1];
+            off += (r % t.shape[0]) * t.stride[0];
+            return off;
+        }
+        if (t.shape[1] * t.shape[2] == cols) {
+            return (t.shape[0] > 0) ? ((r % t.shape[0]) * t.stride[0]) : 0;
+        }
+        if (t.shape[0] * t.shape[1] * t.shape[2] == cols) return 0;
+        return r * cols;
+    }
+    if (t.rank == 4u) {
+        if (t.shape[3] == cols) {
+            if (t.shape[2] <= 0 || t.shape[1] <= 0 || t.shape[0] <= 0) return 0;
+            int64_t off = (r % t.shape[2]) * t.stride[2];
+            r /= t.shape[2];
+            off += (r % t.shape[1]) * t.stride[1];
+            r /= t.shape[1];
+            off += (r % t.shape[0]) * t.stride[0];
+            return off;
+        }
+        if (t.shape[2] * t.shape[3] == cols) {
+            if (t.shape[1] <= 0 || t.shape[0] <= 0) return 0;
+            int64_t off = (r % t.shape[1]) * t.stride[1];
+            r /= t.shape[1];
+            off += (r % t.shape[0]) * t.stride[0];
+            return off;
+        }
+        if (t.shape[1] * t.shape[2] * t.shape[3] == cols) {
+            return (t.shape[0] > 0) ? ((r % t.shape[0]) * t.stride[0]) : 0;
+        }
+        if (t.shape[0] * t.shape[1] * t.shape[2] * t.shape[3] == cols) return 0;
+        return r * cols;
+    }
+    if (t.rank == 5u) {
+        if (t.shape[4] == cols) {
+            if (t.shape[3] <= 0 || t.shape[2] <= 0 || t.shape[1] <= 0 || t.shape[0] <= 0) return 0;
+            int64_t off = (r % t.shape[3]) * t.stride[3]; r /= t.shape[3];
+            off += (r % t.shape[2]) * t.stride[2]; r /= t.shape[2];
+            off += (r % t.shape[1]) * t.stride[1]; r /= t.shape[1];
+            off += (r % t.shape[0]) * t.stride[0];
+            return off;
+        }
+        if (t.shape[3] * t.shape[4] == cols) {
+            if (t.shape[2] <= 0 || t.shape[1] <= 0 || t.shape[0] <= 0) return 0;
+            int64_t off = (r % t.shape[2]) * t.stride[2]; r /= t.shape[2];
+            off += (r % t.shape[1]) * t.stride[1]; r /= t.shape[1];
+            off += (r % t.shape[0]) * t.stride[0];
+            return off;
+        }
+        if (t.shape[2] * t.shape[3] * t.shape[4] == cols) {
+            if (t.shape[1] <= 0 || t.shape[0] <= 0) return 0;
+            int64_t off = (r % t.shape[1]) * t.stride[1]; r /= t.shape[1];
+            off += (r % t.shape[0]) * t.stride[0];
+            return off;
+        }
+        if (t.shape[1] * t.shape[2] * t.shape[3] * t.shape[4] == cols) {
+            return (t.shape[0] > 0) ? ((r % t.shape[0]) * t.stride[0]) : 0;
+        }
+        if (t.shape[0] * t.shape[1] * t.shape[2] * t.shape[3] * t.shape[4] == cols) return 0;
+        return r * cols;
+    }
+    if (t.rank == 6u) {
+        if (t.shape[5] == cols) {
+            if (t.shape[4] <= 0 || t.shape[3] <= 0 || t.shape[2] <= 0 ||
+                t.shape[1] <= 0 || t.shape[0] <= 0) return 0;
+            int64_t off = (r % t.shape[4]) * t.stride[4]; r /= t.shape[4];
+            off += (r % t.shape[3]) * t.stride[3]; r /= t.shape[3];
+            off += (r % t.shape[2]) * t.stride[2]; r /= t.shape[2];
+            off += (r % t.shape[1]) * t.stride[1]; r /= t.shape[1];
+            off += (r % t.shape[0]) * t.stride[0];
+            return off;
+        }
+        if (t.shape[4] * t.shape[5] == cols) {
+            if (t.shape[3] <= 0 || t.shape[2] <= 0 || t.shape[1] <= 0 || t.shape[0] <= 0) return 0;
+            int64_t off = (r % t.shape[3]) * t.stride[3]; r /= t.shape[3];
+            off += (r % t.shape[2]) * t.stride[2]; r /= t.shape[2];
+            off += (r % t.shape[1]) * t.stride[1]; r /= t.shape[1];
+            off += (r % t.shape[0]) * t.stride[0];
+            return off;
+        }
+        if (t.shape[3] * t.shape[4] * t.shape[5] == cols) {
+            if (t.shape[2] <= 0 || t.shape[1] <= 0 || t.shape[0] <= 0) return 0;
+            int64_t off = (r % t.shape[2]) * t.stride[2]; r /= t.shape[2];
+            off += (r % t.shape[1]) * t.stride[1]; r /= t.shape[1];
+            off += (r % t.shape[0]) * t.stride[0];
+            return off;
+        }
+        if (t.shape[2] * t.shape[3] * t.shape[4] * t.shape[5] == cols) {
+            if (t.shape[1] <= 0 || t.shape[0] <= 0) return 0;
+            int64_t off = (r % t.shape[1]) * t.stride[1]; r /= t.shape[1];
+            off += (r % t.shape[0]) * t.stride[0];
+            return off;
+        }
+        if (t.shape[1] * t.shape[2] * t.shape[3] * t.shape[4] * t.shape[5] == cols) {
+            return (t.shape[0] > 0) ? ((r % t.shape[0]) * t.stride[0]) : 0;
+        }
+        if (t.shape[0] * t.shape[1] * t.shape[2] * t.shape[3] * t.shape[4] * t.shape[5] == cols) return 0;
+        return r * cols;
+    }
     return r * cols;
 }
 
@@ -346,15 +435,59 @@ static inline bool is_contig_tensor(const RadTensor* t) {
 }
 
 __host__ __device__ __forceinline__ int64_t offlin(const TensorView& t, int64_t lin) {
-    if (t.rank == 0) return lin;
-    int64_t off = 0;
-    for (int i = static_cast<int>(t.rank) - 1; i >= 0; --i) {
-        const int64_t s = t.shape[i];
-        if (s <= 0) return 0;
-        off += (lin % s) * t.stride[i];
-        lin /= s;
+    if (t.rank == 0u) return lin;
+    if (t.rank == 1u) {
+        return (t.shape[0] > 0) ? ((lin % t.shape[0]) * t.stride[0]) : 0;
     }
-    return off;
+    if (t.rank == 2u) {
+        if (t.shape[1] <= 0 || t.shape[0] <= 0) return 0;
+        int64_t off = (lin % t.shape[1]) * t.stride[1];
+        lin /= t.shape[1];
+        off += (lin % t.shape[0]) * t.stride[0];
+        return off;
+    }
+    if (t.rank == 3u) {
+        if (t.shape[2] <= 0 || t.shape[1] <= 0 || t.shape[0] <= 0) return 0;
+        int64_t off = (lin % t.shape[2]) * t.stride[2];
+        lin /= t.shape[2];
+        off += (lin % t.shape[1]) * t.stride[1];
+        lin /= t.shape[1];
+        off += (lin % t.shape[0]) * t.stride[0];
+        return off;
+    }
+    if (t.rank == 4u) {
+        if (t.shape[3] <= 0 || t.shape[2] <= 0 || t.shape[1] <= 0 || t.shape[0] <= 0) return 0;
+        int64_t off = (lin % t.shape[3]) * t.stride[3];
+        lin /= t.shape[3];
+        off += (lin % t.shape[2]) * t.stride[2];
+        lin /= t.shape[2];
+        off += (lin % t.shape[1]) * t.stride[1];
+        lin /= t.shape[1];
+        off += (lin % t.shape[0]) * t.stride[0];
+        return off;
+    }
+    if (t.rank == 5u) {
+        if (t.shape[4] <= 0 || t.shape[3] <= 0 || t.shape[2] <= 0 ||
+            t.shape[1] <= 0 || t.shape[0] <= 0) return 0;
+        int64_t off = (lin % t.shape[4]) * t.stride[4]; lin /= t.shape[4];
+        off += (lin % t.shape[3]) * t.stride[3]; lin /= t.shape[3];
+        off += (lin % t.shape[2]) * t.stride[2]; lin /= t.shape[2];
+        off += (lin % t.shape[1]) * t.stride[1]; lin /= t.shape[1];
+        off += (lin % t.shape[0]) * t.stride[0];
+        return off;
+    }
+    if (t.rank == 6u) {
+        if (t.shape[5] <= 0 || t.shape[4] <= 0 || t.shape[3] <= 0 ||
+            t.shape[2] <= 0 || t.shape[1] <= 0 || t.shape[0] <= 0) return 0;
+        int64_t off = (lin % t.shape[5]) * t.stride[5]; lin /= t.shape[5];
+        off += (lin % t.shape[4]) * t.stride[4]; lin /= t.shape[4];
+        off += (lin % t.shape[3]) * t.stride[3]; lin /= t.shape[3];
+        off += (lin % t.shape[2]) * t.stride[2]; lin /= t.shape[2];
+        off += (lin % t.shape[1]) * t.stride[1]; lin /= t.shape[1];
+        off += (lin % t.shape[0]) * t.stride[0];
+        return off;
+    }
+    return lin;
 }
 
 /* Verbatim libref/ref_gemm.h:26-36 row_stride for 2D matrix views [rows, cols]. */

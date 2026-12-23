@@ -1940,4 +1940,90 @@ TEST(the_muse_dflash_drafter_reads_its_own_yarn_keys) {
     }
 }
 
+TEST(museglimmer_supports_control_vectors_and_cast_v3) {
+    MetaKV mk = muse_meta();
+    RadArchProbe pr{};
+    REQUIRE_EQ(museglimmer::probe(mk.meta(), &pr), RAD_OK);
+    CHECK_EQ(pr.control_vector_ok, 1);
+
+    const RadChatFormat* cf = museglimmer::chat_format(mk.meta());
+    REQUIRE(cf != nullptr);
+    CHECK_EQ(cf->args_form, (uint32_t)RAD_CHAT_ARGS_MUSE);
+    CHECK_EQ(cf->n_reasoning_breaks, 0u);
+
+    const int64_t L = mk.meta()->n_layers;
+    const int64_t E = mk.meta()->n_embd;
+
+    /* 1. HcProject (control vector projection/addition). */
+    {
+        std::vector<float> dirs((size_t)(L * E), 0.125f);
+        std::vector<float> scales((size_t)L, 0.0f);
+        scales[0] = 0.5f;   /* HcProject skips layer <= 0 */
+        scales[1] = 1.0f;
+        scales[3] = -0.25f;
+        RadControlVector cv{};
+        cv.dir = dirs.data();
+        cv.scales = scales.data();
+        cv.n_layers = L;
+        cv.n_embd = E;
+
+        RadBuilder b;
+        RadBuildCtx ctx = muse_ctx(0, 1);
+        ctx.cvec = &cv;
+        REQUIRE_EQ(museglimmer::declare(&b, mk.meta(), &ctx), RAD_OK);
+        CHECK_EQ(count_op(b, "hc_project"), 2);
+
+        auto pk = kit(b, { 1 }, {});
+        pk->b.control_vector = 1;
+        auto ps = run_passes(b, museglimmer::step, { pk.get() }, 0, 1);
+        REQUIRE_EQ(ps.size(), (size_t)1);
+        CHECK(ps[0]->step_fail.empty());
+        CHECK_EQ(count_issued(issued_ops(b, *ps[0]), "hc_project"), 2);
+
+        pk->b.control_vector = 0;
+        auto ps0 = run_passes(b, museglimmer::step, { pk.get() }, 0, 1);
+        CHECK_EQ(count_issued(issued_ops(b, *ps0[0]), "hc_project"), 0);
+    }
+
+    /* 2. Omni HATS/CAST v3+ routing & additive steering. */
+    {
+        const int64_t n_routes = 2, n_experts = 2, max_slots = 256;
+        std::vector<float>   cast_dir((size_t)(L * n_experts * E), 0.1f);
+        std::vector<float>   cast_router((size_t)((1 + n_routes) * E + 2 * n_routes), 0.1f);
+        std::vector<int32_t> cast_rmap((size_t)(n_routes * 3), 0);
+        std::vector<int32_t> cast_seq((size_t)(max_slots + 4096), 0);
+
+        RadControlVector cv{};
+        cv.n_layers          = L;
+        cv.n_embd            = E;
+        cv.cast_dir          = cast_dir.data();
+        cv.cast_router       = cast_router.data();
+        cv.cast_rmap         = cast_rmap.data();
+        cv.cast_seq_route    = cast_seq.data();
+        cv.cast_router_layer = 2;
+        cv.cast_n_routes     = n_routes;
+        cv.cast_n_experts    = n_experts;
+        cv.cast_max_slots    = max_slots;
+        cv.cast_first        = 2;
+        cv.cast_last         = L - 1;
+        cv.cast_min_margin   = 0.05f;
+        cv.cast_flags        = 1u;
+
+        RadBuilder b;
+        RadBuildCtx ctx = muse_ctx(0, 1);
+        ctx.cvec = &cv;
+        REQUIRE_EQ(museglimmer::declare(&b, mk.meta(), &ctx), RAD_OK);
+        CHECK_EQ(count_op(b, "hc_cast_route"), 1);
+        CHECK_EQ(count_op(b, "hc_cast_add"), (int)(L - 2));
+
+        auto pk = kit(b, { 1 }, {});
+        pk->b.control_vector = 8;
+        auto ps = run_passes(b, museglimmer::step, { pk.get() }, 0, 1);
+        REQUIRE_EQ(ps.size(), (size_t)1);
+        CHECK(ps[0]->step_fail.empty());
+        CHECK_EQ(count_issued(issued_ops(b, *ps[0]), "hc_cast_route"), 1);
+        CHECK_EQ(count_issued(issued_ops(b, *ps[0]), "hc_cast_add"), (int)(L - 2));
+    }
+}
+
 RAD_TEST_MAIN()

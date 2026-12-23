@@ -604,8 +604,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--skillpacks-src", type=Path, required=True, help="Source skillpacks/ directory.")
     ap.add_argument("--out-dir", type=Path, required=True, help="Output directory receiving coproc_kb/ and skillpacks/.")
     ap.add_argument("--output-tar", type=Path, default=None, help="Optional deterministic omni_kb_bundle.tar.gz path.")
-    ap.add_argument("--expect-docs", type=int, default=38031, help="Fail if total unique docs differs (0 disables).")
-    ap.add_argument("--expect-edges", type=int, default=58185, help="Fail if total unique edges differs (0 disables).")
+    ap.add_argument("--expect-docs", type=int, default=38406, help="Fail if total unique docs differs (0 disables).")
+    ap.add_argument("--expect-edges", type=int, default=84814, help="Fail if total unique edges differs (0 disables).")
     args = ap.parse_args(argv)
 
     summary = consolidate_kb(

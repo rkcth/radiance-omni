@@ -1,0 +1,75 @@
+# qwen35-27b-ktq.recipe -- Qwen 3.5 / 3.8 27B dense (64 layers, 3:1 GDN / Full Attention)
+# over a KTQ output level <level>.
+#
+#   python3 -B -I tools/ktq_level_stamp.py <level>        # once, before converting
+#   python3 -B -I tools/ktq_recipe_check.py --arch qwen35 \
+#       --recipe plugins/ktquant/recipes/qwen35-27b-ktq.recipe <level> <checkpoint>
+#   rad-convert <checkpoint> --recipe plugins/ktquant/recipes/qwen35-27b-ktq.recipe \
+#       --set quantization_config.quant_method=ktq \
+#       -o qwen35-27b-ktq.rad
+#
+# Quantized as ktqi (codebook mad, from <level>):
+# - Trunk full-attention (attn_qg, attn_k, attn_v, attn_output), GDN (ssm_qkv, ssm_z, ssm_out),
+#   and dense MLP (ffn_gate_up, ffn_down).
+# - Output head (output.weight) and native MTP head (virtual layer blk.64.* + mtp.fc.weight)
+#   when present in the checkpoint and <level>.
+# Kept as BF16 / F32 from the checkpoint:
+# - GDN a/b projections (ssm_a, ssm_b), conv1d, A_log, dt_bias, layer norms, and token embeddings.
+# - Vision and video tower (v.*) in BF16 (omit v.* rules for a text-only container).
+
+# -- KTQ trunk linears and dense MLP (also covers native MTP virtual layer blk.64.*)
+blk.*.attn_qg.weight             ktqi  src=<level> codebook=mad
+blk.*.attn_k.weight              ktqi  src=<level> codebook=mad
+blk.*.attn_v.weight              ktqi  src=<level> codebook=mad
+blk.*.attn_output.weight         ktqi  src=<level> codebook=mad
+blk.*.ssm_qkv.weight             ktqi  src=<level> codebook=mad
+blk.*.ssm_z.weight               ktqi  src=<level> codebook=mad
+blk.*.ssm_out.weight             ktqi  src=<level> codebook=mad
+blk.*.ffn_gate_up.weight         ktqi  src=<level> codebook=mad
+blk.*.ffn_down.weight            ktqi  src=<level> codebook=mad
+
+# -- Output head as ktqi (e.g. K6-K8 in <level>)
+output.weight                    ktqi  src=<level> codebook=mad
+
+# -- Native MTP root weights (when present in checkpoint)
+mtp.fc.weight                    ktqi  src=<level> codebook=mad
+mtp.norm.weight                  cast   dtype=f32
+mtp.pre_fc_norm_hidden.weight    cast   dtype=f32
+mtp.pre_fc_norm_embedding.weight cast   dtype=f32
+
+# -- Plain checkpoint floats (norms f32, GDN conv/a/b bf16, embeddings bf16)
+blk.*.attn_norm.weight           cast   dtype=f32
+blk.*.ffn_norm.weight            cast   dtype=f32
+blk.*.ssm_norm.weight            cast   dtype=f32
+blk.*.attn_q_norm.weight         cast   dtype=f32
+blk.*.attn_k_norm.weight         cast   dtype=f32
+blk.*.ssm_conv1d.weight          cast   dtype=bf16
+blk.*.ssm_a_log                  cast   dtype=f32
+blk.*.ssm_dt.bias                cast   dtype=f32
+blk.*.ssm_a.weight               cast   dtype=bf16
+blk.*.ssm_b.weight               cast   dtype=bf16
+token_embd.weight                cast   dtype=bf16
+output_norm.weight               cast   dtype=f32
+
+# -- Vision and video tower BF16 rows (<arch/rad_block_vit.h>)
+v.patch.weight                   cast   dtype=bf16
+v.patch.bias                     cast   dtype=bf16
+v.pos.weight                     cast   dtype=bf16
+v.blk.*.norm1.weight             cast   dtype=bf16
+v.blk.*.norm1.bias               cast   dtype=bf16
+v.blk.*.qkv.weight               cast   dtype=bf16
+v.blk.*.qkv.bias                 cast   dtype=bf16
+v.blk.*.proj.weight              cast   dtype=bf16
+v.blk.*.proj.bias                cast   dtype=bf16
+v.blk.*.norm2.weight             cast   dtype=bf16
+v.blk.*.norm2.bias               cast   dtype=bf16
+v.blk.*.fc1.weight               cast   dtype=bf16
+v.blk.*.fc1.bias                 cast   dtype=bf16
+v.blk.*.fc2.weight               cast   dtype=bf16
+v.blk.*.fc2.bias                 cast   dtype=bf16
+v.merger.norm.weight             cast   dtype=bf16
+v.merger.norm.bias               cast   dtype=bf16
+v.merger.fc1.weight              cast   dtype=bf16
+v.merger.fc1.bias                cast   dtype=bf16
+v.merger.fc2.weight              cast   dtype=bf16
+v.merger.fc2.bias                cast   dtype=bf16

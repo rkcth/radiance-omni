@@ -328,13 +328,16 @@ int Engine::run_server() {
     d.loop_breaker_stats = [this] {
         const LoopBreakerStats s = loop_breaker_stats();
         server::LoopBreakerCounters c;
-        c.on        = s.enabled;
-        c.mode      = s.mode;
-        c.c2_exit   = s.c2_exit;
-        c.c1_stage1 = s.c1_stage1;
-        c.c1_stage2 = s.c1_stage2;
-        c.c2_nudge  = s.c2_nudge;
-        c.c2_stage2 = s.c2_stage2;
+        c.on                  = s.enabled;
+        c.mode                = s.mode;
+        c.c2_exit             = s.c2_exit;
+        c.c1_stage1           = s.c1_stage1;
+        c.c1_stage2           = s.c1_stage2;
+        c.c2_nudge            = s.c2_nudge;
+        c.c2_stage2           = s.c2_stage2;
+        c.think_loop_on       = s.think_loop_enabled;
+        c.think_loop_triggers = s.think_loop_triggers;
+        c.think_loop_exits    = s.think_loop_exits;
         return c;
     };
     d.save_prefix_cache = [this](const std::string& path,
@@ -367,6 +370,9 @@ int Engine::run_server() {
         d.control_vector.cast_suppress_steer_on_tools = [this] {
             return cast_cfg_.suppress_steer_on_tools;
         };
+        d.control_vector.hats_route_sampling = [this] {
+            return cvec_.has_cast() && cast_cfg_.route_sampling;
+        };
         d.control_vector.cast_salt   = [this] { return cvec_.cast_salt; };
         d.control_vector.json        = [this] { return cvec_json(); };
         if (cvec_slotted()) {
@@ -394,6 +400,9 @@ int Engine::run_server() {
     }
 
 #ifdef RAD_OMNI_ONLY
+    d.control_vector.hats_tools_neutral = [this] {
+        return rad::omni::hats_tools_neutral_effective(cfg_);
+    };
     if (coproc_rt_.enabled()) {
         d.coproc.enabled = [this] { return coproc_rt_.enabled(); };
         d.coproc.has_tag = [this](std::string_view tag) { return coproc_rt_.has_tag(tag); };
@@ -634,10 +643,18 @@ int Engine::run_server() {
         GenSampling stated;
         std::string src;
         o.default_sampling =
-            resolve_sampling_defaults(meta_, file_ != nullptr, cfg_, &stated, &src);
+            resolve_sampling_defaults(meta_, file_ != nullptr, cfg_, &stated, &src,
+                                      &o.server_sampling_explicit_mask);
         for (const GenFieldSource& f : gen_sampling_sources(stated, src, o.default_sampling, cfg_))
             decide(f.flag, f.value, f.why);
     }
+#ifdef RAD_OMNI_ONLY
+    if (const rad::omni::ModelDefaultProfile* prof = rad::omni::match_model_profile(
+            meta_.arch_id ? meta_.arch_id : "", meta_.name ? meta_.name : "",
+            rad::omni::effective_model_gqa(meta_.n_head, meta_.n_head_kv, cfg_.tp))) {
+        o.omni_profile_id = prof->profile_id;
+    }
+#endif
     if (cfg_.served_model_name.empty())
         decide("--served-model-name", o.model_id,
                meta_.name && *meta_.name ? "the name the container states"

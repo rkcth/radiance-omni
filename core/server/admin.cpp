@@ -633,8 +633,11 @@ HttpResponse Server::handle_server_info(const HttpRequest& req) {
         lbj["c2_exit"]         = lb.c2_exit;
         lbj["c1_stage1_total"] = lb.c1_stage1;
         lbj["c1_stage2_total"] = lb.c1_stage2;
-        lbj["c2_nudge_total"]  = lb.c2_nudge;
-        lbj["c2_stage2_total"] = lb.c2_stage2;
+        lbj["c2_nudge_total"]            = lb.c2_nudge;
+        lbj["c2_stage2_total"]           = lb.c2_stage2;
+        lbj["think_loop_enabled"]        = lb.think_loop_on;
+        lbj["think_loop_triggers_total"] = lb.think_loop_triggers;
+        lbj["think_loop_exits_total"]    = lb.think_loop_exits;
         if (o.contains("engine") && o["engine"].is_object()) {
             o["engine"]["loop_breaker"] = lbj;
         }

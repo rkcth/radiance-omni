@@ -1,0 +1,89 @@
+# ling-31-air-vl-ktq-v.recipe -- LingSante-3.1-air-VL with BF16 vision tower rows over an
+# exllamav3 KTQ output level <level>.
+#
+#   tools/ktq_level_stamp.py <level>        # once, before converting
+#   tools/ktq_recipe_check.py \
+#       --recipe plugins/ktquant/recipes/ling-31-air-vl-ktq-v.recipe <level> <checkpoint>
+#   rad-convert <checkpoint> --arch bailinghybrid \
+#       --recipe plugins/ktquant/recipes/ling-31-air-vl-ktq-v.recipe \
+#       --set quantization_config.quant_method=ktq \
+#       -o ling-31-air-vl-ktq-v.rad
+#
+# The text trunk and routed experts match ling-31-air-vl-ktq.recipe. The 21 v.* rows copy
+# the complete LingSante-3.1-air-VL BF16 vision tower (model.visual.* and linear_proj.{0,2}.*).
+# Note: KTQI MoE ABI v5 routed experts apply pre-SiLU swiglu_clamped (limit 4.0 on layers
+# 35..41) while the BF16 shared expert applies post-SiLU swiglu_step; verify wikitext-2 KL
+# against the BF16 reference on layers 35..41.
+#
+# Recommended performance tuning at conversion time:
+# - Stamp `a8g128` activation metadata (`--set ktq.act.<weight>=a8g128`) on every KTQ dense trunk
+#   weight (matching each shared-input group: `attn_qkvfg`, or `attn_qkv` + `attn_fg`, or
+#   `attn_qkv` + `attn_forget` + `attn_gate`; plus `attn_output`, `attn_q`, dense L0..L1
+#   `ffn_gate_up` / `ffn_down`, and optional KTQ `ffn_*_shexp`). Without `a8g128`, dense KTQ GEMMs
+#   fall back to two-pass F16 `nt_pass` (25-45% slower short/medium prefill). `bailing_ktq` enables
+#   `int8_verify = 1` (M >= 17) and coexists with TP2 `ar_rmsnorm` on M = 2..16.
+# - Fuse KDA input projections into 3-way `attn_qkvfg` where the level provides `attention.qkvfg_proj`
+#   (or identical `suh` across qkv/f/g) to eliminate 70 extra dense GEMM launches per step across the
+#   35 KDA layers.
+
+# -- KTQ trunk and routed experts (from <level>)
+# Optional KDA fusions (default below keeps attn_qkv + attn_forget + attn_gate unfused):
+# - 3-way fused qkv|f|g (recommended): replace attn_qkv + attn_forget + attn_gate with
+#   blk.*.attn_qkvfg.weight ktqi src=<level> codebook=mad
+#   (requires attention.qkvfg_proj or identical suh across qkv_proj, f_proj, and g_proj).
+# - 2-way stacked f|g: replace attn_forget + attn_gate with
+#   blk.*.attn_fg.weight ktqi src=<level> codebook=mad
+blk.*.attn_qkv.weight            ktqi  src=<level> codebook=mad
+blk.*.attn_q.weight              ktqi  src=<level> codebook=mad
+blk.*.attn_forget.weight         ktqi  src=<level> codebook=mad
+blk.*.attn_gate.weight           ktqi  src=<level> codebook=mad
+blk.*.attn_output.weight         ktqi  src=<level> codebook=mad
+blk.*.ffn_gate_up.weight         ktqi  src=<level> codebook=mad
+blk.*.ffn_down.weight            ktqi  src=<level> codebook=mad
+blk.*.ffn_gate_up_exps.*.weight  ktqi  src=<level> codebook=mad
+blk.*.ffn_down_exps.*.weight     ktqi  src=<level> codebook=mad
+output.weight                    ktqi  src=<level> codebook=mad
+
+# -- Plain BF16 / F32 weights from the checkpoint
+blk.*.attn_norm.weight           cast   dtype=f32
+blk.*.ffn_norm.weight            cast   dtype=f32
+blk.*.attn_beta.weight           cast   dtype=bf16
+blk.*.ssm_conv.weight            cast   dtype=bf16
+blk.*.ssm_a                      cast   dtype=f32
+blk.*.ssm_dt_bias                cast   dtype=f32
+blk.*.ssm_norm.weight            cast   dtype=f32
+blk.*.attn_kv_a.weight           cast   dtype=bf16
+blk.*.attn_kv_a_norm.weight      cast   dtype=f32
+blk.*.attn_kv_b.weight           cast   dtype=bf16
+blk.*.attn_head_gate.weight      cast   dtype=bf16
+blk.*.glm_router.weight          cast   dtype=f32
+blk.*.glm_router.correction      cast   dtype=f32
+# Optional KTQ shared experts: set ffn_gate_up_shexp / ffn_down_shexp to
+# ktqi src=<level> codebook=mad (supports mlp.shared_experts.* and mlp.shared_expert.*).
+blk.*.ffn_gate_up_shexp.weight   cast   dtype=bf16
+blk.*.ffn_down_shexp.weight      cast   dtype=bf16
+token_embd.weight                cast   dtype=bf16
+output_norm.weight               cast   dtype=f32
+
+# -- Vision tower BF16 rows (model.visual.*)
+v.patch.weight                   cast   dtype=bf16
+v.patch.bias                     cast   dtype=bf16
+v.pos.weight                     cast   dtype=bf16
+v.blk.*.norm1.weight             cast   dtype=bf16
+v.blk.*.norm1.bias               cast   dtype=bf16
+v.blk.*.qkv.weight               cast   dtype=bf16
+v.blk.*.qkv.bias                 cast   dtype=bf16
+v.blk.*.proj.weight              cast   dtype=bf16
+v.blk.*.proj.bias                cast   dtype=bf16
+v.blk.*.norm2.weight             cast   dtype=bf16
+v.blk.*.norm2.bias               cast   dtype=bf16
+v.blk.*.fc1.weight               cast   dtype=bf16
+v.blk.*.fc1.bias                 cast   dtype=bf16
+v.blk.*.fc2.weight               cast   dtype=bf16
+v.blk.*.fc2.bias                 cast   dtype=bf16
+v.merger.norm.weight             cast   dtype=bf16
+v.merger.norm.bias               cast   dtype=bf16
+v.linear_proj.0.weight           cast   dtype=bf16
+v.linear_proj.0.bias             cast   dtype=bf16
+v.linear_proj.2.weight           cast   dtype=bf16
+v.linear_proj.2.bias             cast   dtype=bf16

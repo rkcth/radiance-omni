@@ -516,6 +516,8 @@ struct CastRuntimeConfig {
     bool    per_token_route        = false;
     int32_t post_tool_token        = -1;
     bool    report_route_to_sink   = false;  /* publish prefill route to Request::sink for route-coupled TTC */
+    bool    route_sampling         = false;  /* OMNI-ONLY: readback prefill route to apply HATS per-route sampling */
+    bool    track_loop_base_route  = false;  /* OMNI-ONLY: readback prefill route so Stage-1 loop steer can restore */
     bool    suppress_steer_on_tools = false; /* opt-in Guard 1: bypass CAST steer when Request::cast_suppress_steer */
     bool    suspend_in_code_fences  = false; /* opt-in Guard 2: suspend OUTPUT steering inside code fences / <tool_call> */
     std::shared_ptr<const CastFenceVocab> fence_vocab;
@@ -523,6 +525,10 @@ struct CastRuntimeConfig {
      * (non-owning pointers into Engine's fixed arrays; null when OFF => 0% overhead). */
     const float*    softshield_by_card  = nullptr;
     const uint64_t* softshield_card_seq = nullptr;
+    /* OMNI-ONLY: Thinking-Only Soft Loop Breaker Stage-1 brevity-expert steering phase override
+     * per card (`0 = inactive`, `2 = THINK_EARLY`, `3 = THINK_LATE`; null when OFF => 0 overhead). */
+    const int32_t*  think_loop_steer_phase_by_card = nullptr;
+    const uint64_t* think_loop_steer_seq_by_card   = nullptr;
     /* HATS Phase 2: opt-in 4-bit turn-context route masks & factorized dual-slot OUTPUT_ROUTE
      * persistence (all false/null by default -> 100% bit-exact legacy d_cast_on_rows!). */
     bool                             has_route_ctx_masks     = false;
@@ -616,13 +622,14 @@ struct StepEntry {
 /* Deferred CAST route publication event: stores sequence id rather than raw Request::sink*
  * so publication under Scheduler::mu_ cannot race request cancellation/retirement. */
 struct CastRouteEvent {
-    int32_t  card               = -1;
-    uint64_t req_id             = 0;
-    bool     notify_sink        = false;
-    bool     cache_output_route = false;
-    bool     log_route          = true;
-    uint64_t last_user_hash     = 0;
-    uint8_t  turn_ctx           = 0;
+    int32_t  card                 = -1;
+    uint64_t req_id               = 0;
+    bool     notify_sink          = false;
+    bool     cache_output_route   = false;
+    bool     log_route            = true;
+    uint64_t last_user_hash       = 0;
+    uint8_t  turn_ctx             = 0;
+    bool     apply_route_sampling = false;
 };
 
 struct StepPlan {
@@ -738,6 +745,7 @@ public:
      * order; null for another batch (an encoder pass). What a streamed group's prefill stage
      * copies is read from their tables (kvstream/stage.h, "Volume"). */
     const std::vector<uint64_t>* step_seqs(const RadBatch* b) const;
+    const std::vector<int32_t>*  step_seq_ctx(const RadBatch* b) const;
     /* Exact host-side identity flag for `b`'s out_ids (rad_batch_out_ids_identity). */
     bool out_ids_identity(const RadBatch* b) const;
 
@@ -876,6 +884,7 @@ private:
         std::vector<int32_t>                      kv_used_max_h;
         /* The build's sequences in row order (step_seqs); none for an encoder pass. */
         std::vector<uint64_t>                     seqs;
+        std::vector<int32_t>                      seq_ctx;
         bool                                      has_seqs = false;
         bool                                      out_ids_identity = false;
     };
@@ -938,6 +947,19 @@ private:
     std::vector<BtMirror> bt_mirror_;
     /* This build's upload ranges, host-side, until build() writes them behind the payload. */
     std::vector<RadCopyRange> ranges_;
+    /* Deferred covered-ring KV gate transitions: applied only after all rank uploads + derivations
+     * succeed in build(), preventing premature mutation on build failure. */
+    struct PendingCov {
+        int32_t group = 0;
+        bool    reset_ident = false;
+        bool    set_gate = false;
+        bool    gate_val = false;
+        bool    note_past = false;
+        int     past_slot = 0;
+        bool    past_val = false;
+    };
+    std::vector<PendingCov> pending_cov_;
+    std::vector<uint8_t>    cov_seen_;
     int64_t pay_words_ = 0;   /* payload build_groups wrote, in int32 words */
     void forget_tables();
     int64_t last_n_seq_ = 0;
@@ -1006,7 +1028,7 @@ private:
     /* Reserve `need` bytes of the ring, waiting for old uploads when it is full. */
     int  reserve(int64_t need, int64_t* off);
     int  run_derivations(const StepPlan& plan, Set& s, int64_t n_out, int32_t ckpt_cut);
-    int  build_groups(const StepPlan& plan, const IKVManager& kv, Set& s, Out& o,
+    int  build_groups(const StepPlan& plan, const IKVManager& kv, Set& s, Out& o, int step,
                       uint64_t* bad_seq = nullptr);
 };
 

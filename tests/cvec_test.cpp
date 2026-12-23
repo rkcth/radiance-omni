@@ -1976,8 +1976,11 @@ TEST(cast_think_exit_zero_kv_loader_boost_grammar_and_pid_rollback) {
     CHECK(std::fabs(rad::cast_think_exit_boost(c_pc, true, 13568, 0.0f, 1.0f, 13568, 16384) - 2.0f) < 1e-4f);
     CHECK(std::fabs(rad::cast_think_exit_boost(c_pc, true, 13696, 0.0f, 1.0f, 13696, 16384) - 8.0f) < 1e-4f);
     CHECK(std::fabs(rad::cast_think_exit_boost(c_pc, true, 13824, 0.0f, 1.0f, 13824, 16384) - 14.0f) < 1e-4f);
-    /* Tiny max_tokens <= reserve_output_tokens or unlimited (0) does NOT fire reserve ramp. */
-    CHECK_EQ(rad::cast_think_exit_boost(c_pc, true, 2000, 0.0f, 1.0f, 2000, 2048), 0.0f);
+    /* Short budget 256 <= max_tokens <= reserve_output_tokens scales reserve smoothly (v3.1.0
+     * Fix 1: eff_reserve = 1024 -> saturates at 14.0f); tiny max_tokens (< 256) or unlimited (0)
+     * does NOT fire reserve ramp. */
+    CHECK(std::fabs(rad::cast_think_exit_boost(c_pc, true, 2000, 0.0f, 1.0f, 2000, 2048) - 14.0f) < 1e-4f);
+    CHECK_EQ(rad::cast_think_exit_boost(c_pc, true, 120, 0.0f, 1.0f, 120, 128), 0.0f);
     CHECK_EQ(rad::cast_think_exit_boost(c_pc, true, 15000, 0.0f, 1.0f, 15000, 0), 0.0f);
 
     /* 7. Grammar / -inf / NaN mask protection + TP vocab-shard bounds. */

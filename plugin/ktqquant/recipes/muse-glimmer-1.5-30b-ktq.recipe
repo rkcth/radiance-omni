@@ -1,0 +1,94 @@
+# muse-glimmer-1.5-30b-ktq.recipe -- Meta Muse Glimmer 1.5 30B dense (52 layers) over a KTQ level <level>.
+#
+#   python3 -B -I tools/ktq_level_stamp.py <level>        # once, before converting
+#   python3 -B -I tools/ktq_recipe_check.py --arch museglimmer --strict \
+#       --recipe plugins/ktquant/recipes/muse-glimmer-1.5-30b-ktq.recipe <level> <checkpoint>
+#   rad-convert <checkpoint> [--draft-model <dflash2-assistant-checkpoint>] \
+#       --recipe plugins/ktquant/recipes/muse-glimmer-1.5-30b-ktq.recipe \
+#       --set quantization_config.quant_method=ktq \
+#       --max-ctx 1048576 -o muse-glimmer-1.5-30b-ktq-v1.rad
+#
+# Quantized as ktqi (codebook mad, from <level>):
+# - All 52 trunk layers: attention (attn_q, attn_gate, attn_k, attn_v, attn_output) and dense MLP
+#   (ffn_gate_up, ffn_down). For mixed-precision Pareto builds, emit per-layer blk.<L>.* rules
+#   pointing to the selected level directories (or cast dtype=bf16 for protected early K/V layers).
+# Activation mode metadata (ktq.act.*):
+# - Default (no ktq.act.* keys): f16 activations on all 364 logical KTQ weights (416 source
+#   projections). Avoids the +0.00214 eval160 KLD penalty caused by uniform a8g128 on extreme
+#   early ffn_down kurtosis outliers (L00..L07).
+# - For ~1.8-2.0x faster WMMA INT8 prefill and KtqAq producer fusions at near-zero KLD cost,
+#   use the selective a8g128 recipes (muse-glimmer-1.5-30b-ktq-selective-a8-s1.recipe or s2)
+#   which pass --set ktq.act.*=a8g128 with per-tensor --set ktq.act.<outlier>=f16 overrides.
+# Kept from the checkpoint:
+# - Vocabulary edges (token_embd.weight, output.weight) in BF16 for TP2 flagship quality.
+#   For single-card TP1 32 GiB containers (such as m500-tp1), keep token_embd.weight in BF16
+#   (host RAM, 0 VRAM) and replace output.weight with
+#   `rtn codes=i8 group=128 scale=bf16 clamp=sym rule=search`.
+# - All four Gemma-2 centered layer norms per block and final output_norm in BF16.
+# - Complete 50-layer InternViT vision/video tower (v.*) in BF16.
+# - Official Muse Glimmer 1.5 DFlash-2 assistant (dflash.*) in rotated int8 (fwht128) + u2
+#   draft_head when --draft-model is passed.
+
+# -- KTQ trunk attention and dense MLP (52 layers, from <level>)
+blk.*.attn_q.weight                  ktqi  src=<level> codebook=mad
+blk.*.attn_gate.weight               ktqi  src=<level> codebook=mad
+blk.*.attn_k.weight                  ktqi  src=<level> codebook=mad
+blk.*.attn_v.weight                  ktqi  src=<level> codebook=mad
+blk.*.attn_output.weight             ktqi  src=<level> codebook=mad
+blk.*.ffn_gate_up.weight             ktqi  src=<level> codebook=mad
+blk.*.ffn_down.weight                ktqi  src=<level> codebook=mad
+
+# -- Vocabulary edges and layer norms (BF16 from checkpoint)
+token_embd.weight                    cast  dtype=bf16
+output.weight                        cast  dtype=bf16
+output_norm.weight                   cast  dtype=bf16
+blk.*.attn_norm.weight               cast  dtype=bf16
+blk.*.attn_post.weight               cast  dtype=bf16
+blk.*.ffn_norm.weight                cast  dtype=bf16
+blk.*.ffn_post.weight                cast  dtype=bf16
+
+# -- Complete 50-layer InternViT vision/video tower (BF16, rad_block_museglimmer_vision_ktq.h)
+v.patch.weight                       cast  dtype=bf16
+v.pos.weight                         cast  dtype=bf16
+v.lnpre.weight                       cast  dtype=bf16
+v.lnpre.bias                         cast  dtype=bf16
+v.blk.*.norm1.weight                 cast  dtype=bf16
+v.blk.*.norm1.bias                   cast  dtype=bf16
+v.blk.*.qkv.weight                   cast  dtype=bf16
+v.blk.*.qkv.bias                     cast  dtype=bf16
+v.blk.*.proj.weight                  cast  dtype=bf16
+v.blk.*.proj.bias                    cast  dtype=bf16
+v.blk.*.norm2.weight                 cast  dtype=bf16
+v.blk.*.norm2.bias                   cast  dtype=bf16
+v.blk.*.fc1.weight                   cast  dtype=bf16
+v.blk.*.fc1.bias                     cast  dtype=bf16
+v.blk.*.fc2.weight                   cast  dtype=bf16
+v.blk.*.fc2.bias                     cast  dtype=bf16
+v.lnpost.weight                      cast  dtype=bf16
+v.lnpost.bias                        cast  dtype=bf16
+v.mlp.fc1.weight                     cast  dtype=bf16
+v.mlp.fc2.weight                     cast  dtype=bf16
+v.proj.weight                        cast  dtype=bf16
+
+# -- Official Muse Glimmer 1.5 DFlash-2 assistant (when --draft-model is passed)
+dflash.draft_head.weight             rtn   codes=u2 zero=u8 group=128 scale=f16 rule=search
+dflash.fc.weight                     rtn   codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.hidden_norm.weight            cast  dtype=f32
+dflash.norm.weight                   cast  dtype=f32
+dflash.sel_proj.weight               cast  dtype=bf16
+dflash.sel_pred                      cast  dtype=bf16
+dflash.sel_succ                      cast  dtype=bf16
+dflash.blk.*.attn_norm.weight        cast  dtype=f32
+dflash.blk.*.ffn_norm.weight         cast  dtype=f32
+dflash.blk.*.attn_q_norm.weight      cast  dtype=f32
+dflash.blk.*.attn_k_norm.weight      cast  dtype=f32
+dflash.blk.*.attn_q.weight           rtn   codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.attn_k.weight           rtn   codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.attn_v.weight           rtn   codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.attn_output.weight      rtn   codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.ffn_gate_up.weight      rtn   codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.ffn_down.weight         rtn   codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.attn_conv_proj.weight   cast  dtype=bf16
+dflash.blk.*.attn_conv_base          cast  dtype=f32
+dflash.blk.*.ffn_conv_proj.weight    cast  dtype=bf16
+dflash.blk.*.ffn_conv_base           cast  dtype=f32

@@ -1116,7 +1116,8 @@ int32_t Mover::pick_victim(int32_t klass, const int32_t* protect, int n_protect,
 
 int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_t cap,
                             RadEvent after, RadEvent done, FileRead* rd, const int32_t* ecnt,
-                            int32_t n_expert, const int32_t* protect, int n_protect) {
+                            int32_t n_expert, const int32_t* protect, int n_protect,
+                            bool allow_deposit) {
     if (!plan_ || !dst || !rd || !done) return RAD_E_INVAL;
     if (!file_.ok() || !windows_ || n_windows_ <= 0) return RAD_E_STATE;
 
@@ -1286,7 +1287,7 @@ int Mover::stage_file_units(const std::vector<int32_t>& units, char* dst, int64_
          * relabelled back to the file tier, copyless (the container holds every unit's bytes),
          * provided it is colder than this one (pick_victim). The slot it gives up feeds a later
          * deposit after the quarantine; this read takes the buffer path. */
-        if (plan_->dynamic && heat_ && !unit_in_flight(u)) {
+        if (allow_deposit && plan_->dynamic && heat_ && !unit_in_flight(u)) {
             ClassPools& cp = pools_[(size_t)us.klass];
             const int rec = free_move_record();
             int64_t g = -1;

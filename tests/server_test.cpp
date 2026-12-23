@@ -9722,8 +9722,11 @@ TEST(cast_guard1_oai_request_tool_and_schema_suppression) {
         CHECK_OK(parse_chat_request(R"json({"messages":[{"role":"user","content":"Write a poem"}]})json",
                                     f.odeps(), f.limits(), &r, &e));
         CHECK(!r.cast_suppress_steer);
+        CHECK(!r.client_tools_present);
+        CHECK(!r.client_tool_history_present);
     }
-    /* Tools array present -> Guard 1 suppresses CAST steering. */
+    /* Tools array present -> tracked via client_tools_present; does NOT set non-tool cast_suppress_steer
+     * (only opt-in `--hats-tools-neutral on` neutralizes client tools in Server::submit_all). */
     {
         OaiRequest r;
         CHECK_OK(parse_chat_request(
@@ -9731,9 +9734,11 @@ TEST(cast_guard1_oai_request_tool_and_schema_suppression) {
                 "tools":[{"type":"function","function":{"name":"read_file","parameters":{"type":"object"}}}]})json",
             f.odeps(), f.limits(), &r, &e));
         CHECK(r.tools_present);
-        CHECK(r.cast_suppress_steer);
+        CHECK(r.client_tools_present);
+        CHECK(!r.cast_suppress_steer);
     }
-    /* Tool-role message in conversation history (even without tools[] on this turn) -> Guard 1 suppresses. */
+    /* Tool-role message in conversation history (even without tools[] on this turn) ->
+     * tracked via client_tool_history_present (does NOT suppress unless --hats-tools-neutral on). */
     {
         OaiRequest r;
         CHECK_OK(parse_chat_request(
@@ -9744,7 +9749,8 @@ TEST(cast_guard1_oai_request_tool_and_schema_suppression) {
                 {"role":"user","content":"Summarize what you saw"}]})json",
             f.odeps(), f.limits(), &r, &e));
         CHECK(!r.tools_present);
-        CHECK(r.cast_suppress_steer);
+        CHECK(r.client_tool_history_present);
+        CHECK(!r.cast_suppress_steer);
     }
     /* JSON schema response_format -> Guard 1 suppresses CAST steering. */
     {
@@ -9773,7 +9779,7 @@ TEST(cast_guard1_oai_request_tool_and_schema_suppression) {
             f.odeps(), f.limits(), &r, &e));
         CHECK(r.cast_suppress_steer);
     }
-    /* Legacy function role / function_call history -> Guard 1 suppresses CAST steering. */
+    /* Legacy function role / function_call history -> tracked via client_tool_history_present. */
     {
         OaiRequest r;
         CHECK_OK(parse_chat_request(
@@ -9783,7 +9789,8 @@ TEST(cast_guard1_oai_request_tool_and_schema_suppression) {
                 {"role":"function","name":"weather","content":"sunny"},
                 {"role":"user","content":"Summarize"}]})json",
             f.odeps(), f.limits(), &r, &e));
-        CHECK(r.cast_suppress_steer);
+        CHECK(r.client_tool_history_present);
+        CHECK(!r.cast_suppress_steer);
     }
     /* /v1/completions: plain -> false; grammar -> true. */
     {
@@ -9808,9 +9815,10 @@ TEST(cast_guard1_oai_request_tool_and_schema_suppression) {
             f.limits(), &chat, nullptr, &e));
         OaiRequest r;
         CHECK_OK(parse_chat_request(chat, f.odeps(), f.limits(), &r, &e));
+        CHECK(r.client_tool_history_present);
         CHECK(r.cast_suppress_steer);
     }
-    /* /v1/messages (Anthropic): tool_use/tool_result history -> Guard 1 suppresses. */
+    /* /v1/messages (Anthropic): tool_use/tool_result history -> tracked via client_tool_history_present. */
     {
         std::string chat;
         CHECK_OK(anthropic_to_chat(
@@ -9821,12 +9829,14 @@ TEST(cast_guard1_oai_request_tool_and_schema_suppression) {
             f.limits(), &chat, nullptr, &e));
         OaiRequest r;
         CHECK_OK(parse_chat_request(chat, f.odeps(), f.limits(), &r, &e));
-        CHECK(r.cast_suppress_steer);
+        CHECK(r.client_tool_history_present);
+        CHECK(!r.cast_suppress_steer);
     }
     /* End-to-end Server::submit_all with CAST + embedded auto_refusal + route-coupled TTC:
-     * Guard-1 suppressed requests keep use_cast=true (force_close) AND auto_refusal
+     * Guard-1 suppressed requests (json_object) keep use_cast=true (force_close) AND auto_refusal
      * (use_control_vector=true, cvec_cond_slot=0), propagate cast_continued_text, and bypass
-     * route-coupled TTC cleanly without hanging on a suppressed CastRouteEvent! */
+     * route-coupled TTC cleanly without hanging on a suppressed CastRouteEvent; meanwhile client
+     * `tools` keep CAST steering ACTIVE when `--hats-tools-neutral` is off (default). */
     {
         Fixture f2(Fixture::Tweak{ [](ServerOptions& o, Deps& d) {
             o.max_seqs = 4;
@@ -9872,6 +9882,21 @@ TEST(cast_guard1_oai_request_tool_and_schema_suppression) {
         REQUIRE_EQ(f2.sched.seen.size(), 2u);
         CHECK(!f2.sched.seen[1].cast_suppress_steer);
         CHECK_EQ(f2.sched.seen[1].cast_continued_text, std::string("```python\n"));
+
+        /* Client `tools` with default hats_tools_neutral=off keeps CAST steering ACTIVE even
+         * when manifest `cast_suppress_steer_on_tools` is true! */
+        f2.sched.cast_route = 0;
+        f2.sched.reply = "Done.";
+        const HttpResponse r_tools = f2.post("/v1/chat/completions", R"json({
+            "model":"test-model",
+            "messages":[{"role":"user","content":"Check file"}],
+            "tools":[{"type":"function","function":{"name":"read_file","parameters":{"type":"object"}}}]
+        })json");
+        CHECK_EQ(r_tools.status, 200);
+        REQUIRE_EQ(f2.sched.seen.size(), 3u);
+        CHECK(!f2.sched.seen[2].cast_tools_neutral);
+        CHECK(!f2.sched.seen[2].cast_suppress_steer);
+        CHECK(f2.sched.seen[2].use_cast);
     }
 }
 

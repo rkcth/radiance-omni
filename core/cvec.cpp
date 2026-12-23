@@ -409,6 +409,11 @@ struct PackageJson {
     std::map<std::string, bool>                cast_think_exit_effort_pid_full_set;
     std::vector<int>                           cast_ttc_route_n;
     std::vector<TtcMode>                       cast_ttc_route_mode;
+    struct RouteSamplingSpec {
+        std::string       name;
+        HatsRouteSampling sampling;
+    };
+    std::vector<RouteSamplingSpec>             cast_routes_sampling;
     /* HATS Phase 2: per-route 4-bit turn-context eligibility masks & factorized OUTPUT_ROUTE. */
     std::vector<uint8_t>                       cast_route_ctx_required;
     std::vector<uint8_t>                       cast_route_ctx_forbidden;
@@ -1246,6 +1251,30 @@ int parse_package_json(const Json& j, const std::string& path, PackageJson* out,
                     *why = "control vector " + path + ": " + pfx + ".bias_max must be >= bias_start";
                     return RAD_E_INVAL;
                 }
+#ifdef RAD_OMNI_ONLY
+                /* OMNI-ONLY — DO NOT UPSTREAM: Thinking-Only Soft Loop Breaker fields. */
+                if (const auto f = te.find("loop_detect"); f != te.end() && !f->is_null()) {
+                    if (!f->is_boolean()) {
+                        *why = "control vector " + path + ": " + pfx + ".loop_detect must be boolean";
+                        return RAD_E_INVAL;
+                    }
+                    cfg->loop_detect = f->get<bool>();
+                }
+                RAD_TRY(read_int("loop_min_think_tokens", nullptr, &cfg->loop_min_think_tokens,
+                                 0, 1048576));
+                RAD_TRY(read_int("loop_window", nullptr, &cfg->loop_window, 64, 1024));
+                RAD_TRY(read_int("loop_min_span", nullptr, &cfg->loop_min_span, 16, 256));
+                RAD_TRY(read_int("loop_min_repeats", nullptr, &cfg->loop_min_repeats, 2, 8));
+                if ((int64_t) cfg->loop_min_span * (int64_t) cfg->loop_min_repeats > 1024) {
+                    *why = "control vector " + path + ": " + pfx +
+                           ".loop_min_span * loop_min_repeats must be <= 1024";
+                    return RAD_E_INVAL;
+                }
+                RAD_TRY(read_flt("loop_novelty_threshold", nullptr, &cfg->loop_novelty_threshold,
+                                 0.0f, 1.0f));
+                RAD_TRY(read_int("loop_grace_tokens", nullptr, &cfg->loop_grace_tokens, 0, 1048576));
+                RAD_TRY(read_int("loop_steer_expert", nullptr, &cfg->loop_steer_expert, -1, 255));
+#endif
                 return RAD_OK;
             };
             if (const auto te = cj->find("think_exit"); te != cj->end()) {
@@ -1315,6 +1344,108 @@ int parse_package_json(const Json& j, const std::string& path, PackageJson* out,
                     else {
                         *why = "control vector " + path + ": invalid cast.ttc_route_mode entry '" + lo + "'";
                         return RAD_E_INVAL;
+                    }
+                }
+            }
+            /* Optional per-route sampling overrides (`routes[i].sampling` at manifest root OR
+             * `cast.routes[i].sampling`). 100% backward compatible with v1 `.hats` bundles that
+             * omit `routes` or `sampling`. Strict finite/range/type validation (fail-closed). */
+            {
+                const auto top_r  = j.find("routes");
+                const auto cast_r = cj->find("routes");
+                const bool has_top_r  = (top_r != j.end() && !top_r->is_null());
+                const bool has_cast_r = (cast_r != cj->end() && !cast_r->is_null());
+                if (has_top_r && has_cast_r) {
+                    *why = "control vector " + path + ": specify either top-level 'routes' or 'cast.routes', not both";
+                    return RAD_E_INVAL;
+                }
+                if (has_top_r || has_cast_r) {
+                    const Json& rarr = has_cast_r ? *cast_r : *top_r;
+                    const std::string rpfx = has_cast_r ? "cast.routes" : "routes";
+                    if (!rarr.is_array()) {
+                        *why = "control vector " + path + ": '" + rpfx + "' must be a JSON array";
+                        return RAD_E_INVAL;
+                    }
+                    if ((int)rarr.size() > kCastMaxRoutes) {
+                        *why = "control vector " + path + ": '" + rpfx + "' has more than " +
+                               std::to_string(kCastMaxRoutes) + " entries";
+                        return RAD_E_INVAL;
+                    }
+                    for (size_t ri = 0; ri < rarr.size(); ++ri) {
+                        const Json& robj = rarr[ri];
+                        const std::string epfx = rpfx + "[" + std::to_string(ri) + "]";
+                        if (!robj.is_object()) {
+                            *why = "control vector " + path + ": " + epfx + " must be a JSON object";
+                            return RAD_E_INVAL;
+                        }
+                        PackageJson::RouteSamplingSpec spec{};
+                        if (const auto nm = robj.find("name"); nm != robj.end() && !nm->is_null()) {
+                            if (!nm->is_string() || nm->get<std::string>().empty()) {
+                                *why = "control vector " + path + ": " + epfx + ".name must be a non-empty string";
+                                return RAD_E_INVAL;
+                            }
+                            spec.name = nm->get<std::string>();
+                        }
+                        if (const auto sj = robj.find("sampling"); sj != robj.end() && !sj->is_null()) {
+                            if (!sj->is_object()) {
+                                *why = "control vector " + path + ": " + epfx + ".sampling must be a JSON object";
+                                return RAD_E_INVAL;
+                            }
+                            if (const auto f = sj->find("temperature"); f != sj->end() && !f->is_null()) {
+                                if (!f->is_number()) {
+                                    *why = "control vector " + path + ": " + epfx + ".sampling.temperature must be a finite number";
+                                    return RAD_E_INVAL;
+                                }
+                                const double tv = f->get<double>();
+                                if (!std::isfinite(tv) || tv < 0.0 || tv > 2.0 ||
+                                    (tv > 0.0 && tv < 1e-6)) {
+                                    *why = "control vector " + path + ": " + epfx +
+                                           ".sampling.temperature must be finite and 0 or in [1e-6, 2.0]";
+                                    return RAD_E_INVAL;
+                                }
+                                spec.sampling.temperature = (float)tv;
+                            }
+                            if (const auto f = sj->find("top_p"); f != sj->end() && !f->is_null()) {
+                                if (!f->is_number()) {
+                                    *why = "control vector " + path + ": " + epfx + ".sampling.top_p must be a finite number";
+                                    return RAD_E_INVAL;
+                                }
+                                const double pv = f->get<double>();
+                                if (!std::isfinite(pv) || !(pv > 0.0 && pv <= 1.0)) {
+                                    *why = "control vector " + path + ": " + epfx +
+                                           ".sampling.top_p must be finite and in (0, 1]";
+                                    return RAD_E_INVAL;
+                                }
+                                spec.sampling.top_p = (float)pv;
+                            }
+                            if (const auto f = sj->find("top_k"); f != sj->end() && !f->is_null()) {
+                                if (!f->is_number_integer()) {
+                                    *why = "control vector " + path + ": " + epfx + ".sampling.top_k must be a non-negative integer";
+                                    return RAD_E_INVAL;
+                                }
+                                const int64_t kv = f->get<int64_t>();
+                                if (kv < 0 || kv > 1000000) {
+                                    *why = "control vector " + path + ": " + epfx +
+                                           ".sampling.top_k must be in [0, 1000000]";
+                                    return RAD_E_INVAL;
+                                }
+                                spec.sampling.top_k = (int)kv;
+                            }
+                            if (const auto f = sj->find("presence_penalty"); f != sj->end() && !f->is_null()) {
+                                if (!f->is_number()) {
+                                    *why = "control vector " + path + ": " + epfx + ".sampling.presence_penalty must be a finite number";
+                                    return RAD_E_INVAL;
+                                }
+                                const double pp = f->get<double>();
+                                if (!std::isfinite(pp) || pp < -2.0 || pp > 2.0) {
+                                    *why = "control vector " + path + ": " + epfx +
+                                           ".sampling.presence_penalty must be finite and in [-2.0, 2.0]";
+                                    return RAD_E_INVAL;
+                                }
+                                spec.sampling.presence_penalty = (float)pp;
+                            }
+                        }
+                        out->cast_routes_sampling.push_back(std::move(spec));
                     }
                 }
             }
@@ -2510,6 +2641,43 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
         out->cast_top2_min_score = std::isfinite(pj.cast_top2_min_score) ? std::max(0.0f, pj.cast_top2_min_score) : 0.0f;
         out->cast_route_names = pj.cast_route_names;
         out->cast_expert_names = pj.cast_expert_names;
+        if (!pj.cast_routes_sampling.empty()) {
+            if ((int)pj.cast_routes_sampling.size() > R) {
+                return fail("control vector " + path + ": routes[] length exceeds cast.n_routes");
+            }
+            std::vector<HatsRouteSampling> rs((size_t)R);
+            std::vector<bool> seen((size_t)R, false);
+            bool any_rs = false;
+            for (size_t ri = 0; ri < pj.cast_routes_sampling.size(); ++ri) {
+                const auto& entry = pj.cast_routes_sampling[ri];
+                int target = (int)ri;
+                if (!entry.name.empty() && !out->cast_route_names.empty()) {
+                    target = -1;
+                    for (int r = 0; r < R && r < (int)out->cast_route_names.size(); ++r) {
+                        if (out->cast_route_names[(size_t)r] == entry.name) {
+                            target = r;
+                            break;
+                        }
+                    }
+                    if (target < 0) {
+                        return fail("control vector " + path + ": routes[" + std::to_string(ri) +
+                                    "] references unknown route name '" + entry.name + "'");
+                    }
+                }
+                if (target < 0 || target >= R) {
+                    return fail("control vector " + path + ": routes[" + std::to_string(ri) +
+                                "] index out of range");
+                }
+                if (seen[(size_t)target]) {
+                    return fail("control vector " + path + ": duplicate routes[] entry for route " +
+                                std::to_string(target));
+                }
+                seen[(size_t)target] = true;
+                rs[(size_t)target] = entry.sampling;
+                if (entry.sampling.any()) any_rs = true;
+            }
+            if (any_rs) out->cast_route_sampling = std::move(rs);
+        }
         out->cast_rmap = pj.cast_rmap;
         out->cast_has_steer_geom = has_steer_geom;
         out->cast_expert_inject_mode = expert_modes;
@@ -3052,10 +3220,9 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
         if (out->cast_post_tool_token >= 0) {
             ch = fnv(&out->cast_post_tool_token, sizeof(out->cast_post_tool_token), ch);
             if (out->cast_suppress_steer_on_tools) {
-                RAD_WARN("control vector %s: cast.post_tool_token (%d) is configured while "
-                         "cast.suppress_steer_on_tools is true (Guard 1 suppresses CAST routing on "
-                         "tool-history turns); set cast.suppress_steer_on_tools=false to enable "
-                         "post_tool_token rerouting",
+                RAD_INFO("control vector %s: cast.post_tool_token (%d) is configured alongside "
+                         "cast.suppress_steer_on_tools=true (active under default --hats-tools-neutral off; "
+                         "only suppressed if --hats-tools-neutral on is explicitly enabled)",
                          path.c_str(), out->cast_post_tool_token);
             }
         }
@@ -3083,7 +3250,8 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
         out->cast_ttc_route_mode = pj.cast_ttc_route_mode;
         /* Stage-2 zero-KV </think> sampler exit: pure sampler logit bias, touches zero KV state,
          * so it deliberately leaves cast_salt (prefix-cache identity) unchanged. */
-        auto finalize_think_exit = [&](CastThinkExitConfig* te, bool pid_full_set) {
+        auto finalize_think_exit = [&](CastThinkExitConfig* te, bool pid_full_set,
+                                       const std::string& pfx) -> int {
             if (!pid_full_set &&
                 te->pid_gate_index >= 0 &&
                 (size_t) te->pid_gate_index < out->cast_gates.size()) {
@@ -3091,16 +3259,25 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
                 if (std::isfinite(umax) && umax > te->pid_threshold)
                     te->pid_full = umax;
             }
+#ifdef RAD_OMNI_ONLY
+            if (te->loop_steer_expert >= E_total) {
+                return fail("control vector " + path + ": " + pfx + ".loop_steer_expert (" +
+                            std::to_string(te->loop_steer_expert) + ") out of range [0, " +
+                            std::to_string(E_total) + ")");
+            }
+#endif
             te->sanitize();
+            return RAD_OK;
         };
         out->cast_think_exit = pj.cast_think_exit;
-        finalize_think_exit(&out->cast_think_exit, pj.cast_think_exit_pid_full_set);
+        RAD_TRY(finalize_think_exit(&out->cast_think_exit, pj.cast_think_exit_pid_full_set,
+                                    "cast.think_exit"));
         out->cast_think_exit_by_effort.clear();
         for (const auto& kv : pj.cast_think_exit_by_effort) {
             CastThinkExitConfig ec = kv.second;
             const auto fit = pj.cast_think_exit_effort_pid_full_set.find(kv.first);
             const bool pset = (fit != pj.cast_think_exit_effort_pid_full_set.end()) && fit->second;
-            finalize_think_exit(&ec, pset);
+            RAD_TRY(finalize_think_exit(&ec, pset, "cast.think_exit_by_effort." + kv.first));
             out->cast_think_exit_by_effort[kv.first] = ec;
         }
         /* Built-in auto_refusal inside a single .hats CAST bundle (OMNI_HATS_FORMAT_SPEC §3.4):
@@ -5385,6 +5562,97 @@ bool cast_resolve_think_sequences(const std::shared_ptr<const Vocab>& vocab,
         for (int32_t t : ol_alt) out_span->add_open_last_alt(t);
     }
     return out_span->has_close_seq();
+}
+
+bool cast_build_muse_channel_info(const std::shared_ptr<const Vocab>& vocab,
+                                  CastMuseChannelInfo* out) {
+    if (!out) return false;
+    *out = CastMuseChannelInfo{};
+    if (!vocab || !vocab->ready() || vocab->n_tokens() <= 0) return false;
+
+    const int32_t eom_tok = vocab->find("<|eom|>");
+    const int32_t msg_tok = vocab->find("<|message|>");
+    if (eom_tok < 0 || msg_tok < 0) return false;
+
+    out->eom_tok   = eom_tok;
+    out->msg_tok   = msg_tok;
+    out->start_tok = vocab->find("<|start|>");
+    out->eot_tok   = vocab->find("<|eot|>");
+    if (out->eot_tok < 0 && vocab->eot() >= 0 && vocab->eot() != eom_tok &&
+        vocab->eot() != msg_tok && vocab->eot() != out->start_tok) {
+        out->eot_tok = vocab->eot();
+    }
+
+    Tokenizer tok;
+    const bool tok_ok = (tok.init(vocab) == RAD_OK);
+
+    auto is_hdr_char = [](unsigned char c) -> bool {
+        switch (c) {
+            case ' ': case '\t': case '\r': case '\n':
+            case 'a': case 's': case 'i': case 't': case 'n':
+            case 'o': case '=': case 'e': case 'l': case 'f':
+                return true;
+            default:
+                return false;
+        }
+    };
+    auto may_decode_to_hdr = [&](const std::string& raw) -> bool {
+        if (raw.empty() || raw.size() > 48) return false;
+        for (unsigned char c : raw) {
+            if (c >= 0x80u) continue; /* ByteLevel/Metaspace whitespace markers */
+            if (is_hdr_char(c)) continue;
+            /* Allow SPM <0xNN> byte-fallback tokens (upper- and lowercase hex) through to tok.decode(). */
+            if (c == '<' || c == '>' || c == 'x' || c == 'X' ||
+                (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f'))
+                continue;
+            return false;
+        }
+        return true;
+    };
+
+    static constexpr std::string_view kCanon = "assistant to=self";
+    const int32_t n_tok = vocab->n_tokens();
+    std::vector<int32_t> one(1);
+    for (int32_t id = 0; id < n_tok; ++id) {
+        if (id == out->eom_tok || id == out->msg_tok ||
+            id == out->start_tok || id == out->eot_tok)
+            continue;
+        if (vocab->type(id) == RAD_TT_CONTROL) continue;
+        const std::string& raw = vocab->text(id);
+        if (!may_decode_to_hdr(raw)) continue;
+
+        one[0] = id;
+        std::string piece = tok_ok ? tok.decode(one, false) : raw;
+        if (piece.empty() || piece.size() > 24) continue;
+        bool ok_chars = true;
+        for (unsigned char c : piece) {
+            if (!is_hdr_char(c)) { ok_chars = false; break; }
+        }
+        if (!ok_chars) continue;
+
+        size_t lo = 0, hi = piece.size();
+        while (lo < hi && (piece[lo] == ' ' || piece[lo] == '\t' ||
+                           piece[lo] == '\r' || piece[lo] == '\n')) ++lo;
+        while (hi > lo && (piece[hi - 1] == ' ' || piece[hi - 1] == '\t' ||
+                           piece[hi - 1] == '\r' || piece[hi - 1] == '\n')) --hi;
+        if (lo < hi) {
+            std::string core;
+            core.reserve(hi - lo);
+            bool valid_core = true;
+            for (size_t k = lo; k < hi; ++k) {
+                const char ch = piece[k];
+                if (ch == '\r' || ch == '\n') { valid_core = false; break; }
+                if (ch == ' ' || ch == '\t') {
+                    if (core.empty() || core.back() != ' ') core.push_back(' ');
+                } else {
+                    core.push_back(ch);
+                }
+            }
+            if (!valid_core || kCanon.find(core) == std::string_view::npos) continue;
+        }
+        out->header_pieces.emplace(id, std::move(piece));
+    }
+    return out->valid();
 }
 
 std::shared_ptr<CastFenceVocab> cast_build_fence_vocab(const std::shared_ptr<const Vocab>& vocab) {

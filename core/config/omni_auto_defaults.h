@@ -24,6 +24,7 @@
 
 #include "config/omni_model_profiles.h"
 #include "gen_config.h"
+#include "mem/vram_budget.h"
 #include "rad_core.h"
 #include "rad_builder.h"   /* RadArchProbe */
 
@@ -36,6 +37,25 @@ namespace rad::omni {
 
 /* Post-VRAM-budget read-only advisory threshold for lossless bf16 KV cache. */
 constexpr int64_t kKvAdvisoryTokenThreshold = 32768;
+
+/* OMNI-ONLY v3.1.0 VRAM-tier, activation-arena, & Zero-YAML context/concurrency guard constants. */
+constexpr int64_t kVram16GbTierBytes        = 18ll << 30;  /* <= 18 GiB/card => 16 GB VRAM tier */
+constexpr int64_t kVram32GbTierMinBytes     = 28ll << 30;  /* >= 28 GiB/card => 32 GB+ VRAM tier (18..28 => 24 GB tier) */
+constexpr int64_t kVram32GbTierMaxBytes     = 36ll << 30;  /* <= 36 GiB/card => 24-32 GB VRAM tier */
+constexpr int64_t kVram80GbTierMinBytes     = 80ll << 30;  /* >= 80 GiB/card => 96 GB+ VRAM tier (RTX PRO 6000 / H100) */
+constexpr int64_t kTightKvHeadroomBytes     =  6ll << 30;  /* < 6 GiB remaining after static weights on 32 GB tp=1 / 16 GB vision offload */
+constexpr int64_t kMaxTok16GbCap            = 512;         /* shrinks activation arena ~7.5x (~4.35 GiB -> ~536 MiB) on 16 GB cards */
+
+constexpr int64_t kBaseMaxNumSeqs           = 256;         /* stock base --max-num-seqs */
+constexpr int64_t kMaxSeqs16Gb              = 2;           /* <= 18 GiB/card */
+constexpr int64_t kMaxSeqs24Gb              = 4;           /* (18, 28) GiB/card (24 GB tier) */
+constexpr int64_t kMaxSeqs32Gb              = 8;           /* >= 28 GiB/card (32 GB+ tier) */
+
+constexpr int64_t kMaxCtx16GbCap            = 32768;       /* <= 18 GiB/card */
+constexpr int64_t kMaxCtx24GbCap            = 65536;       /* (18, 28) GiB/card */
+constexpr int64_t kMaxCtx32GbCap            = 131072;      /* [28, 80) GiB/card */
+constexpr int64_t kMaxCtx80GbCap            = 262144;      /* >= 80 GiB/card (96 GB RTX PRO 6000 / H100) */
+constexpr int64_t kMaxCtxStepFloor          = 8192;        /* step-down floor (clamped to model_n_ctx_train) */
 
 enum class DefaultSource : uint8_t {
     BaseDefault        = 0,  /* "base-default"         -- stock base default */
@@ -100,11 +120,28 @@ struct AutoPolicyContext {
     int64_t      host_mem_avail_bytes     = 0; /* raw OS MemAvailable */
     int64_t      host_mem_usable_bytes    = -1; /* usable host RAM after cgroup/host_margin/fleet headroom & host pools (< 0 => fallback to host_mem_avail_bytes) */
     bool         fleet_managed            = false; /* true when running inside multi-model Fleet broker */
+    bool         is_unified_memory        = false; /* true when any rank reports RadDeviceProps::unified != 0 */
     int          tp                       = 1;
     bool         p2p_ok               = false;
 
     std::string  model_arch;           /* meta.arch_id, e.g. "qwen4exp", "inkling2", "gemma4" */
     std::string  model_name;           /* meta.name (non-path fallback only; never logged/serialized) */
+    int64_t      model_head_dim               = 0;  /* meta.head_dim (or n_embd/n_head when 0) */
+    int64_t      model_gqa                    = 0;  /* effective per-rank GQA ratio (after TP head replication) */
+    int64_t      model_n_ctx_train            = 0;  /* meta.n_ctx_train (native training context; 0 => unknown) */
+    int64_t      static_weight_bytes_per_card = -1; /* estimated resident non-expert GPU weight bytes per card (< 0 => unknown; excludes vision tower when tower_placement == Ram) */
+    int64_t      expert_weight_bytes_per_card = 0;  /* estimated routed MoE expert bytes per card (0 => dense) */
+    int64_t      vision_tower_bytes_per_card  = 0;  /* active unsharded encoder tower bytes per card whenever media is enabled (0 => no tower / media off) */
+    bool         static_weights_include_vision = true; /* true when static_weight_bytes_per_card includes vision_tower_bytes_per_card */
+    int64_t      embed_bytes_per_card         = 0;  /* estimated RAM-placed token embedding bytes per card (0 => VRAM / tied / none) */
+    int64_t      kv_bytes_per_tok_bf16        = 0;  /* estimated per-card paged KV bytes/tok at bf16 (scaled by resolved kv_cache_dtype; 0 => unknown) */
+    int64_t      kv_fixed_bytes_per_seq       = 0;  /* estimated per-card fixed linear/conv state bytes per seq (0 => none/unknown) */
+    int64_t      kv_window_bytes_per_seq_bf16 = 0;  /* estimated per-card sliding-window KV bytes per seq at bf16 (scaled by resolved kv_cache_dtype; 0 => none) */
+    int64_t      est_overhead_bytes_per_card  = 0;  /* optional fixed card overhead override (arena+staging+queues+drift; <= 0 => tier default) */
+    bool         has_kv_i8_ops                = true;  /* backend supports i8 kv_store + attn_paged */
+    bool         has_kv_i6r_ops               = false; /* backend supports rotated i6r kv_store + attn_paged for this geometry */
+    bool         has_kv_i4r_ops               = false; /* backend supports rotated i4r kv_store + attn_paged for this geometry */
+    bool         is_embedding_model           = false; /* true for non-causal embedding/reranker/classifier models (never cap max_tok) */
     std::string  container_kind;       /* "rad", "omni", "checkpoint", "unknown" (never a path) */
     bool         is_omni_container     = false;
     bool         omni_has_default_hats = false;
@@ -180,11 +217,18 @@ bool evaluate_kv_vram_advisory(const Config& cfg,
                                int64_t effective_max_ctx,
                                ResolvedDefaults* rd);
 
+/* Pure-CPU effective toggle resolvers for HATS Per-Route Sampling & Client-Tools Neutral
+ * Pass-Through (shared by Engine, Server, resolve_auto_defaults, and unit tests). */
+bool hats_route_sampling_effective(const Config& cfg, bool has_cast);
+bool hats_tools_neutral_effective(const Config& cfg);
+
 /* Post-declare reflection refresh: synchronizes opt-in Bucket D entries whose effective runtime
  * activation is finalized during Engine::declare() (after resolve_auto_defaults):
  *   - cognitive-softshield (loaded from CLI or .hats manifest and bound to layer tap)
  *   - loop-breaker (disabled if no tokenizer vocabulary is available)
  *   - grammar-jump-forward (disabled by bring-up or post-declare fallback)
+ *   - mlguard-gpu (0 = CPU fallback/disabled, 1 = active)
+ *   - hats-route-sampling / hats-tools-neutral (synchronized with actual loaded CAST HATS state)
  * Never records host filesystem paths. */
 void refresh_post_declare_defaults(const Config& cfg,
                                    bool softshield_active,
@@ -192,7 +236,55 @@ void refresh_post_declare_defaults(const Config& cfg,
                                    const std::string& loop_breaker_mode,
                                    bool grammar_jump_active,
                                    ResolvedDefaults* rd,
-                                   int mlguard_gpu_live_state = -1); /* -1 = unchanged, 0 = off, 1 = on */
+                                   int mlguard_gpu_live_state = -1,
+                                   int hats_cast_loaded = -1); /* -1 = unchanged, 0 = no CAST, 1 = CAST loaded */
+
+/* Post-plan reflection refresh: synchronizes entries if Engine::plan() / resolve_table_placement()
+ * falls back an omni-auto vision-tower RAM offload to VRAM or re-steps an omni-auto max-model-len
+ * so startup logs and /server_info["resolved_defaults"] stay 100% truthful. */
+void refresh_post_plan_defaults(const Config& cfg,
+                                bool vision_fell_back_to_vram,
+                                int64_t final_max_ctx,
+                                ResolvedDefaults* rd,
+                                bool host_pool_reverted = false);
+
+/* Result of checking whether an omni-auto max-model-len must step down to fit exact VramFacts
+ * in Engine::plan() (before broker_->grant() or vram_budget_resolve()). */
+struct PlanRestepResult {
+    bool                   stepped        = false;
+    int64_t                old_ctx        = 0;
+    int64_t                new_ctx        = 0;
+    int64_t                new_kv_floor   = 0;
+    bool                   new_kv_streams = false;
+    std::vector<VramFacts> new_facts;
+};
+
+using PlanCandProbeFn = std::function<bool(int64_t cand,
+                                           Config* trial_cfg,
+                                           std::vector<VramFacts>* trial_facts,
+                                           int64_t* cand_kv_floor,
+                                           bool* cand_kv_streams)>;
+
+/* Pure transactional max-model-len re-step selector used by Engine::plan().
+ * Immediate O(1) no-op (returns stepped=false without invoking probe_cand) whenever:
+ *   - !model_eligible (media generators with gen_rows > 0, embedding/reranker models)
+ *   - model_n_ctx_train <= 0
+ *   - user explicitly set --max-model-len
+ *   - !cfg.omni_defaults, cfg.kv_resident > 0 (declare()-baked kv_resolve blocks),
+ *     deterministic, kld, calib, or cvec capture is active
+ *   - cur_ctx <= kMaxCtxStepFloor
+ *   - vram_budget_trial returns RAD_E_INVAL (let vram_budget_resolve report invalid flags)
+ *   - current context already fits VramBudget (and vram_budget_need <= trial_base_cfg.vram_claim
+ *     when check_fleet_need is true). */
+PlanRestepResult plan_restep_max_ctx(const Config& cfg,
+                                     int64_t model_n_ctx_train,
+                                     bool model_eligible,
+                                     bool cvec_cap,
+                                     const Config& trial_base_cfg,
+                                     const std::vector<VramFacts>& check_facts,
+                                     int64_t kv_floor,
+                                     bool check_fleet_need,
+                                     const PlanCandProbeFn& probe_cand);
 
 }  /* namespace rad::omni */
 

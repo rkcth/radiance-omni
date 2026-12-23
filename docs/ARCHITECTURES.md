@@ -27,7 +27,7 @@ Common rule: legacy 1.x block-FP8, MXFP4 trunk, M2XFP4 and ParoQuant containers 
 | `arch/ricursive` | `ricursive` | Ricursive AI Ripple-65B-Preview (BF16 on CPU/Blackwell/RDNA4; IQR-V4/IQ8R on RDNA4), PeriNorm 4:1 SWA+RoPE / Full+NoPE, value residual (`lerp_sigmoid`), gated attention, clamped SwiGLU, hybrid DFlash2 (`taps=4`), control vectors |
 | `arch/inkling2` | `inkling2` | Inkling 2 Mini loop backbone, relative attention (`RADIANCE_REL_COMPACT_MIN`), vision, DFlash2, `hc=1` control vector |
 | `arch/museglimmer`, `museglimmer_ct` | `museglimmer` | Meta Muse Glimmer 30B (BF16, W4A8, IQ8R, IQR-V4), windowed ViT + video, DFlash2 |
-| `arch/llama_fp8`, `llama_dense_fp8` | `llama` | LLaMA-family & MiniCPM5-2B (BF16, IQ8R, DSpark / DFlash2 drafters) |
+| `arch/llama_fp8`, `llama_dense_fp8` | `llama`, `mistral` | LLaMA-family, MiniCPM5-2B & Mistral 7B (a `sliding_window` shorter than the context is refused; BF16, IQ8R, DSpark / DFlash2 drafters) |
 | `arch/spark25_bf16`, `spark25_w8a8` | `spark25` | Spark X2.6 4B (BF16, IQ8R, thinking + tool calls, DSpark drafter, TP 1/2/3/4/8) |
 | `arch/lfm2_bf16`, `lfm3_bf16` | `lfm2`, `lfm3` | LiquidAI LFM2 / LFM2-VL and LFM3-1.7B (BF16 / IQ8R) |
 | `arch/hyv3_bf16`, `hyv3_fp8`, `hyv3_gguf` | `hyv3` | Tencent Hy-Memory-30B-A3B (BF16, W4 GPTQ, GGUF) |

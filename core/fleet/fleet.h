@@ -40,4 +40,11 @@ std::string unsupported(const FleetConfig& fc);
  * and live.multilingual_guard.path). */
 std::string sanitize_history_body_readonly(const std::string& body, bool is_fleet);
 
+#ifdef RAD_OMNI_ONLY
+/* OMNI-ONLY — DO NOT UPSTREAM: non-empty refusal message if `fc` was launched directly from a
+ * .omni CLI path without a YAML config file (so SIGHUP / POST /admin/reload must refuse cleanly
+ * instead of reading the multi-GB .omni binary), or empty when reload from disk is allowed. */
+std::string reload_refusal_reason(const FleetConfig& fc);
+#endif
+
 }  // namespace rad::fleet

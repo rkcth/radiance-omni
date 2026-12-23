@@ -1,0 +1,63 @@
+# ripple-65b-preview-ktq.recipe -- Ricursive Ripple-65B-Preview (RicursiveForCausalLM)
+# served by ricursive_ktq over a KTQ output level <level>.
+#
+#   tools/ktq_level_stamp.py <level>        # once, if stamp.json is absent
+#   tools/ktq_recipe_check.py \
+#       --recipe plugins/ktquant/recipes/ripple-65b-preview-ktq.recipe <level> <checkpoint>
+#   rad-convert <checkpoint> [--draft-model <dflash2-checkpoint>] \
+#       --recipe plugins/ktquant/recipes/ripple-65b-preview-ktq.recipe \
+#       --set quantization_config.quant_method=ktq \
+#       -o ripple-65b-preview-ktq.rad
+#
+# Trunk linears and lm_head import KTQ trellises (codebook mad, natural rows) from <level>.
+# PeriNorms, Q/K head norms, and valres lambda scalars are kept in F32; embeddings stay BF16.
+# When --draft-model is passed, DFlash2 linears use MXFP4 (group=32, scale=e8m0), draft_head uses
+# 2-bit u2 codes, candidate rescoring uses ktqi_rerank directly against KTQ output.weight at
+# TP1/TP2/TP4 (saving ~514 MiB vs a duplicate int8 rerank_head), and drafter norms/convs/selectors
+# stay F32/BF16.
+
+# -- KTQ trunk linears and output head (from <level>, all dims multiples of 128)
+blk.*.attn_q.weight                ktqi  src=<level> codebook=mad
+blk.*.attn_k.weight                ktqi  src=<level> codebook=mad
+blk.*.attn_v.weight                ktqi  src=<level> codebook=mad
+blk.*.attn_gate.weight             ktqi  src=<level> codebook=mad
+blk.*.attn_output.weight           ktqi  src=<level> codebook=mad
+blk.*.ffn_gate_up.weight           ktqi  src=<level> codebook=mad
+blk.*.ffn_down.weight              ktqi  src=<level> codebook=mad
+output.weight                      ktqi  src=<level> codebook=mad
+
+# -- Plain trunk PeriNorms, Q/K norms, valres lambda, and embeddings
+blk.*.attn_norm.weight             cast   dtype=f32
+blk.*.attn_post_norm.weight        cast   dtype=f32
+blk.*.ffn_norm.weight              cast   dtype=f32
+blk.*.ffn_post_norm.weight         cast   dtype=f32
+blk.*.attn_q_norm.weight           cast   dtype=f32
+blk.*.attn_k_norm.weight           cast   dtype=f32
+blk.*.attn_valres_lambda           cast   dtype=f32
+token_embd.weight                  cast   dtype=bf16
+output_norm.weight                 cast   dtype=f32
+
+# -- Optional DFlash2 drafter (--draft-model ricursiveAI/Ripple-65B-Preview-DFlash2)
+dflash.fc.weight                   rtn    codes=fp4_e2m1 group=32 scale=e8m0
+dflash.blk.*.attn_q.weight         rtn    codes=fp4_e2m1 group=32 scale=e8m0
+dflash.blk.*.attn_k.weight         rtn    codes=fp4_e2m1 group=32 scale=e8m0
+dflash.blk.*.attn_v.weight         rtn    codes=fp4_e2m1 group=32 scale=e8m0
+dflash.blk.*.attn_output.weight    rtn    codes=fp4_e2m1 group=32 scale=e8m0
+dflash.blk.*.ffn_gate_up.weight    rtn    codes=fp4_e2m1 group=32 scale=e8m0
+dflash.blk.*.ffn_down.weight       rtn    codes=fp4_e2m1 group=32 scale=e8m0
+dflash.draft_head.weight           rtn    codes=u2 zero=u8 group=128 scale=f16 rule=search
+# Optional (only needed when output.weight uses R16 replicated rows at TP>1):
+# dflash.rerank_head.weight        rtn    codes=i8 group=128 scale=f16 clamp=sym
+dflash.hidden_norm.weight          cast   dtype=f32
+dflash.norm.weight                 cast   dtype=f32
+dflash.sel_proj.weight             cast   dtype=bf16
+dflash.sel_pred                    cast   dtype=bf16
+dflash.sel_succ                    cast   dtype=bf16
+dflash.blk.*.attn_norm.weight      cast   dtype=f32
+dflash.blk.*.ffn_norm.weight       cast   dtype=f32
+dflash.blk.*.attn_q_norm.weight    cast   dtype=f32
+dflash.blk.*.attn_k_norm.weight    cast   dtype=f32
+dflash.blk.*.attn_conv_proj.weight cast   dtype=bf16
+dflash.blk.*.attn_conv_base        cast   dtype=bf16
+dflash.blk.*.ffn_conv_proj.weight  cast   dtype=bf16
+dflash.blk.*.ffn_conv_base         cast   dtype=bf16

@@ -22,6 +22,12 @@ void kv_bind_views(const KVGroupPlan& p, KVPoolBinding* b) {
         b->stage.shape0       = p.n_blocks;
     }
 
+    b->stage_dirty = false;
+    b->maps_suspect = false;
+    b->ring_ident_ok = false;
+    b->has_copy_runs = false;
+    b->copy_runs.clear();
+    b->handoff_runs.clear();
     kv_binding_enter(*b, KVView::Ring);
 }
 
@@ -64,6 +70,7 @@ uint64_t kvstream_view_key(const RadKVStream* v) {
     p(v->ctl);
     mix((uint64_t)v->block_bytes);      mix((uint64_t)v->host_layer_stride);
     mix((uint64_t)v->slots);            mix((uint64_t)v->host_bytes);
+    mix((uint64_t)v->covered);          /* the resolve may or may not be issued; re-record */
     return h | 1;
 }
 

@@ -12,11 +12,10 @@
 namespace rad {
 
 namespace {
-int64_t ceil_div(int64_t a, int64_t b) { return b > 0 ? (a + b - 1) / b : 0; }
-
 /* Each array starts 8-byte aligned: `ctl`'s counters are read as u64 pairs, and an odd block
  * count or ring depth would misalign the next array. The pool base is RAD_ALIGN_UNIT aligned. */
 int64_t align8(int64_t n) { return align_up(n, 8); }
+int64_t ceil_div(int64_t a, int64_t b) { return b > 0 ? (a + b - 1) / b : 0; }
 
 /* The maps' one layout, shared by alloc(), init() and kvstream_map_bytes(). */
 struct MapLayout {
@@ -43,6 +42,10 @@ MapLayout map_layout(int64_t blocks, int64_t slots, int64_t layers) {
 
 int64_t kvstream_map_bytes(int64_t blocks, int64_t slots, int64_t layers) {
     return map_layout(blocks, slots, layers).bytes;
+}
+
+KVStreamStore::~KVStreamStore() {
+    if (host_alloc_) release(*host_alloc_);
 }
 
 void KVStreamStore::cap(int32_t group, int64_t tokens) {
@@ -144,6 +147,7 @@ int KVStreamStore::alloc(const std::vector<KVGroupPlan>& plans, int64_t max_ctx,
         m.slot_block = reinterpret_cast<int32_t*>(at + lay.slot_block);
         m.slot_state = reinterpret_cast<int32_t*>(at + lay.slot_state);
         m.ctl        = reinterpret_cast<int32_t*>(at + lay.ctl);
+        host_alloc_  = &host_alloc;
         set_map(p.index, m);
     }
     return RAD_OK;
@@ -154,6 +158,9 @@ int KVStreamStore::init(const std::vector<KVGroupPlan>& plans, RadStream s) {
         RAD_ERR("kv streaming: the maps must be filled on a stream, and none was given");
         return RAD_E_INVAL;
     }
+    for (auto& x : cov_gate_)  x.store(0, std::memory_order_release);
+    for (auto& x : cov_ident_) x.store(1, std::memory_order_release);
+    for (auto& x : cov_pr_)    x.store(0, std::memory_order_release);
     for (const auto& p : plans) {
         const Map* m = map(p.index);
         if (!m || !m->host || !m->res) continue;
@@ -182,6 +189,10 @@ void KVStreamStore::release(MemAllocator& host_alloc) {
         /* Cleared, so a second call is a no-op. */
         m = Map{};
     }
+    host_alloc_ = nullptr;
+    for (auto& x : cov_gate_)  x.store(0, std::memory_order_release);
+    for (auto& x : cov_ident_) x.store(0, std::memory_order_release);
+    for (auto& x : cov_pr_)    x.store(0, std::memory_order_release);
 }
 
 KVStreamStats KVStreamStore::stats(const std::vector<KVGroupPlan>& plans) const {
@@ -191,6 +202,37 @@ KVStreamStats KVStreamStore::stats(const std::vector<KVGroupPlan>& plans) const 
     for (const auto& p : plans)
         if (p.streamed()) st.resident_blocks += p.pool_blocks();
     return st;
+}
+
+void KVStreamStore::set_covered_gate(int32_t group, bool open) const {
+    if (group < 0 || (size_t)group >= kCovMaxGroups) return;
+    cov_gate_[(size_t)group].store(open ? 1 : 0, std::memory_order_release);
+}
+bool KVStreamStore::covered_gate(int32_t group) const {
+    if (group < 0 || (size_t)group >= kCovMaxGroups) return false;
+    return cov_gate_[(size_t)group].load(std::memory_order_acquire) != 0;
+}
+bool KVStreamStore::identity_intact(int32_t group) const {
+    if (group < 0 || (size_t)group >= kCovMaxGroups) return false;
+    return cov_ident_[(size_t)group].load(std::memory_order_acquire) != 0;
+}
+void KVStreamStore::reset_identity(int32_t group) const {
+    if (group < 0 || (size_t)group >= kCovMaxGroups) return;
+    cov_ident_[(size_t)group].store(1, std::memory_order_release);
+}
+void KVStreamStore::note_stream_past_ring(int32_t group, int step_parity, bool past) const {
+    if (group < 0 || (size_t)group >= kCovMaxGroups) return;
+    const size_t at = (size_t)group * 2 + (size_t)(step_parity & 1);
+    cov_pr_[at].store(past ? 1 : 0, std::memory_order_release);
+}
+bool KVStreamStore::stream_past_ring(int32_t group, int step_parity) const {
+    if (group < 0 || (size_t)group >= kCovMaxGroups) return false;
+    const size_t at = (size_t)group * 2 + (size_t)(step_parity & 1);
+    return cov_pr_[at].load(std::memory_order_acquire) != 0;
+}
+void KVStreamStore::break_identity(int32_t group) {
+    if (group < 0 || (size_t)group >= kCovMaxGroups) return;
+    cov_ident_[(size_t)group].store(0, std::memory_order_release);
 }
 
 }  /* namespace rad */

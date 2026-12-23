@@ -198,6 +198,9 @@ static const Flag g_flags[] = {
     { "--prefix-cache-save-keep", nullptr, "keep the verified --prefix-cache-save FILE on disk after\n"
     "                                    loading instead of unlinking it, so a post-restart crash does\n"
     "                                    not lose the warm cache (overwritten on next clean stop)" },
+    { "--prefix-cache-media-skip", "BOOL", "true (default): a request whose media rows a prefix-cache hit\n"
+    "                                    already covers skips the encoder; false always encodes\n"
+    "                                    the media (for debugging)" },
     { "--prefill-model",      "NAME",   "disaggregated prefill: prompts of this model are computed by\n"
     "                                    the model NAME (the same container on other cards) and\n"
     "                                    generated from here, so a long prompt never holds up\n"
@@ -746,6 +749,16 @@ static const Flag g_flags[] = {
     "                                    when tool_had_error == 1 (0 disables; unset inherits .hats manifest)" },
     { "--hats-think-exit-routine-reserve", "N", "opt-in HATS Phase 2 turn-adaptive force_close reserve_output_tokens\n"
     "                                    on routine tool-result turns (0 disables; unset inherits .hats manifest)" },
+    { "--hats-effort-think-cap", "BOOL", "on (default) | off -- map reasoning_effort (or omitted max_tokens) to a\n"
+    "                                    smooth think_exit ceiling clamped to max_model_len / 2 (OMNI-ONLY)" },
+    { "--hats-think-loop-exit", "BOOL", "off (default) | on -- thinking-only soft loop breaker escape hatch\n"
+    "                                    (OMNI-ONLY; default off globally unless enabled in .hats cast.think_exit)" },
+    { "--hats-route-sampling", "MODE", "auto (default) | on | off -- HATS per-route sampling (OMNI-ONLY;\n"
+    "                                    default on when --omni-defaults is active and HATS CAST is loaded;\n"
+    "                                    user API & CLI/--generation-config always win)" },
+    { "--hats-tools-neutral",  "MODE", "off (default) | on | auto -- strictly opt-in: neutralize HATS task steering\n"
+    "                                    on requests with non-empty client tools unless a named control_vector\n"
+    "                                    is given (OMNI-ONLY; default/auto is off; preserves auto_refusal)" },
 #endif
     { "-v",                   nullptr,  "verbose" },
     { "-vv",                  nullptr,  "very verbose" },
@@ -1284,6 +1297,17 @@ int config_parse(int argc, char** argv, Config* c) {
         else if (S("--prefix-cache-ttl"))      { if (!num(0, INT32_MAX, &c->prefix_cache_ttl)) return RAD_E_INVAL; }
         else if (S("--prefix-cache-save"))     { if (!(v = need(i))) return RAD_E_INVAL; c->prefix_cache_save = v; }
         else if (S("--prefix-cache-save-keep")) c->prefix_cache_save_keep = true;
+        else if (S("--prefix-cache-media-skip")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            std::string lo = v;
+            for (char& ch : lo) ch = (char)std::tolower((unsigned char)ch);
+            if      (lo == "true" || lo == "on" || lo == "1" || lo == "yes")  c->prefix_cache_media_skip = true;
+            else if (lo == "false" || lo == "off" || lo == "0" || lo == "no") c->prefix_cache_media_skip = false;
+            else {
+                RAD_ERR("--prefix-cache-media-skip takes true/false or on/off -- got '%s'", v);
+                return RAD_E_INVAL;
+            }
+        }
         else if (S("--prefill-model"))         { if (!(v = need(i))) return RAD_E_INVAL; c->prefill_model = v; }
         else if (S("--handoff-pool-mib"))      { if (!num(0, INT32_MAX, &c->handoff_pool_mib)) return RAD_E_INVAL; }
         else if (S("--handoff-p2p-mib"))       { if (!num(0, INT32_MAX, &c->handoff_p2p_mib)) return RAD_E_INVAL; }
@@ -2178,6 +2202,52 @@ int config_parse(int argc, char** argv, Config* c) {
         else if (S("--hats-think-exit-routine-reserve")) {
             if (!num(0, 1048576, &c->hats_think_exit_routine_reserve)) return RAD_E_INVAL;
         }
+        else if (S("--hats-effort-think-cap")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            std::string lo = v;
+            for (char& ch : lo) ch = (char)std::tolower((unsigned char)ch);
+            if      (lo == "true" || lo == "on" || lo == "1" || lo == "yes")  c->hats_effort_think_cap = true;
+            else if (lo == "false" || lo == "off" || lo == "0" || lo == "no") c->hats_effort_think_cap = false;
+            else {
+                RAD_ERR("--hats-effort-think-cap takes on/off, true/false, or 1/0 -- got '%s'", v);
+                return RAD_E_INVAL;
+            }
+        }
+        else if (S("--hats-think-loop-exit")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            std::string lo = v;
+            for (char& ch : lo) ch = (char)std::tolower((unsigned char)ch);
+            if      (lo == "true" || lo == "on" || lo == "1" || lo == "yes")  c->hats_think_loop_exit = true;
+            else if (lo == "false" || lo == "off" || lo == "0" || lo == "no") c->hats_think_loop_exit = false;
+            else {
+                RAD_ERR("--hats-think-loop-exit takes on/off, true/false, or 1/0 -- got '%s'", v);
+                return RAD_E_INVAL;
+            }
+        }
+        else if (S("--hats-route-sampling")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            std::string lo = v;
+            for (char& ch : lo) ch = (char)std::tolower((unsigned char)ch);
+            if      (lo == "auto")                                           c->hats_route_sampling = "auto";
+            else if (lo == "on" || lo == "true" || lo == "1" || lo == "yes") c->hats_route_sampling = "on";
+            else if (lo == "off" || lo == "false" || lo == "0" || lo == "no") c->hats_route_sampling = "off";
+            else {
+                RAD_ERR("--hats-route-sampling takes auto, on, or off -- got '%s'", v);
+                return RAD_E_INVAL;
+            }
+        }
+        else if (S("--hats-tools-neutral")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            std::string lo = v;
+            for (char& ch : lo) ch = (char)std::tolower((unsigned char)ch);
+            if      (lo == "auto")                                           c->hats_tools_neutral = "auto";
+            else if (lo == "on" || lo == "true" || lo == "1" || lo == "yes") c->hats_tools_neutral = "on";
+            else if (lo == "off" || lo == "false" || lo == "0" || lo == "no") c->hats_tools_neutral = "off";
+            else {
+                RAD_ERR("--hats-tools-neutral takes auto, on, or off -- got '%s'", v);
+                return RAD_E_INVAL;
+            }
+        }
 #endif
         else {
             RAD_ERR("unknown option '%s'", a.c_str());
@@ -2715,6 +2785,7 @@ const ShowRow kShow[] = {
           return c.prefix_cache_ttl ? num(c.prefix_cache_ttl) + " s" : std::string("0 (never)"); } },
     { "--prefix-cache-save",  [](const Config& c) { return or_none(c.prefix_cache_save, "off"); } },
     { "--prefix-cache-save-keep", [](const Config& c) { return onoff(c.prefix_cache_save_keep); } },
+    { "--prefix-cache-media-skip", [](const Config& c) { return std::string(c.prefix_cache_media_skip ? "true" : "false"); } },
     { "--prefill-model",      [](const Config& c) { return or_none(c.prefill_model, "(none)"); } },
     { "--handoff-pool-mib",   [](const Config& c) {
           return c.handoff_pool_mib ? num(c.handoff_pool_mib) : std::string("0 (off)"); } },
@@ -2991,6 +3062,10 @@ const ShowRow kShow[] = {
     { "--hats-think-exit-routine-reserve", [](const Config& c) {
         return c.hats_think_exit_routine_reserve >= 0 ? std::to_string(c.hats_think_exit_routine_reserve) : "inherit";
     } },
+    { "--hats-effort-think-cap", [](const Config& c) { return onoff(c.hats_effort_think_cap); } },
+    { "--hats-think-loop-exit", [](const Config& c) { return onoff(c.hats_think_loop_exit); } },
+    { "--hats-route-sampling", [](const Config& c) { return c.hats_route_sampling; } },
+    { "--hats-tools-neutral",  [](const Config& c) { return c.hats_tools_neutral; } },
 #endif
     { "-v",                   [](const Config& c) { return onoff(c.given.count("-v") > 0); } },
     { "-vv",                  [](const Config& c) { return onoff(c.given.count("-vv") > 0); } },

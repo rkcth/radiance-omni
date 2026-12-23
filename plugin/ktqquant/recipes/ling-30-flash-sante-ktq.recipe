@@ -1,0 +1,79 @@
+# ling-30-flash-sante-ktq.recipe -- Ling-3.0-flash-Sante (bailinghybrid) over an exllamav3
+# KTQ output level <level>.
+#
+#   tools/ktq_level_stamp.py <level>        # once, before converting
+#   tools/ktq_recipe_check.py \
+#       --recipe plugins/ktquant/recipes/ling-30-flash-sante-ktq.recipe <level> <checkpoint>
+#   rad-convert <checkpoint> --recipe plugins/ktquant/recipes/ling-30-flash-sante-ktq.recipe \
+#       --set quantization_config.quant_method=ktq \
+#       -o ling-30-flash-sante-ktq.rad
+#
+# Quantized as ktqi (codebook mad):
+# - Trunk KDA projections (fused qkv_proj, f_proj, g_proj, o_proj) and MLA projections (q_proj, dense).
+# - Dense MLP layers (0..dense_layers-1): stacked gate|up and down.
+# - Routed MoE experts (every expert at layers dense_layers..n_layers-1 and MTP layer n_layers).
+# - Output head (lm_head) and MTP projection (model.layers.<n_layers>.eh_proj).
+# Kept BF16 / F32 from the checkpoint:
+# - KDA b_proj (attn_beta), q/k/v conv1d, A_log, dt_bias, o_norm.
+# - MLA kv_a_proj_with_mqa, kv_a_layernorm, kv_b_proj, and 32-row g_proj (attn_head_gate).
+# - Shared experts (BF16 default below; per-recipe ktqi src=<level> codebook=mad is also supported),
+#   sigmoid router weight and expert_bias, RMSNorms, and token embeddings.
+# Note: KTQI MoE ABI v5 routed experts apply pre-SiLU swiglu_clamped (limit 4.0 on layers
+# 35..41) while the BF16 shared expert applies post-SiLU swiglu_step; verify wikitext-2 KL
+# against the BF16 reference on layers 35..41.
+#
+# Recommended performance tuning at conversion time:
+# - Stamp `a8g128` activation metadata (`--set ktq.act.<weight>=a8g128`) on every KTQ dense trunk
+#   weight (matching each shared-input group: `attn_qkvfg`, or `attn_qkv` + `attn_fg`, or
+#   `attn_qkv` + `attn_forget` + `attn_gate`; plus `attn_output`, `attn_q`, dense L0..L1
+#   `ffn_gate_up` / `ffn_down`, `mtp.eh_proj`, and optional KTQ `ffn_*_shexp`). Without `a8g128`,
+#   dense KTQ GEMMs fall back to two-pass F16 `nt_pass` (25-45% slower short/medium prefill).
+#   `bailing_ktq` enables `int8_verify = 1` (M >= 17) and coexists with TP2 `ar_rmsnorm` on M = 2..16.
+# - Fuse KDA input projections into 3-way `attn_qkvfg` where the level provides `attention.qkvfg_proj`
+#   (or identical `suh` across qkv/f/g) to eliminate 70 extra dense GEMM launches per step across the
+#   35 KDA layers.
+
+# -- KTQ trunk and routed experts (from <level>)
+# Optional KDA fusions (default below keeps attn_qkv + attn_forget + attn_gate unfused):
+# - 3-way fused qkv|f|g (recommended): replace attn_qkv + attn_forget + attn_gate with
+#   blk.*.attn_qkvfg.weight ktqi src=<level> codebook=mad
+#   (requires attention.qkvfg_proj or identical suh across qkv_proj, f_proj, and g_proj).
+# - 2-way stacked f|g: replace attn_forget + attn_gate with
+#   blk.*.attn_fg.weight ktqi src=<level> codebook=mad
+blk.*.attn_qkv.weight            ktqi  src=<level> codebook=mad
+blk.*.attn_q.weight              ktqi  src=<level> codebook=mad
+blk.*.attn_forget.weight         ktqi  src=<level> codebook=mad
+blk.*.attn_gate.weight           ktqi  src=<level> codebook=mad
+blk.*.attn_output.weight         ktqi  src=<level> codebook=mad
+blk.*.ffn_gate_up.weight         ktqi  src=<level> codebook=mad
+blk.*.ffn_down.weight            ktqi  src=<level> codebook=mad
+blk.*.ffn_gate_up_exps.*.weight  ktqi  src=<level> codebook=mad
+blk.*.ffn_down_exps.*.weight     ktqi  src=<level> codebook=mad
+output.weight                    ktqi  src=<level> codebook=mad
+
+# -- MTP head root weights (virtual layer blk.<n_layers>.* rides the wildcards above)
+mtp.eh_proj.weight               ktqi  src=<level> codebook=mad
+mtp.enorm.weight                 cast   dtype=f32
+mtp.hnorm.weight                 cast   dtype=f32
+mtp.output_norm.weight           cast   dtype=f32
+
+# -- Plain BF16 / F32 weights from the checkpoint
+blk.*.attn_norm.weight           cast   dtype=f32
+blk.*.ffn_norm.weight            cast   dtype=f32
+blk.*.attn_beta.weight           cast   dtype=bf16
+blk.*.ssm_conv.weight            cast   dtype=bf16
+blk.*.ssm_a                      cast   dtype=f32
+blk.*.ssm_dt_bias                cast   dtype=f32
+blk.*.ssm_norm.weight            cast   dtype=f32
+blk.*.attn_kv_a.weight           cast   dtype=bf16
+blk.*.attn_kv_a_norm.weight      cast   dtype=f32
+blk.*.attn_kv_b.weight           cast   dtype=bf16
+blk.*.attn_head_gate.weight      cast   dtype=bf16
+blk.*.glm_router.weight          cast   dtype=f32
+blk.*.glm_router.correction      cast   dtype=f32
+# Optional KTQ shared experts: set ffn_gate_up_shexp / ffn_down_shexp to
+# ktqi src=<level> codebook=mad (supports mlp.shared_experts.* and mlp.shared_expert.*).
+blk.*.ffn_gate_up_shexp.weight   cast   dtype=bf16
+blk.*.ffn_down_shexp.weight      cast   dtype=bf16
+token_embd.weight                cast   dtype=bf16
+output_norm.weight               cast   dtype=f32

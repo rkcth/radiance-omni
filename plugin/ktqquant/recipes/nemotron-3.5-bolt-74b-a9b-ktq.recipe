@@ -1,0 +1,128 @@
+# nemotron-3.5-bolt-74b-a9b-ktq.recipe -- NVIDIA Nemotron-3.5-Bolt-74B-A9B (nemotron_h_omni /
+# nemotron_h_puzzle) over an KTQ output level <level>.
+#
+#   tools/ktq_level_stamp.py <level>        # once, before converting
+#   tools/ktq_recipe_check.py \
+#       --recipe plugins/ktquant/recipes/nemotron-3.5-bolt-74b-a9b-ktq.recipe <level> <checkpoint>
+#   rad-convert <checkpoint> [--draft-model <lilicorr-checkpoint>] \
+#       --recipe plugins/ktquant/recipes/nemotron-3.5-bolt-74b-a9b-ktq.recipe \
+#       --set quantization_config.quant_method=ktq \
+#       -o nemotron-3.5-bolt-74b-a9b-ktq.rad
+#
+# Quantized as ktqi (codebook mad):
+# - Mamba-2 projections: ssm_in_z, ssm_in_xbc (from in_proj_z/xbc or sliced in_proj), ssm_out.
+# - NoPE attention projections: attn_q, attn_k, attn_v, attn_output.
+# - Latent MoE projections: ffn_latent_in, ffn_latent_out, routed ffn_up_exps and ffn_down_exps,
+#   and shared expert ffn_up_shexp and ffn_down_shexp.
+# - Output head (lm_head). Add rows=r16 if the level quantized lm_head with --head-perm, or use
+#   cast dtype=bf16 to keep the output head in BF16.
+# Kept BF16 / F32 from the checkpoint:
+# - Mamba-2 ssm_dt (128 rows, 32 per rank at TP4), conv1d, A_log, dt_bias, D, norm, and embeddings.
+# - Sigmoid router weight and correction bias, layer norms, and final norm.
+# - C-RADIO vision and video tower (omit v.* rules for a text-only container).
+# - LiLiCorr drafter linears (block FP8) and correlator weights when --draft-model is passed.
+
+# -- KTQ trunk, shared expert, and routed experts (from <level>)
+blk.*.ssm_in_z.weight             ktqi  src=<level> codebook=mad
+blk.*.ssm_in_xbc.weight           ktqi  src=<level> codebook=mad
+blk.*.ssm_out.weight              ktqi  src=<level> codebook=mad
+blk.*.attn_q.weight               ktqi  src=<level> codebook=mad
+blk.*.attn_k.weight               ktqi  src=<level> codebook=mad
+blk.*.attn_v.weight               ktqi  src=<level> codebook=mad
+blk.*.attn_output.weight          ktqi  src=<level> codebook=mad
+blk.*.ffn_latent_in.weight        ktqi  src=<level> codebook=mad
+blk.*.ffn_latent_out.weight       ktqi  src=<level> codebook=mad
+blk.*.ffn_up_shexp.weight         ktqi  src=<level> codebook=mad
+blk.*.ffn_down_shexp.weight       ktqi  src=<level> codebook=mad
+blk.*.ffn_up_exps.*.weight        ktqi  src=<level> codebook=mad
+blk.*.ffn_down_exps.*.weight      ktqi  src=<level> codebook=mad
+output.weight                     ktqi  src=<level> codebook=mad
+
+# -- Plain BF16 / F32 trunk weights from the checkpoint
+blk.*.attn_norm.weight            cast   dtype=f32
+blk.*.ffn_norm.weight             cast   dtype=f32
+blk.*.ssm_dt.weight               cast   dtype=bf16
+blk.*.ssm_conv1d.weight           cast   dtype=bf16
+blk.*.ssm_conv1d.bias             cast   dtype=bf16
+blk.*.ssm_a_log                   cast   dtype=f32
+blk.*.ssm_dt.bias                 cast   dtype=f32
+blk.*.ssm_d                       cast   dtype=f32
+blk.*.ssm_norm.weight             cast   dtype=f32
+blk.*.glm_router.weight           cast   dtype=f32
+blk.*.glm_router.correction       cast   dtype=f32
+token_embd.weight                 cast   dtype=bf16
+output_norm.weight                cast   dtype=f32
+
+# -- C-RADIO vision and video tower BF16 rows
+v.patch.weight                    cast   dtype=bf16
+v.pos.weight                      cast   dtype=bf16
+v.prefix.weight                   cast   dtype=bf16
+v.blk.*.norm1.weight              cast   dtype=bf16
+v.blk.*.norm1.bias                cast   dtype=bf16
+v.blk.*.qkv.weight                cast   dtype=bf16
+v.blk.*.qkv.bias                  cast   dtype=bf16
+v.blk.*.proj.weight               cast   dtype=bf16
+v.blk.*.proj.bias                 cast   dtype=bf16
+v.blk.*.norm2.weight              cast   dtype=bf16
+v.blk.*.norm2.bias                cast   dtype=bf16
+v.blk.*.fc1.weight                cast   dtype=bf16
+v.blk.*.fc1.bias                  cast   dtype=bf16
+v.blk.*.fc2.weight                cast   dtype=bf16
+v.blk.*.fc2.bias                  cast   dtype=bf16
+v.proj.norm.weight                cast   dtype=bf16
+v.proj.fc1.weight                 cast   dtype=bf16
+v.proj.fc2.weight                 cast   dtype=bf16
+
+# -- LiLiCorr drafter linears (block FP8), norms/convs, and correlator BF16/F32 weights (--draft-model)
+dflash.fc.weight                    rtn    codes=fp8_e4m3 block=128x128 scale=bf16
+dflash.hidden_norm.weight           cast   dtype=f32
+dflash.norm.weight                  cast   dtype=f32
+dflash.blk.*.attn_norm.weight       cast   dtype=f32
+dflash.blk.*.ffn_norm.weight        cast   dtype=f32
+dflash.blk.*.attn_q_norm.weight     cast   dtype=f32
+dflash.blk.*.attn_k_norm.weight     cast   dtype=f32
+dflash.blk.*.attn_q.weight          rtn    codes=fp8_e4m3 block=128x128 scale=bf16
+dflash.blk.*.attn_k.weight          rtn    codes=fp8_e4m3 block=128x128 scale=bf16
+dflash.blk.*.attn_v.weight          rtn    codes=fp8_e4m3 block=128x128 scale=bf16
+dflash.blk.*.attn_output.weight     rtn    codes=fp8_e4m3 block=128x128 scale=bf16
+dflash.blk.*.ffn_gate_up.weight     rtn    codes=fp8_e4m3 block=128x128 scale=bf16
+dflash.blk.*.ffn_down.weight        rtn    codes=fp8_e4m3 block=128x128 scale=bf16
+dflash.blk.*.attn_conv_proj.weight  cast   dtype=bf16
+dflash.blk.*.attn_conv_base         cast   dtype=bf16
+dflash.blk.*.ffn_conv_proj.weight   cast   dtype=bf16
+dflash.blk.*.ffn_conv_base          cast   dtype=bf16
+dflash.blk.*.attn_sinks             cast   dtype=f32
+dflash.lili.token_proj.weight       cast   dtype=bf16
+dflash.lili.token_proj.bias         cast   dtype=f32
+dflash.lili.pass_proj.weight        cast   dtype=bf16
+dflash.lili.pass_proj.bias          cast   dtype=f32
+dflash.lili.context_proj.weight     cast   dtype=bf16
+dflash.lili.context_proj.bias       cast   dtype=f32
+dflash.lili.feature_norm.weight     cast   dtype=f32
+dflash.lili.feature_norm.bias       cast   dtype=f32
+dflash.lili.feature_up.weight       cast   dtype=f32
+dflash.lili.feature_up.bias         cast   dtype=f32
+dflash.lili.feature_down.weight     cast   dtype=bf16
+dflash.lili.feature_down.bias       cast   dtype=f32
+dflash.lili.slot_embedding          cast   dtype=bf16
+dflash.lili.rank_embedding          cast   dtype=bf16
+dflash.lili.relative_slot_bias      cast   dtype=f32
+dflash.lili.same_slot_bias          cast   dtype=f32
+dflash.lili.blk.*.attn_norm.weight  cast   dtype=f32
+dflash.lili.blk.*.attn_in.weight    cast   dtype=bf16
+dflash.lili.blk.*.attn_in.bias      cast   dtype=f32
+dflash.lili.blk.*.attn_out.weight   cast   dtype=bf16
+dflash.lili.blk.*.attn_out.bias     cast   dtype=f32
+dflash.lili.blk.*.mlp_norm.weight   cast   dtype=f32
+dflash.lili.blk.*.mlp_up.weight     cast   dtype=bf16
+dflash.lili.blk.*.mlp_up.bias       cast   dtype=f32
+dflash.lili.blk.*.mlp_down.weight   cast   dtype=bf16
+dflash.lili.blk.*.mlp_down.bias     cast   dtype=f32
+dflash.lili.output_norm.weight      cast   dtype=f32
+dflash.lili.anchor_norm.weight      cast   dtype=f32
+dflash.lili.factor_proj.weight      cast   dtype=bf16
+dflash.lili.factor_proj.bias        cast   dtype=f32
+dflash.lili.edge.weight             cast   dtype=bf16
+dflash.lili.edge.bias               cast   dtype=f32
+dflash.lili.anchor_out.weight       cast   dtype=bf16
+dflash.lili.anchor_out.bias         cast   dtype=f32

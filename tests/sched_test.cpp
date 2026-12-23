@@ -979,9 +979,20 @@ TEST(prefill_chunks_span_intervals_on_the_same_pieces) {
     /* A budget short of the span steps back to the last boundary it crosses. */
     CHECK_EQ(f.sch.plan_chunk(256, 2000, 500, &ck), 256);
     CHECK_EQ(ck, 512);
-    /* Off the interval (a resume from a tail checkpoint) the chunk ends at the next boundary. */
-    CHECK_EQ(f.sch.plan_chunk(960, 3000, 512, &ck), 64);
-    CHECK_EQ(ck, 1024);
+    /* Off the interval (a resume from a tail checkpoint): nearest (Fixture default) spans to an
+     * interval-aligned end; exact cuts at the next interval boundary (#1348). */
+    CHECK_EQ(f.sch.plan_chunk(960, 3000, 512, &ck), 320);
+    CHECK_EQ(ck, 1280);
+    {
+        Fixture ex;
+        ex.build();
+        ex.cfg.prefill_span = 2;
+        ex.cfg.prefix_exact = true;
+        CHECK_OK(ex.start());
+        int64_t eck = -1;
+        CHECK_EQ(ex.sch.plan_chunk(960, 3000, 512, &eck), 64);
+        CHECK_EQ(eck, -1);
+    }
 
     /* --prefill-span-first on: the first interval is spanned too; the rest is as above. */
     Fixture s;
@@ -11812,6 +11823,52 @@ TEST(the_suffix_index_proposes_the_latest_recurrence_and_cuts_by_path_score) {
     CHECK(ow.n >= 3);
     CHECK_EQ(out[0], 8); CHECK_EQ(out[1], 9); CHECK_EQ(out[2], 40);
     CHECK_NEAR(ow.score, 1.0, 1e-4);   /* a pattern seen once, followed once: D = 1 */
+}
+
+/* #1319: A gated-delta-net state under the anchor form keeps replay records for 16 verified rows a
+ * sequence (abi/rad_gdn_anchor.h, head_k = head_v = 128), and the recurrent kernel leaves a longer
+ * verify's state and output unwritten. A suffix chain of up to 24 is cut to 15 drafts there; with
+ * no such op it is verified whole. */
+TEST(a_suffix_chain_is_cut_to_the_rows_an_anchor_state_keeps) {
+    for (const bool anchor : { false, true }) {
+        Fixture f;
+        suffix_setup(f, 3, 24);
+        if (anchor) {
+            OpInfo op;
+            op.op = "gdn_recurrent_update";
+            op.base.set_i("head_k", 128);
+            op.base.set_i("head_v", 128);
+            op.base.set_s("state_form", "anchor");
+            f.prog.ops.push_back(op);
+        }
+        CHECK_OK(f.start());
+        const uint64_t a = ngram_cycle_request(f);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(100);
+        CHECK_OK(f.sch.set_draft(a, kHeadDraft, 3));
+        const RadBatch* b = f.sch.step();
+        REQUIRE(b != nullptr);
+        const int want = anchor ? 15 : 24;
+        CHECK_EQ(b->n_spec, want);
+        CHECK_EQ(b->n_tok, (int64_t)want + 1);
+        CHECK(f.sch.plan().e[0].suffix);
+    }
+}
+
+/* #1367: fail_media_item fails only the request(s) owning an unencodable media item, leaving
+ * unrelated requests running cleanly. */
+TEST(fail_media_item_isolates_bad_request) {
+    Fixture f;
+    f.build();
+    CHECK_OK(f.start());
+    const uint64_t good = f.submit(4, 8);
+    std::shared_ptr<mm::Item> item;
+    const uint64_t bad = f.submit_unencoded(4, 8, &item);
+    CHECK_EQ(f.sch.fail_media_item(item.get(), RAD_E_INVAL, "media item exceeds encoder pass capacity"), 1);
+    REQUIRE(f.sch.find(bad) != nullptr);
+    CHECK_EQ(f.sch.find(bad)->state, ReqState::Failed);
+    REQUIRE(f.sch.find(good) != nullptr);
+    CHECK_EQ(f.sch.find(good)->state, ReqState::Waiting);
 }
 
 TEST(a_recurring_history_selects_a_suffix_step_in_place_of_the_heads_draft) {

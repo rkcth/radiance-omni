@@ -1,0 +1,115 @@
+# qwen4-35b-a3b-ktq-hybrid-df2.recipe -- Qwen/Qwen4-35B-A3B hybrid layout with DFlash2 drafter
+# (RadixArk/Qwen4-35B-A3B-Dflash2), served by qwen4moe_ktq over an exllamav3 output level <level>.
+#
+# Layout:
+# - Routed MoE experts (256 experts x 40 layers, >92% of GPU weights): KTQ (codebook mad) from <level>.
+# - Dense trunk (attn_*, fused ssm_inz, ssm_out, shared experts), PLE key/value, and DFlash2
+#   layers: rotated int8 (fwht128, i8a8h). Unlocks stock libr4d fused ops: hc_read(q8_rot=1),
+#   gdn_conv_recurrent_update_had, attn_paged_gate_had_quant, and fused ssm_inz + ssm_ab.
+# - Output head (output.weight): unrotated int8 (no transform=fwht128) so DFlash2 rescores top-32
+#   candidates directly via stock logit_rerank without a separate rerank_head copy.
+# - HyperConn mixers (*_hc_down, *_hc_up): 100% BF16 (lossless; matches BF16-HC fused kernels).
+# - PLE n-gram table (layer 1): FP8 E4M3 with fixed scale 0.005126953125 (19.07 GiB in RAM).
+# - Vision/video tower (27 blocks), QSA indexers, norms, and small GDN/router weights: BF16/F32.
+#
+# Hybrid convert command:
+#   python3 tools/ktq_level_stamp.py <level>
+#   rad-convert <checkpoint> \
+#       --draft-model <dflash2-checkpoint> \
+#       --recipe plugins/ktquant/recipes/qwen4-35b-a3b-ktq-hybrid-df2.recipe \
+#       --tokenizer <checkpoint>/tokenizer-compat/tokenizer.json \
+#       --chat-template <checkpoint>/tokenizer-compat/chat_template.jinja \
+#       --set quantization_config.quant_method=ktq \
+#       -o qwen4-35b-a3b-ktq-hybrid-df2.rad
+#
+# Note for pure-KTQ containers (qwen4-35b-a3b-ktq-df2.recipe): pass per-tensor metadata keys
+#   --set ktq.act.blk.<L>.<proj>.weight=a8g128 (matching each shared-input group:
+#   attn_qg/k/v, attn_output, ssm_qkv/z, ssm_out, ffn_gate_up_shexp, ffn_down_shexp)
+#   to activate KtqAq shared activation quantization and sigmoid_mul/silu_mul fusion on
+#   prefill and KTQI_INT8_VERIFY=1.
+#
+# First match wins; any weight not named below stays in the dtype declared by the plugin.
+
+# -- Dense trunk attention and fused GDN projections (rotated int8, fwht128).
+blk.*.attn_qg.weight             rtn    codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_k.weight              rtn    codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_v.weight              rtn    codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_output.weight         rtn    codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ssm_inz.weight             rtn    codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ssm_out.weight             rtn    codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+
+# -- Routed MoE experts (256 experts x 40 trunk layers, KTQ mad from <level>).
+blk.*.ffn_gate_up_exps.*.weight  ktqi   src=<level> codebook=mad
+blk.*.ffn_down_exps.*.weight     ktqi   src=<level> codebook=mad
+
+# -- Shared experts (rotated int8, fwht128).
+blk.*.ffn_gate_up_shexp.weight   rtn    codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ffn_down_shexp.weight      rtn    codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+
+# -- Output head (unrotated int8 so stock logit_rerank scores candidate rows directly).
+output.weight                    rtn    codes=i8 group=128 scale=bf16 clamp=sym rule=search
+
+# -- HyperConn (GatedResidual) mixers: 100% BF16.
+*_hc_norm.weight                 cast   dtype=f32
+*_hc_down.weight                 cast   dtype=bf16
+*_hc_up.weight                   cast   dtype=bf16
+*_hc_inject.weight               cast   dtype=bf16
+
+# -- QSA sparse block indexers (trunk full-attention layers).
+blk.*.qsa_qk.weight              cast   dtype=bf16
+blk.*.qsa_q_norm.weight          cast   dtype=f32
+blk.*.qsa_k_norm.weight          cast   dtype=f32
+
+# -- PLE (Per-Layer Embedding on 0-indexed layer 1, 1-indexed ple_layer_ids=[2]).
+blk.*.ple_ngram.weight           rtn    codes=fp8_e4m3 block=*x* scale=bf16 rule=fixed scale_value=0.005126953125
+blk.*.ple_key.weight             rtn    codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ple_value.weight           rtn    codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ple_norm_key.weight        cast   dtype=f32
+blk.*.ple_norm_query.weight      cast   dtype=f32
+blk.*.ple_norm_conv.weight       cast   dtype=f32
+blk.*.ple_conv.weight            cast   dtype=bf16
+
+# -- Plain trunk weights: norms, GDN small tensors (fused ssm_ab), router, shared gate, embeddings.
+blk.*.attn_q_norm.weight         cast   dtype=f32
+blk.*.attn_k_norm.weight         cast   dtype=f32
+blk.*.ssm_norm.weight            cast   dtype=f32
+blk.*.ssm_conv1d.weight          cast   dtype=bf16
+blk.*.ssm_a_log                  cast   dtype=f32
+blk.*.ssm_dt.bias                cast   dtype=f32
+blk.*.ssm_ab.weight              cast   dtype=bf16
+blk.*.ffn_gate_inp.weight        cast   dtype=bf16
+blk.*.ffn_gate_shexp.weight      cast   dtype=bf16
+token_embd.weight                cast   dtype=bf16
+
+# -- DFlash2 drafter linears (rotated int8, fwht128) and 2-bit draft head.
+dflash.fc.weight                 rtn    codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.attn_q.weight       rtn    codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.attn_k.weight       rtn    codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.attn_v.weight       rtn    codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.attn_output.weight  rtn    codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.ffn_gate_up.weight  rtn    codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.ffn_down.weight     rtn    codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.draft_head.weight         rtn    codes=u2 zero=u8 group=128 scale=f16 rule=search
+
+# -- Vision and video tower (27 blocks, BF16).
+v.patch.weight                   cast   dtype=bf16
+v.patch.bias                     cast   dtype=bf16
+v.pos.weight                     cast   dtype=bf16
+v.blk.*.norm1.weight             cast   dtype=bf16
+v.blk.*.norm1.bias               cast   dtype=bf16
+v.blk.*.qkv.weight               cast   dtype=bf16
+v.blk.*.qkv.bias                 cast   dtype=bf16
+v.blk.*.proj.weight              cast   dtype=bf16
+v.blk.*.proj.bias                cast   dtype=bf16
+v.blk.*.norm2.weight             cast   dtype=bf16
+v.blk.*.norm2.bias               cast   dtype=bf16
+v.blk.*.fc1.weight               cast   dtype=bf16
+v.blk.*.fc1.bias                 cast   dtype=bf16
+v.blk.*.fc2.weight               cast   dtype=bf16
+v.blk.*.fc2.bias                 cast   dtype=bf16
+v.merger.norm.weight             cast   dtype=bf16
+v.merger.norm.bias               cast   dtype=bf16
+v.merger.fc1.weight              cast   dtype=bf16
+v.merger.fc1.bias                cast   dtype=bf16
+v.merger.fc2.weight              cast   dtype=bf16
+v.merger.fc2.bias                cast   dtype=bf16

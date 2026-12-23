@@ -336,6 +336,7 @@ extern "C" int bw_rad_kv_store(const RadArgs* a, RadStream s) {
     const int64_t hd = rad_args_geti_or(a, "head_dim", 0);
     const int64_t nk = rad_args_geti_or(a, "n_head_kv", 0);
     const int64_t bs = rad_args_geti_or(a, "block_size", 16);
+    if (rad_args_geti_or(a, "rope_dim", 0) != 0) return RAD_E_UNSUPPORTED;
     /* Derive active rows strictly from `slot_mapping` operand (never band ceiling `M`). */
     const int64_t rows = rad_tensor_numel(smap);
     const int64_t row_w = nk * hd;

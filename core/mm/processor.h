@@ -177,6 +177,7 @@ struct VisionConfig {
     /* Pixtral: resize within this longest edge, then round each side up to patch * merge.
      * Its image rows are separated by real vocabulary tokens, without an opening marker. */
     int32_t pixtral_longest_edge = 0, tok_break = -1;
+    bool pixtral_mistral_common = false;
     std::string image_break_token = "[IMG_BREAK]", image_end_token = "[IMG_END]";
 
     /* Deployment bounds, not the checkpoint's. `max_patches` is the encoder's pass size: an image
@@ -529,6 +530,7 @@ private:
                            std::string* why) const;
     int image_glm5next(const Frame& f, std::shared_ptr<Item>* out, std::string* why) const;
     int image_pixtral(const Frame& f, std::shared_ptr<Item>* out, std::string* why) const;
+    int image_pixtral_mistral(const Frame& f, std::shared_ptr<Item>* out, std::string* why) const;
     int image_deepseek41(const Frame& f, std::shared_ptr<Item>* out, std::string* why) const;
     int image_radio(const Frame& f, std::shared_ptr<Item>* out, std::string* why) const;
     int image_muse(const Frame& f, std::shared_ptr<Item>* out, std::string* why) const;
@@ -653,6 +655,8 @@ void mm_force_scalar(bool on);
 /* PIL's ImageOps.pad: `in` fitted inside w x h keeping its aspect (its bicubic), centred on `fill`
  * in the channels' order (127 127 127 for the reference's 0.5 mean). */
 void pad_bicubic(const Frame& in, int32_t w, int32_t h, uint8_t fill, Frame* out);
+/* OpenCV INTER_AREA resampling into a float32 RGB buffer (mistral_common / Pixtral). */
+void resize_area_cv(const Frame& in, int32_t w, int32_t h, std::vector<float>* out);
 
 }  /* namespace mm */
 }  /* namespace rad */

@@ -58,6 +58,7 @@
 #include <algorithm>
 #include <map>
 #include <set>
+#include <unordered_set>
 #include <functional>
 #include <utility>
 #include <vector>
@@ -591,7 +592,7 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
     if (emb_max == 0) {
         if (emb == TablePlacement::Ram && emb_asked) {
             RAD_ERR("--embedding-placement ram: this model has no token embedding table that only "
-                    "a token gather (embed_lookup, embed_tq, embed_exl3i, embed_lookup_ggml) reads. "
+                    "a token gather (embed_lookup, embed_tq, embed_exl3i, embed_ktqi, embed_lookup_ggml) reads. "
                     "An output head tied to the table reads it too, and would stream it over the "
                     "link every step.");
             return RAD_E_INVAL;
@@ -631,25 +632,55 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
     for (const WeightFootprint& wf : wfs) tower_bytes.push_back(tower_pin_bytes(wf, emb));
     int64_t tower_max = 0;
     for (int64_t b : tower_bytes) tower_max = std::max(tower_max, b);
-    const TablePlacement tw = cfg_.tower_placement;
+#ifdef RAD_OMNI_ONLY
+    const bool tower_is_omni_auto =
+        cfg_.given.count("--vision-tower-placement") &&
+        cfg_.given.at("--vision-tower-placement").rfind("omni-auto", 0) == 0;
+#else
+    const bool tower_is_omni_auto = false;
+#endif
+    TablePlacement tw = cfg_.tower_placement;
     if (tw == TablePlacement::Ram) {
         if (tower_max == 0) {
-            if (cfg_.mm_max_patches == 0)
-                RAD_ERR("--vision-tower-placement ram: --mm-max-patches 0 asked for no media, so "
-                        "this server declares no encoder tower to place");
-            else
-                RAD_ERR("--vision-tower-placement ram: this model has no encoder tower (no weight "
-                        "its architecture reads once per request)");
-            return RAD_E_INVAL;
-        }
-        std::string why;
-        const int64_t pin = (int64_t)cfg_.tp * align_up(tower_max, (int64_t)MiB);
-        if (!lockable_room(pin, pools_still + (int64_t)cfg_.tp * cfg_.embedding_host_mib * MiB,
-                           host_margin_bytes(), false, &why)) {
-            RAD_ERR("--vision-tower-placement ram: the encoder towers (%s a rank, pinned on every "
-                    "rank) cannot be held in host memory: %s. Use vram.", humanb(tower_max).c_str(),
-                    why.c_str());
-            return RAD_E_NOMEM;
+            if (tower_is_omni_auto) {
+                tw = TablePlacement::Vram;
+                cfg_.tower_placement = TablePlacement::Vram;
+                cfg_.given.erase("--vision-tower-placement");
+#ifdef RAD_OMNI_ONLY
+                rad::omni::refresh_post_plan_defaults(cfg_, /*vision_fell_back_to_vram=*/true,
+                                                      /*final_max_ctx=*/0, &resolved_defaults_);
+#endif
+            } else {
+                if (cfg_.mm_max_patches == 0)
+                    RAD_ERR("--vision-tower-placement ram: --mm-max-patches 0 asked for no media, so "
+                            "this server declares no encoder tower to place");
+                else
+                    RAD_ERR("--vision-tower-placement ram: this model has no encoder tower (no weight "
+                            "its architecture reads once per request)");
+                return RAD_E_INVAL;
+            }
+        } else {
+            std::string why;
+            const int64_t pin = (int64_t)cfg_.tp * align_up(tower_max, (int64_t)MiB);
+            if (!lockable_room(pin, pools_still + (int64_t)cfg_.tp * cfg_.embedding_host_mib * MiB,
+                               host_margin_bytes(), false, &why)) {
+                if (tower_is_omni_auto) {
+                    RAD_INFO("placement: encoder towers (%s a rank): omni-auto ram fallback to vram "
+                             "(host cannot pin: %s)", humanb(tower_max).c_str(), why.c_str());
+                    tw = TablePlacement::Vram;
+                    cfg_.tower_placement = TablePlacement::Vram;
+                    cfg_.given.erase("--vision-tower-placement");
+#ifdef RAD_OMNI_ONLY
+                    rad::omni::refresh_post_plan_defaults(cfg_, /*vision_fell_back_to_vram=*/true,
+                                                          /*final_max_ctx=*/0, &resolved_defaults_);
+#endif
+                } else {
+                    RAD_ERR("--vision-tower-placement ram: the encoder towers (%s a rank, pinned on every "
+                            "rank) cannot be held in host memory: %s. Use vram.", humanb(tower_max).c_str(),
+                            why.c_str());
+                    return RAD_E_NOMEM;
+                }
+            }
         }
     }
     cfg_.tower_resolved = tw;
@@ -1561,6 +1592,7 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
             table.cast_think_exit_by_effort = cv.cast_think_exit_by_effort;
             table.cast_ttc_route_n        = std::move(cv.cast_ttc_route_n);
             table.cast_ttc_route_mode     = std::move(cv.cast_ttc_route_mode);
+            table.cast_route_sampling     = std::move(cv.cast_route_sampling);
             table.cast_has_route_ctx_masks     = cv.cast_has_route_ctx_masks;
             table.cast_route_ctx_required      = std::move(cv.cast_route_ctx_required);
             table.cast_route_ctx_forbidden     = std::move(cv.cast_route_ctx_forbidden);
@@ -2066,9 +2098,11 @@ int Engine::declare() {
         int64_t min_vram = 0;
         int64_t min_free_vram = -1;
         int vram_co_resident = -1;
+        bool any_unified = false;
         for (int dev : cards) {
             RadDeviceProps dp{};
             if (rad_dev_props(dev, &dp) < 0) continue;
+            if (dp.unified != 0) any_unified = true;
             if (actx.gpu_arch.empty()) {
                 actx.gpu_arch = dp.arch[0] ? dp.arch : (dp.is_host_backend ? "host" : "unknown");
             }
@@ -2090,11 +2124,23 @@ int Engine::declare() {
                 if (vram_co_resident < 0) vram_co_resident = 0;
                 if (card_shared) vram_co_resident = 1;
                 const auto hit = cfg_.card_headroom_mib.find(dev);
-                const int64_t headroom =
-                    (hit != cfg_.card_headroom_mib.end() ? hit->second : cfg_.gpu_headroom_mib) * kMiB;
-                int64_t claimable = std::max<int64_t>(0, live_free - std::max<int64_t>(0, headroom));
+                int64_t headroom_mib =
+                    (hit != cfg_.card_headroom_mib.end() ? hit->second : cfg_.gpu_headroom_mib);
+                /* Mirror vram_budget_resolve() so --gpu-memory-mib (e.g. --gpu-memory-mib 15360)
+                 * accurately bounds claimable VRAM in declare() before Fix 3 & Fix 4 run. */
+                if (cfg_.vram_claim <= 0 && cfg_.gpu_memory_mib > 0) {
+                    const int64_t cap_mib = dp.vram_bytes / kMiB;
+                    if (cfg_.gpu_memory_mib <= cap_mib) {
+                        headroom_mib = std::max<int64_t>(headroom_mib, cap_mib - cfg_.gpu_memory_mib);
+                    }
+                }
+                const int64_t headroom = std::max<int64_t>(0, headroom_mib) * kMiB;
+                int64_t claimable = std::max<int64_t>(0, live_free - headroom);
                 if (cfg_.vram_claim > 0 && claimable > cfg_.vram_claim)
                     claimable = cfg_.vram_claim;
+                if (cfg_.vram_claim <= 0 && cfg_.gpu_memory_mib > 0 &&
+                    claimable > cfg_.gpu_memory_mib * kMiB)
+                    claimable = cfg_.gpu_memory_mib * kMiB;
                 if (min_free_vram < 0 || claimable < min_free_vram)
                     min_free_vram = claimable;
             }
@@ -2103,6 +2149,7 @@ int Engine::declare() {
         actx.min_card_free_vram_bytes = min_free_vram;
         actx.vram_co_resident = vram_co_resident;
         actx.fleet_managed = (broker_ != nullptr);
+        actx.is_unified_memory = any_unified;
         const int64_t host_avail = meminfo_bytes("MemAvailable");
         actx.host_mem_avail_bytes = host_avail > 0 ? host_avail : 0;
         /* Live usable host RAM: clamp MemAvailable to any tighter cgroup limit, then subtract
@@ -2182,6 +2229,432 @@ int Engine::declare() {
 
         actx.model_arch = meta_.arch_id ? meta_.arch_id : "";
         actx.model_name = meta_.name ? meta_.name : "";
+        actx.model_n_ctx_train = meta_.n_ctx_train;
+        actx.is_embedding_model = is_embedding_model_meta(meta_);
+        actx.model_head_dim =
+            meta_.head_dim > 0 ? meta_.head_dim
+                               : (meta_.n_head > 0 ? meta_.n_embd / meta_.n_head : 0);
+        actx.model_gqa = rad::omni::effective_model_gqa(meta_.n_head, meta_.n_head_kv, actx.tp);
+        /* Probe backend KV kernel support without polluting the selection table (`record=false`). */
+        {
+            const int64_t qsa_ratio = rad_meta_geti(
+                &meta_, "qwen4exp.indexer_compress_ratio",
+                rad_meta_geti(&meta_, "indexer_compress_ratio", 0));
+            const int64_t dflash_chain =
+                rad_meta_geti(&meta_, "draft.dflash_config.block_size", 8) - 1;
+            const int64_t eff_n_spec_probe =
+                (cfg_.n_spec >= 0) ? cfg_.n_spec
+                                   : (arch_probe_.draft_depth > 0 ? arch_probe_.draft_depth : 0);
+            const bool tree_want =
+                (arch_probe_.tree_pays != 0) && (eff_n_spec_probe > dflash_chain);
+
+            auto has_kv_dtype_ops = [&](const char* kv_dt, int domain, bool require_bs4) -> bool {
+                if (!reg_) return false;
+                const int64_t hd = actx.model_head_dim > 0 ? actx.model_head_dim : 128;
+                const int64_t gq = actx.model_gqa > 0 ? actx.model_gqa : 1;
+                Geometry gs;
+                gs.set_i("block_size", require_bs4 ? 4 : 16);
+                gs.set_i("head_dim", hd);
+                gs.set_s("kv_dtype", kv_dt);
+                if (!reg_->select("kv_store", gs, domain, nullptr, /*record=*/false)) return false;
+
+                Geometry gd;
+                gd.set_i("window", 0);
+                gd.set_i("head_dim", hd);
+                gd.set_i("gqa", gq);
+                gd.set_i("causal", 1);
+                gd.set_i("q_len", 1);
+                gd.set_s("q_dtype", "bf16");
+                gd.set_s("kv_dtype", kv_dt);
+                if (require_bs4) gd.set_i("block_size", 4);
+                if (!reg_->select("attn_paged", gd, domain, nullptr, /*record=*/false)) return false;
+
+                if (tree_want &&
+                    !reg_->select("attn_paged_tree", gd, domain, nullptr, /*record=*/false))
+                    return false;
+
+                Geometry gp = gd;
+                gp.set_i("q_len", 128);
+                if (!reg_->select("attn_paged", gp, domain, nullptr, /*record=*/false)) return false;
+                return true;
+            };
+            const int kv_i8_dom =
+                (reg_ && reg_->no_device_code()) ? RAD_DOMAIN_HOST : RAD_DOMAIN_DEVICE;
+            actx.has_kv_i8_ops = has_kv_dtype_ops("i8", kv_i8_dom, /*require_bs4=*/(qsa_ratio == 4));
+            const bool rot_meta_ok =
+                actx.model_head_dim == 256 &&
+                (actx.model_gqa == 6 || actx.model_gqa == 12) &&
+                (qsa_ratio <= 0 || qsa_ratio == 4);
+            actx.has_kv_i6r_ops =
+                rot_meta_ok && has_kv_dtype_ops("i6r", RAD_DOMAIN_DEVICE, /*require_bs4=*/true);
+            actx.has_kv_i4r_ops =
+                rot_meta_ok && has_kv_dtype_ops("i4r", RAD_DOMAIN_DEVICE, /*require_bs4=*/true);
+        }
+        /* Estimate resident static (non-expert) GPU weights, routed MoE expert weights, active
+         * unsharded encoder tower bytes, and RAM-placed embedding bytes per card (excluding
+         * off-card PLE n-gram tables, disabled media towers, disabled drafters, and deduplicating
+         * tied/aliased offsets) for tight-VRAM KV tiering, 16 GB vision offload, auto host-pool
+         * spill, and unset max-model-len sizing. */
+        {
+            const char* enc_meta = rad_meta_gets(&meta_, "radiance.encoder", "");
+            const bool ckpt_has_vis =
+                rad_meta_geti(&meta_, "vision_config.patch_size", 0) > 0 ||
+                rad_meta_geti(&meta_, "vision_config.image_size", 0) > 0;
+            const bool media_enabled_vision =
+                (cfg_.mm_max_patches > 0) ||
+                (cfg_.mm_max_patches < 0 && mm::decoder_available() &&
+                 ((enc_meta && *enc_meta) || (!file_ && ckpt_has_vis)));
+            const bool media_enabled_audio =
+                (cfg_.mm_max_patches != 0) &&
+                ((cfg_.mm_audio_frames > 0) ||
+                 (cfg_.mm_audio_frames < 0 && arch_probe_.audio_frames > 0 &&
+                  ((enc_meta && std::strstr(enc_meta, "audio") != nullptr) || !file_)));
+            const bool media_disabled = !media_enabled_vision && !media_enabled_audio;
+            const bool tower_in_ram   = (cfg_.tower_placement == TablePlacement::Ram);
+            const bool skip_draft     = (cfg_.n_spec == 0);
+
+            /* Only exclude token_embd from resident VRAM when a separate output head exists (tied
+             * heads keep token_embd in VRAM even under --embedding-placement ram). */
+            auto has_separate_head = [&]() -> bool {
+                for (const char* h : { "output.weight", "output.record", "lm_head.weight", "lm_head.record" }) {
+                    if (side_ && side_->find(h) != nullptr) return true;
+                    if (file_ && file_->find(h) != nullptr) return true;
+                    if (ckpt_ && ckpt_->find(h) != nullptr) return true;
+                }
+                return false;
+            };
+            const bool skip_embed =
+                (cfg_.embedding_placement == TablePlacement::Ram) && has_separate_head();
+
+            auto starts_with_s = [](const char* s, const char* pre) -> bool {
+                return s && std::strncmp(s, pre, std::strlen(pre)) == 0;
+            };
+            auto is_vision_only_weight = [&](const char* wname) -> bool {
+                if (!wname || !*wname) return false;
+                return starts_with_s(wname, "v.") || starts_with_s(wname, "visual.") ||
+                       starts_with_s(wname, "vision_") || starts_with_s(wname, "vision_encoder.") ||
+                       starts_with_s(wname, "model.visual.") ||
+                       starts_with_s(wname, "model.vision_") ||
+                       starts_with_s(wname, "mm_projector.") ||
+                       starts_with_s(wname, "pre_mm_projector_norm") ||
+                       starts_with_s(wname, "patch_merger.") ||
+                       starts_with_s(wname, "vision_language_adapter.");
+            };
+            auto is_audio_only_weight = [&](const char* wname) -> bool {
+                if (!wname || !*wname) return false;
+                return starts_with_s(wname, "a.") ||
+                       starts_with_s(wname, "audio_tower.") ||
+                       starts_with_s(wname, "model.audio_tower.") ||
+                       starts_with_s(wname, "embed_audio.");
+            };
+            auto is_encoder_tower_weight = [&](const char* wname) -> bool {
+                return is_vision_only_weight(wname) || is_audio_only_weight(wname);
+            };
+            auto is_embed_weight = [&](const char* wname) -> bool {
+                if (!wname || !*wname) return false;
+                return std::strcmp(wname, "token_embd.weight") == 0 ||
+                       starts_with_s(wname, "token_embd.") ||
+                       std::strstr(wname, "embed_tokens") != nullptr;
+            };
+            auto is_offcard_weight = [&](const char* wname) -> bool {
+                if (!wname || !*wname) return false;
+                if (cfg_.ngram_placement != TablePlacement::Vram &&
+                    (std::strstr(wname, "ngram") != nullptr ||
+                     std::strstr(wname, "per_layer_embd") != nullptr))
+                    return true;
+                if (!media_enabled_vision && is_vision_only_weight(wname))
+                    return true;
+                if (!media_enabled_audio && is_audio_only_weight(wname))
+                    return true;
+                if (skip_draft &&
+                    (starts_with_s(wname, "mtp.") || starts_with_s(wname, "draft.") ||
+                     starts_with_s(wname, "dflash.")))
+                    return true;
+                return false;
+            };
+            auto is_ckpt_expert_weight = [&](const char* wname) -> bool {
+                if (!wname || !*wname) return false;
+                return std::strstr(wname, "_exps.") != nullptr ||
+                       std::strstr(wname, ".experts.") != nullptr;
+            };
+            uint64_t static_sharded_w = 0;
+            uint64_t expert_sharded_w = 0;
+            uint64_t vision_unsharded_w = 0;
+            uint64_t embed_sharded_w = 0;
+            bool have_w = false;
+            auto add_sat = [](uint64_t& dst, uint64_t b) {
+                if (UINT64_MAX - dst < b) dst = UINT64_MAX;
+                else dst += b;
+            };
+            auto clamp_i64 = [](uint64_t v) -> int64_t {
+                return v > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)v;
+            };
+            auto classify_and_add = [&](const char* nm, uint64_t bytes, bool is_routed_expert) {
+                if (skip_embed && is_embed_weight(nm)) {
+                    add_sat(embed_sharded_w, bytes);
+                } else if (is_encoder_tower_weight(nm)) {
+                    add_sat(vision_unsharded_w, bytes);
+                } else if (is_routed_expert) {
+                    add_sat(expert_sharded_w, bytes);
+                } else {
+                    add_sat(static_sharded_w, bytes);
+                }
+            };
+            if (file_ || side_) {
+                have_w = true;
+                std::unordered_set<uint64_t> overridden_file_off;
+                if (file_ && side_) {
+                    for (int64_t i = 0; i < file_->entry_count(); ++i) {
+                        const RadFileEntry& ent = file_->entry(i);
+                        const char* nm = file_->str(ent.name);
+                        if (!is_offcard_weight(nm) && side_->find(nm) != nullptr)
+                            overridden_file_off.insert(ent.offset);
+                    }
+                }
+                std::unordered_set<uint64_t> seen_file_off;
+                if (file_) {
+                    for (int64_t i = 0; i < file_->entry_count(); ++i) {
+                        const RadFileEntry& ent = file_->entry(i);
+                        const char* nm = file_->str(ent.name);
+                        if (is_offcard_weight(nm)) continue;
+                        if (side_ && (side_->find(nm) != nullptr ||
+                                      overridden_file_off.count(ent.offset) > 0))
+                            continue;
+                        if (!seen_file_off.insert(ent.offset).second) continue;
+                        classify_and_add(nm, ent.bytes, ent.expert >= 0);
+                    }
+                }
+                if (side_) {
+                    std::unordered_set<uint64_t> seen_side_off;
+                    for (int64_t i = 0; i < side_->entry_count(); ++i) {
+                        const RadFileEntry& ent = side_->entry(i);
+                        const char* nm = side_->str(ent.name);
+                        if (is_offcard_weight(nm)) continue;
+                        if (!seen_side_off.insert(ent.offset).second) continue;
+                        classify_and_add(nm, ent.bytes, ent.expert >= 0);
+                    }
+                }
+            } else if (ckpt_) {
+                have_w = true;
+                std::unordered_set<const void*> seen_ckpt_ptrs;
+                for (const SrcTensor& t : ckpt_->tensors()) {
+                    if (is_offcard_weight(t.name.c_str())) continue;
+                    if (t.data && !seen_ckpt_ptrs.insert(t.data).second) continue;
+                    if (t.bytes > 0)
+                        classify_and_add(t.name.c_str(), (uint64_t)t.bytes,
+                                         is_ckpt_expert_weight(t.name.c_str()));
+                }
+            }
+            if (have_w && (static_sharded_w > 0 || expert_sharded_w > 0 ||
+                           vision_unsharded_w > 0 || embed_sharded_w > 0)) {
+                const uint64_t tp_u = (uint64_t)std::max(1, actx.tp);
+                /* Encoder towers are NOT sharded across TP ranks (resolve_table_placement). */
+                uint64_t static_per_card = static_sharded_w / tp_u;
+                if (!tower_in_ram) add_sat(static_per_card, vision_unsharded_w);
+                actx.static_weight_bytes_per_card = clamp_i64(static_per_card);
+                actx.expert_weight_bytes_per_card = clamp_i64(expert_sharded_w / tp_u);
+                actx.vision_tower_bytes_per_card  = media_disabled ? 0 : clamp_i64(vision_unsharded_w);
+                actx.static_weights_include_vision = !tower_in_ram;
+                actx.embed_bytes_per_card         = clamp_i64(embed_sharded_w / tp_u);
+            }
+        }
+
+        /* Estimate per-card paged KV bytes/tok (at bf16, scaled by resolved kv-cache-dtype inside
+         * resolve_auto_defaults) and fixed recurrent/conv/window state bytes per sequence so unset
+         * max-model-len can step down cleanly before declare() without starving experts. */
+        if (meta_.n_layers > 0 && arch_probe_.gen_rows <= 0 && !actx.is_embedding_model) {
+            const int64_t tp_i = std::max<int64_t>(1, actx.tp);
+            const std::string arch_s = actx.model_arch;
+            int64_t n_full = meta_.n_layers;
+            int64_t n_linear = 0;
+            int64_t n_sliding = 0;
+
+            auto meta_first = [&](std::initializer_list<const char*> keys, int64_t dflt) -> int64_t {
+                for (const char* k : keys) {
+                    const int64_t v = rad_meta_geti(&meta_, k, INT64_MIN);
+                    if (v != INT64_MIN) return v;
+                }
+                return dflt;
+            };
+            const int64_t full_iv =
+                arch_s == "qwen4exp"
+                    ? meta_first({ "qwen4exp.full_attention_interval", "full_attention_interval",
+                                   "text_config.full_attention_interval" }, 0)
+                    : (arch_s == "qwen35" || arch_s == "qwen35moe"
+                           ? meta_first({ "qwen35.full_attention_interval", "full_attention_interval",
+                                          "text_config.full_attention_interval" }, 0)
+                           : meta_first({ "full_attention_interval", "text_config.full_attention_interval" }, 0));
+            const char* hybrid_pat = rad_meta_gets(&meta_, "hybrid_layer_pattern", nullptr);
+            const char* layer_types = rad_meta_gets(&meta_, "layer_types",
+                                                    rad_meta_gets(&meta_, "text_config.layer_types", nullptr));
+            const int64_t sw_win = meta_first({ "sliding_window", "text_config.sliding_window" }, 0);
+            const int64_t sw_pat = meta_first({ "sliding_window_pattern", "text_config.sliding_window_pattern" }, 0);
+            const int64_t kv_shared = meta_first({ "num_kv_shared_layers", "text_config.num_kv_shared_layers" }, 0);
+            const int64_t eff_layers = std::max<int64_t>(1, meta_.n_layers - std::max<int64_t>(0, kv_shared));
+
+            auto ceil_div_pos = [](int64_t a, int64_t b) -> int64_t {
+                if (a <= 0 || b <= 0) return 0;
+                return 1 + (a - 1) / b;
+            };
+
+            /* Prefer explicit per-layer schedules (hybrid_layer_pattern / layer_types) over
+             * uniform full_attention_interval so non-uniform schedules take precedence. */
+            if (hybrid_pat && *hybrid_pat) {
+                int64_t nf = 0, nl = 0;
+                for (const char* p = hybrid_pat; *p; ++p) {
+                    if (*p == '*') ++nf;
+                    else if (*p == 'M' || *p == 'G' || *p == 'L' || *p == 'g' || *p == 'm') ++nl;
+                }
+                if (nf > 0) { n_full = nf; n_linear = nl; }
+            } else if (layer_types && *layer_types) {
+                int64_t nf = 0, nl = 0, nsw = 0, idx = 0;
+                const char* p = layer_types;
+                auto is_sep = [](char ch) {
+                    return ch == ',' || ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' ||
+                           ch == '[' || ch == ']' || ch == '"' || ch == '\'';
+                };
+                while (*p) {
+                    while (*p && is_sep(*p)) ++p;
+                    const char* s = p;
+                    while (*p && !is_sep(*p)) ++p;
+                    if (p > s) {
+                        if (idx < eff_layers) {
+                            const std::string_view tok(s, (size_t)(p - s));
+                            if (tok == "full_attention" || tok == "full" || tok == "1" ||
+                                tok == "qwen_sparse_attention")
+                                ++nf;
+                            else if (tok == "linear_attention" || tok == "linear" || tok == "0")
+                                ++nl;
+                            else if (tok == "sliding_attention" || tok == "sliding")
+                                ++nsw;
+                        }
+                        ++idx;
+                    }
+                }
+                if (nf > 0 || nl > 0 || nsw > 0) { n_full = nf; n_linear = nl; n_sliding = nsw; }
+            } else if (full_iv > 1 && full_iv <= meta_.n_layers) {
+                n_full = std::max<int64_t>(1, eff_layers / full_iv);
+                if (arch_s == "gemma4" || arch_s == "museglimmer" || arch_s == "museglimmer_ktq" || sw_win > 0)
+                    n_sliding = std::max<int64_t>(0, eff_layers - n_full);
+                else
+                    n_linear = std::max<int64_t>(0, eff_layers - n_full);
+            } else if (arch_s == "qwen35" || arch_s == "qwen35moe") {
+                /* qwen35_fp8 defaults omitted full_attention_interval to 4. */
+                n_full   = std::max<int64_t>(1, eff_layers / 4);
+                n_linear = std::max<int64_t>(0, eff_layers - n_full);
+            } else if (arch_s == "museglimmer" || arch_s == "museglimmer_ktq") {
+                /* museglimmer hardcodes interval = 4 when layer_types is absent. */
+                n_full    = std::max<int64_t>(1, eff_layers / 4);
+                n_sliding = std::max<int64_t>(0, eff_layers - n_full);
+            } else if (sw_win > 0 && sw_pat > 1 && sw_pat <= eff_layers) {
+                n_full    = std::max<int64_t>(1, eff_layers / sw_pat);
+                n_sliding = std::max<int64_t>(0, eff_layers - n_full);
+            }
+
+            if (arch_s == "mistrallarge5" || arch_s == "nemochonk_ktq") {
+                /* SDSA sparse MQA: unsharded 1 KV head per rank; core + index + optional MTP. */
+                const int64_t core_layers = n_full > 0 ? n_full : 8;
+                const int64_t hd_sdsa     = actx.model_head_dim > 0 ? actx.model_head_dim : 256;
+                const int64_t idx_dim     = rad_meta_geti(&meta_, "dsa.index_head_dim", 128);
+                const int64_t mtp_layers  = (arch_probe_.draft_depth > 0 && cfg_.n_spec != 0) ? 1 : 0;
+                const __int128 bpt =
+                    (__int128)(core_layers + mtp_layers) * hd_sdsa * 4 +
+                    (__int128)(core_layers + 1) * std::max<int64_t>(0, idx_dim) * 2;
+                actx.kv_bytes_per_tok_bf16 = bpt > (__int128)INT64_MAX ? INT64_MAX : (int64_t)bpt;
+            } else if (arch_s == "gemma4") {
+                /* Gemma 4 global KV uses num_global_key_value_heads + global_head_dim (may differ
+                 * from sliding head_dim/n_head_kv by 2-4x). */
+                const int64_t kv_g_all = meta_first({ "num_global_key_value_heads",
+                                                      "text_config.num_global_key_value_heads" },
+                                                    meta_.n_head_kv);
+                const int64_t head_g = meta_first({ "global_head_dim", "text_config.global_head_dim" },
+                                                  actx.model_head_dim > 0 ? actx.model_head_dim : 256);
+                if (kv_g_all > 0 && head_g > 0 && n_full > 0) {
+                    const int64_t kv_g_rank = std::max<int64_t>(1, ceil_div_pos(kv_g_all, tp_i));
+                    const __int128 bpt = (__int128)n_full * kv_g_rank * 2 * head_g * 2;
+                    actx.kv_bytes_per_tok_bf16 = bpt > (__int128)INT64_MAX ? INT64_MAX : (int64_t)bpt;
+                }
+            } else {
+                const int64_t kv_lora = rad_meta_geti(&meta_, "kv_lora_rank", 0);
+                if (kv_lora > 0) {
+                    const int64_t rope_d = std::max<int64_t>(0, rad_meta_geti(&meta_, "qk_rope_head_dim", 64));
+                    const __int128 bpt = (__int128)n_full * ((__int128)kv_lora + rope_d) * 2;
+                    actx.kv_bytes_per_tok_bf16 = bpt > (__int128)INT64_MAX ? INT64_MAX : (int64_t)bpt;
+                } else if (meta_.n_head_kv > 0 && n_full > 0) {
+                    const int64_t kv_h_rank = std::max<int64_t>(1, ceil_div_pos(meta_.n_head_kv, tp_i));
+                    const int64_t hd = actx.model_head_dim > 0 ? actx.model_head_dim : 128;
+                    __int128 bpt = (__int128)n_full * kv_h_rank * 2 * hd * 2;
+                    const int64_t qsa_r = rad_meta_geti(
+                        &meta_, "qwen4exp.indexer_compress_ratio",
+                        rad_meta_geti(&meta_, "indexer_compress_ratio", 0));
+                    if (qsa_r > 0) bpt += bpt / 16; /* QSA block-key sidecar */
+                    actx.kv_bytes_per_tok_bf16 = bpt > (__int128)INT64_MAX ? INT64_MAX : (int64_t)bpt;
+                }
+            }
+
+            __int128 fixed_seq = 0;
+            if (n_linear > 0) {
+                const int64_t state_elt = (cfg_.state_cache_dtype == "f32" || cfg_.state_cache_dtype.empty()) ? 4 : 2;
+                const int64_t state_copies = (arch_probe_.draft_depth > 0 && cfg_.n_spec != 0) ? 2 : 1;
+                if (arch_s == "mistrallarge5" || arch_s == "nemochonk_ktq") {
+                    const int64_t gdp_h = rad_meta_geti(&meta_, "gdp.n_qk_heads",
+                                                        rad_meta_geti(&meta_, "gdp.n_heads", 0));
+                    const int64_t gdp_dk = rad_meta_geti(&meta_, "gdp.qk_head_dim", 128);
+                    const int64_t gdp_dv = rad_meta_geti(&meta_, "gdp.v_head_dim", gdp_dk);
+                    if (gdp_h > 0 && gdp_dk > 0 && gdp_dv > 0) {
+                        const int64_t gdp_h_rank = std::max<int64_t>(1, ceil_div_pos(gdp_h, tp_i));
+                        fixed_seq += (__int128)n_linear * state_copies * state_elt *
+                                     gdp_h_rank * gdp_dk * gdp_dv;
+                    }
+                } else {
+                    const int64_t nv = meta_first({
+                        "qwen4exp.ssm.value_head_count",
+                        "qwen35.ssm.time_step_rank",
+                        "linear_num_value_heads",
+                    }, 0);
+                    const int64_t dk = meta_first({
+                        "qwen4exp.ssm.key_head_dim",
+                        "qwen35.ssm.state_size",
+                        "linear_key_head_dim",
+                    }, 128);
+                    int64_t dv = meta_first({
+                        "qwen4exp.ssm.value_head_dim",
+                        "qwen35.ssm.value_head_dim",
+                        "linear_value_head_dim",
+                    }, 0);
+                    if (dv <= 0 && nv > 0) {
+                        const int64_t inner = meta_first({
+                            "qwen35.ssm.inner_size",
+                            "linear_inner_size",
+                        }, 0);
+                        if (inner > 0) dv = inner / nv;
+                    }
+                    if (dv <= 0) dv = dk;
+                    if (nv > 0 && dk > 0 && dv > 0) {
+                        const int64_t nv_rank = std::max<int64_t>(1, ceil_div_pos(nv, tp_i));
+                        fixed_seq += (__int128)n_linear * state_copies * state_elt * nv_rank * dk * dv;
+                    }
+                }
+                if (fixed_seq > 0) {
+                    /* +12% covers conv rolling state + draft sliding-window slots. */
+                    fixed_seq = fixed_seq + fixed_seq / 8;
+                }
+            }
+            if (fixed_seq > 0) {
+                actx.kv_fixed_bytes_per_seq =
+                    fixed_seq > (__int128)INT64_MAX ? INT64_MAX : (int64_t)fixed_seq;
+            }
+            if (n_sliding > 0 && sw_win > 0 && meta_.n_head_kv > 0) {
+                /* Sliding-window KV pool reserves (window + block slack) per concurrent sequence;
+                 * passed as bf16 bytes so resolve_auto_defaults scales by resolved kv-cache-dtype. */
+                const int64_t kv_h_rank = std::max<int64_t>(1, ceil_div_pos(meta_.n_head_kv, tp_i));
+                const int64_t hd = actx.model_head_dim > 0 ? actx.model_head_dim : 128;
+                const __int128 sw_per_seq =
+                    (__int128)n_sliding * kv_h_rank * 2 * hd * 2 * ((__int128)sw_win + 32);
+                actx.kv_window_bytes_per_seq_bf16 =
+                    sw_per_seq > (__int128)INT64_MAX ? INT64_MAX : (int64_t)sw_per_seq;
+            }
+        }
         actx.is_omni_container = (omni_ != nullptr);
         actx.omni_has_default_hats = (omni_ && omni_->default_hats_section() != nullptr);
         actx.container_kind = omni_ ? "omni" : (file_ ? "rad" : (ckpt_ ? "checkpoint" : "unknown"));
@@ -2654,6 +3127,25 @@ int Engine::declare() {
             return RAD_E_INVAL;
         }
     }
+    think_exit_default_tok_  = -1;
+    think_exit_default_span_ = ReasoningSpan{};
+    is_muse_chat_fmt_        = false;
+    muse_think_channel_      = CastMuseChannelInfo{};
+    think_exit_any_active_   = false;
+    think_loop_states_.clear();
+    think_loop_pending_.clear();
+    think_loop_tail_buf_.clear();
+    think_loop_any_active_   = false;
+    think_loop_triggers_.store(0, std::memory_order_relaxed);
+    think_loop_exits_.store(0, std::memory_order_relaxed);
+    think_loop_base_route_.fill(-1);
+    think_loop_base_route_seq_.fill(0);
+    think_loop_steer_phase_.fill(0);
+    think_loop_steer_seq_.fill(0);
+    think_loop_route_writes_.clear();
+    think_loop_route_writes_.reserve((size_t)kCastMaxSeqSlots);
+    think_loop_pending_.reserve((size_t)kCastMaxSeqSlots);
+    think_loop_tail_buf_.reserve((size_t)(RAD_SCHED_MAX_SPEC + 8));
     if (cvec_.loaded()) {
         cvec_views_.assign(ranks_.size(), RadControlVector{});
         cast_devs_.assign(ranks_.size(), CastDevice{});
@@ -2683,7 +3175,8 @@ int Engine::declare() {
                 cfg.out_route_seeds     = &cast_out_seeds_;
             }
 #ifdef RAD_OMNI_ONLY
-            /* Apply optional CLI overrides for HATS Phase 2 turn-adaptive force_close budgets. */
+            /* Apply optional CLI overrides for HATS Phase 2 turn-adaptive force_close budgets
+             * and OMNI-ONLY thinking-only soft loop breaker escape hatch. */
             auto apply_te_cli = [&](CastThinkExitConfig* te) {
                 if (!te) return;
                 if (cfg_.hats_think_exit_diag_max >= 0)
@@ -2694,13 +3187,31 @@ int Engine::declare() {
                     te->diag_reserve_output_tokens = cfg_.hats_think_exit_diag_reserve;
                 if (cfg_.hats_think_exit_routine_reserve >= 0)
                     te->routine_reserve_output_tokens = cfg_.hats_think_exit_routine_reserve;
+                if (cfg_.given.count("--hats-think-loop-exit") > 0)
+                    te->loop_detect = cfg_.hats_think_loop_exit;
                 te->sanitize();
             };
             apply_te_cli(&cvec_.cast_think_exit);
             for (auto& kv : cvec_.cast_think_exit_by_effort) apply_te_cli(&kv.second);
+            if (effective_think_loop_enabled()) {
+                bool any_stage1_expert = (cvec_.cast_think_exit.loop_detect &&
+                                          cvec_.cast_think_exit.loop_steer_expert >= 0);
+                for (const auto& kv : cvec_.cast_think_exit_by_effort) {
+                    if (kv.second.loop_detect && kv.second.loop_steer_expert >= 0)
+                        any_stage1_expert = true;
+                }
+                if (any_stage1_expert) {
+                    cfg.track_loop_base_route          = true;
+                    cfg.think_loop_steer_phase_by_card = think_loop_steer_phase_.data();
+                    cfg.think_loop_steer_seq_by_card   = think_loop_steer_seq_.data();
+                }
+            }
 #endif
             cfg.report_route_to_sink =
                 !cfg_.ttc.route_n.empty() || cvec_.has_cast_ttc_route_n();
+#ifdef RAD_OMNI_ONLY
+            cfg.route_sampling = rad::omni::hats_route_sampling_effective(cfg_, /*has_cast=*/true);
+#endif
             /* Promote CAST route-coupled TTC defaults BEFORE build_ctx() / declare_sampler() /
              * sched_.init() so effective_slot_seqs() and effective_max_ttc_seqs() agree across
              * bringup, scheduler, and server. */
@@ -2778,7 +3289,9 @@ int Engine::declare() {
                     think_exit_default_tok_ = think_exit_default_span_.effective_close_tok(0);
                 if (think_exit_default_span_.has_close_seq()) {
                     cfg.default_reasoning = think_exit_default_span_;
-                    if (cvec_.has_think_exit() && think_exit_default_span_.effective_close_len() > 1) {
+                    const bool is_muse_fmt = (dfmt && dfmt->args_form == RAD_CHAT_ARGS_MUSE);
+                    if (cvec_.has_think_exit() && !is_muse_fmt &&
+                        think_exit_default_span_.effective_close_len() > 1) {
                         std::string seqs;
                         for (int i = 0; i < think_exit_default_span_.effective_close_len(); ++i) {
                             if (i > 0) seqs += ",";
@@ -3121,6 +3634,63 @@ int Engine::declare() {
                 for (auto& s : softshield_states_) s.reset();
                 softshield_step_snap_.reserve((size_t) std::max<int64_t>(1, cfg_.effective_slot_seqs()));
             }
+        }
+    }
+
+    /* Resolve Muse Glimmer 1.5 channel-aware `to=self` -> `<|eom|>` think_exit info unconditionally
+     * whenever the model uses Muse framing (plugin `RAD_CHAT_ARGS_MUSE`, `<|eom|>` closer, or
+     * template-detected Muse) so Muse NEVER falls through to channel-blind `think_exit` regardless
+     * of `.hats` or `--hats-effort-think-cap` state. For non-Muse models, resolve a standalone
+     * default reasoning span when no CAST .hats populated one and effort caps are enabled. */
+    if (vocab_) {
+        const RadChatFormat* dfmt = rad_tools_chat_format(plugins_, meta_);
+        std::string open_tag;
+        std::string close_tag;
+        bool is_muse = (dfmt && dfmt->args_form == RAD_CHAT_ARGS_MUSE);
+        if (dfmt) {
+            if (dfmt->reasoning_open && *dfmt->reasoning_open)
+                open_tag = dfmt->reasoning_open;
+            if (dfmt->reasoning_close && *dfmt->reasoning_close)
+                close_tag = dfmt->reasoning_close;
+            if (close_tag == "<|eom|>") is_muse = true;
+        }
+        if (!is_muse && (open_tag.empty() || close_tag.empty()) && !vocab_->chat_template().empty()) {
+            ChatFormat tf{};
+            std::string tr, tw;
+            const std::string bos = vocab_->bos() >= 0 ? vocab_->text(vocab_->bos()) : "";
+            const std::string eos = vocab_->eos() >= 0 ? vocab_->text(vocab_->eos()) : "";
+            if (chat_format_from_template(vocab_->chat_template(), bos, eos, &tf, &tr, &tw) == RAD_OK) {
+                if (tf.muse() || tf.reasoning_close == "<|eom|>") {
+                    is_muse = true;
+                } else {
+                    if (open_tag.empty() && !tf.reasoning_open.empty()) open_tag = tf.reasoning_open;
+                    if (close_tag.empty() && !tf.reasoning_close.empty()) close_tag = tf.reasoning_close;
+                }
+            }
+        }
+        is_muse_chat_fmt_ = is_muse;
+        if (is_muse_chat_fmt_) {
+            if (cast_build_muse_channel_info(vocab_, &muse_think_channel_)) {
+                RAD_INFO("think_exit: Muse Glimmer channel-aware to=self -> <|eom|> (%d) "
+                         "tracking ready (%zu header pieces)",
+                         (int) muse_think_channel_.eom_tok,
+                         muse_think_channel_.header_pieces.size());
+            } else {
+                RAD_WARN("think_exit: Muse Glimmer format detected but <|eom|>/<|message|> tokens "
+                         "could not be resolved; channel-blind think_exit disabled for safety");
+            }
+        } else if (!think_exit_default_span_.has_close_seq() &&
+                   (effective_effort_think_cap_enabled() || effective_think_loop_enabled())) {
+            if (!close_tag.empty()) {
+                if (open_tag.empty()) open_tag = "<think>";
+                cast_resolve_think_sequences(vocab_, open_tag, close_tag, &think_exit_default_span_);
+            } else if (vocab_->find("<think>") >= 0 && vocab_->find("</think>") >= 0 &&
+                       vocab_->type(vocab_->find("<think>")) == RAD_TT_CONTROL &&
+                       vocab_->type(vocab_->find("</think>")) == RAD_TT_CONTROL) {
+                cast_resolve_think_sequences(vocab_, "<think>", "</think>", &think_exit_default_span_);
+            }
+            if (think_exit_default_tok_ < 0 && think_exit_default_span_.effective_close_len() == 1)
+                think_exit_default_tok_ = think_exit_default_span_.effective_close_tok(0);
         }
     }
 
@@ -3701,7 +4271,9 @@ int Engine::declare() {
         rad::omni::refresh_post_declare_defaults(
             cfg_, ss_active, ss_from_hats,
             loop_breaker_mode_name(loop_breaker_mode_),
-            cfg_.grammar_jump_forward, &resolved_defaults_);
+            cfg_.grammar_jump_forward, &resolved_defaults_,
+            /*mlguard_gpu_live_state=*/-1,
+            /*hats_cast_loaded=*/cvec_.has_cast() ? 1 : 0);
     }
 #endif
     RAD_INFO("declare: %zu ops, %zu weights, %zu buffers, %zu KV groups",
@@ -3828,10 +4400,11 @@ void Engine::probe_arena_levels() {
     const int64_t rows_min = cfg_.effective_slot_seqs() * per_seq;
     while (lo < rows_min) lo <<= 1;
     lo = std::max<int64_t>(lo, 256);
-    std::vector<int64_t> want;
-    for (int64_t R = lo; R < cfg_.max_tok; R *= 4) want.push_back(R);
     arena_span_rows_ = 0;
     const int64_t span_rows = cfg_.prefill_span > 1 ? prefill_shared_tok(cfg_) : 0;
+    const int64_t ladder_cap = span_rows > 0 ? std::min(span_rows, cfg_.max_tok) : cfg_.max_tok;
+    std::vector<int64_t> want;
+    for (int64_t R = lo; R < ladder_cap; R *= 4) want.push_back(R);
     if (span_rows >= lo && span_rows < cfg_.max_tok &&
         std::find(want.begin(), want.end(), span_rows) == want.end()) {
         want.push_back(span_rows);
@@ -4156,6 +4729,106 @@ int Engine::plan() {
         /* In a fleet of several models the fleet grants this engine its part of each card
          * (fleet/broker.h); everything after splits the grant as it would the card. The free
          * reading is taken again after the grant, since making room changed it. */
+        bool tower_was_omni_ram = false;
+        bool host_pool_was_omni_auto = false;
+        bool broker_reverted_vision_any = false;
+        bool broker_reverted_hp_any = false;
+#ifdef RAD_OMNI_ONLY
+        tower_was_omni_ram =
+            (cfg_.tower_placement == TablePlacement::Ram) &&
+            cfg_.given.count("--vision-tower-placement") &&
+            cfg_.given.at("--vision-tower-placement").rfind("omni-auto", 0) == 0;
+        host_pool_was_omni_auto =
+            (cfg_.host_pool_mib > 0) &&
+            cfg_.given.count("--host-pool-mib") &&
+            cfg_.given.at("--host-pool-mib").rfind("omni-auto", 0) == 0;
+        auto recompute_expert_floors = [&]() {
+            for (size_t i = 0; i < facts.size(); ++i) {
+                int64_t room = cfg_.host_pool_mib * ((int64_t)1 << 20);
+                if (cfg_.weights_disk_tier)
+                    room -= file_stage_reserve(wfs[i].layer_unit_max, wfs[i].routed);
+                const int64_t eff_room = std::max<int64_t>(room, 0);
+                facts[i].expert_floor = cfg_.weights_disk_tier
+                                            ? expert_vram_floor_disk(wfs[i], eff_room)
+                                            : expert_vram_floor(wfs[i], eff_room);
+            }
+        };
+        /* Transactional max-model-len re-step helper: verifies omni-auto max-model-len fits
+         * exact on-card VramFacts before broker_->grant() or vram_budget_resolve() (whether due
+         * to tighter real device/KV/DFlash2 overhead than declare()'s estimate or a plan placement
+         * fallback). Immediate O(1) no-op whenever user set --max-model-len, omni-defaults is off,
+         * or cur_ctx already fits. */
+        auto maybe_restep_max_ctx = [&](const Config& trial_base_cfg,
+                                        const std::vector<VramFacts>& check_facts,
+                                        bool vision_reverted, bool hp_reverted,
+                                        bool check_fleet_need) -> bool {
+            const char* cap_env = std::getenv("RADIANCE_CVEC_CAPTURE_FILE");
+            const bool cvec_cap = (cap_env && cap_env[0] != '\0');
+            bool model_eligible =
+                (arch_probe_.gen_rows <= 0) && !is_embedding_model_meta(meta_);
+            for (const auto& r : ranks_) {
+                if (!r) continue;
+                if (r->program.is_generator() || r->program.is_audio_generator() ||
+                    r->program.is_video_generator() || r->program.is_image_filter() ||
+                    r->program.is_restoration() || r->program.is_shape_generator()) {
+                    model_eligible = false;
+                    break;
+                }
+            }
+            const int64_t MiB = 1ll << 20;
+            const rad::omni::PlanRestepResult r = rad::omni::plan_restep_max_ctx(
+                cfg_, meta_.n_ctx_train, model_eligible, cvec_cap, trial_base_cfg, check_facts,
+                kv_floor, check_fleet_need,
+                [&](int64_t cand, Config* trial_cfg, std::vector<VramFacts>* trial_check,
+                    int64_t* cand_kv_floor, bool* cand_kv_streams) -> bool {
+                    int64_t floor_max = 0;
+                    bool any_streams = false;
+                    for (size_t ri = 0; ri < ranks_.size() && ri < trial_check->size(); ++ri) {
+                        KVManager kp;
+                        kp.set_drafter_window_snapshot(drafter_window_snap(ranks_[ri]->program));
+                        if (declare_ring_windows(kp, ranks_[ri]->program) != RAD_OK ||
+                            kp.plan_groups(ranks_[ri]->program.kv_groups, *trial_cfg) != RAD_OK ||
+                            kvstream_cap_probe(kp, *trial_cfg, ranks_[ri]->program, cand) != RAD_OK) {
+                            return false;
+                        }
+                        any_streams = any_streams || trial_cfg->kv_streams;
+                        (*trial_check)[ri].kv_ceiling = kp.ceiling(cand);
+                        (*trial_check)[ri].kv_fixed   = kp.fixed_bytes();
+                        const int64_t need = kp.pool_mib_for_tokens(
+                            cand, ((*trial_check)[ri].kv_ceiling + MiB - 1) / MiB);
+                        if (need < 0 && (*trial_check)[ri].kv_ceiling > 0) return false;
+                        (*trial_check)[ri].kv_one = need >= 0 ? need * MiB : 0;
+                        floor_max = std::max(floor_max, (*trial_check)[ri].kv_one);
+                    }
+                    trial_cfg->kv_streams = any_streams;
+                    *cand_kv_floor        = floor_max;
+                    *cand_kv_streams      = any_streams;
+                    return true;
+                });
+            if (!r.stepped) return false;
+            const bool placement_fallback = vision_reverted || hp_reverted;
+            RAD_INFO("omni-defaults: re-stepped --max-model-len %lld -> %lld %s",
+                     (long long)r.old_ctx, (long long)r.new_ctx,
+                     placement_fallback ? "after plan placement fallback"
+                                        : "to fit exact device VRAM budget");
+            cfg_.max_ctx = r.new_ctx;
+            cfg_.kv_streams = r.new_kv_streams;
+            cfg_.given["--max-model-len"] = "omni-auto (hw-vram)";
+            for (size_t ri = 0; ri < facts.size() && ri < r.new_facts.size(); ++ri) {
+                facts[ri].kv_ceiling = r.new_facts[ri].kv_ceiling;
+                facts[ri].kv_fixed   = r.new_facts[ri].kv_fixed;
+                facts[ri].kv_one     = r.new_facts[ri].kv_one;
+            }
+            kv_floor = r.new_kv_floor;
+            decide("--max-model-len", std::to_string(r.new_ctx),
+                   placement_fallback
+                       ? "omni-auto [auto-hw]: re-stepped after plan placement fallback"
+                       : "omni-auto [auto-hw]: re-stepped to fit exact device VRAM budget");
+            rad::omni::refresh_post_plan_defaults(cfg_, vision_reverted, r.new_ctx,
+                                                  &resolved_defaults_, hp_reverted);
+            return true;
+        };
+#endif
         if (broker_) {
             /* The tables in host memory and what startup pins beside them are settled before the
              * ask, which leaves those tables out: a load counts on this room while it waits for its
@@ -4165,28 +4838,87 @@ int Engine::plan() {
             const int64_t late = cfg_.prefix_cache_mib * ((int64_t)1 << 20) + ck_store + host_arenas +
                                  handoff_host;
             const TablePlacement emb_first = cfg_.embedding_placement;
-            auto pin_for = [&](bool emb) {
+            const bool tower_is_omni_auto = tower_was_omni_ram;
+            auto pin_for = [&](bool emb, bool tw_ram, bool hp_omni) {
                 const TablePlacement at = emb ? TablePlacement::Ram : TablePlacement::Vram;
-                int64_t pin = late;
+                int64_t pin = late + (hp_omni ? ((int64_t)cfg_.tp * cfg_.host_pool_mib * ((int64_t)1 << 20)) : 0);
                 for (size_t i = 0; i < wfs.size(); ++i) {
                     if (emb) pin += emb_bytes[i];
-                    if (cfg_.tower_placement == TablePlacement::Ram) pin += tower_pin_bytes(wfs[i], at);
+                    if (tw_ram) pin += tower_pin_bytes(wfs[i], at);
                 }
                 return pin;
             };
             const bool emb_wanted = emb_first == TablePlacement::Ram;
-            if (!broker_->host_room(pin_for(emb_wanted))) {
-                if (emb_wanted && !cfg_.embedding_placement_given && broker_->host_room(pin_for(false))) {
+            const bool tw_wanted = cfg_.tower_placement == TablePlacement::Ram;
+            const bool hp_omni_wanted = host_pool_was_omni_auto;
+            const bool emb_droppable = emb_wanted && !cfg_.embedding_placement_given;
+            const bool tw_droppable = tw_wanted && tower_is_omni_auto;
+            const bool hp_droppable = hp_omni_wanted;
+            /* Deduplicated priority-ordered fallback search: preserve required MoE host spill
+             * (`hp_omni`) first by shedding smaller optional pins (`tw_omni`, default `emb`),
+             * and only shed `hp_omni` if host RAM cannot hold it even alone. */
+            struct PinCand { bool e, t, h; };
+            const PinCand order[] = {
+                { emb_wanted,               tw_wanted,                hp_omni_wanted },
+                { emb_wanted,               tw_wanted && !tw_droppable, hp_omni_wanted },
+                { emb_wanted && !emb_droppable, tw_wanted,            hp_omni_wanted },
+                { emb_wanted && !emb_droppable, tw_wanted && !tw_droppable, hp_omni_wanted },
+                { emb_wanted,               tw_wanted,                hp_omni_wanted && !hp_droppable },
+                { emb_wanted,               tw_wanted && !tw_droppable, hp_omni_wanted && !hp_droppable },
+                { emb_wanted && !emb_droppable, tw_wanted,            hp_omni_wanted && !hp_droppable },
+                { emb_wanted && !emb_droppable, tw_wanted && !tw_droppable, hp_omni_wanted && !hp_droppable },
+            };
+            uint8_t tried_mask = 0;
+            bool first_attempt = true;
+            bool got_host_room = false;
+            PinCand chosen = order[0];
+            for (const PinCand& c : order) {
+                const uint8_t bit = (uint8_t)((c.e ? 1u : 0u) | (c.t ? 2u : 0u) | (c.h ? 4u : 0u));
+                if (tried_mask & (1u << bit)) continue;
+                tried_mask |= (uint8_t)(1u << bit);
+                const int64_t pin = pin_for(c.e, c.t, c.h);
+                /* Only run the full eviction+wait loop once on the primary candidate; once it has
+                 * evicted everything evictable and returned false, evaluate fallback candidates
+                 * immediately without multiplying load_timeout_ms. */
+                const bool ok = first_attempt ? broker_->host_room(pin) : broker_->try_host_room(pin);
+                first_attempt = false;
+                if (ok) {
+                    got_host_room = true;
+                    chosen = c;
+                    break;
+                }
+            }
+            if (!got_host_room && (emb_wanted || tw_wanted || hp_omni_wanted)) {
+                RAD_ERR("model %s: the tables placed in host memory cannot be pinned: %s of memory "
+                        "is available and the fleet keeps %s free beside them",
+                        cfg_.served_model_name.c_str(),
+                        humanb(meminfo_bytes("MemAvailable")).c_str(),
+                        humanb(broker_->host_margin()).c_str());
+                return RAD_E_NOMEM;
+            }
+            if (got_host_room) {
+                if (emb_wanted && !chosen.e) {
                     cfg_.embedding_placement = TablePlacement::Vram;
                     emb_on_card_why_ = "the host cannot pin it beside what the fleet holds";
-                } else if (emb_wanted || cfg_.tower_placement == TablePlacement::Ram) {
-                    RAD_ERR("model %s: the tables placed in host memory cannot be pinned: %s of memory "
-                            "is available and the fleet keeps %s free beside them",
-                            cfg_.served_model_name.c_str(),
-                            humanb(meminfo_bytes("MemAvailable")).c_str(),
-                            humanb(broker_->host_margin()).c_str());
-                    return RAD_E_NOMEM;
                 }
+                if (tw_wanted && !chosen.t) {
+                    cfg_.tower_placement = TablePlacement::Vram;
+                    cfg_.tower_resolved  = TablePlacement::Vram;
+                    cfg_.given.erase("--vision-tower-placement");
+                    broker_reverted_vision_any = true;
+                }
+                if (hp_omni_wanted && !chosen.h) {
+                    cfg_.host_pool_mib = 0;
+                    cfg_.given.erase("--host-pool-mib");
+                    broker_reverted_hp_any = true;
+                }
+#ifdef RAD_OMNI_ONLY
+                if (broker_reverted_hp_any) recompute_expert_floors();
+                if (broker_reverted_vision_any || broker_reverted_hp_any) {
+                    rad::omni::refresh_post_plan_defaults(cfg_, broker_reverted_vision_any, 0,
+                                                          &resolved_defaults_, broker_reverted_hp_any);
+                }
+#endif
             }
             VramAsk ask;
             ask.cards = rank_devices();
@@ -4201,6 +4933,36 @@ int Engine::plan() {
                 if (cfg_.tower_placement == TablePlacement::Ram)
                     on_card[i].statics -= tower_pin_bytes(wfs[i], emb_at);
             }
+#ifdef RAD_OMNI_ONLY
+            /* Always check omni-auto max-model-len against exact on-card VramFacts BEFORE
+             * broker_->grant() (whether declare()'s overhead estimate slightly undercounted
+             * real CUDA/i8-KV/DFlash2/arena bytes or a broker fallback moved tables back onto
+             * the card). Evaluate against the post-eviction VRAM budget the fleet will grant
+             * (not stale pre-eviction free VRAM). */
+            {
+                const int64_t MiB = 1ll << 20;
+                Config broker_trial_cfg = cfg_;
+                std::vector<VramFacts> broker_trial_facts = on_card;
+                const bool explicit_gpu_mem = (cfg_.gpu_memory_mib > 0);
+                if (explicit_gpu_mem) {
+                    broker_trial_cfg.vram_claim = cfg_.gpu_memory_mib * MiB;
+                    for (VramFacts& f : broker_trial_facts)
+                        f.free = std::max(f.free, broker_trial_cfg.vram_claim);
+                } else {
+                    for (VramFacts& f : broker_trial_facts)
+                        if (f.capacity > 0) f.free = f.capacity;
+                }
+                if (maybe_restep_max_ctx(broker_trial_cfg, broker_trial_facts,
+                                         broker_reverted_vision_any, broker_reverted_hp_any,
+                                         /*check_fleet_need=*/explicit_gpu_mem)) {
+                    for (size_t i = 0; i < on_card.size(); ++i) {
+                        on_card[i].kv_ceiling = facts[i].kv_ceiling;
+                        on_card[i].kv_fixed   = facts[i].kv_fixed;
+                        on_card[i].kv_one     = facts[i].kv_one;
+                    }
+                }
+            }
+#endif
             vram_budget_need(on_card, &ask.need, &ask.want);
             for (const VramFacts& f : facts) {
                 ask.kv_fixed = std::max(ask.kv_fixed, f.kv_fixed);
@@ -4209,7 +4971,10 @@ int Engine::plan() {
                 ask.experts = std::max(ask.experts, f.experts);
                 ask.expert_floor = std::max(ask.expert_floor, f.expert_floor);
             }
-            ask.max_tokens = (int64_t)cfg_.max_seqs * ctx;
+            const int64_t eff_ctx = cfg_.max_ctx ? cfg_.max_ctx : meta_.n_ctx_train;
+            ask.max_tokens = (eff_ctx > 0 && cfg_.max_seqs > INT64_MAX / eff_ctx)
+                                 ? INT64_MAX
+                                 : (int64_t)cfg_.max_seqs * eff_ctx;
             int64_t grant = 0;
             std::string why;
             if (const int st = broker_->grant(ask, &grant, &why); st < 0) {
@@ -4298,6 +5063,45 @@ int Engine::plan() {
         if (cfg_.tower_resolved == TablePlacement::Ram)
             for (size_t i = 0; i < facts.size(); ++i)
                 facts[i].statics -= tower_pin_bytes(wfs[i], cfg_.embedding_resolved);
+#ifdef RAD_OMNI_ONLY
+        /* Always check omni-auto max-model-len against exact final VramFacts before
+         * vram_budget_resolve() so real device context/KV/DFlash2/arena overhead (or any
+         * vision-tower / host-pool fallback) steps cfg_.max_ctx down transactionally instead
+         * of failing OOM. Immediate O(1) no-op when user set --max-model-len or cur_ctx fits. */
+        const bool vision_fell_back = (tower_was_omni_ram && cfg_.tower_resolved == TablePlacement::Vram);
+        if (maybe_restep_max_ctx(cfg_, facts,
+                                 vision_fell_back || broker_reverted_vision_any,
+                                 broker_reverted_hp_any,
+                                 /*check_fleet_need=*/false) &&
+            broker_ && cfg_.kv_reserve > 0) {
+            /* Keep Fleet VMem flex KV reservation consistent with the re-stepped context. */
+            int64_t kv_fixed = 0, kv_ceiling = 0;
+            for (const VramFacts& f : facts) {
+                kv_fixed   = std::max(kv_fixed, f.kv_fixed);
+                kv_ceiling = std::max(kv_ceiling, f.kv_ceiling);
+            }
+            const int64_t eff_ctx = cfg_.max_ctx ? cfg_.max_ctx : meta_.n_ctx_train;
+            const int64_t max_tokens = (eff_ctx > 0 && cfg_.max_seqs > INT64_MAX / eff_ctx)
+                                           ? INT64_MAX
+                                           : (int64_t)cfg_.max_seqs * eff_ctx;
+            const int64_t fmax = broker_->flex_kv_max_tokens();
+            if (fmax != 0 && max_tokens > 0 && kv_ceiling > kv_fixed) {
+                const int64_t t = fmax < 0 ? max_tokens : std::min(fmax, max_tokens);
+                cfg_.kv_reserve = kv_fixed +
+                                  (int64_t)((double)(kv_ceiling - kv_fixed) * (double)t /
+                                            (double)max_tokens) +
+                                  ((int64_t)64 << 20);
+                decide("kv flex", humanb(cfg_.kv_reserve),
+                       fmt("the cache may grow to %lld tokens into memory no model holds",
+                           (long long)t));
+            }
+        }
+#else
+        (void)tower_was_omni_ram;
+        (void)host_pool_was_omni_auto;
+        (void)broker_reverted_vision_any;
+        (void)broker_reverted_hp_any;
+#endif
         VramBudget vb;
         RAD_TRY(vram_budget_resolve(cfg_, facts, &vb));
         xflex_claimed_ = vb.experts;

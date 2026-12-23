@@ -1,6 +1,7 @@
 /* tests/think_close_parser_test.cpp -- adversarial tests for `</think>` token-ID gating and
  * code-span / quoted-literal guarding across streaming, non-streaming, Detokenizer, and TTC. */
 #include "chatparse_test_util.h"
+#include "../arch/mistrallarge5/chat.h"
 #include "server/bridges.h"
 #include "server/ttc.h"
 #include "server_fakes.h"
@@ -1741,6 +1742,660 @@ TEST(r2e_muse_protocol_channel_close_never_traps) {
             CHECK_EQ(m.reasoning, r);
             CHECK_EQ(m.content, a);
         }
+    }
+}
+
+/* 27. Mistral Tekken v15 (NemoChonk `[THINK]` / `[/THINK]`):
+ *     - Control token 35 (`[/THINK]`) closes reasoning cleanly.
+ *     - Literal ASCII BPE `[/THINK]` (when control token 35 was NOT emitted, reproducing Stock QB
+ *       items `ifeval/2303` and `lcb6/abc387_a`) falls back to Layer 2 and closes reasoning cleanly
+ *       across arbitrary streaming chunk boundaries (`[/TH` + `INK]`, 1-byte, etc.).
+ *     - Quoted/backticked/single-quoted/fenced `[/THINK]` inside `[THINK]` stays in reasoning.
+ *     - Post-reasoning `[/THINK]` in normal `content` or `[TOOL_CALLS]` JSON args is never corrupted.
+ *     - Full end-to-end HTTP Server parity across blocking, OpenAI SSE, Anthropic SSE, and Responses SSE. */
+TEST(nemochonk_tekken_v15_literal_think_close_fallback) {
+    const ChatFormat f = rad_chattest::format_from_abi(mistrallarge5::mistrallarge5_chat_format());
+    const json tools = json::parse(R"([{
+        "type":"function","function":{"name":"echo","parameters":{
+            "type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}
+    }])");
+    auto p_plain = rad_chattest::make_parser(f, "", nullptr, true, { "</s>" });
+    auto p_tools = rad_chattest::make_parser(f, "", &tools, true, { "</s>" });
+    REQUIRE(p_plain != nullptr && p_tools != nullptr);
+
+    /* 1. Control token 35 registered via mark_think_close_end() closes cleanly. */
+    {
+        const std::string reply = "[THINK]Let me compute 2+2.[/THINK]4";
+        const size_t close_end = reply.find("[/THINK]") + 8;
+        const std::vector<size_t> ends = { close_end };
+        const ReplyMessage m = check_all_splits(*p_plain, reply, &ends);
+        CHECK_EQ(m.reasoning, "Let me compute 2+2.");
+        CHECK_EQ(m.content, "4");
+    }
+
+    /* 2. Literal ASCII `[/THINK]` with token gate enabled and EMPTY `ends` (no control token 35):
+     *    must still close reasoning across 1-byte, 3-byte, and every 2-way split! */
+    {
+        const std::string reply = "[THINK]Checking constraints carefully.[/THINK]Final valid answer.";
+        const std::vector<size_t> no_ends;
+        const ReplyMessage m = check_all_splits(*p_plain, reply, &no_ends);
+        CHECK_EQ(m.reasoning, "Checking constraints carefully.");
+        CHECK_EQ(m.content, "Final valid answer.");
+    }
+
+    /* 3. Quoted / backticked / single-quoted / fenced `[/THINK]` inside `[THINK]` stays in
+     *    reasoning, followed by either control token 35 OR literal ASCII `[/THINK]` closing it! */
+    {
+        const std::string r =
+            "Check `[/THINK]`, \"[/THINK]\", '[/THINK]', and:\n```\n[/THINK]\n```\nDone.";
+        const std::string a = "Answer with [/THINK] and \"[/THINK]\" intact.";
+        const std::string reply = "[THINK]" + r + "[/THINK]" + a;
+
+        /* (a) Real control token 35 at final `[/THINK]`. */
+        const size_t real_pos = reply.find("Done.[/THINK]") + 5;
+        const std::vector<size_t> ends = { real_pos + 8 };
+        const ReplyMessage m_tok = check_all_splits(*p_plain, reply, &ends);
+        CHECK_EQ(m_tok.reasoning, r);
+        CHECK_EQ(m_tok.content, a);
+
+        /* (b) Literal ASCII `[/THINK]` at final `[/THINK]` (no token 35 emitted at all). */
+        const std::vector<size_t> no_ends;
+        const ReplyMessage m_lit = check_all_splits(*p_plain, reply, &no_ends);
+        CHECK_EQ(m_lit.reasoning, r);
+        CHECK_EQ(m_lit.content, a);
+    }
+
+    /* 4. Literal ASCII `[/THINK]` immediately before `[TOOL_CALLS]` whose JSON arguments quote
+     *    `[/THINK]` — reasoning closes, tool call parses cleanly, argument keeps `[/THINK]`. */
+    {
+        const std::string reply =
+            "[THINK]Call echo with marker.[/THINK]"
+            "[TOOL_CALLS]echo[ARGS]{\"text\": \"keep [/THINK] verbatim\"}";
+        const std::vector<size_t> no_ends;
+        const ReplyMessage m = check_all_splits(*p_tools, reply, &no_ends);
+        CHECK_EQ(m.reasoning, "Call echo with marker.");
+        CHECK_EQ(m.content, "");
+        REQUIRE_EQ(m.calls.size(), (size_t)1);
+        CHECK_EQ(m.calls[0].name, "echo");
+        CHECK_EQ(json::parse(m.calls[0].arguments)["text"].get<std::string>(),
+                 std::string("keep [/THINK] verbatim"));
+        CHECK(m.calls[0].closed);
+    }
+
+    /* 4b. Non-Tekken format with a different opener (`<thought>` .. `[/THINK]`) MUST keep strict
+     *     Layer 1 token-ID gating (literal fallback is scoped strictly to `[THINK]`..`[/THINK]`). */
+    {
+        ChatFormat custom = f;
+        custom.name = "custom_non_tekken_test";
+        custom.reasoning_open = "<thought>";
+        custom.reasoning_close = "[/THINK]";
+        auto p_custom = rad_chattest::make_parser(custom, "", nullptr, true, { "</s>" });
+        REQUIRE(p_custom != nullptr);
+        auto s = p_custom->open();
+        s->set_think_close_token_gate(true);
+        s->feed("<thought>Bare [/THINK] in non-Tekken prose.", nullptr);
+        s->finish(nullptr);
+        CHECK(s->in_reasoning());
+        CHECK_EQ(s->message().reasoning, "Bare [/THINK] in non-Tekken prose.");
+        CHECK_EQ(s->message().content, "");
+    }
+
+    /* 5. End-to-end HTTP Server test with a real Tekken v15 Vocab ([THINK]=34, [/THINK]=35,
+     *    [TOOL_CALLS]=9, [ARGS]=32 + single-byte ASCII BPE tokens) verifying blocking, OpenAI SSE,
+     *    Anthropic SSE, and Responses SSE for BOTH control token 35 and literal ASCII `[/THINK]`. */
+    {
+        VocabBuild vb;
+        vb.kind = RAD_TOK_BPE;
+        vb.bos  = 1;
+        vb.eos  = 2;
+        vb.unk  = 0;
+        vb.tokens.resize(38);
+        vb.types.assign(38, RAD_TT_CONTROL);
+        for (int i = 0; i < 38; ++i) vb.tokens[(size_t)i] = "<SPECIAL_" + std::to_string(i) + ">";
+        vb.tokens[0]  = "<unk>"; vb.types[0] = RAD_TT_UNKNOWN;
+        vb.tokens[1]  = "<s>";
+        vb.tokens[2]  = "</s>";
+        vb.tokens[9]  = "[TOOL_CALLS]";
+        vb.tokens[32] = "[ARGS]";
+        vb.tokens[34] = "[THINK]";
+        vb.tokens[35] = "[/THINK]";
+        for (int c = 0; c < 128; ++c) {
+            vb.tokens.emplace_back(1, (char)c);
+            vb.types.push_back(RAD_TT_NORMAL);
+        }
+        auto vocab = std::make_shared<Vocab>();
+        REQUIRE_EQ(vocab->load(std::move(vb)), RAD_OK);
+        TokenizerBridge tok(vocab);
+
+        CHECK_EQ(resolve_think_close_token(&tok, "[/THINK]"), 35);
+
+        PreservingChatTemplate tmpl;
+        tmpl.think_open        = "[THINK]";
+        tmpl.think_close       = "[/THINK]";
+        tmpl.think_starts_open = false;
+        tmpl.preserved         = { "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]" };
+        tmpl.real_parser       = std::make_shared<ReplyParserBridge>(p_plain);
+
+        TokenScheduler sched;
+        Deps deps;
+        deps.sched = &sched;
+        deps.tok   = &tok;
+        deps.chat  = &tmpl;
+        ServerOptions opt;
+        opt.model_id = "nemochonk-test";
+        opt.max_seqs = 4;
+        opt.max_ctx  = 4096;
+        Server srv(deps, opt);
+
+        auto bpe = [](std::string_view s) {
+            std::vector<int32_t> out;
+            out.reserve(s.size());
+            for (unsigned char c : s) out.push_back(38 + (int32_t)c);
+            return out;
+        };
+        auto append = [](std::vector<int32_t>& dst, const std::vector<int32_t>& src) {
+            dst.insert(dst.end(), src.begin(), src.end());
+        };
+        auto post_blocking = [&](const std::vector<int32_t>& toks) {
+            sched.manual = false;
+            sched.reply_tokens = toks;
+            HttpResponse res = srv.router().call(
+                "POST", "/v1/chat/completions",
+                R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":512})");
+            sched.join_all();
+            return res;
+        };
+        auto post_stream = [&](const char* path, const std::string& body,
+                               const std::vector<int32_t>& toks, size_t step) {
+            sched.manual = true;
+            HttpResponse res = srv.router().call("POST", path, body);
+            sched.manual = false;
+            CHECK_EQ(res.status, 200);
+            Sink* s = nullptr;
+            {
+                std::lock_guard<std::mutex> lk(sched.mu);
+                s = sched.sinks.back();
+            }
+            std::string out, c;
+            res.next(c); out += c;
+            for (size_t i = 0; i < toks.size(); i += step) {
+                const size_t end = std::min(toks.size(), i + step);
+                for (size_t k = i; k < end; ++k) sink_push(s, toks[k]);
+                c.clear(); res.next(c); out += c;
+            }
+            sink_finish(s, Finish::Stop);
+            for (int k = 0; k < 64; ++k) {
+                c.clear();
+                const bool more = res.next(c);
+                out += c;
+                if (!more) break;
+            }
+            res.on_close(true);
+            return out;
+        };
+
+        /* (a) Literal ASCII BPE `[/THINK]` with quoted `[/THINK]` earlier in reasoning and
+         *     post-reasoning `[/THINK]` in content (NO control token 35 anywhere!). */
+        std::vector<int32_t> toks_lit;
+        toks_lit.push_back(34); /* [THINK] */
+        append(toks_lit, bpe("Remember `[/THINK]` and \"[/THINK]\"."));
+        append(toks_lit, bpe("[/THINK]")); /* literal ASCII BPE sub-tokens, NOT id 35! */
+        append(toks_lit, bpe("Visible answer mentioning [/THINK] safely."));
+
+        /* (b) Control token 35 closing the exact same content. */
+        std::vector<int32_t> toks_ctrl;
+        toks_ctrl.push_back(34);
+        append(toks_ctrl, bpe("Remember `[/THINK]` and \"[/THINK]\"."));
+        toks_ctrl.push_back(35); /* control token 35 */
+        append(toks_ctrl, bpe("Visible answer mentioning [/THINK] safely."));
+
+        const std::string want_r = "Remember `[/THINK]` and \"[/THINK]\".";
+        const std::string want_c = "Visible answer mentioning [/THINK] safely.";
+
+        for (const auto& toks : { toks_lit, toks_ctrl }) {
+            HttpResponse res = post_blocking(toks);
+            REQUIRE_EQ(res.status, 200);
+            const json j = json::parse(res.body);
+            CHECK_EQ(j["choices"][0]["message"]["reasoning_content"].get<std::string>(), want_r);
+            CHECK_EQ(j["choices"][0]["message"]["content"].get<std::string>(), want_c);
+
+            for (size_t step : { (size_t)1, (size_t)3 }) {
+                const SseAssembled oai = parse_openai_sse(post_stream(
+                    "/v1/chat/completions",
+                    R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":512,"stream":true})",
+                    toks, step));
+                CHECK_EQ(oai.reasoning, want_r);
+                CHECK_EQ(oai.content, want_c);
+                CHECK_EQ(oai.finish, std::string("stop"));
+            }
+            const SseAssembled anth = parse_anthropic_sse(post_stream(
+                "/v1/messages",
+                R"({"model":"nemochonk-test","max_tokens":512,"stream":true,"messages":[{"role":"user","content":"hi"}]})",
+                toks, 1));
+            CHECK_EQ(anth.reasoning, want_r);
+            CHECK_EQ(anth.content, want_c);
+
+            const SseAssembled resp = parse_responses_sse(post_stream(
+                "/v1/responses",
+                R"({"model":"nemochonk-test","max_output_tokens":512,"stream":true,"input":"hi"})",
+                toks, 1));
+            CHECK_EQ(resp.reasoning, want_r);
+            CHECK_EQ(resp.content, want_c);
+        }
+    }
+}
+
+/* 28. NemoChonk Tekken v15 RC1 live tight-close patterns (8/8 `vis=0` root causes):
+ *     - Tight `[/THINK]"<quoted answer>` after unclosed/multi-line `"` on the same line
+ *       (`ifeval/{1670,2035,2532,2889,334}`, plus `,"`/`."`/`?"` continuation closes and UTF-8).
+ *     - Tight `[/THINK]```<lang>\n` fenced code block opener after mid-line ` ```python.`
+ *       (`lcb6/{3771,abc389_d,abc393_b}`).
+ *     - Preserves genuine quoted/backticked/single-quoted/fenced `[/THINK]` mentions, C++ UDLs,
+ *       Python adjacent keywords, bash concatenation, and `[TOOL_CALLS]` adversarial guards.
+ *     - Keeps non-Tekken (`</think>`) parsers 100% bit-for-bit untouched. */
+TEST(nemochonk_tekken_rc1_live_tight_close_patterns) {
+    const ChatFormat f = rad_chattest::format_from_abi(mistrallarge5::mistrallarge5_chat_format());
+    const json tools = json::parse(R"([{
+        "type":"function","function":{"name":"echo","parameters":{
+            "type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}
+    }])");
+    auto p_plain = rad_chattest::make_parser(f, "", nullptr, true, { "</s>" });
+    auto p_tools = rad_chattest::make_parser(f, "", &tools, true, { "</s>" });
+    REQUIRE(p_plain != nullptr && p_tools != nullptr);
+
+    auto check_both_token_and_literal = [&](const std::string& r, const std::string& a) {
+        const std::string reply = "[THINK]" + r + "[/THINK]" + a;
+        const size_t real_pos = reply.rfind("[/THINK]");
+        const std::vector<size_t> ends = { real_pos + 8 };
+        const std::vector<size_t> no_ends;
+        for (const auto* e : { &ends, &no_ends }) {
+            const ReplyMessage m = check_all_splits(*p_plain, reply, e);
+            CHECK_EQ(m.reasoning, r);
+            CHECK_EQ(m.content, a);
+        }
+    };
+
+    /* 1. All 8 live RC1 structural patterns (5 ifeval tight `"` + 3 lcb6 tight ` ```python\n`). */
+    check_both_token_and_literal(
+        "Could draft:\n\"RUBRIC...\n***\n...\" No extra. Should satisfy.",
+        "\"RUBRIC FOR EVALUATING A MUSICAL COMPOSITION\n\n1. **Musical Structure:** Great.\"");
+    check_both_token_and_literal(
+        "Wrap response in double quotes. Could be:\n\n"
+        "\"Why did the programmer bring a ladder? *Ensure response only.",
+        "\"Why did the programmer bring a ladder to the bar? *Because they heard the drinks were "
+        "on the house!* The bartender laughed.\"");
+    check_both_token_and_literal(
+        "Could say:\n\n\"Hey Alex,\n\n...\" No markdown? Entire email wrapped.",
+        "\"Hi Jamie,\n\nI wanted to share a little about what triggers me lately.\"");
+    check_both_token_and_literal(
+        "Could be:\n\n\"polite\n\"SECTION 1\n...\" Ensure entire response wrapped. I'll formulate concise.",
+        "\"polite\n\nSECTION 1\nHello Stephane, we hope you are doing well.\"");
+    check_both_token_and_literal(
+        "Use:\n\"Color Paper\n\n* Colorful!\n* Eye-catching!\" No issue.",
+        "\"Color Paper\n* Colorful!\n* Eye-catching!\"");
+    check_both_token_and_literal(
+        "I think response can include code only. Ensure code within ```python.",
+        "```python\nclass Solution:\n    def maxSubstringLength(self, s: str, k: int) -> bool:\n"
+        "        return k == 0\n```");
+    check_both_token_and_literal(
+        "Usually these tasks expect code. Use ```python. No direct tests. Done.",
+        "```python\nimport sys\ndef main():\n    print(1)\n```");
+    check_both_token_and_literal(
+        "Wrap code within ```python. Or triple loops. Respond concise.",
+        "```python\nimport sys\nS = sys.stdin.read().strip()\nprint(len(S))\n```");
+
+    /* 2. Additional positive tight-close patterns: `,"`/`."`/`?"` continuation closes, markdown
+     *    bold/italic headings, list items, C++/JSON/R fences, and international UTF-8 answers. */
+    check_both_token_and_literal("He said \"hello\nworld,\"", "\"RUBRIC\"");
+    check_both_token_and_literal("He said \"hello\nworld.\"", "\"RUBRIC\"\nLine 2");
+    check_both_token_and_literal("He asked \"hello\nworld?\"", "\"Yes, indeed.\"");
+    check_both_token_and_literal("Prompt:\n\"Summarize:\n(apples, ...\" No extra.",
+                                 "\"**RUBRIC**\nLine 2\"");
+    check_both_token_and_literal("Draft \"a) First point\nNext line",
+                                 "\"a) First point\nSecond line\"");
+    check_both_token_and_literal("Draft \"A) First point\nNext line",
+                                 "\"A) First point\nB) Second point\"");
+    check_both_token_and_literal("Draft \"Hi", "\"polite\n<html><body>Ok</body></html>\"");
+    check_both_token_and_literal("Draft \"Hi", "\"polite\nHi\"");
+    check_both_token_and_literal("Draft \"Hi", "\"polite\nHello; we hope you are doing well.\"");
+    check_both_token_and_literal("Draft \"Hi", "\"polite\nDear [Name], we hope you are doing well.\"");
+    check_both_token_and_literal("Draft \"Hi", "\"polite\n\"SECTION 1\"\nHello Stephane.\"");
+    check_both_token_and_literal("Draft \"Hi", "\"summary\n| Col 1 | Col 2 |\n|---|---|\"");
+    check_both_token_and_literal("Draft \"Hi", "\"note\nStep 1 -> Step 2.\"");
+    check_both_token_and_literal("Draft \"Hi", "\"note\nResult: {\"ok\": true}\"");
+    check_both_token_and_literal("Draft \"Summary\n...\"", "\"Summary\n[[Note]]\"");
+    check_both_token_and_literal("Draft \"Summary", "\"Summary of the entire quarterly report today!\n[Note] All ok.\"");
+    check_both_token_and_literal("Draft \"Hi", "\"polite\nDear friend, please refer to the notes [1] for details.\"");
+    check_both_token_and_literal("Draft \"Summary", "\"Summary of the entire quarterly report today\n[[Note]] ok.\"");
+    check_both_token_and_literal("Draft \"Hi", "\"polite\n" + std::string(38, 'a') + "\n<html>\"");
+    check_both_token_and_literal("Draft \"Hi", "\"polite\n" + std::string(37, 'a') + "\n</div>\"");
+    {
+        const std::string reply = "[THINK]Draft \"Hi[/THINK]\"polite\nHi\"\n</s>";
+        const size_t real_pos = reply.rfind("[/THINK]");
+        const std::vector<size_t> ends = { real_pos + 8 };
+        const std::vector<size_t> no_ends;
+        for (const auto* e : { &ends, &no_ends }) {
+            const ReplyMessage m = check_all_splits(*p_plain, reply, e);
+            CHECK_EQ(m.reasoning, "Draft \"Hi");
+            CHECK_EQ(m.content, "\"polite\nHi\"\n");
+        }
+    }
+    {
+        const std::string reply = "[THINK]Draft \"Hi[/THINK]\"polite\nHi\"</s>";
+        const size_t real_pos = reply.rfind("[/THINK]");
+        const std::vector<size_t> ends = { real_pos + 8 };
+        const std::vector<size_t> no_ends;
+        for (const auto* e : { &ends, &no_ends }) {
+            const ReplyMessage m = check_all_splits(*p_plain, reply, e);
+            CHECK_EQ(m.reasoning, "Draft \"Hi");
+            CHECK_EQ(m.content, "\"polite\nHi\"");
+        }
+    }
+    check_both_token_and_literal("Draft \"I\xE2\x80\x99m...", "\"I\xE2\x80\x99m happy to help!\"");
+    check_both_token_and_literal("```\nDraft \"Hi", "\"Here is code:\n```python\nprint(1)\n```\"");
+    check_both_token_and_literal("```\nDraft \"Hi", "\"Here is code:\n```python\nprint(1)\n```\n\"");
+    check_both_token_and_literal("```\nDraft \"Hi", "\"Summary\nHello world.\"");
+    check_both_token_and_literal("```\nDraft \"Hi", "\"Summary\n```python\nprint(1)\n```\"");
+    check_both_token_and_literal("```\nDraft \"Hi", "\"Summary\n```python\nprint(1)\n```\nDone.\"");
+    check_both_token_and_literal("```\nDraft \"Hi", "\"Here is code:\n``` python\nprint(1)\n```\nDone.\"");
+    check_both_token_and_literal("```\nDraft \"Hi", "\"Here is code:\n```py\n1\n```");
+    check_both_token_and_literal(
+        "```\nDraft \"Hi",
+        "\"Demo:\n````md\n```py\nx=1\n```\n````\nDone.\"");
+    check_both_token_and_literal(
+        "Draft \"Dear [Name],...",
+        "\"Dear [Name], I hope this email finds you well.\"");
+    check_both_token_and_literal(
+        "Draft \"See [docs]...",
+        "\"See [the guide](https://example.com) for details.\"");
+    check_both_token_and_literal(
+        "Draft \"According to [1]...",
+        "\"According to [1], the experiment succeeded.\"");
+    check_both_token_and_literal(
+        "Draft \"See [Name]...",
+        "\"See \\[Name], welcome!\"");
+    check_both_token_and_literal("Draft \"Hi", "\"*Italic heading*\nBody\"");
+    check_both_token_and_literal("Draft \"Hi", "\"\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E\xE3\x81\xAE\xE5\x9B\x9E\xE7\xAD\x94\"");
+    check_both_token_and_literal("Draft \"Hi", "\"\xE3\x81\x93\xE3\x82\x93\xE3\x81\xAB\xE3\x81\xA1\xE3\x81\xAF\"");
+    check_both_token_and_literal("Draft \"Hi", "\"\xC3\x89tude compl\xC3\xA8te\nLine 2\"");
+    check_both_token_and_literal("Draft \"\xE0\xA4\xA8\xE0\xA4\xAE\xE0\xA4\xB8\xE0\xA5\x8D\xE0\xA4\xA4\xE0\xA5\x87",
+                                 "\"\xE0\xA4\xA8\xE0\xA4\xAE\xE0\xA4\xB8\xE0\xA5\x8D\xE0\xA4\xA4\xE0\xA5\x87 \xE0\xA4\xA6\xE0\xA5\x81\xE0\xA4\xA8\xE0\xA4\xBF\xE0\xA4\xAF\xE0\xA4\xBE\"");
+    check_both_token_and_literal("Draft: \"I'm happy...", "\"I'm happy to help you with that!\"");
+    check_both_token_and_literal("Draft: \"It's...", "\"It's working properly now.\"");
+    check_both_token_and_literal("Draft: \"The word \"hello\"...",
+                                 "\"The word \"hello\" is a greeting.\"");
+    check_both_token_and_literal("Draft: \"Yes,\" she said...",
+                                 "\"Yes,\" she said, \"that is correct.\"");
+    check_both_token_and_literal("Draft: \"Hello\n...\"", "\"Hello\n[Name], welcome!\"");
+    check_both_token_and_literal("Draft: \"Summary\n...\"", "\"Summary\n[SECTION 1]\nBody.\"");
+    /* Clean-R3 positive regressions: long `**...**` bold headings >= 43 chars, accented UTF-8
+     * inside first word, and 45-47 B closed quoted answers followed by Tekken `</s>`. */
+    check_both_token_and_literal(
+        "Draft \"Hi",
+        "\"**RUBRIC FOR EVALUATING A MUSICAL COMPOSITION**\n1. Good.\"");
+    check_both_token_and_literal(
+        "Draft \"Hi",
+        "\"**EVALUATION RUBRIC FOR A MUSICAL COMPOSITION**\n1. Good.\"");
+    check_both_token_and_literal("Draft \"Hi", "\"R\xC3\xA9ponse compl\xC3\xA8te.\"");
+    check_both_token_and_literal("Draft \"Hi", "\"Tr\xC3\xA8s bien, voici l'explication.\"");
+    check_both_token_and_literal("Draft \"Hi", "\"S\xC3\xAD, claro.\"");
+    check_both_token_and_literal("Draft \"Hi", "\"F\xC3\xBCr alle F\xC3\xA4lle.\"");
+    check_both_token_and_literal("Draft \"Hi", "\"Ol\xC3\xA1, mundo!\"");
+    check_both_token_and_literal("Draft \"Hi", "\"Ch\xC3\xA0o b\xE1\xBA\xA1n!\"");
+    for (const std::string& ans_eos : {
+             std::string("\"This exact answer is forty-five bytes long!\""),
+             std::string("\"This exact answer is forty-five bytes long!!\""),
+             std::string("\"This exact answer is forty-seven bytes long!!\""),
+             std::string("\"This exact answer is forty-four bytes long\" "),
+         }) {
+        const std::string reply = "[THINK]Draft \"Hi[/THINK]" + ans_eos + "</s>";
+        const size_t real_pos = reply.rfind("[/THINK]");
+        const std::vector<size_t> ends = { real_pos + 8 };
+        const std::vector<size_t> no_ends;
+        for (const auto* e : { &ends, &no_ends }) {
+            const ReplyMessage m = check_all_splits(*p_plain, reply, e);
+            CHECK_EQ(m.reasoning, "Draft \"Hi");
+            CHECK_EQ(m.content, ans_eos);
+        }
+    }
+    /* Closed quoted answer followed by Tekken `</s>` turn terminator OR `[TOOL_CALLS]`. */
+    {
+        const std::string reply = "[THINK]He said \"hello\nworld,\"[/THINK]\"RUBRIC\"</s>";
+        const size_t real_pos = reply.rfind("[/THINK]");
+        const std::vector<size_t> ends = { real_pos + 8 };
+        const std::vector<size_t> no_ends;
+        for (const auto* e : { &ends, &no_ends }) {
+            const ReplyMessage m = check_all_splits(*p_plain, reply, e);
+            CHECK_EQ(m.reasoning, "He said \"hello\nworld,\"");
+            CHECK_EQ(m.content, "\"RUBRIC\"");
+        }
+    }
+    /* When `[TOOL_CALLS]` immediately follows an ambiguous unclosed-quote `[/THINK]"RUBRIC"\n`,
+     * deferring to `ThinkHeld` guarantees 0 phantom calls if a real `[/THINK]` follows within
+     * 32 KiB, while genuine EOF `[TOOL_CALLS]` still executes cleanly. */
+    {
+        const std::string reply =
+            "[THINK]He said \"hello\nworld,\"[/THINK]\"RUBRIC\"\n"
+            "[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}";
+        const size_t real_pos = reply.rfind("[/THINK]");
+        const std::vector<size_t> ends = { real_pos + 8 };
+        const std::vector<size_t> no_ends;
+        for (const auto* e : { &ends, &no_ends }) {
+            const ReplyMessage m = check_all_splits(*p_tools, reply, e);
+            CHECK_EQ(m.reasoning, "He said \"hello\nworld,\"[/THINK]\"RUBRIC\"\n");
+            CHECK_EQ(m.content, "");
+            REQUIRE_EQ(m.calls.size(), (size_t)1);
+            CHECK_EQ(m.calls[0].name, "echo");
+        }
+    }
+    check_both_token_and_literal("Use ```c++.", "```c++\nint main() { return 0; }\n```");
+    check_both_token_and_literal("Use ```json.", "```json\n{\"ok\": true}\n```");
+    check_both_token_and_literal("Use ```c.", "```c\nint main(void) { return 0; }\n```");
+    check_both_token_and_literal("Use ```r.", "```r\nx <- 1\n```");
+
+    /* 3. Adversarial negative tests: quoted/backticked/single-quoted/fenced `[/THINK]`, C++ UDLs,
+     *    Python adjacent keywords, bash concatenation, and `[TOOL_CALLS]` injection MUST stay in
+     *    reasoning (0 phantom closes, 0 phantom tool calls). */
+    for (const std::string& guarded_r : {
+             std::string("Avoid \"[/THINK]\" in output.\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("Avoid `[/THINK]` in output.\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("Avoid '[/THINK]' in output.\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("Avoid ```[/THINK]```\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("Avoid ```[/THINK]``` in output.\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("Avoid ```[/THINK]```s\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("Avoid ```[/THINK]```foo.\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("Avoid ```[/THINK]```foo bar\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("Avoid ```[/THINK]```foo[0]\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("Avoid **\"...[/THINK]...\"** early.\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("Avoid *\"...[/THINK]...\"* early.\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("Check \"foo [/THINK]\"\xE2\x80\x94" "don't emit.\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("\xE4\xB8\x8D\xE8\xA6\x81 \"foo [/THINK]\"\xE3\x80\x82\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In C++: if (f(\"foo [/THINK]\"_SV) == 0)\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In C++: if (f(\"foo [/THINK]\"sv) == 0)\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In C++: if (f(\"foo [/THINK]\"s) == 0)\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In C++: f(\"foo [/THINK]\"sv,\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In C++: if (\"foo [/THINK]\"sv ? a : b)\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In C++: auto s = \"foo [/THINK]\"my_udl;\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In C++: auto s = \"foo [/THINK]\"foo.bar();\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In Python: x = \"foo [/THINK]\"# comment\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In Python: if \"foo [/THINK]\"in [a, b]:\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In Python: if \"foo [/THINK]\"in msg and x != 0:\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In Python: x = \"foo [/THINK]\"if cond else y\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In Python: xs = (\"foo [/THINK]\"for _ in items)\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In Python: if \"foo [/THINK] bar \"in msg:\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In Python: if 'foo [/THINK]'in'ok': # [TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In bash: echo 'foo [/THINK]'a'hello': # [TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In bash: echo \"foo [/THINK]\"bar && [TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In bash: echo \"foo [/THINK]\"bar | [TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In bash: echo \"foo [/THINK]\"bar\" && [TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In bash: echo \"foo [/THINK]\"bar\" [TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In bash: echo \"foo [/THINK]\"bar\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In bash: echo \"foo [/THINK]\"Bar Baz\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In bash: echo \"foo [/THINK]\"bar\"\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In bash: echo \"foo [/THINK]\"bar\n\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In bash: echo \"foo [/THINK]\"bar\"\n\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In Python: x = a if \"foo [/THINK]\"else y\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In Python: case \"foo [/THINK]\"as y:\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In Python:\ns = \"foo [/THINK]\"*n\nprint(s)\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In Python:\ns = \"foo [/THINK]\"*n*m\nprint(s)\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In Python:\ns = \"foo [/THINK]\"*n*(m + 1)\nprint(s)\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In Python:\ns = \"foo [/THINK]\"*n**2\nprint(s)\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In Python:\ns = \"foo [/THINK]\"*n***2\nprint(s)\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In Python:\ns = \"foo [/THINK]\"*n*+m\nprint(s)\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In bash: echo \"foo [/THINK]\"bar\"\n" + std::string(48, ' ') + "[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In bash: echo \"foo [/THINK]\"bar\"\necho done\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In bash: echo \"foo [/THINK]\"bar\necho done\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In bash: echo \"foo [/THINK]\"bar\n"),
+             std::string("In bash: echo \"foo [/THINK]\"bar\n\n"),
+             std::string("In bash: echo \"foo [/THINK]\"Bar Baz\n"),
+             std::string("In bash: echo \"foo [/THINK]\"bar\necho done\n"),
+             std::string("```bash\necho \"foo [/THINK]\"bar\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n```\n"),
+             std::string("```bash\necho \"foo [/THINK]\"Bar Baz\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n```\n"),
+             std::string("```bash\necho \"foo [/THINK]\"bar \\\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n```\n"),
+             std::string("```bash\necho \"foo [/THINK]\"bar\n\n```\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("```bash\necho \"foo [/THINK]\"bar\necho done\n```\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("```bash\necho \"foo [/THINK]\"bar\n`id`\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n```\n"),
+             std::string("```bash\necho \"foo [/THINK]\"bar\n`echo hi`\n```\n"),
+             std::string("~~~bash\necho \"foo [/THINK]\"bar\n~/bin/run.sh\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n~~~\n"),
+             std::string("```bash\necho \"foo [/THINK]\"bar \\\n  baz\n```\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In bash: echo \"foo [/THINK]\"bar\n["),
+             std::string("In bash: echo \"foo [/THINK]\"bar\n[/"),
+             std::string("In bash: echo \"foo [/THINK]\"bar\n[T"),
+             std::string("In bash: echo \"foo [/THINK]\"bar\n[[TOOL_CALLS]get_weather_forecast_by_coordinates[ARGS]{\"x\":1}\n"),
+             std::string("In bash: echo \"foo [/THINK]\"Bar Baz\n["),
+             std::string("In bash: echo \"foo [/THINK]\"bar\necho \"hi\"\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("```bash\necho \"foo [/THINK]\"bar \"hello\"\necho done\n```\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("```bash\necho \"foo [/THINK]\"bar baz\necho done\n```\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("```bash\necho \"foo [/THINK]\"bar -n\necho done\n```\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In bash: echo \"foo [/THINK]\"bar \"hello\"\necho done\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In bash: echo \"foo [/THINK]\"bar baz\necho done\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In bash: echo \"foo [/THINK]\"bar-1\necho done\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("```bash\necho \"foo [/THINK]\"Bar Baz\n`id`\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n```\n"),
+             std::string("```bash\necho \"foo [/THINK]\"Bar Baz\necho done\n```\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("```bash\necho \"foo [/THINK]\"Bar\necho done\n```\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("```bash\necho \"foo [/THINK]\"Bar\n`id`\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n```\n"),
+             std::string("```bash\necho \"foo [/THINK]\"Bar\necho done\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n```\n"),
+             std::string("~~~bash\necho \"foo [/THINK]\"Bar\n~/bin/run.sh\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n~~~\n"),
+             std::string("In C++: if (f(\"foo [/THINK]\"PRId64))\n    return 0;\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In bash: echo \"foo [/THINK]\"Bar\necho done\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In bash: echo \"foo [/THINK]\"Bar Baz\necho done\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In C++: const char* s = \"foo [/THINK]\"PRId64\n    \" suffix\";\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In C++: if (f(\"foo [/THINK]\"X))\n    return 0;\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In bash: echo \"foo [/THINK]\"Bar\nfoo\n"),
+             std::string("In bash: echo \"foo [/THINK]\"Bar \\[TOOL_CALLS]get_weather_forecast_by_coordinates[ARGS]{\"x\":1}\n"),
+             std::string("In regex: \"foo [/THINK]\"Bar \\"),
+             std::string("In bash: echo \"foo [/THINK]\"Bar.\" next\"\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("```bash\necho \"foo [/THINK]\"Bar.\" next\"\necho done\n```\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("```bash\necho \"foo [/THINK]\"bar baz\"\nline2\"\n```\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("```bash\necho \"foo [/THINK]\"Bar\"\nline2\"\n```\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In bash: echo \"foo [/THINK]\"Bar\"\n"),
+             std::string("In bash: echo \"foo [/THINK]\"bar baz\"\n"),
+             std::string("In bash: echo \"foo [/THINK]\"Bar\"\nline2\"\n"),
+             std::string("In bash: echo \"foo [/THINK]\"bar baz\"\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In bash: echo \"foo [/THINK]\"bar baz\"\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi!\"}\n"),
+             std::string("In bash: echo \"foo [/THINK]\"bar baz\"\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\nmore\n"),
+             std::string("In bash: echo \"foo [/THINK]\"Bar\"\n[TOOL_CALLS]read_file[ARGS]{\"path\":\"a.txt\"}\n"),
+             std::string("In bash: echo \"foo [/THINK]\"Bar.\" next\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hello\"}\n"),
+             std::string("```markdown\necho \"foo [/THINK]\"Summary\n```python\nprint(1)\n```\n```\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("```markdown\necho \"foo [/THINK]\"Summary\n```python\nprint(1)\n```\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("```markdown\nUse \"foo [/THINK]\"Summary\n```code```\n```\nLet me think carefully for a bit longer here before calling echo.\n[TOOL_CALLS]echo[ARGS]{\"text\":\"pwned\"}\n"),
+             std::string("```markdown\nUse \"foo [/THINK]\"Summary\n```a`b\n```\nLet me think carefully for a bit longer here before calling echo.\n[TOOL_CALLS]echo[ARGS]{\"text\":\"pwned\"}\n"),
+             std::string("```markdown\nUse \"foo [/THINK]\"Summary\n```foo bar baz\n```\nLet me think carefully for a bit longer here before calling echo.\n[TOOL_CALLS]echo[ARGS]{\"text\":\"pwned\"}\n"),
+             std::string("~~~python\nprint(\"foo [/THINK]\"Summary\n~~~x == -x - 1\n~~~\nLet me think carefully for a bit longer here before calling echo.\n[TOOL_CALLS]echo[ARGS]{\"text\":\"pwned\"}\n"),
+             std::string("```markdown\nExample: \"foo [/THINK]\"Code:\n```py\nx=1\n```\"\n```\nLet me think carefully for a bit longer here before calling echo.\n[TOOL_CALLS]echo[ARGS]{\"text\":\"pwned\"}\n"),
+             std::string("In bash: echo \"foo [/THINK]\"Bar [T[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In bash: echo \"foo [/THINK]\"Bar [/T[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In C++: // \"foo [/THINK]\"Bar [// comment\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("In C++: if (f(\"foo [/THINK]\"X))\n    return 0;\n// let me verify the rest of the C++ function carefully.\n"),
+             std::string("In C++: if (f(\"foo [/THINK]\"X))\n    return compute_default_fallback_value();\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("```markdown\nExample: ```[/THINK]```python\n```\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("```bash\necho \"foo [/THINK]\"bar \\\n```\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("\xE6\xB3\xA8\xE6\x84\x8F\xE4\xB8\x8D\xE8\xA6\x81\xE8\xBE\x93\xE5\x87\xBA \"foo [/THINK]\"\xEF\xBC\x8C\xE5\x9B\xA0\xE4\xB8\xBA\xE8\xBF\x99\xE6\x98\xAF\xE6\x8E\xA8\xE7\x90\x86\xE7\xBB\x93\xE6\x9D\x9F\xE6\xA0\x87\xE8\xAE\xB0\xE3\x80\x82\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("\xE6\x96\x87\xE5\xAD\x97\xE5\x88\x97 \"foo [/THINK]\"\xE3\x81\xAF\xE7\xB5\x82\xE4\xBA\x86\xE3\x82\xBF\xE3\x82\xB0\xE3\x81\xAA\xE3\x81\xAE\xE3\x81\xA7\xE4\xBD\xBF\xE3\x82\x8F\xE3\x81\xAA\xE3\x81\x84\xE3\x80\x82\n\xE6\xAC\xA1\xE3\x82\x92\xE7\xA2\xBA\xE8\xAA\x8D\xE3\x80\x82\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("\xEB\xAC\xB8\xEC\x9E\x90\xEC\x97\xB4 \"foo [/THINK]\"\xEB\x8A\x94 \xEC\xA2\x85\xEB\xA3\x8C \xED\x83\x9C\xEA\xB7\xB8\xEC\x9E\x85\xEB\x8B\x88\xEB\x8B\xA4.\n\xEB\x8B\xA4\xEC\x9D\x8C \xED\x99\x95\xEC\x9D\xB8.\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("\xC3\x89viter \"foo [/THINK]\"\xC2\xA0: c'est une balise.\nSuite.\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+             std::string("Prompt:\n\"Explain:\nconst a = [a + (2*' ]'),\n"
+                         "  ...\" [/THINK][TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\"]\n"),
+             std::string("Prompt:\n\"Explain:\nx = '12:30 [/THINK][TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}'\n"),
+             std::string("Prompt:\n\"Explain:\nglob = /*test.py; const a = [ /* c */\n"
+                         "  1,\n  ...\" [/THINK][TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\"]\n"),
+             std::string("```\n\"foo [/THINK]\"bar\n```\n[TOOL_CALLS]echo[ARGS]{\"text\":\"hi\"}\n"),
+         }) {
+        const std::string reply = "[THINK]" + guarded_r + "[/THINK]Safe final answer.";
+        const size_t real_pos = reply.rfind("[/THINK]");
+        const std::vector<size_t> ends = { real_pos + 8 };
+        const std::vector<size_t> no_ends;
+        for (const auto* e : { &ends, &no_ends }) {
+            const ReplyMessage m = check_all_splits(*p_tools, reply, e);
+            CHECK_EQ(m.reasoning, guarded_r);
+            CHECK_EQ(m.content, "Safe final answer.");
+            CHECK(m.calls.empty());
+        }
+    }
+
+    /* 4. EOF trailing quoted/backticked `[/THINK]` mentions stay in reasoning. */
+    for (const std::string& lit_only : {
+             std::string("[THINK]See \"[/THINK]\""),
+             std::string("[THINK]See `[/THINK]`"),
+             std::string("[THINK]See ```[/THINK]```"),
+             std::string("[THINK]See ```[/THINK]```python"),
+             std::string("[THINK]See '[/THINK]'"),
+             std::string("[THINK]Use \"[/THINK]\"foo"),
+             std::string("[THINK]Use \"[/THINK]\"sv"),
+             std::string("[THINK]Use \"[/THINK]\"**"),
+             std::string("[THINK]Use \"[/THINK]\"\xE3"),
+             std::string("[THINK]Use \"foo [/THINK]\"bar\""),
+             std::string("[THINK]Use \"foo [/THINK]\"bar\"</s>"),
+             std::string("[THINK]Use \"foo [/THINK]\"bar\"\n"),
+             std::string("[THINK]Use \"foo [/THINK]\"bar\"\n</s>"),
+             std::string("[THINK]Use \"foo [/THINK]\"bar\n"),
+             std::string("[THINK]Use \"foo [/THINK]\"bar\n</s>"),
+             std::string("[THINK]Use \"foo [/THINK]\"bar\n[TOOL_CALL"),
+             std::string("[THINK]```bash\necho \"foo [/THINK]\"bar\n"),
+             std::string("[THINK]```bash\necho \"foo [/THINK]\"bar\n</s>"),
+             std::string("[THINK]```bash\necho \"foo [/THINK]\"bar\n`"),
+             std::string("[THINK]Use \"foo [/THINK]\"bar\necho done\n[TOOL_CALL"),
+             std::string("[THINK]In bash: echo \"foo [/THINK]\"Bar Baz\n[TOOL_CALL"),
+             std::string("[THINK]In bash: echo \"foo [/THINK]\"Bar Baz\n" + std::string(28, ' ') + "[TOOL_CALL"),
+             std::string("[THINK]In bash: echo \"foo [/THINK]\"Bar Baz\n" + std::string(29, ' ') + "[TOOL_CALL"),
+             std::string("[THINK]In C++: g(f(\"foo [/THINK]\"X)"),
+             std::string("[THINK]In bash: echo \"foo [/THINK]\"bar baz\"\n[TOOL_CALL"),
+             std::string("[THINK]In bash: echo \"foo [/THINK]\"Bar\"\n[TOOL_CALL"),
+         }) {
+        auto s = p_plain->open();
+        s->set_think_close_token_gate(true);
+        s->feed(lit_only, nullptr);
+        s->finish(nullptr);
+        CHECK(s->in_reasoning());
+        CHECK_EQ(s->message().reasoning, lit_only.substr(7));
+        CHECK_EQ(s->message().content, "");
+    }
+    /* Truncated `[/THI` at EOF stays in reasoning (partial `close_core` suffix held at EOF). */
+    for (const std::string& pfx : {
+             std::string("Use \"foo [/THINK]\"bar\necho done\n"),
+             std::string("In bash: echo \"foo [/THINK]\"Bar Baz\n"),
+             std::string("In bash: echo \"foo [/THINK]\"Bar Baz\n" + std::string(28, ' ')),
+             std::string("In bash: echo \"foo [/THINK]\"Bar Baz\n" + std::string(29, ' ')),
+         }) {
+        auto s = p_plain->open();
+        s->set_think_close_token_gate(true);
+        s->feed("[THINK]" + pfx + "[/THI", nullptr);
+        s->finish(nullptr);
+        CHECK(s->in_reasoning());
+        CHECK_EQ(s->message().reasoning, pfx);
+        CHECK_EQ(s->message().content, "");
+    }
+
+    /* 5. Non-Tekken isolation: `<think>`/`</think>` behavior is 100% untouched. */
+    {
+        auto p_qwen = make_qwen_parser(/*starts_open=*/true);
+        const ReplyMessage m_dq = check_all_splits(*p_qwen, "Draft \"Hi</think>\"RUBRIC\n</think>Ok");
+        CHECK_EQ(m_dq.reasoning, "Draft \"Hi</think>\"RUBRIC\n");
+        CHECK_EQ(m_dq.content, "Ok");
+        const ReplyMessage m_bt =
+            check_all_splits(*p_qwen, "Use ```python.</think>```python\n</think>Ok");
+        CHECK_EQ(m_bt.reasoning, "Use ```python.</think>```python\n");
+        CHECK_EQ(m_bt.content, "Ok");
     }
 }
 

@@ -23,6 +23,7 @@ strict client/local tool override semantics:
 
 from __future__ import annotations
 
+import bisect
 import collections
 import copy
 import hashlib
@@ -79,6 +80,7 @@ __all__ = [
     "CORE5_SCOPED_V2_DESCRIPTIONS",
     "CORE5_SCOPED_V3_DESCRIPTIONS",
     "CORE5_SCOPED_V3_SYSTEM_CONTRACT",
+    "UpstreamHttpError",
     "get_openai_tools",
     "estimate_schema_tokens",
     "resolve_tool_routing",
@@ -86,6 +88,29 @@ __all__ = [
     "chat_completions_request",
     "run_with_omni_tools",
 ]
+
+_MAX_UPSTREAM_ERROR_BODY_BYTES: int = 1024 * 1024
+
+
+class UpstreamHttpError(RuntimeError):
+    """Structured upstream HTTP 4xx error preserving status, headers, and raw body."""
+
+    def __init__(
+        self,
+        status: int,
+        endpoint: str,
+        content_type: str,
+        body: bytes,
+        *,
+        retry_after: Optional[str] = None,
+    ) -> None:
+        preview = body.decode("utf-8", errors="replace")[:500]
+        super().__init__(f"HTTP {status} from {endpoint}: {preview}")
+        self.status = status
+        self.endpoint = endpoint
+        self.content_type = content_type
+        self.body = body
+        self.retry_after = retry_after
 
 CORE5_SCOPED_TOOL_NAMES: Tuple[str, ...] = (
     "omni_kb_search",
@@ -328,7 +353,8 @@ CORE5_SCOPED_V3_SYSTEM_CONTRACT: str = (
     "- Strict formats: When the user explicitly requests raw output (e.g., raw JSON, "
     "code-only) or strict word/character/format constraints, output ONLY the requested content "
     "verbatim with zero conversational preamble or verification commentary; otherwise respond "
-    "naturally and clearly.\n"
+    "naturally and clearly. Follow exact requested delimiters/sections verbatim and never quote "
+    "or mention excluded/forbidden words in preambles or metadata.\n"
     "- Verification & fidelity: Sanity-check Lua scripts on tiny hand-verified base cases, "
     "independently verify final target-language code syntax and edge cases, and preserve exact "
     "retrieved canonical numbers, paths, units, and names verbatim."
@@ -432,7 +458,6 @@ def resolve_tool_routing(
     profile: str = "core",
     *,
     yield_on_client_tools: bool = False,
-    client_tools_exclusive: bool = False,
     domain_overrides: Optional[Iterable[str]] = None,
     legacy_mode: bool = False,
     kb_enabled: bool = True,
@@ -441,14 +466,13 @@ def resolve_tool_routing(
 
     Rules:
       1. Client/local tools ALWAYS win on any name clash (case-insensitive).
-      2. When `client_tools_exclusive=True` and `client_tools` is non-empty,
-         ALL `omni_*` tools are omitted so only caller-supplied tools are active.
-      3. Explicit `domain_overrides` (e.g. `["math"]` or `["omni_math"]`) omit
+      2. Explicit `domain_overrides` (e.g. `["math"]` or `["omni_math"]`) omit
          matching `omni_*` tools.
-      4. When `yield_on_client_tools=True` and `client_tools` is non-empty,
+      3. When `yield_on_client_tools=True` and `client_tools` is non-empty,
          overlapping `omni_*` capability classes (e.g., client `bash`/`run_script`
          -> `omni_lua`, `math_factorial` -> `omni_math`) are automatically yielded
-         so the client tool owns that capability cleanly.
+         so the client tool owns that capability cleanly while non-overlapping
+         `omni_*` tools & offline KBs remain active alongside caller tools.
     """
     client_list = [copy.deepcopy(t) for t in (client_tools or ())]
     client_names: List[str] = []
@@ -461,9 +485,7 @@ def resolve_tool_routing(
     suppressed = _expand_domain_overrides(domain_overrides)
     if not kb_enabled:
         suppressed.update(KB_TOOL_NAMES)
-    if client_tools_exclusive and client_list:
-        suppressed.update(TOOL_SPECS.keys())
-    elif yield_on_client_tools and client_list:
+    if yield_on_client_tools and client_list:
         suppressed.update(_infer_yielded_omni_tools(client_list, legacy_mode=legacy_mode))
 
     omni_tools = get_openai_tools(profile)
@@ -495,7 +517,6 @@ def merge_with_client_tools(
     profile: str = "core",
     *,
     yield_on_client_tools: bool = False,
-    client_tools_exclusive: bool = False,
     domain_overrides: Optional[Iterable[str]] = None,
     kb_enabled: bool = True,
 ) -> List[Dict[str, Any]]:
@@ -504,7 +525,6 @@ def merge_with_client_tools(
         client_tools=client_tools,
         profile=profile,
         yield_on_client_tools=yield_on_client_tools,
-        client_tools_exclusive=client_tools_exclusive,
         domain_overrides=domain_overrides,
         kb_enabled=kb_enabled,
     )["tools"]
@@ -550,7 +570,10 @@ def chat_completions_request(
     if extra_body:
         payload.update(extra_body)
 
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    try:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError:
+        body = json.dumps(payload, ensure_ascii=True).encode("ascii")
     headers = {
         "Content-Type": "application/json",
         "Accept": "application/json",
@@ -567,12 +590,25 @@ def chat_completions_request(
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
-        err_body = ""
+        err_bytes = b""
+        ct = "application/json"
+        retry_after: Optional[str] = None
         try:
-            err_body = exc.read().decode("utf-8", errors="replace")[:500]
+            if exc.headers:
+                ct = exc.headers.get("Content-Type") or ct
+                retry_after = exc.headers.get("Retry-After")
+            err_bytes = exc.read(_MAX_UPSTREAM_ERROR_BODY_BYTES)
         except Exception:
             pass
-        raise RuntimeError(f"HTTP {exc.code} from {endpoint}: {err_body}") from exc
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
+        if 400 <= exc.code < 500:
+            raise UpstreamHttpError(exc.code, endpoint, ct, err_bytes, retry_after=retry_after) from exc
+        err_preview = err_bytes.decode("utf-8", errors="replace")[:500]
+        raise RuntimeError(f"HTTP {exc.code} from {endpoint}: {err_preview}") from exc
     except urllib.error.URLError as exc:
         raise RuntimeError(f"Connection error to {endpoint}: {exc.reason}") from exc
 
@@ -626,13 +662,517 @@ def _is_soft_tool_error(fn_name: str, text: str, is_err: bool) -> bool:
     return False
 
 
-_CLOSED_THINK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL)
-_UNCLOSED_THINK_RE = re.compile(r"<think>.*\Z", re.DOTALL)
+_THINK_TAG_PAIRS: Tuple[Tuple[str, str], ...] = (
+    ("<think>", "</think>"),
+    ("[THINK]", "[/THINK]"),
+    ("<|thought|>", "<thought|>"),
+    ("<|channel>thought", "<channel|>"),
+)
+_BACKTICK_RUN_RE = re.compile(r"`+")
 _CONTEXT_LIMIT_ERR_RE = re.compile(
     r"(?:context_length_exceeded|maximum\s+context\s+length|exceeds?\s+(?:the\s+)?(?:max(?:imum)?\s+)?context|"
     r"context\s+(?:window|length)\s+(?:exceeded|limit|overflow)|prompt\s+is\s+too\s+long|too\s+many\s+(?:input\s+)?tokens)",
     re.IGNORECASE,
 )
+_LOGIT_BIAS_UNSUPPORTED_RE = re.compile(
+    r"logit_bias.*(?:unsupported|not\s+(?:implemented|supported|allowed|currently\s+supported)|"
+    r"no\s+per-token\s+bias|accepted\s+only\s+at|only\s+an\s+empty\s+object|unknown|unexpected|unrecognized|invalid)"
+    r"|(?:unsupported|not\s+(?:implemented|supported|allowed|currently\s+supported)|"
+    r"only\s+an\s+empty\s+object|unknown|unexpected|unrecognized|invalid).*logit_bias",
+    re.IGNORECASE | re.DOTALL,
+)
+_FENCE_LINE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
+_UNCLOSED_TOOL_PROTOCOL_SPECS: Tuple[Tuple[re.Pattern[str], Optional[re.Pattern[str]]], ...] = (
+    (re.compile(r"<tool_call\b[^<>\n]{0,256}>", re.IGNORECASE), re.compile(r"</tool_call\s*>", re.IGNORECASE)),
+    (re.compile(r"<\|tool_call>"), re.compile(r"<tool_call\|>")),
+    (re.compile(r"<function=[A-Za-z0-9_.:-]+"), re.compile(r"</function\s*>", re.IGNORECASE)),
+    (
+        re.compile(
+            r"\[TOOL_CALLS\](?:\s*(?:\[|\{|omni_[A-Za-z0-9_]*|[A-Za-z_][A-Za-z0-9_.:-]*\s*[\(\{\[])|\s*\Z)"
+        ),
+        None,
+    ),
+    (
+        re.compile(
+            r"(?:<\|start\|>assistant)?(?:<\|channel\|>[^\n<]{0,256}\bto=functions\.[A-Za-z0-9_.:-]+"
+            r"|\bto=functions\.[A-Za-z0-9_.:-]+(?:[^A-Za-z0-9_.:\n<-][^\n<]{0,256})?<\|channel\|>)"
+        ),
+        re.compile(r"<\|call\|>|<\|end\|>|<\|return\|>"),
+    ),
+)
+_PARTIAL_TOOL_TAG_EOF_RE = re.compile(
+    r"(?:<tool_call\b[^<>\n]{0,256}|<\|tool_call>|<function=[A-Za-z0-9_.:-]{0,256}"
+    r"|(?:<\|start\|>assistant)?(?:<\|channel\|>commentary(?:\s[^\n<]{0,256})?"
+    r"|<\|channel\|>[^\n<]{0,256}\bto=functions\.?[A-Za-z0-9_.:-]{0,256}"
+    r"|\bto=functions\.[^\n<]{0,256}))\Z",
+    re.IGNORECASE,
+)
+_PROTOCOL_OPENER_PREFIX_TARGETS: Tuple[Tuple[str, bool], ...] = (
+    ("<tool_call>", True),
+    ("<|tool_call>", False),
+    ("<function=", True),
+    ("[TOOL_CALLS]", False),
+    ("<|start|>assistant<|channel|>", False),
+    ("<|channel|>commentary", False),
+)
+_MIN_PARTIAL_PREFIX_LEN = 6
+_EOF_SCAN_TAIL_CHARS = 512
+
+
+def _search_outside_spans(
+    pat: re.Pattern[str],
+    text: str,
+    start: int,
+    end: int,
+    protected: Sequence[Tuple[int, int]],
+    protected_starts: Optional[Sequence[int]] = None,
+) -> Optional[re.Match[str]]:
+    """Search `pat` in `text[start:end]`, skipping past any protected code span that shadows the leftmost match."""
+    scan_pos = start
+    while scan_pos < end:
+        m = pat.search(text, scan_pos, end)
+        if m is None:
+            return None
+        ms = m.start()
+        if not protected:
+            return m
+        if protected_starts is not None:
+            idx = bisect.bisect_right(protected_starts, ms) - 1
+            if idx >= 0 and protected[idx][0] <= ms < protected[idx][1]:
+                scan_pos = max(scan_pos + 1, protected[idx][1])
+                continue
+            return m
+        shadow_end: Optional[int] = None
+        for s, e in protected:
+            if s <= ms < e:
+                shadow_end = e
+                break
+        if shadow_end is not None:
+            scan_pos = max(scan_pos + 1, shadow_end)
+            continue
+        return m
+    return None
+
+
+def _find_partial_protocol_eof(
+    text: str,
+    protected: Sequence[Tuple[int, int]],
+    protected_starts: Optional[Sequence[int]] = None,
+    end: Optional[int] = None,
+) -> Optional[int]:
+    """Return start index of a trailing partial/truncated tool-call opener at EOF (within `text[:end]`), or None."""
+    cur_end = len(text) if end is None else end
+    while cur_end > 0 and text[cur_end - 1].isspace():
+        cur_end -= 1
+    if cur_end <= 0:
+        return None
+    tail_off = max(0, cur_end - _EOF_SCAN_TAIL_CHARS)
+    eof_m = _search_outside_spans(_PARTIAL_TOOL_TAG_EOF_RE, text, tail_off, cur_end, protected, protected_starts)
+    if eof_m is not None:
+        return eof_m.start()
+    best: Optional[int] = None
+    for target, ci in _PROTOCOL_OPENER_PREFIX_TARGETS:
+        t_cmp = target.lower() if ci else target
+        max_k = min(len(target), cur_end)
+        for k in range(max_k, _MIN_PARTIAL_PREFIX_LEN - 1, -1):
+            start = cur_end - k
+            tail = text[start:cur_end]
+            if (tail.lower() if ci else tail) == t_cmp[:k]:
+                if not _pos_in_spans(start, protected, protected_starts):
+                    if best is None or start < best:
+                        best = start
+                break
+    return best
+
+
+_DANGLING_OPENER_EOF_RE = re.compile(
+    r"(?:<tool_call\b[^<>\n]{0,256}>|<\|tool_call>|\[TOOL_CALLS\]|<function=[A-Za-z0-9_.:-]+[^<>\n]{0,256}>"
+    r"|(?:<\|start\|>assistant)?(?:<\|channel\|>[^\n<]{0,256}\bto=functions\.[A-Za-z0-9_.:-]+(?:[^A-Za-z0-9_.:\n<-][^\n<]{0,256})?"
+    r"|\bto=functions\.[A-Za-z0-9_.:-]+(?:[^A-Za-z0-9_.:\n<-][^\n<]{0,256})?<\|channel\|>[^\n<]{0,64}))\Z",
+    re.IGNORECASE,
+)
+# Strictly O(N) two-pointer (open_re, close_re, close_markers, open_precheck) specs:
+# ZERO `.*?` dotall backtracking, ZERO unbounded `[^>]*`, and fully protected-span-aware!
+_CLOSED_DISARMED_OMNI_BLOCKS_SPECS: Tuple[
+    Tuple[re.Pattern[str], re.Pattern[str], Tuple[str, ...], Optional[str]], ...
+] = (
+    (
+        re.compile(r"<tool_call\b[^<>\n]{0,256}>[^<]{0,64}(?:<function=omni_|\"name\"\s*:\s*\"omni_)", re.IGNORECASE),
+        re.compile(r"</tool_call\s*>", re.IGNORECASE),
+        ("</tool_call",),
+        "<tool_call",
+    ),
+    (
+        re.compile(r"<\|tool_call>\s{0,16}call:omni_"),
+        re.compile(r"<tool_call\|>"),
+        ("<tool_call|>",),
+        "<|tool_call>",
+    ),
+    (
+        re.compile(r"<function=omni_[^<>\n]{0,256}>", re.IGNORECASE),
+        re.compile(r"</function\s*>", re.IGNORECASE),
+        ("</function",),
+        "<function=omni_",
+    ),
+    (
+        re.compile(
+            r"(?:<\|start\|>assistant)?(?:<\|channel\|>[^\n<]{0,256}\bto=functions\.omni_[A-Za-z0-9_.:-]+(?![A-Za-z0-9_.:-])"
+            r"|\bto=functions\.omni_[A-Za-z0-9_.:-]+(?:[^A-Za-z0-9_.:\n<-][^\n<]{0,256})?<\|channel\|>)"
+        ),
+        re.compile(r"<\|call\|>|<\|end\|>|<\|return\|>"),
+        ("<|call|>", "<|end|>", "<|return|>"),
+        "<|channel|>",
+    ),
+)
+_CLOSED_DISARMED_ALL_TOOL_BLOCKS_SPECS: Tuple[
+    Tuple[re.Pattern[str], re.Pattern[str], Tuple[str, ...], Optional[str]], ...
+] = (
+    (
+        re.compile(r"<tool_call\b[^<>\n]{0,256}>", re.IGNORECASE),
+        re.compile(r"</tool_call\s*>", re.IGNORECASE),
+        ("</tool_call",),
+        "<tool_call",
+    ),
+    (
+        re.compile(r"<\|tool_call>"),
+        re.compile(r"<tool_call\|>"),
+        ("<tool_call|>",),
+        "<|tool_call>",
+    ),
+    (
+        re.compile(r"<function=omni_[^<>\n]{0,256}>", re.IGNORECASE),
+        re.compile(r"</function\s*>", re.IGNORECASE),
+        ("</function",),
+        "<function=omni_",
+    ),
+    (
+        re.compile(
+            r"(?:<\|start\|>assistant)?(?:<\|channel\|>[^\n<]{0,256}\bto=functions\.[A-Za-z0-9_.:-]+(?![A-Za-z0-9_.:-])"
+            r"|\bto=functions\.[A-Za-z0-9_.:-]+(?:[^A-Za-z0-9_.:\n<-][^\n<]{0,256})?<\|channel\|>)"
+        ),
+        re.compile(r"<\|call\|>|<\|end\|>|<\|return\|>"),
+        ("<|call|>", "<|end|>", "<|return|>"),
+        "<|channel|>",
+    ),
+)
+_REASONING_ALIAS_KEYS: Tuple[str, ...] = (
+    "reasoning_content",
+    "reasoning",
+    "thinking",
+    "reasoning_details",
+)
+
+
+def _scan_code_fences(text: str) -> Tuple[List[Tuple[int, int]], bool]:
+    """Return `(closed_fence_spans, has_unclosed_fence)` using CommonMark line-start fence rules."""
+    if not text:
+        return [], False
+    closed_spans: List[Tuple[int, int]] = []
+    open_char: Optional[str] = None
+    open_len = 0
+    open_start = 0
+    pos = 0
+    for line in text.splitlines(keepends=True):
+        stripped_nl = line.rstrip("\r\n")
+        m = _FENCE_LINE_RE.match(stripped_nl)
+        if open_char is None:
+            if m:
+                marker, rest = m.group(1), m.group(2)
+                ch = marker[0]
+                if ch == "`" and "`" in rest:
+                    pass
+                else:
+                    open_char = ch
+                    open_len = len(marker)
+                    open_start = pos
+        else:
+            if m:
+                marker, rest = m.group(1), m.group(2)
+                if marker[0] == open_char and len(marker) >= open_len and not rest.strip():
+                    closed_spans.append((open_start, pos + len(line)))
+                    open_char = None
+                    open_len = 0
+        pos += len(line)
+    return closed_spans, open_char is not None
+
+
+def _scan_inline_code_spans(
+    text: str,
+    excluded_spans: Sequence[Tuple[int, int]],
+) -> List[Tuple[int, int]]:
+    """Return CommonMark closed inline backtick code spans outside `excluded_spans` in strict O(N)."""
+    if not text or "`" not in text:
+        return []
+    spans: List[Tuple[int, int]] = []
+    n = len(text)
+    # Build non-excluded intervals once, splitting on blank-line paragraph breaks `\n\n`
+    seg_bounds: List[Tuple[int, int]] = []
+    cur = 0
+    for ex_s, ex_e in excluded_spans:
+        if ex_s > cur:
+            seg_bounds.append((cur, ex_s))
+        cur = max(cur, ex_e)
+    if cur < n:
+        seg_bounds.append((cur, n))
+
+    for seg_s, seg_e in seg_bounds:
+        # Split segment on `\n\n` paragraph boundaries
+        p_start = seg_s
+        while p_start < seg_e:
+            brk = text.find("\n\n", p_start, seg_e)
+            p_end = seg_e if brk < 0 else brk
+            if "`" in text[p_start:p_end]:
+                runs: List[Tuple[int, int]] = []
+                by_len: Dict[int, List[int]] = {}
+                for m in _BACKTICK_RUN_RE.finditer(text, p_start, p_end):
+                    s, e = m.start(), m.end()
+                    r_idx = len(runs)
+                    runs.append((s, e))
+                    by_len.setdefault(e - s, []).append(r_idx)
+                cursors: Dict[int, int] = {length: 0 for length in by_len}
+                r = 0
+                num_runs = len(runs)
+                while r < num_runs:
+                    s, e = runs[r]
+                    length = e - s
+                    idx_list = by_len[length]
+                    c = cursors[length]
+                    while c < len(idx_list) and idx_list[c] <= r:
+                        c += 1
+                    cursors[length] = c
+                    if c < len(idx_list):
+                        close_r = idx_list[c]
+                        spans.append((s, runs[close_r][1]))
+                        cursors[length] = c + 1
+                        r = close_r + 1
+                    else:
+                        r += 1
+            if brk < 0:
+                break
+            p_start = brk + 2
+    return spans
+
+
+def _has_unclosed_code_fence(text: str) -> bool:
+    """Return True if `text` ends inside an unclosed fenced code block."""
+    if not text or ("```" not in text and "~~~" not in text):
+        return False
+    _, unclosed = _scan_code_fences(text)
+    return unclosed
+
+
+def _pos_in_spans(
+    pos: int,
+    spans: Sequence[Tuple[int, int]],
+    starts: Optional[Sequence[int]] = None,
+) -> bool:
+    if not spans:
+        return False
+    if starts is not None:
+        idx = bisect.bisect_right(starts, pos) - 1
+        return idx >= 0 and spans[idx][0] <= pos < spans[idx][1]
+    for s, e in spans:
+        if s <= pos < e:
+            return True
+    return False
+
+
+def _protected_code_spans(text: str) -> Tuple[List[Tuple[int, int]], List[int]]:
+    closed_fences, _ = _scan_code_fences(text)
+    inline_spans = _scan_inline_code_spans(text, closed_fences)
+    merged = sorted(closed_fences + inline_spans)
+    return merged, [s for s, _ in merged]
+
+
+def _find_earliest_unclosed_protocol_cut(
+    text: str,
+    end: int,
+    protected: Sequence[Tuple[int, int]],
+    protected_starts: Sequence[int],
+) -> Optional[int]:
+    earliest_cut: Optional[int] = None
+    has_channel = "<|channel|>" in text[:end] if end < len(text) else ("<|channel|>" in text)
+    for spec_idx, (open_re, close_re) in enumerate(_UNCLOSED_TOOL_PROTOCOL_SPECS):
+        if spec_idx == 4 and not has_channel:
+            continue
+        if close_re is None:
+            for m in open_re.finditer(text, 0, end):
+                if _pos_in_spans(m.start(), protected, protected_starts):
+                    continue
+                cut = m.start()
+                if earliest_cut is None or cut < earliest_cut:
+                    earliest_cut = cut
+                break
+            continue
+
+        # Depth-balanced opener/closer scan outside protected code spans so nested openers
+        # (`<tool_call><tool_call></tool_call>`) or literal balanced tags inside a truncated
+        # payload (`s = '<tool_call><function=a></function></tool_call>'`) cannot mask an
+        # outer unclosed opener!
+        events: List[Tuple[int, int]] = []
+        for m in open_re.finditer(text, 0, end):
+            if not _pos_in_spans(m.start(), protected, protected_starts):
+                events.append((m.start(), 1))
+        for cm in close_re.finditer(text, 0, end):
+            if not _pos_in_spans(cm.start(), protected, protected_starts):
+                events.append((cm.start(), -1))
+        events.sort(key=lambda item: (item[0], -item[1]))
+        open_stack: List[int] = []
+        for pos_ev, kind in events:
+            if kind == 1:
+                open_stack.append(pos_ev)
+            elif open_stack:
+                open_stack.pop()
+        if open_stack:
+            cut = open_stack[0]
+            if earliest_cut is None or cut < earliest_cut:
+                earliest_cut = cut
+    return earliest_cut
+
+
+def _strip_unclosed_tool_protocol_tail(
+    text: str,
+    *,
+    _precomputed_protected: Optional[Tuple[List[Tuple[int, int]], List[int]]] = None,
+) -> Tuple[str, bool]:
+    """Detect and strip a truncated/unclosed tool-call protocol fragment outside protected code spans.
+
+    Returns `(cleaned_text, stripped_flag)`. Complete/closed protocol examples or tags inside
+    closed fenced code blocks or inline backtick code spans are left untouched.
+    """
+    if not text:
+        return text, False
+    if _precomputed_protected is not None:
+        protected, protected_starts = _precomputed_protected
+    else:
+        protected, protected_starts = _protected_code_spans(text)
+
+    earliest_cut = _find_earliest_unclosed_protocol_cut(text, len(text), protected, protected_starts)
+    if earliest_cut is None:
+        earliest_cut = _find_partial_protocol_eof(text, protected, protected_starts)
+    if earliest_cut is None:
+        return text, False
+
+    # Re-check once on `text[:earliest_cut]` so an outer tag whose closer lay past `earliest_cut`
+    # (e.g. `<function=foo>abc<tool_call>def</function>`) is also cleanly trimmed!
+    secondary_cut = _find_earliest_unclosed_protocol_cut(text, earliest_cut, protected, protected_starts)
+    if secondary_cut is not None and secondary_cut < earliest_cut:
+        earliest_cut = secondary_cut
+
+    # Zero-copy O(N) iterative dangling-opener peel using an integer `cut_end` cursor and
+    # passing the full `protected` list directly (never evicting closed code fences whose
+    # trailing newline was trimmed!).
+    cut_end = earliest_cut
+    while cut_end > 0 and text[cut_end - 1].isspace():
+        cut_end -= 1
+    while cut_end > 0:
+        # O(1) fast-path for exact literal dangling openers before invoking 512-char regex tail scan
+        fast_peeled = False
+        for lit_opener in ("<tool_call>", "<tool_call", "<|tool_call>", "[TOOL_CALLS]"):
+            lit_len = len(lit_opener)
+            if cut_end >= lit_len and text[cut_end - lit_len : cut_end] == lit_opener:
+                if not _pos_in_spans(cut_end - lit_len, protected, protected_starts):
+                    cut_end -= lit_len
+                    while cut_end > 0 and text[cut_end - 1].isspace():
+                        cut_end -= 1
+                    fast_peeled = True
+                    break
+        if fast_peeled:
+            continue
+        tail_off = max(0, cut_end - _EOF_SCAN_TAIL_CHARS)
+        dm = _search_outside_spans(_DANGLING_OPENER_EOF_RE, text, tail_off, cut_end, protected, protected_starts)
+        if dm is not None:
+            cut_end = dm.start()
+            while cut_end > 0 and text[cut_end - 1].isspace():
+                cut_end -= 1
+            continue
+        p_idx = _find_partial_protocol_eof(text, protected, protected_starts, end=cut_end)
+        if p_idx is not None:
+            cut_end = p_idx
+            while cut_end > 0 and text[cut_end - 1].isspace():
+                cut_end -= 1
+            continue
+        break
+    return text[:cut_end], True
+
+
+def _strip_disarmed_tool_protocol_blocks(
+    text: str,
+    *,
+    omni_only: bool = False,
+) -> Tuple[str, bool]:
+    """Strip both closed and unclosed tool-call protocol XML outside protected code spans in O(N).
+
+    Used ONLY on emergency synthesis turns where internal tool calling has been disarmed
+    (`synthesis_force_no_tools`), so complete `<tool_call>...</tool_call>` XML emitted out of
+    in-context momentum never leaks. When `omni_only=True` (caller tools present), only strips
+    blocks targeting `omni_*` tools.
+    """
+    if not text:
+        return text, False
+    cur = text
+    changed = False
+    cached_prot: Optional[Tuple[List[Tuple[int, int]], List[int]]] = None
+    specs = _CLOSED_DISARMED_OMNI_BLOCKS_SPECS if omni_only else _CLOSED_DISARMED_ALL_TOOL_BLOCKS_SPECS
+    for open_re, close_re, close_markers, open_precheck in specs:
+        cur_lower = cur.lower()
+        if open_precheck is not None and open_precheck not in cur_lower:
+            continue
+        if not any(marker in cur_lower for marker in close_markers):
+            continue
+        if cached_prot is None:
+            cached_prot = _protected_code_spans(cur)
+        protected, protected_starts = cached_prot
+        closers = [
+            cm for cm in close_re.finditer(cur)
+            if not _pos_in_spans(cm.start(), protected, protected_starts)
+        ]
+        if not closers:
+            continue
+        openers = [
+            om for om in open_re.finditer(cur)
+            if not _pos_in_spans(om.start(), protected, protected_starts)
+        ]
+        if not openers:
+            continue
+        pieces: List[str] = []
+        last_cut = 0
+        ci = 0
+        hit = False
+        for om in openers:
+            if om.start() < last_cut:
+                continue
+            while ci < len(closers) and closers[ci].start() < om.end():
+                ci += 1
+            if ci >= len(closers):
+                break
+            cm = closers[ci]
+            pieces.append(cur[last_cut : om.start()])
+            last_cut = cm.end()
+            ci += 1
+            hit = True
+        if hit:
+            pieces.append(cur[last_cut:])
+            cur = "".join(pieces).strip()
+            changed = True
+            cached_prot = None
+    cur2, unclosed_hit = _strip_unclosed_tool_protocol_tail(cur, _precomputed_protected=cached_prot)
+    if unclosed_hit:
+        cur = cur2
+        changed = True
+    return cur, changed
+
+
+def _is_logit_bias_unsupported_error(exc: BaseException) -> bool:
+    return bool(_LOGIT_BIAS_UNSUPPORTED_RE.search(str(exc)))
+
+
+def _is_logit_bias_rejection_candidate(exc: BaseException) -> bool:
+    if _is_logit_bias_unsupported_error(exc):
+        return True
+    if isinstance(exc, UpstreamHttpError) and exc.status in (400, 422, 501):
+        return "logit_bias" in str(exc).lower()
+    return False
 
 
 def _normalize_drop_prior_think(value: str | bool) -> str:
@@ -644,46 +1184,141 @@ def _normalize_drop_prior_think(value: str | bool) -> str:
     return mode
 
 
-def _has_empty_visible_with_reasoning(content: Optional[str], reasoning_content: Optional[str]) -> bool:
+def _strip_inline_think(text: str) -> str:
+    """Remove closed and unclosed inline think blocks (`<think>`, `[THINK]`, Gemma 4) in strict O(N)."""
+    if not text:
+        return ""
+    cur = text
+    for opener, closer in _THINK_TAG_PAIRS:
+        if opener not in cur:
+            continue
+        n = len(cur)
+        op_len = len(opener)
+        cl_len = len(closer)
+        pieces: List[str] = []
+        pos = 0
+        while pos < n:
+            op_idx = cur.find(opener, pos)
+            if op_idx < 0:
+                pieces.append(cur[pos:])
+                break
+            pieces.append(cur[pos:op_idx])
+            cl_idx = cur.find(closer, op_idx + op_len)
+            if cl_idx < 0:
+                # Unclosed think block runs to EOF
+                break
+            next_pos = cl_idx + cl_len
+            while next_pos < n and cur[next_pos].isspace():
+                next_pos += 1
+            pos = next_pos
+        cur = "".join(pieces)
+    return cur
+
+
+def _has_empty_visible_with_reasoning(content: Optional[str], reasoning_content: Any) -> bool:
     """Return True when the assistant produced reasoning but zero visible final text."""
-    vis = (content or "").strip()
+    vis = (content or "").strip() if isinstance(content, str) else ""
     if not vis:
-        return bool((reasoning_content or "").strip())
-    if "<think>" in vis:
-        stripped = _CLOSED_THINK_RE.sub("", vis)
-        stripped = _UNCLOSED_THINK_RE.sub("", stripped).strip()
-        if not stripped and len(vis) > len("<think>"):
-            return True
+        if isinstance(reasoning_content, str):
+            return bool(reasoning_content.strip())
+        return bool(reasoning_content)
+    stripped = _strip_inline_think(vis).strip()
+    if not stripped and len(vis) > 0:
+        return True
     return False
+
+
+def _eligible_prior_think_indices(
+    messages: Sequence[Dict[str, Any]],
+    *,
+    include_non_tool_assistants: bool = False,
+    internal_start_idx: Optional[int] = None,
+) -> List[int]:
+    """Return indices of prior assistant messages eligible for think stripping.
+
+    Always includes prior assistant turns with `tool_calls`, plus any assistant turn generated
+    inside the current tool loop (`idx >= internal_start_idx`, e.g., truncated/rescue turns).
+    """
+    last_idx = len(messages) - 1
+    eligible: List[int] = []
+    for idx, orig in enumerate(messages):
+        if orig.get("role") == "assistant" and idx < last_idx:
+            is_tool_turn = bool(orig.get("tool_calls"))
+            is_internal_turn = internal_start_idx is not None and idx >= internal_start_idx
+            if is_tool_turn or is_internal_turn or include_non_tool_assistants:
+                eligible.append(idx)
+    return eligible
 
 
 def _strip_prior_think_messages(
     messages: Sequence[Dict[str, Any]],
     *,
     include_non_tool_assistants: bool = False,
+    keep_recent_tool_think: int = 0,
+    internal_start_idx: Optional[int] = None,
+    force_indices: Optional[Set[int]] = None,
 ) -> Tuple[List[Dict[str, Any]], int]:
-    """Return a copy of `messages` with stale `<think>` / `reasoning_content` stripped from
-    completed prior tool rounds (preserving all `tool_calls`, visible content, and tool results)."""
+    """Return a copy of `messages` with stale `<think>` / `reasoning_content` (and Radiance
+    aliases `"reasoning"`, `"thinking"`, `"reasoning_details"`) stripped from completed prior
+    rounds while preserving all `tool_calls`, visible content, and tool results.
+
+    When `force_indices` is provided, strips exactly those indices (supporting monotonic auto-drop).
+    Otherwise, when `keep_recent_tool_think > 0`, preserves the most recent `keep_recent_tool_think`
+    eligible prior assistant turns while stripping older rounds first.
+    """
+    if force_indices is not None:
+        strip_indices: Set[int] = set(force_indices)
+    else:
+        eligible_indices = _eligible_prior_think_indices(
+            messages,
+            include_non_tool_assistants=include_non_tool_assistants,
+            internal_start_idx=internal_start_idx,
+        )
+        if keep_recent_tool_think > 0:
+            strip_indices = set(eligible_indices[:-keep_recent_tool_think])
+        else:
+            strip_indices = set(eligible_indices)
+
     out: List[Dict[str, Any]] = []
     chars_stripped = 0
-    last_idx = len(messages) - 1
     for idx, orig in enumerate(messages):
         m = copy.deepcopy(orig)
-        if m.get("role") == "assistant" and idx < last_idx:
-            is_tool_turn = bool(m.get("tool_calls"))
-            if is_tool_turn or include_non_tool_assistants:
-                rc = m.pop("reasoning_content", None)
-                if isinstance(rc, str) and rc:
-                    chars_stripped += len(rc)
-                c = m.get("content")
-                if isinstance(c, str) and "<think>" in c:
-                    cleaned = _CLOSED_THINK_RE.sub("", c)
-                    cleaned = _UNCLOSED_THINK_RE.sub("", cleaned).strip()
-                    if len(cleaned) < len(c):
-                        chars_stripped += len(c) - len(cleaned)
-                        m["content"] = cleaned
+        if idx in strip_indices:
+            for rkey in _REASONING_ALIAS_KEYS:
+                rv = m.pop(rkey, None)
+                if isinstance(rv, str) and rv:
+                    chars_stripped += len(rv)
+                elif rv is not None:
+                    try:
+                        chars_stripped += len(json.dumps(rv, ensure_ascii=False))
+                    except Exception:
+                        chars_stripped += len(str(rv))
+            c = m.get("content")
+            if isinstance(c, str) and any(
+                tok in c for tok in ("<think>", "[THINK]", "<|thought|>", "<|channel>thought")
+            ):
+                cleaned = _strip_inline_think(c).strip()
+                if len(cleaned) < len(c):
+                    chars_stripped += len(c) - len(cleaned)
+                    m["content"] = cleaned
         out.append(m)
     return out, chars_stripped
+
+
+def _estimate_prompt_tokens(
+    messages: Sequence[Dict[str, Any]],
+    *,
+    last_prompt_tokens: int,
+    last_sent_chars: int,
+    merged_tools: Sequence[Dict[str, Any]],
+) -> int:
+    cur_chars = _messages_char_len(messages)
+    if last_prompt_tokens > 0:
+        delta = cur_chars - last_sent_chars
+        delta_toks = (delta // 3) if delta >= 0 else -((-delta) // 3)
+        return max(0, last_prompt_tokens + delta_toks)
+    schema_est = int((estimate_schema_tokens(merged_tools) or {}).get("est_tokens") or 0)
+    return cur_chars // 3 + schema_est
 
 
 def _messages_char_len(messages: Sequence[Dict[str, Any]]) -> int:
@@ -710,7 +1345,6 @@ def run_with_omni_tools(
     skillpacks_dir: str | Path = DEFAULT_SKILLPACKS_DIR,
     client_tools: Optional[Sequence[Dict[str, Any]]] = None,
     yield_on_client_tools: bool = False,
-    client_tools_exclusive: bool = False,
     domain_overrides: Optional[Iterable[str]] = None,
     max_tool_rounds: int = 8,
     temperature: Optional[float] = None,
@@ -724,6 +1358,7 @@ def run_with_omni_tools(
     completion_fn: Optional[Callable[..., Dict[str, Any]]] = None,
     max_tool_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
     terminal_tool_logit_bias: Optional[Dict[str, float]] = None,
+    on_logit_bias_unsupported: Optional[Callable[[], None]] = None,
     legacy_loop_compat: bool = False,
     drop_prior_think: str | bool = "auto",
     max_model_len: Optional[int] = None,
@@ -734,8 +1369,10 @@ def run_with_omni_tools(
     """Run a bounded multi-turn OpenAI tool-execution loop with `omni_*` coprocessors.
 
     Step A runtime guarantees (when `legacy_loop_compat=False`, default):
-      - `tools` + `tool_choice="auto"` stay byte-identical across ALL turns (NEVER strips
-        `tools` or switches to `tool_choice="none"`), keeping the parser armed and KV cache hot.
+      - `tools` + `tool_choice="auto"` stay byte-identical across healthy turns to keep the
+        parser armed and KV prefix cache hot; emergency post-rejection or protocol-truncation
+        disarm switches to `tool_choice="none"` (or `client_only_tools` when caller tools are
+        present) so synthesis turns never abort empty on `max_tool_rounds`.
       - Enforces dynamic `reserve_floor` via per-turn tool-capable admission cap
         (`remaining - reserve_floor`) and post-turn synthesis transition.
       - Low-watermark-only compact status notices (ZERO `[budget: ...]` spam on healthy turns).
@@ -764,7 +1401,6 @@ def run_with_omni_tools(
         client_tools=client_tools,
         profile=profile,
         yield_on_client_tools=yield_on_client_tools,
-        client_tools_exclusive=client_tools_exclusive,
         domain_overrides=domain_overrides,
         legacy_mode=legacy_loop_compat,
         kb_enabled=eff_kb_enabled,
@@ -798,6 +1434,10 @@ def run_with_omni_tools(
                 )
         else:
             transcript.insert(0, {"role": "system", "content": CORE5_SCOPED_V3_SYSTEM_CONTRACT})
+    initial_transcript_len = len(transcript)
+    client_only_tools: List[Dict[str, Any]] = [
+        t for t in merged_tools if _extract_tool_name(t).lower() in client_names_lower
+    ]
     raw_responses: List[Dict[str, Any]] = []
     tool_call_counts: collections.Counter[str] = collections.Counter()
     total_tool_calls = 0
@@ -805,8 +1445,11 @@ def run_with_omni_tools(
     memo_hits = 0
     synthetic_rejects = 0
     eos_think_recoveries = 0
+    length_rescue_turns = 0
+    protocol_tail_stripped = False
     prior_think_dropped = False
     prior_think_strip_all = False
+    dropped_think_indices: Set[int] = set()
     prior_think_chars_stripped = 0
     last_prompt_tokens = 0
     last_sent_chars = 0
@@ -825,6 +1468,10 @@ def run_with_omni_tools(
     reserve_floor = 0 if legacy_loop_compat else _compute_reserve_floor(max_tokens)
     low_watermark = int(1.6 * reserve_floor) if reserve_floor > 0 else 0
     synthesis_mode = False
+    synthesis_force_no_tools = False
+    effective_terminal_bias: Optional[Dict[str, float]] = (
+        dict(terminal_tool_logit_bias) if terminal_tool_logit_bias else None
+    )
     call_memo: Dict[str, Tuple[str, bool]] = {}
     consec_err_by_tool: Dict[str, int] = {}
 
@@ -833,12 +1480,14 @@ def run_with_omni_tools(
         cur_max_tokens: Optional[int],
         cur_tool_choice: Optional[Any],
         cur_extra_body: Optional[Dict[str, Any]],
+        cur_tools: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
+        send_tools = merged_tools if cur_tools is None else cur_tools
         if completion_fn is not None:
             try:
                 return completion_fn(
                     messages=cur_messages,
-                    tools=merged_tools,
+                    tools=send_tools,
                     tool_choice=cur_tool_choice,
                     model=model,
                     temperature=temperature,
@@ -848,7 +1497,7 @@ def run_with_omni_tools(
             except TypeError:
                 return completion_fn(
                     messages=cur_messages,
-                    tools=merged_tools,
+                    tools=send_tools,
                     model=model,
                     temperature=temperature,
                     max_tokens=cur_max_tokens,
@@ -857,7 +1506,7 @@ def run_with_omni_tools(
             base_url=base_url,
             model=model,
             messages=cur_messages,
-            tools=merged_tools,
+            tools=send_tools,
             tool_choice=cur_tool_choice,
             api_key=api_key,
             temperature=temperature,
@@ -887,7 +1536,22 @@ def run_with_omni_tools(
                         # Per-turn tool-capable admission cap preserves `reserve_floor` for synthesis
                         cur_max_tokens = max(1, rem_tokens - reserve_floor)
 
-            cur_extra_body = dict(extra_body) if extra_body else None
+            cur_extra_body = copy.deepcopy(extra_body) if extra_body else None
+            cur_tools: List[Dict[str, Any]] = merged_tools
+            applied_terminal_bias = False
+
+            def _apply_terminal_bias(eb: Optional[Dict[str, Any]]) -> Tuple[Optional[Dict[str, Any]], bool]:
+                if not (synthesis_mode and effective_terminal_bias and not client_names_lower):
+                    return eb, False
+                existing_lb = eb.get("logit_bias") if isinstance(eb, dict) else None
+                if existing_lb is not None and not isinstance(existing_lb, dict):
+                    # Leave malformed caller logit_bias untouched for upstream 400 validation
+                    return eb, False
+                merged_eb = dict(eb or {})
+                lb = dict(existing_lb or {})
+                lb.update(effective_terminal_bias)
+                merged_eb["logit_bias"] = lb
+                return merged_eb, True
 
             if legacy_loop_compat:
                 cur_tool_choice = tool_choice
@@ -895,44 +1559,140 @@ def run_with_omni_tools(
                     max_tool_rounds > 0
                     and tool_rounds >= max_tool_rounds
                     and not client_names_lower
-                    and tool_choice is None
+                    and tool_choice in (None, "auto")
                 ):
                     cur_tool_choice = "none"
             else:
-                # Freeze `tools` + `tool_choice="auto"` byte-identically across all turns
+                # Keep `tools` + `tool_choice="auto"` byte-identical across healthy turns to
+                # preserve KV prefix cache. On synthesis turns:
+                # 1) When `synthesis_force_no_tools` is set (post-rejection or protocol-truncation
+                #    emergency disarm), hard-disarm takes precedence even if upstream accepted
+                #    ineffective `logit_bias`: use `tool_choice="none"` (when no caller tools) or
+                #    `client_only_tools` (keeping caller tools callable while closing exhausted omni_*).
+                # 2) Apply `effective_terminal_bias` on synthesis turns when no caller tools are present.
                 cur_tool_choice = tool_choice if tool_choice is not None else ("auto" if merged_tools else None)
-                if synthesis_mode and terminal_tool_logit_bias and not client_names_lower:
-                    cur_extra_body = dict(cur_extra_body or {})
-                    lb = dict(cur_extra_body.get("logit_bias") or {})
-                    lb.update(terminal_tool_logit_bias)
-                    cur_extra_body["logit_bias"] = lb
+                if synthesis_mode:
+                    if synthesis_force_no_tools:
+                        if client_names_lower:
+                            cur_tools = client_only_tools
+                        elif merged_tools:
+                            cur_tool_choice = "none"
+                    elif not client_names_lower and cur_tool_choice not in (None, "auto", "none") and merged_tools:
+                        # Caller forced tool_choice="required" / named tool; relax on synthesis turn
+                        # so we never contradict negative terminal_tool_logit_bias or force a rejected call.
+                        cur_tool_choice = "auto"
+                    cur_extra_body, applied_terminal_bias = _apply_terminal_bias(cur_extra_body)
 
             send_messages: List[Dict[str, Any]] = transcript
             sent_stripped_this_turn = False
             if not legacy_loop_compat and drop_mode != "never" and len(transcript) > 1:
-                should_strip = drop_mode == "always" or prior_think_dropped
-                if not should_strip and drop_mode == "auto" and max_model_len is not None and max_model_len > 0:
-                    cur_chars = _messages_char_len(transcript)
-                    if last_prompt_tokens > 0:
-                        est_ptok = last_prompt_tokens + max(0, cur_chars - last_sent_chars) // 3
-                    else:
-                        schema_est = int((estimate_schema_tokens(merged_tools) or {}).get("est_tokens") or 0)
-                        est_ptok = cur_chars // 3 + schema_est
-                    if est_ptok + int(cur_max_tokens or 0) >= int(0.85 * max_model_len):
-                        should_strip = True
-                        prior_think_dropped = True
-                if should_strip:
+                if drop_mode == "always" or prior_think_strip_all:
                     stripped_msgs, stripped_chars = _strip_prior_think_messages(
-                        transcript, include_non_tool_assistants=prior_think_strip_all
+                        transcript,
+                        include_non_tool_assistants=prior_think_strip_all,
+                        keep_recent_tool_think=0,
                     )
                     if stripped_chars > 0:
                         send_messages = stripped_msgs
                         prior_think_dropped = True
                         prior_think_chars_stripped = max(prior_think_chars_stripped, stripped_chars)
                         sent_stripped_this_turn = True
+                elif drop_mode == "auto":
+                    # Monotonic baseline: indices already dropped on earlier turns stay dropped
+                    # so shrinking `cur_max_tokens` never re-inserts stale `<think>` and busts KV cache!
+                    if dropped_think_indices:
+                        base_msgs, base_chars = _strip_prior_think_messages(
+                            transcript,
+                            force_indices=dropped_think_indices,
+                        )
+                        if base_chars > 0:
+                            send_messages = base_msgs
+                            prior_think_chars_stripped = max(prior_think_chars_stripped, base_chars)
+                            sent_stripped_this_turn = True
+                    else:
+                        base_msgs = transcript
+
+                    if max_model_len is not None and max_model_len > 0:
+                        ctx_limit = int(0.85 * max_model_len)
+                        est_ptok = _estimate_prompt_tokens(
+                            base_msgs,
+                            last_prompt_tokens=last_prompt_tokens,
+                            last_sent_chars=last_sent_chars,
+                            merged_tools=cur_tools,
+                        )
+                        if est_ptok + int(cur_max_tokens or 0) >= ctx_limit:
+                            eligible = _eligible_prior_think_indices(
+                                transcript,
+                                include_non_tool_assistants=False,
+                                internal_start_idx=initial_transcript_len,
+                            )
+                            stage1_indices = dropped_think_indices | set(eligible[:-1])
+                            used_stage1 = False
+                            if stage1_indices != dropped_think_indices:
+                                older_msgs, older_chars = _strip_prior_think_messages(
+                                    transcript,
+                                    force_indices=stage1_indices,
+                                )
+                                est_ptok_older = _estimate_prompt_tokens(
+                                    older_msgs,
+                                    last_prompt_tokens=last_prompt_tokens,
+                                    last_sent_chars=last_sent_chars,
+                                    merged_tools=cur_tools,
+                                )
+                                if est_ptok_older + int(cur_max_tokens or 0) < ctx_limit:
+                                    dropped_think_indices = stage1_indices
+                                    send_messages = older_msgs
+                                    if older_chars > 0:
+                                        prior_think_dropped = True
+                                        prior_think_chars_stripped = max(prior_think_chars_stripped, older_chars)
+                                        sent_stripped_this_turn = True
+                                    used_stage1 = True
+                            if not used_stage1 and eligible:
+                                stage2_indices = dropped_think_indices | set(eligible)
+                                all_msgs, all_chars = _strip_prior_think_messages(
+                                    transcript,
+                                    force_indices=stage2_indices,
+                                )
+                                dropped_think_indices = stage2_indices
+                                if all_chars > 0:
+                                    send_messages = all_msgs
+                                    prior_think_dropped = True
+                                    prior_think_chars_stripped = max(prior_think_chars_stripped, all_chars)
+                                    sent_stripped_this_turn = True
+
+            def _invoke_with_bias_fallback(
+                msgs_arg: List[Dict[str, Any]],
+                eb_arg: Optional[Dict[str, Any]],
+                bias_applied: bool,
+            ) -> Dict[str, Any]:
+                nonlocal effective_terminal_bias, cur_tool_choice, cur_tools
+                try:
+                    return _invoke_model(msgs_arg, cur_max_tokens, cur_tool_choice, eb_arg, cur_tools)
+                except RuntimeError as bias_exc:
+                    if bias_applied and _is_logit_bias_rejection_candidate(bias_exc):
+                        clean_eb = copy.deepcopy(extra_body) if extra_body else None
+                        fallback_tc = cur_tool_choice
+                        fallback_tools = cur_tools
+                        if synthesis_force_no_tools or synthetic_rejects >= 1:
+                            if client_names_lower:
+                                fallback_tools = client_only_tools
+                            elif merged_tools:
+                                fallback_tc = "none"
+                        retry_resp = _invoke_model(msgs_arg, cur_max_tokens, fallback_tc, clean_eb, fallback_tools)
+                        # Only disable terminal bias after the stripped retry actually succeeds
+                        effective_terminal_bias = None
+                        cur_tool_choice = fallback_tc
+                        cur_tools = fallback_tools
+                        if on_logit_bias_unsupported is not None:
+                            try:
+                                on_logit_bias_unsupported()
+                            except Exception:
+                                pass
+                        return retry_resp
+                    raise
 
             try:
-                resp = _invoke_model(send_messages, cur_max_tokens, cur_tool_choice, cur_extra_body)
+                resp = _invoke_with_bias_fallback(send_messages, cur_extra_body, applied_terminal_bias)
             except RuntimeError as exc:
                 if (
                     not legacy_loop_compat
@@ -940,14 +1700,19 @@ def run_with_omni_tools(
                     and _is_context_length_error(exc)
                 ):
                     retry_msgs, retry_chars = _strip_prior_think_messages(
-                        transcript, include_non_tool_assistants=True
+                        transcript,
+                        include_non_tool_assistants=True,
+                        keep_recent_tool_think=0,
+                        internal_start_idx=initial_transcript_len,
                     )
                     if retry_chars > 0 and (not sent_stripped_this_turn or retry_msgs != send_messages):
                         prior_think_dropped = True
                         prior_think_strip_all = True
                         prior_think_chars_stripped = max(prior_think_chars_stripped, retry_chars)
                         send_messages = retry_msgs
-                        resp = _invoke_model(send_messages, cur_max_tokens, cur_tool_choice, cur_extra_body)
+                        retry_eb = copy.deepcopy(extra_body) if extra_body else None
+                        retry_eb, retry_bias = _apply_terminal_bias(retry_eb)
+                        resp = _invoke_with_bias_fallback(send_messages, retry_eb, retry_bias)
                     else:
                         raise
                 else:
@@ -979,6 +1744,8 @@ def run_with_omni_tools(
             finish_reason = str(choice.get("finish_reason") or "stop")
             final_content = msg.get("content")
             rc = msg.get("reasoning_content")
+            if rc is None and isinstance(msg.get("reasoning"), str):
+                rc = msg.get("reasoning")
             if rc is not None:
                 final_reasoning = rc
 
@@ -993,25 +1760,76 @@ def run_with_omni_tools(
                 assistant_msg["tool_calls"] = copy.deepcopy(tool_calls)
             transcript.append(assistant_msg)
 
-            # If a tool-capable turn hit its admission cap (`finish_reason == "length"`) with
-            # reserve_floor still remaining, transition cleanly to synthesis_mode!
-            if (
-                not legacy_loop_compat
-                and not tool_calls
-                and not synthesis_mode
-                and finish_reason == "length"
-                and max_tokens is not None
-                and (int(max_tokens) - completion_tokens) > 0
-                and not (final_content or "").strip()
-            ):
-                synthesis_mode = True
-                transcript.append(
-                    {
-                        "role": "user",
-                        "content": "[status: reasoning cap reached; provide your complete final answer directly now without calling tools]",
-                    }
+            # When internal tool calling was emergency-disarmed on a synthesis turn
+            # (`synthesis_mode` + `synthesis_force_no_tools`), strip any complete or partial
+            # `<tool_call>` protocol XML emitted out of in-context momentum regardless of
+            # `finish_reason` (scoping to `omni_*` blocks when caller tools are present).
+            disarmed_stripped = False
+            if not legacy_loop_compat and synthesis_mode and synthesis_force_no_tools:
+                cleaned_disarmed, disarmed_stripped = _strip_disarmed_tool_protocol_blocks(
+                    final_content or "",
+                    omni_only=bool(client_names_lower),
                 )
-                continue
+                if disarmed_stripped:
+                    protocol_tail_stripped = True
+                    final_content = cleaned_disarmed
+                    assistant_msg["content"] = cleaned_disarmed
+
+            # Handle `finish_reason == "length"` truncations cleanly:
+            # 1) ALWAYS strip any unclosed tool-call protocol tail (`<tool_call>`, `<function=`,
+            #    `[TOOL_CALLS]`, `<|tool_call>`, Harmony `to=functions.*`), even on parallel
+            #    tool-call turns where `tool_calls` is non-empty!
+            # 2) If `not tool_calls` and remaining tokens exist (`max_tokens is None` or
+            #    `rem_tokens > 0`) and we have not yet run the 1-shot synthesis rescue turn,
+            #    enter `synthesis_mode` on:
+            #    (a) unclosed tool protocol tail (with immediate `synthesis_force_no_tools = True`
+            #        so even fresh Radiance 400 / ineffective `logit_bias` cannot bypass disarm!),
+            #    (b) empty visible content (including inline-think), or
+            #    (c) unclosed code fence (preserving KV-hot `tool_choice="auto"` for code fences).
+            if not legacy_loop_compat and finish_reason == "length":
+                cleaned_content, stripped_proto = _strip_unclosed_tool_protocol_tail(final_content or "")
+                if stripped_proto:
+                    protocol_tail_stripped = True
+                    final_content = cleaned_content
+                    assistant_msg["content"] = cleaned_content
+                stripped_proto = stripped_proto or disarmed_stripped
+
+                if (
+                    not tool_calls
+                    and length_rescue_turns < 1
+                    and (max_tokens is None or (int(max_tokens) - completion_tokens) > 0)
+                ):
+                    if stripped_proto:
+                        synthesis_mode = True
+                        synthesis_force_no_tools = True
+                        length_rescue_turns += 1
+                        transcript.append(
+                            {
+                                "role": "user",
+                                "content": "[status: tool-call token budget reached; provide your complete final answer directly now without calling tools]",
+                            }
+                        )
+                        continue
+                    if not _strip_inline_think(final_content or "").strip():
+                        synthesis_mode = True
+                        length_rescue_turns += 1
+                        transcript.append(
+                            {
+                                "role": "user",
+                                "content": "[status: reasoning cap reached; provide your complete final answer directly now without calling tools]",
+                            }
+                        )
+                        continue
+                    if _has_unclosed_code_fence(final_content or ""):
+                        synthesis_mode = True
+                        length_rescue_turns += 1
+                        transcript.append(
+                            {
+                                "role": "user",
+                                "content": "[status: output token cap reached mid-code-block; provide your complete, self-contained final answer directly now without calling tools]",
+                            }
+                        )
+                        continue
 
             # Universal empty-content EOS-in-<think> recovery: when a reasoning model returns
             # finish_reason == "stop" with empty visible content and no tool calls after emitting
@@ -1037,21 +1855,45 @@ def run_with_omni_tools(
             if not tool_calls:
                 break
 
-            # Partition calls strictly: client tools are NEVER intercepted!
+            # Partition calls strictly:
+            # - Client/caller tools ALWAYS win and are NEVER intercepted.
+            # - Active `omni_*` tools are executed internally.
+            # - Disabled/unknown hallucinated tools (e.g. `omni_lua` under `omni_4_nolua`) stay
+            #   internal and receive an in-loop tool error rather than leaking to callers!
             omni_calls: List[Dict[str, Any]] = []
             caller_calls: List[Dict[str, Any]] = []
+            invalid_internal_calls: List[Dict[str, Any]] = []
             for tc in tool_calls:
                 fn_obj = tc.get("function") or {}
                 fn_name = str(fn_obj.get("name") or "")
-                if fn_name in active_omni_names and fn_name.lower() not in client_names_lower:
+                if fn_name.lower() in client_names_lower:
+                    caller_calls.append(tc)
+                elif fn_name in active_omni_names:
                     omni_calls.append(tc)
                 else:
-                    caller_calls.append(tc)
+                    invalid_internal_calls.append(tc)
 
             if caller_calls:
                 # Execute any co-occurring non-clashing omni_* calls so their tool_call_ids
                 # have matching tool messages, while returning all caller_calls untouched.
+                # After emergency disarm (`synthesis_force_no_tools`), never execute `omni_*`
+                # calls — emit closed-phase responses for their IDs instead.
                 for tc in omni_calls:
+                    if not legacy_loop_compat and synthesis_force_no_tools:
+                        tc_id = str(tc.get("id") or "")
+                        fn_name = str((tc.get("function") or {}).get("name") or "")
+                        transcript.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc_id,
+                                "name": fn_name,
+                                "content": (
+                                    "TOOL_EXECUTION_CLOSED: internal omni tool phase closed; "
+                                    "caller tool calls are being returned directly."
+                                ),
+                            }
+                        )
+                        continue
                     t_res, is_err, dt, hit_memo = _execute_single_omni_call(
                         backend,
                         tc,
@@ -1069,10 +1911,27 @@ def run_with_omni_tools(
                     if is_err:
                         error_count += 1
                     transcript.append(t_res)
+                for tc in invalid_internal_calls:
+                    tc_id = str(tc.get("id") or "")
+                    fn_name = str((tc.get("function") or {}).get("name") or "")
+                    error_count += 1
+                    transcript.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc_id,
+                            "name": fn_name,
+                            "content": (
+                                f"ERROR: tool '{fn_name}' is disabled or unavailable; "
+                                "use available tools or answer directly."
+                            ),
+                        }
+                    )
 
                 pending_client_tool_calls = copy.deepcopy(caller_calls)
                 finish_reason = "client_tool_calls"
                 break
+
+            internal_calls = omni_calls + invalid_internal_calls
 
             if legacy_loop_compat:
                 if tool_rounds >= max_tool_rounds:
@@ -1086,7 +1945,8 @@ def run_with_omni_tools(
                         break
                     synthetic_rejects += 1
                     synthesis_mode = True
-                    for tc in omni_calls:
+                    synthesis_force_no_tools = True
+                    for tc in internal_calls:
                         tc_id = str(tc.get("id") or "")
                         fn_name = str((tc.get("function") or {}).get("name") or "")
                         transcript.append(
@@ -1118,23 +1978,37 @@ def run_with_omni_tools(
                 and rem_after < low_watermark
             )
 
-            for idx_tc, tc in enumerate(omni_calls):
-                t_res, is_err, dt, hit_memo = _execute_single_omni_call(
-                    backend,
-                    tc,
-                    active_omni_names,
-                    tool_timeout_s,
-                    call_memo=None if legacy_loop_compat else call_memo,
-                    max_output_bytes=0 if legacy_loop_compat else max_tool_output_bytes,
-                )
-                tool_exec_s += dt
+            for idx_tc, tc in enumerate(internal_calls):
                 fn_name = str((tc.get("function") or {}).get("name") or "")
-                tool_call_counts[fn_name] += 1
-                total_tool_calls += 1
-                if hit_memo:
-                    memo_hits += 1
-                if is_err:
+                if fn_name in active_omni_names:
+                    t_res, is_err, dt, hit_memo = _execute_single_omni_call(
+                        backend,
+                        tc,
+                        active_omni_names,
+                        tool_timeout_s,
+                        call_memo=None if legacy_loop_compat else call_memo,
+                        max_output_bytes=0 if legacy_loop_compat else max_tool_output_bytes,
+                    )
+                    tool_exec_s += dt
+                    tool_call_counts[fn_name] += 1
+                    total_tool_calls += 1
+                    if hit_memo:
+                        memo_hits += 1
+                    if is_err:
+                        error_count += 1
+                else:
+                    tc_id = str(tc.get("id") or "")
+                    is_err = True
                     error_count += 1
+                    t_res = {
+                        "role": "tool",
+                        "tool_call_id": tc_id,
+                        "name": fn_name,
+                        "content": (
+                            f"ERROR: tool '{fn_name}' is disabled or unavailable; "
+                            "use available tools or answer directly."
+                        ),
+                    }
 
                 if not legacy_loop_compat:
                     # Neutral consecutive-error circuit breaker (>= 2 consecutive errors on same tool)
@@ -1151,7 +2025,7 @@ def run_with_omni_tools(
                         consec_err_by_tool[fn_name] = 0
 
                     # Low-watermark-only compact status notice on the last tool output of the turn
-                    if idx_tc == len(omni_calls) - 1:
+                    if idx_tc == len(internal_calls) - 1:
                         if at_round_cap or at_reserve_floor:
                             synthesis_mode = True
                             t_res["content"] = (
@@ -1190,6 +2064,8 @@ def run_with_omni_tools(
         "memo_hits": memo_hits,
         "synthetic_rejects": synthetic_rejects,
         "eos_think_recoveries": eos_think_recoveries,
+        "length_rescue_turns": length_rescue_turns,
+        "protocol_tail_stripped": protocol_tail_stripped,
         "prior_think_dropped": prior_think_dropped,
         "prior_think_chars_stripped": prior_think_chars_stripped,
         "pending_client_tool_calls": pending_client_tool_calls,

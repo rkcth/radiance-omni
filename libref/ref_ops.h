@@ -75,6 +75,10 @@ REF_OP_DECL(ref_mhc_collapse);
 REF_OP_DECL(ref_kda_update);
 REF_OP_DECL(ref_rda_v_scale);
 REF_OP_DECL(ref_ssd_update);
+REF_OP_DECL(ref_gdp_update);
+REF_OP_DECL(ref_gdp_chunk);
+REF_OP_DECL(ref_wres_read);
+REF_OP_DECL(ref_wres_write);
 REF_OP_DECL(ref_hc_read);
 REF_OP_DECL(ref_hc_write);
 REF_OP_DECL(ref_hc_write_read);
@@ -134,6 +138,11 @@ REF_OP_DECL(ref_pool_rows);
 REF_OP_DECL(ref_pool_cols);
 REF_OP_DECL(ref_point_fourier);
 REF_OP_DECL(ref_relu);
+REF_OP_DECL(ref_relu2_clamped);
+REF_OP_DECL(ref_relu2_clamped_had_quant_i8g);
+REF_OP_DECL(ref_relu2_clamped_quant_fp8);
+REF_OP_DECL(ref_wres_read_had_quant_i8g);
+REF_OP_DECL(ref_gdp_gate_norm_had_quant_i8g);
 REF_OP_DECL(ref_clamp);
 REF_OP_DECL(ref_conv2d);
 REF_OP_DECL(ref_conv2d_unfold);
@@ -168,6 +177,8 @@ REF_OP_DECL(ref_had_quant_act_i8g);
 REF_OP_DECL(ref_rmsnorm_quant_fp8);
 REF_OP_DECL(ref_gated_quant_fp8);
 REF_OP_DECL(ref_gemm_nt_q_gated);
+REF_OP_DECL(ref_gemm_nt_q_quant_fp8);
+REF_OP_DECL(ref_gemm_nt_q_relu2_had_i8g);
 REF_OP_DECL(ref_dflash_select);
 REF_OP_DECL(ref_dflash_markov_greedy);
 REF_OP_DECL(ref_dflash_markov_greedy_f32);
@@ -363,9 +374,12 @@ REF_OP_DECL(ref_router_topk);
 REF_OP_DECL(ref_moe_scatter);
 REF_OP_DECL(ref_router_topk_scatter);
 REF_OP_DECL(ref_router_gemm_topk_scatter);
+REF_OP_DECL(ref_router_sigmoid_gemm_topk_scatter);
 REF_OP_DECL(ref_moe_gemm);
 REF_OP_DECL(ref_moe_gemm_q);
 REF_OP_DECL(ref_moe_gemm_q_mod4);
+REF_OP_DECL(ref_moe_gemm_q_relu2_fp8);
+REF_OP_DECL(ref_moe_gemm_q_sparse6);
 REF_OP_DECL(ref_moe_gemm_w4a8);
 REF_OP_DECL(ref_moe_gemm_w4a4);
 REF_OP_DECL(ref_scale_rows);
@@ -475,6 +489,11 @@ REF_OP_DECL(ref_dsa_token_score);
 REF_OP_DECL(ref_dsa_token_select);
 REF_OP_DECL(ref_mla_attn_sparse);
 
+/* NemoChonk sparse attention (ref_sdsa.cpp) */
+REF_OP_DECL(ref_dsa_quant);
+REF_OP_DECL(ref_kv_store_fp8ds);
+REF_OP_DECL(ref_mqa_attn_sparse);
+
 /* Hy4Flash ops */
 REF_OP_DECL(ref_attn_kv_sink);
 REF_OP_DECL(ref_dfly_sel);
@@ -501,6 +520,42 @@ REF_OP_DECL(ref_mla_kv_split);
 REF_OP_DECL(ref_mla_project_kv);
 REF_OP_DECL(ref_rmsnorm_ihc_junction);
 REF_OP_DECL(ref_swiglu_clamped_had_quant_i8g);
+
+#ifdef REF_HAVE_KTQI
+/* Phase 1 Dense KTQ / EXL3 reference ops (ref_ktqi.cpp) */
+REF_OP_DECL(ref_ktqi_dense);
+REF_OP_DECL(ref_ktqi_actq);
+REF_OP_DECL(ref_ktqi_nt_prep);
+REF_OP_DECL(ref_ktqi_rerank);
+int ref_ktqi_layout(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+                    const int* sel, const RadTensor* planes, int n_planes, RadLayout* out);
+int ref_ktqi_relayout(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+                      const int* sel, const RadTensor* planes, int n_planes,
+                      void* dst, int64_t dst_bytes);
+int ref_ktqi_unrelayout(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+                        const int* sel, const void* src, int64_t src_bytes,
+                        const RadTensor* planes, int n_planes);
+
+/* Phase 2 MoE & Quantized Embedding KTQ / EXL3 reference ops (ref_ktqi_moe.cpp) */
+REF_OP_DECL(ref_moe_ktq_gate_up);
+REF_OP_DECL(ref_moe_ktq_down);
+REF_OP_DECL(ref_moe_ktq_up);
+REF_OP_DECL(ref_moe_ktq_gate_up_mod4);
+REF_OP_DECL(ref_moe_ktq_down_mod4);
+REF_OP_DECL(ref_moe_ktq_down_gather);
+REF_OP_DECL(ref_embed_ktqi);
+REF_OP_DECL(ref_embed_tq);
+REF_OP_DECL(ref_embed_lookup_packed);
+int ref_embed_ktqi_layout(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+                          const int* sel, const RadTensor* planes, int n_planes, RadLayout* out);
+int ref_embed_tq_layout(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+                        const int* sel, const RadTensor* planes, int n_planes, RadLayout* out);
+int ref_embed_lookup_packed_layout(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+                                   const int* sel, const RadTensor* planes, int n_planes, RadLayout* out);
+const RadOpSchema* ref_embed_tq_schema(void);
+const RadOpSchema* ref_embed_ktqi_schema(void);
+const RadOpSchema* ref_embed_packed_schema(void);
+#endif
 
 #undef REF_OP_DECL
 

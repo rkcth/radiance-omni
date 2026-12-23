@@ -113,6 +113,9 @@ struct OaiRequest {
 
     int             n = 1;
     SamplingParams  sp;
+    /* OMNI-ONLY: Explicit user-override bitmask (kSamplingExplicit*) set by API request JSON
+     * OR server CLI/--generation-config/sidecar (Tier 1 & Tier 2). */
+    uint8_t         sampling_explicit_mask = 0;
     /* `control_vector`, tri-state: -1 not sent (the deployment's runtime default applies), 0 the
      * stock model, 1 the loaded control vector. A deployment with no vector refuses 1. */
     int             control_vector = -1;
@@ -171,6 +174,8 @@ struct OaiRequest {
     bool want_logprobs = false;
 
     bool tools_present = false;
+    bool client_tools_present = false;        /* true when at least one non-`omni_*` caller tool is declared */
+    bool client_tool_history_present = false; /* true when message history has non-`omni_*` tool calls/results */
     /* OpenAI's deprecated functions API: the request sent `functions`, so the reply carries its
      * call as `function_call` (one at most) and ends in finish_reason "function_call". */
     bool legacy_functions = false;
@@ -183,8 +188,10 @@ struct OaiRequest {
     std::string peer;             /* the handler sets it from the transport; "" in-process */
     int64_t     t_received_ns = -1;   /* HttpRequest::t_received_ns, for timings' ttft and total */
     bool parse_tools = false;
-    /* Deterministic Guard 1: tools, tool-role history, or caller grammar/JSON-schema active ->
-     * suppress CAST style routing/steering while keeping force_close & auto_refusal active. */
+    /* Deterministic Guard 1 (non-tool structured constraints): caller grammar, JSON schema, or
+     * FIM /infill active -> suppress CAST style routing/steering while keeping force_close &
+     * auto_refusal active. Client `tools` and `client_tool_history_present` are tracked separately
+     * and only suppress CAST steering when opt-in `--hats-tools-neutral on` is explicitly enabled. */
     bool cast_suppress_steer = false;
     /* HATS Phase 2: 4-bit deterministic CastTurnContext + last role:user turn hash & token offset
      * (computed once per chat request; 0 / 0 / -1 on completions). */
@@ -223,8 +230,14 @@ struct OaiRequest {
     int32_t image_mode = 0, image_base_size = 0, image_size = 0;
 
     /* Effective reasoning effort (e.g. "low", "medium", "high", "xhigh") after mapping/defaults,
-     * used for per-effort Stage-2 Zero-KV `think_exit_by_effort`. */
+     * used for per-effort Stage-2 Zero-KV `think_exit_by_effort` and default effort thinking cap. */
     std::string       reasoning_effort;
+    /* True when the client explicitly named a positive max_tokens / max_completion_tokens /
+     * max_output_tokens / max_new_tokens / n_predict (false when omitted or -1). */
+    bool              max_tokens_explicit = false;
+    /* True when the client explicitly named a non-empty reasoning_effort (top-level, grouped
+     * reasoning.effort, or chat_template_kwargs.reasoning_effort). */
+    bool              reasoning_effort_explicit = false;
     /* Bounded verbatim text of the last user message, for native TTC classification & judging. */
     std::string       ttc_user_prompt;
     /* Original unwrapped grammar constraint and thinking options for internal TTC refine
@@ -335,6 +348,8 @@ struct OaiLimits {
      * Only the sampler knobs are read; grammar fields are per request and filled in after this is
      * copied. A field the request names always wins. */
     SamplingParams default_sampling;
+    /* OMNI-ONLY: Explicit Tier-2 server override bitmask (CLI / --generation-config / sidecar). */
+    uint8_t        server_sampling_explicit_mask = 0;
     /* SamplingParams cannot tell a stated empty breaker list from an unstated one: unstated is
      * llama-server's four, stated-empty is none. */
     bool           default_dry_breakers_set = false;

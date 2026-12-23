@@ -5,6 +5,11 @@
  * tools/ops_doc_check.sh with 0 disagreements).
  */
 #include "bw_plugin.h"
+#include "bw_ktqi.h"
+#include "bw_ktqi_moe.h"
+#include "embed_ktqi.h"
+#include "embed_tq.h"
+#include "embed_packed.h"
 #include "rad_spechub.h"
 #include "bw_ar_logic.h"
 
@@ -88,7 +93,7 @@ static const RadOperandSpec oRope[] = { INOUT("qkv"), OPD("positions") };
 
 static const RadParamSpec pKvStore[] = {
     P_INT("M"), P_INT("head_dim"), P_INT("n_head_kv"), P_INT("block_size"),
-    P_STR("kv_dtype"), P_F64O("k_scale"), P_F64O("v_scale")
+    P_STR("kv_dtype"), P_F64O("k_scale"), P_F64O("v_scale"), P_INTO("rope_dim")
 };
 static const RadOperandSpec oKvStore[] = {
     OPD("k"), OPD("v"), OPD("slot_mapping"), INOUT("kv_cache")
@@ -132,7 +137,9 @@ static const RadOperandSpec oRmsQuantFp8[] = { OPD("x"), INOUT_O("residual"), WG
                                                OUT("q"), OUT("scale"), OUT_O("out_bf16") };
 
 static const RadParamSpec   pGatedQuantFp8[] = { P_INT("M"), P_INT("n"), P_INT("group"),
-                                                 P_STR("dtype"), P_STRO("act") };
+                                                 P_STR("dtype"), P_STRO("act"),
+                                                 P_F64O("gate_cap"), P_F64O("up_cap"),
+                                                 P_INTO("ue8m0") };
 static const RadParamSpec   pGatedHadQuantI8g[] = { P_INT("M"), P_INT("n"), P_INT("group"),
                                                     P_STR("dtype"), P_STRO("act"),
                                                     P_F64O("gate_cap"), P_F64O("up_cap") };
@@ -301,7 +308,8 @@ static const RadOperandSpec oHcEnter[] = { OPD("x"), OUT("h") };
 static const RadOperandSpec oHcWrite[] = { OPD("y"), OPD("inj"), INOUT("h") };
 static const RadParamSpec   pHcRead[]  = {
     P_INT("M"), P_INT("n"), P_INT("hc"), P_INT("lowrank"), P_F64("eps"), P_STR("dtype"),
-    P_F64O("wadd"), P_INTO("inject"), P_INTO("group"), P_INTO("rotate"), P_STRO("mix")
+    P_F64O("wadd"), P_INTO("inject"), P_INTO("group"), P_INTO("rotate"), P_STRO("mix"),
+    P_INTO("det")
 };
 static const RadOperandSpec oHcRead[]  = {
     OPD("h"), WGT("w"), WGT("mix_down"), WGT("mix_up"), WGT_O("inject_w"),
@@ -392,7 +400,9 @@ static const RadOperandSpec oConvRecTree[]   = { OPD("x"), WGT("conv_w"), WGT_O(
                                                  OPD("spec_parent") };
 static const RadParamSpec   pGatedNorm[]     = { P_INT("M"), P_INT("channels"), P_F64("eps"), P_STR("act") };
 static const RadOperandSpec oGatedNorm[]     = { OPD("x"), OPD("z"), WGT("w"), OUT("o") };
-static const RadParamSpec   pConv1dDw[]      = { P_INT("M"), P_INT("n"), P_INT("k"), P_INTO("cu_div"), P_STR("dtype") };
+static const RadParamSpec   pConv1dDw[]      = { P_INT("M"), P_INT("n"), P_INT("k"), P_INTO("cu_div"),
+                                                 P_INTO("dil"), P_STR("dtype"), P_INTO("causal"),
+                                                 P_INTO("pad") };
 static const RadOperandSpec oConv1dDw[]      = { OPD("x"), WGT("w"), OPD("cu_seqlens"), OUT("y"), WGT_O("b") };
 
 static const RadParamSpec   pRouter[]              = { P_INT("M"), P_INT("n_expert"), P_INT("top_k"), P_INT("norm"), P_STR("dtype") };
@@ -429,7 +439,7 @@ static const RadOperandSpec oMoeGemm[]             = { OPD("a"), WTAB("w"), OPD(
 static const RadParamSpec   pMoeGemmQ[]            = { P_INT("M"), P_INT("N"), P_INT("K"), P_INT("n_expert"),
                                                        P_INT("top_k"), P_INT("group"), P_STR("a_order"), P_STR("dtype"),
                                                        P_INTO("N_odd"), P_INTO("K_odd"), P_INTO("parts"), P_INTO("a_group"),
-                                                       P_INTO("dot_wide") };
+                                                       P_INTO("dot_wide"), P_INTO("no_zero_tail") };
 static const RadOperandSpec oMoeGemmQ[]            = { OPD("a"), OPD_O("a_scale"), WTAB("w"), WTAB("w_scale"),
                                                        OPD("sorted_tok"), OPD("expert_offset"),
                                                        WTAB("w_odd"), WTAB("w_odd_scale"), OUT("y"), OPD_O("split") };
@@ -544,6 +554,110 @@ static const RadParamSpec   pAllReduce[] = {
     P_INTO("min_bytes"), P_INTO("hops"), P_INTO("overlap"),
 };
 static const RadOperandSpec oAllReduce[] = { INOUT("x"), OUT_O("y") };
+
+static const RadParamSpec   pAllGather[] = {
+    P_INT("world_size"), P_INT("numel"), P_STR("dtype"), P_INTO("row"),
+};
+static const RadOperandSpec oAllGather[] = { OPD("x"), OUT("y") };
+
+static const RadParamSpec   pPixtralMerge[] = { P_INT("M"), P_INT("n"), P_INT("merge"), P_STR("dtype") };
+static const RadOperandSpec oPixtralMerge[] = { OPD("x"), OPD("coord"), OUT("y") };
+
+/* NemoChonk / MistralLarge5 + SDSA + Pixtral Vision schemas (synced 1:1 with abi/rad_op_schemas.h) */
+static const RadParamSpec   pSubI32[]      = { P_INT("M") };
+static const RadOperandSpec oSubI32[]      = { OPD("x"), OPD("s"), OUT("y") };
+
+static const RadParamSpec   pAddRmsnorm[]  = { P_INT("M"), P_INT("n"), P_F64("eps"), P_STR("dtype"),
+                                               P_F64O("wadd"), P_F64O("mult") };
+static const RadOperandSpec oAddRmsnorm[]  = { INOUT("x"), OPD("a"), WGT("w"), OUT("y") };
+
+static const RadParamSpec   pRelu2Clamped[]     = { P_INT("M"), P_INT("n"), P_F64("limit"),
+                                                    P_INTO("round"), P_STR("dtype") };
+static const RadParamSpec   pRelu2ClampedQfp8[] = { P_INT("M"), P_INT("n"), P_F64("limit"),
+                                                    P_INTO("round"), P_INT("group"), P_INTO("ue8m0"),
+                                                    P_STR("dtype") };
+static const RadOperandSpec oRelu2ClampedQfp8[] = { OPD("x"), OUT("q"), OUT("scale"),
+                                                    OUT_O("out_bf16"), OPD_O("active_rows") };
+static const RadParamSpec   pRelu2ClampedHad[]  = { P_INT("M"), P_INT("n"), P_F64("limit"),
+                                                    P_INTO("round"), P_INT("group"), P_STR("dtype") };
+static const RadOperandSpec oRelu2ClampedHad[]  = { OPD("x"), OUT("q"), OUT("scale"), OUT_O("out_bf16") };
+
+static const RadParamSpec   pWresRead[]    = { P_INT("M"), P_INT("n"), P_INT("streams"), P_STR("dtype") };
+static const RadOperandSpec oWresRead[]    = { OPD("s"), WGT("r"), OUT("y") };
+
+static const RadParamSpec   pWresWrite[]   = { P_INT("M"), P_INT("n"), P_INT("streams"),
+                                               P_F64("max_forget"), P_STR("dtype") };
+static const RadOperandSpec oWresWrite[]   = { OPD("u"), OPD_O("u2"), WGT("w"), WGT("ret"), INOUT("s") };
+
+static const RadParamSpec   pWresReadHad[] = { P_INT("M"), P_INT("n"), P_INT("streams"), P_F64("eps"),
+                                               P_F64O("wadd"), P_INT("group"), P_STR("dtype") };
+static const RadOperandSpec oWresReadHad[] = { OPD("s"), WGT("r"), WGT("w"), OUT("q"), OUT("scale"),
+                                               OUT_O("out_bf16") };
+
+static const RadParamSpec   pGdpGateHad[]  = { P_INT("M"), P_INT("n"), P_INT("head_dim"), P_F64("eps"),
+                                               P_INT("group"), P_STR("dtype") };
+static const RadOperandSpec oGdpGateHad[]  = { OPD("z"), OPD("o"), WGT("w"), OUT("q"), OUT("scale"),
+                                               OUT_O("out_bf16") };
+
+static const RadParamSpec   pGdpUpdate[]   = { P_INT("M"), P_INT("heads"), P_INT("head_k"),
+                                               P_INT("head_v"), P_INT("householder"), P_F64("scale"),
+                                               P_F64("l2_eps"), P_STR("mode"), P_STR("dtype"),
+                                               P_STRO("state_form"), P_F64O("norm_eps") };
+static const RadOperandSpec oGdpUpdate[]   = { OPD("q"), OPD("k"), OPD("v"), OPD_O("a"), OPD_O("b"),
+                                               WGT("A_log"), WGT("dt_bias"), INOUT("state"),
+                                               OPD("state_idx"), OPD("cu"), OPD_O("num_accepted"),
+                                               OPD_O("has_init"), OUT("o"), WGT_O("conv_w"),
+                                               INOUT_O("conv_state"), OPD_O("conv_idx"), OPD_O("in_x"),
+                                               WGT_O("ab_w"), OPD_O("z_gate"), WGT_O("o_norm_w"),
+                                               OUT_O("o_q"), OUT_O("o_scale") };
+
+static const RadParamSpec   pGdpChunk[]    = { P_INT("M"), P_INT("heads"), P_INT("head_k"),
+                                               P_INT("head_v"), P_INT("householder"), P_INTO("chunk"),
+                                               P_F64("scale"), P_F64("l2_eps"), P_STR("dtype") };
+static const RadOperandSpec oGdpChunk[]    = { OPD("q"), OPD("k"), OPD("v"), OPD("a"), OPD("b"),
+                                               WGT("A_log"), WGT("dt_bias"), INOUT("state"),
+                                               OPD("state_idx"), OPD("cu"), OPD_O("has_init"), OUT("o") };
+
+static const RadParamSpec   pDsaQuant[]    = { P_INT("M"), P_INT("n"), P_STR("dtype"), P_F64O("floor") };
+static const RadOperandSpec oDsaQuant[]    = { OPD("x"), OUT("q"), OUT("scale") };
+
+static const RadParamSpec   pKvStoreFp8ds[] = { P_INT("M"), P_INT("head_dim"), P_INT("block_size") };
+static const RadOperandSpec oKvStoreFp8ds[] = { OPD("k"), OPD("v"), OPD("slot_mapping"), INOUT("kv_cache") };
+
+static const RadParamSpec   pDsaIndexStore[] = { P_INT("M"), P_INT("n"), P_INT("block_size"), P_F64O("eps") };
+static const RadOperandSpec oDsaIndexStore[] = { OPD("k"), OPD_O("k_scale"), OPD("slot_mapping"),
+                                                 INOUT("cache"), WGT_O("norm_w"), WGT_O("norm_b"),
+                                                 OPD_O("gate_in"), OUT_O("gate_out") };
+
+static const RadParamSpec   pDsaTokenScore[] = { P_INT("M"), P_INT("n"), P_INT("heads"), P_INT("window"),
+                                                 P_INT("block_size"), P_INT("seqs"), P_STR("dtype"),
+                                                 P_INTO("row_part") };
+static const RadOperandSpec oDsaTokenScore[] = { OPD("q"), OPD("q_scale"), OPD("gate"), OPD("cache"),
+                                                 OPD("bt"), OPD("positions"), OPD("cu"), OUT("score"),
+                                                 OUT_O("cu_part") };
+
+static const RadParamSpec   pDsaTokenSelect[] = { P_INT("M"), P_INT("topk"), P_INT("window"),
+                                                  P_INT("block_size"), P_INT("seqs") };
+static const RadOperandSpec oDsaTokenSelect[] = { OPD_O("scores"), OPD("kv_bt"), OPD("positions"),
+                                                  OPD("cu_seqlens"), OUT("slots"), OUT("length") };
+
+static const RadParamSpec   pMqaAttnSparse[] = { P_INT("M"), P_INT("heads"), P_INT("head_dim"),
+                                                 P_INT("block_size"), P_F64("scale"), P_STR("dtype"),
+                                                 P_STRO("kv_dtype") };
+static const RadOperandSpec oMqaAttnSparse[] = { OPD("q"), OPD("kv"), OPD("slots"), OPD("length"),
+                                                 OUT("out"), OUT_O("o_q"), OUT_O("o_scale") };
+
+static const RadParamSpec   pPixtralRope[] = { P_INT("M"), P_INT("head_dim"), P_INT("n_head"),
+                                               P_F64("theta"), P_STR("dtype") };
+static const RadOperandSpec oPixtralRope[] = { INOUT("qkv"), OPD("coord") };
+
+static const RadParamSpec   pEmbedAttn[]   = { P_INT("M"), P_INT("head_dim"), P_INT("gqa"), P_INT("causal"),
+                                               P_INTO("max_seqlen"), P_STR("dtype"), P_F64O("scale") };
+static const RadOperandSpec oEmbedAttn[]   = { OPD("q"), OPD("k"), OPD("v"), OPD("cu_seqlens"), OUT("out") };
+static const RadParamSpec   pWindowOrder[]  = { P_INT("M"), P_INT("window") };
+static const RadOperandSpec oWindowOrder[]  = { OPD("crd"), OPD_O("cu"), OUT("idx"), OUT("inv"), OUT("pos"), OUT("cuw") };
+static const RadParamSpec   pTableAdd[]     = { P_INT("M"), P_INT("n"), P_INT("L"), P_STR("dtype") };
+static const RadOperandSpec oTableAdd[]     = { OPD("x"), WGT("t"), OUT("y") };
 
 static const RadParamSpec   pArRmsNorm[] = {
     P_INT("M"), P_INT("n"), P_F64("eps"), P_INT("world_size"), P_STR("dtype"),
@@ -717,6 +831,9 @@ static const RadOpSchema kBwSchemas[] = {
     { "grid_embed",                     ARR(pGridEmbed),          ARR(oGridEmbed),          "Align-corners bilinear 2D position embedding on Blackwell sm_120." },
     { "grid_embed_hw",                  ARR(pGridEmbedCpe),       ARR(oGridEmbedCpe),       "Align-false HW bilinear 2D position embedding on Blackwell sm_120." },
     { "grid_embed_pad",                 ARR(pGridEmbed),          ARR(oGridEmbed),          "Zero-padded bilinear 2D position embedding on Blackwell sm_120." },
+    { "pixtral_merge",                  ARR(pPixtralMerge),       ARR(oPixtralMerge),       "Channel-major spatial patch merger packing on Blackwell sm_120." },
+    { "window_order",                   ARR(pWindowOrder),        ARR(oWindowOrder),        "Vision window-attention permutation and rotary coordinates on Blackwell sm_120." },
+    { "table_add",                      ARR(pTableAdd),           ARR(oTableAdd),           "Broadcast row plus learned table rows (f32 sum rounded once) on Blackwell sm_120." },
     { "pool_rows",                      ARR(pPoolRows),           ARR(oUnary),              "Vision k-row mean pooler on Blackwell sm_120." },
     { "pool_cols",                      ARR(pPoolRows),           ARR(oUnary),              "Vision k-column mean pooler on Blackwell sm_120." },
     { "relu",                           ARR(pMnD),                ARR(oUnary),              "Elementwise ReLU on Blackwell sm_120." },
@@ -750,6 +867,7 @@ static const RadOpSchema kBwSchemas[] = {
     { "token_map",                      ARR(pTokenMap),           ARR(oTokenMap),           "Compressed-vocabulary token id remap table on Blackwell sm_120." },
     /* Multi-GPU collectives */
     { "all_reduce",                     ARR(pAllReduce),          ARR(oAllReduce),          "Direct P2P / host-mailbox multi-GPU exact all-reduce on Blackwell sm_120." },
+    { "all_gather",                     ARR(pAllGather),          ARR(oAllGather),          "Direct P2P / host-mailbox multi-GPU all-gather (flat and row-interleaved) on Blackwell sm_120." },
     { "ar_rmsnorm",                     ARR(pArRmsNorm),          ARR(oArRmsNorm),          "Fused exact all-reduce + optional residual add + RMSNorm on Blackwell sm_120." },
     /* Runtime multi-LoRA */
     { "lora_shrink",                    ARR(pLoraShrink),         ARR(oLoraShrink),         "Per-row multi-adapter LoRA shrink (t = x @ lora_a[slot]^T) on Blackwell sm_120." },
@@ -760,6 +878,26 @@ static const RadOpSchema kBwSchemas[] = {
     { "mtp_couple_verify",              ARR(pSpecVerify),         ARR(oSpecVerify),         "Maximal coupling / RRS / block verification on Blackwell sm_120." },
     { "dflash_couple_propose",          ARR(pSpecDflash),         ARR(oSpecDflash),         "DFlash2 coupled candidate lattice walk on Blackwell sm_120." },
     { "mtp_trav_verify",                ARR(pSpecVerify),         ARR(oSpecTrav),           "Traversal Verification (fixed-point integer masses, FP64 walk) on Blackwell sm_120." },
+    /* NemoChonk / MistralLarge5 + SDSA + Pixtral Vision ops */
+    { "sub_i32",                        ARR(pSubI32),             ARR(oSubI32),             "Device int32 vector minus device scalar on Blackwell sm_120." },
+    { "add_rmsnorm",                    ARR(pAddRmsnorm),         ARR(oAddRmsnorm),         "Fused in-place residual add + RMSNorm over rounded sum on Blackwell sm_120." },
+    { "relu2_clamped",                  ARR(pRelu2Clamped),       ARR(oUnary),              "Tanh-clamped squared ReLU on Blackwell sm_120." },
+    { "relu2_clamped_quant_fp8",        ARR(pRelu2ClampedQfp8),   ARR(oRelu2ClampedQfp8),   "Fused relu2_clamped + per-group E4M3/ue8m0 activation quant on Blackwell sm_120." },
+    { "relu2_clamped_had_quant_i8g",    ARR(pRelu2ClampedHad),    ARR(oRelu2ClampedHad),    "Fused relu2_clamped + FWHT-128 + per-group int8 quant on Blackwell sm_120." },
+    { "wres_read",                      ARR(pWresRead),           ARR(oWresRead),           "NemoChonk wide-residual read port on Blackwell sm_120." },
+    { "wres_write",                     ARR(pWresWrite),          ARR(oWresWrite),          "NemoChonk wide-residual write port with retention on Blackwell sm_120." },
+    { "wres_read_had_quant_i8g",        ARR(pWresReadHad),        ARR(oWresReadHad),        "Fused wide-residual read + RMSNorm + FWHT-128 + int8 quant on Blackwell sm_120." },
+    { "gdp_gate_norm_had_quant_i8g",    ARR(pGdpGateHad),         ARR(oGdpGateHad),         "Fused Mamba-2 SiLU gate + per-head RMSNorm + FWHT-128 + int8 on Blackwell sm_120." },
+    { "gdp_update",                     ARR(pGdpUpdate),          ARR(oGdpUpdate),          "NemoChonk gated DeltaProduct recurrent update on Blackwell sm_120." },
+    { "gdp_chunk",                      ARR(pGdpChunk),           ARR(oGdpChunk),           "NemoChonk gated DeltaProduct prefill recurrence on Blackwell sm_120." },
+    { "dsa_quant",                      ARR(pDsaQuant),           ARR(oDsaQuant),           "Power-of-two E4M3 row quantization (no Hadamard) on Blackwell sm_120." },
+    { "kv_store_fp8ds",                 ARR(pKvStoreFp8ds),       ARR(oKvStoreFp8ds),       "Paged 528-byte FP8 K|V cache store with per-128 pow2 scales on Blackwell sm_120." },
+    { "dsa_index_store",                ARR(pDsaIndexStore),      ARR(oDsaIndexStore),      "Paged U8 indexer key+scale scatter (unfused FP8 & fused BF16 LN) on Blackwell sm_120." },
+    { "dsa_token_score",                ARR(pDsaTokenScore),      ARR(oDsaTokenScore),      "Multi-head FP8 ReLU causal remote indexer scoring on Blackwell sm_120." },
+    { "dsa_token_select",               ARR(pDsaTokenSelect),     ARR(oDsaTokenSelect),     "Deterministic radix top-k remote selection union local window on Blackwell sm_120." },
+    { "mqa_attn_sparse",                ARR(pMqaAttnSparse),      ARR(oMqaAttnSparse),      "Sparse MQA over selected physical slots (bf16/fp8_ds + optional o_q) on Blackwell sm_120." },
+    { "pixtral_rope",                   ARR(pPixtralRope),        ARR(oPixtralRope),        "Pixtral 2D axial rotary with BF16 product rounding on Blackwell sm_120." },
+    { "embed_attn",                     ARR(pEmbedAttn),          ARR(oEmbedAttn),          "Whole noncausal segment vision attention with dtype-rounded scores on Blackwell sm_120." },
 };
 
 /* ================================================================== constraint sets */
@@ -1109,6 +1247,128 @@ static const RadConstraint cQsaBlockKey[] = {
     { "n",     RAD_C_LE, 256, nullptr },
     { "dtype", RAD_C_IN, 0,   "bf16,f16,f32" },
 };
+static const RadConstraint cKtqiDenseF16[] = {
+    { "M",        RAD_C_GE,  1,   nullptr },
+    { "codebook", RAD_C_IN,  0,   "mad" },
+    { "act",      RAD_C_IN,  0,   "f16" },
+    { "K",        RAD_C_GE,  128, nullptr },
+    { "K",        RAD_C_DIV, 128, nullptr },
+    { "N",        RAD_C_GE,  128, nullptr },
+    { "N",        RAD_C_DIV, 128, nullptr },
+};
+static const RadConstraint cKtqiDenseA8[] = {
+    { "M",        RAD_C_GE,  1,   nullptr },
+    { "codebook", RAD_C_IN,  0,   "mad" },
+    { "act",      RAD_C_IN,  0,   "a8t a8g128 a8g256 a8g512 a8g1024" },
+    { "K",        RAD_C_GE,  128, nullptr },
+    { "K",        RAD_C_DIV, 128, nullptr },
+    { "N",        RAD_C_GE,  128, nullptr },
+    { "N",        RAD_C_DIV, 128, nullptr },
+};
+static const RadConstraint cKtqiActq[] = {
+    { "M",      RAD_C_GE,  1,                  nullptr },
+    { "K",      RAD_C_GE,  128,                nullptr },
+    { "K",      RAD_C_DIV, 128,                nullptr },
+    { "planes", RAD_C_GE,  1,                  nullptr },
+    { "planes", RAD_C_LE,  KTQI_AQ_MAX_PLANES, nullptr },
+};
+static const RadConstraint cKtqiNtPrep[] = {
+    { "M",      RAD_C_GE,  1,                    nullptr },
+    { "K",      RAD_C_GE,  128,                  nullptr },
+    { "K",      RAD_C_DIV, 128,                  nullptr },
+    { "planes", RAD_C_GE,  1,                    nullptr },
+    { "planes", RAD_C_LE,  KTQI_PREP_MAX_PLANES, nullptr },
+};
+static const RadConstraint cKtqiRerank[] = {
+    { "M",        RAD_C_GE,  1,                 nullptr },
+    { "R",        RAD_C_GE,  1,                 nullptr },
+    { "R",        RAD_C_LE,  KTQI_RERANK_MAX_R, nullptr },
+    { "codebook", RAD_C_IN,  0,                 "mad" },
+    { "K",        RAD_C_GE,  128,               nullptr },
+    { "K",        RAD_C_DIV, 128,               nullptr },
+    { "N",        RAD_C_GE,  128,               nullptr },
+    { "N",        RAD_C_DIV, 128,               nullptr },
+};
+static const RadConstraint cKtqiMoeGu[] = {
+    { "M",        RAD_C_GE,  1,   nullptr },
+    { "codebook", RAD_C_IN,  0,   "mad" },
+    { "a_rot",    RAD_C_EQ,  0,   nullptr },
+    { "K",        RAD_C_GE,  128, nullptr },
+    { "K",        RAD_C_DIV, 128, nullptr },
+    { "N",        RAD_C_GE,  256, nullptr },
+    { "N",        RAD_C_DIV, 256, nullptr },
+    { "n_expert", RAD_C_GE,  1,   nullptr },
+    { "top_k",    RAD_C_GE,  1,   nullptr },
+};
+static const RadConstraint cKtqiMoeDn[] = {
+    { "M",        RAD_C_GE,  1,   nullptr },
+    { "codebook", RAD_C_IN,  0,   "mad" },
+    { "K",        RAD_C_GE,  128, nullptr },
+    { "K",        RAD_C_DIV, 128, nullptr },
+    { "N",        RAD_C_GE,  128, nullptr },
+    { "N",        RAD_C_DIV, 128, nullptr },
+    { "n_expert", RAD_C_GE,  1,   nullptr },
+    { "top_k",    RAD_C_GE,  1,   nullptr },
+};
+static const RadConstraint cKtqiMoeUp[] = {
+    { "M",        RAD_C_GE,  1,   nullptr },
+    { "codebook", RAD_C_IN,  0,   "mad" },
+    { "act",      RAD_C_IN,  0,   "relu2" },
+    { "K",        RAD_C_GE,  128, nullptr },
+    { "K",        RAD_C_DIV, 128, nullptr },
+    { "N",        RAD_C_GE,  128, nullptr },
+    { "N",        RAD_C_DIV, 128, nullptr },
+    { "n_expert", RAD_C_GE,  1,   nullptr },
+    { "top_k",    RAD_C_GE,  1,   nullptr },
+};
+static const RadConstraint cKtqiMoeGu4[] = {
+    { "M",        RAD_C_GE,  1,   nullptr },
+    { "codebook", RAD_C_IN,  0,   "mad" },
+    { "a_rot",    RAD_C_EQ,  0,   nullptr },
+    { "K",        RAD_C_GE,  128, nullptr },
+    { "K",        RAD_C_DIV, 128, nullptr },
+    { "N",        RAD_C_GE,  256, nullptr },
+    { "N",        RAD_C_DIV, 256, nullptr },
+    { "N_1",      RAD_C_GE,  256, nullptr },
+    { "N_1",      RAD_C_DIV, 256, nullptr },
+    { "N_2",      RAD_C_GE,  256, nullptr },
+    { "N_2",      RAD_C_DIV, 256, nullptr },
+    { "N_3",      RAD_C_GE,  256, nullptr },
+    { "N_3",      RAD_C_DIV, 256, nullptr },
+    { "n_expert", RAD_C_GE,  1,   nullptr },
+    { "top_k",    RAD_C_GE,  1,   nullptr },
+};
+static const RadConstraint cKtqiMoeDn4[] = {
+    { "M",        RAD_C_GE,  1,   nullptr },
+    { "codebook", RAD_C_IN,  0,   "mad" },
+    { "K",        RAD_C_GE,  128, nullptr },
+    { "K",        RAD_C_DIV, 128, nullptr },
+    { "K_1",      RAD_C_GE,  128, nullptr },
+    { "K_1",      RAD_C_DIV, 128, nullptr },
+    { "K_2",      RAD_C_GE,  128, nullptr },
+    { "K_2",      RAD_C_DIV, 128, nullptr },
+    { "K_3",      RAD_C_GE,  128, nullptr },
+    { "K_3",      RAD_C_DIV, 128, nullptr },
+    { "N",        RAD_C_GE,  128, nullptr },
+    { "N",        RAD_C_DIV, 128, nullptr },
+    { "n_expert", RAD_C_GE,  1,   nullptr },
+    { "top_k",    RAD_C_GE,  1,   nullptr },
+};
+static const RadConstraint cEmbedKtqi[] = {
+    { "n_embd",   RAD_C_GE,  128, nullptr },
+    { "n_embd",   RAD_C_DIV, 128, nullptr },
+    { "n_vocab",  RAD_C_GE,  128, nullptr },
+    { "n_vocab",  RAD_C_DIV, 128, nullptr },
+    { "codebook", RAD_C_IN,  0,   "mad" },
+};
+static const RadConstraint cEmbedTq[] = {
+    { "n_embd",   RAD_C_GE,  128, nullptr },
+    { "n_embd",   RAD_C_DIV, 128, nullptr },
+    { "n_vocab",  RAD_C_GE,  1,   nullptr },
+    { "bits",     RAD_C_GE,  1,   nullptr },
+    { "bits",     RAD_C_LE,  8,   nullptr },
+};
+
 static const RadConstraint cLoraShrink[] = {
     { "R",     RAD_C_GE, 1,       nullptr },
     { "R",     RAD_C_LE, 65536,   nullptr },
@@ -1175,13 +1435,144 @@ BW_AR_RMSNORM_CONSTRAINTS(cArRms3Host, 3, 0);
 BW_AR_RMSNORM_CONSTRAINTS(cArRms4Host, 4, 0);
 BW_AR_RMSNORM_CONSTRAINTS(cArRms8Host, 8, 0);
 
-#define BW_ROW_AR(name_, op_, fam_, doc_, prio_, c_, init_, fini_, fn_, sh_, fuse_) {          \
-    name_, op_, fam_, doc_, "any", "bf16,f16,f32",                                             \
+#define BW_AR_GATHER_CONSTRAINTS(name_, ws_, p2p_)                                   \
+    static const RadConstraint name_[] = {                                           \
+        { "world_size", RAD_C_EQ, (ws_), nullptr },                                  \
+        { "dtype",      RAD_C_IN, 0,     "bf16,f16,fp16,f32,fp32,i32,u32,i8,u8" },   \
+        { RAD_FACT_P2P, RAD_C_EQ, (p2p_), nullptr },                                 \
+    }
+
+BW_AR_GATHER_CONSTRAINTS(cArGather2,     2, 1);
+BW_AR_GATHER_CONSTRAINTS(cArGather3,     3, 1);
+BW_AR_GATHER_CONSTRAINTS(cArGather4,     4, 1);
+BW_AR_GATHER_CONSTRAINTS(cArGather8,     8, 1);
+BW_AR_GATHER_CONSTRAINTS(cArGather2Host, 2, 0);
+BW_AR_GATHER_CONSTRAINTS(cArGather3Host, 3, 0);
+BW_AR_GATHER_CONSTRAINTS(cArGather4Host, 4, 0);
+BW_AR_GATHER_CONSTRAINTS(cArGather8Host, 8, 0);
+
+static const RadConstraint cPixtralMerge[] = {
+    { "M",     RAD_C_GE, 1, nullptr },
+    { "n",     RAD_C_GE, 1, nullptr },
+    { "merge", RAD_C_GE, 1, nullptr },
+    { "dtype", RAD_C_IN, 0, "bf16,f32" },
+};
+static const RadConstraint cWindowOrder[] = {
+    { "M", RAD_C_GE, 1, nullptr },
+};
+static const RadConstraint cTableAdd[] = {
+    { "M",     RAD_C_GE, 1, nullptr },
+    { "n",     RAD_C_GE, 1, nullptr },
+    { "L",     RAD_C_GE, 1, nullptr },
+    { "dtype", RAD_C_IN, 0, "bf16,f16,f32" },
+};
+static const RadConstraint cWres[] = {
+    { "streams", RAD_C_GE, 1, nullptr },
+    { "streams", RAD_C_LE, 8, nullptr },
+    { "dtype",   RAD_C_IN, 0, "bf16,f16,f32" },
+};
+static const RadConstraint cWresHad128[] = {
+    { "streams", RAD_C_GE,  1,   nullptr },
+    { "streams", RAD_C_LE,  8,   nullptr },
+    { "group",   RAD_C_EQ,  128, nullptr },
+    { "n",       RAD_C_DIV, 128, nullptr },
+    { "dtype",   RAD_C_IN,  0,   "bf16,f16,f32" },
+};
+static const RadConstraint cWresHad256[] = {
+    { "streams", RAD_C_GE,  1,   nullptr },
+    { "streams", RAD_C_LE,  8,   nullptr },
+    { "group",   RAD_C_EQ,  256, nullptr },
+    { "n",       RAD_C_DIV, 256, nullptr },
+    { "dtype",   RAD_C_IN,  0,   "bf16,f16,f32" },
+};
+static const RadConstraint cGdpUpdate[] = {
+    { "heads",       RAD_C_GE, 1,   nullptr },
+    { "head_k",      RAD_C_GE, 1,   nullptr },
+    { "head_k",      RAD_C_LE, 128, nullptr },
+    { "head_v",      RAD_C_GE, 1,   nullptr },
+    { "head_v",      RAD_C_LE, 128, nullptr },
+    { "householder", RAD_C_GE, 1,   nullptr },
+    { "householder", RAD_C_LE, 4,   nullptr },
+    { "mode",        RAD_C_IN, 0,   "verify,prefill" },
+    { "dtype",       RAD_C_IN, 0,   "bf16,f16,f32" },
+};
+static const RadConstraint cGdpChunk[] = {
+    { "heads",       RAD_C_GE, 1,   nullptr },
+    { "head_k",      RAD_C_GE, 1,   nullptr },
+    { "head_k",      RAD_C_LE, 128, nullptr },
+    { "head_v",      RAD_C_GE, 1,   nullptr },
+    { "head_v",      RAD_C_LE, 128, nullptr },
+    { "householder", RAD_C_GE, 1,   nullptr },
+    { "householder", RAD_C_LE, 4,   nullptr },
+    { "dtype",       RAD_C_IN, 0,   "bf16,f16,f32" },
+};
+static const RadConstraint cDsaQuant[] = {
+    { "n",     RAD_C_GE, 1,    nullptr },
+    { "n",     RAD_C_LE, 4096, nullptr },
+    { "dtype", RAD_C_IN, 0,    "bf16" },
+};
+static const RadConstraint cKvStoreFp8ds[] = {
+    { "head_dim",   RAD_C_GE,  128, nullptr },
+    { "head_dim",   RAD_C_DIV, 128, nullptr },
+    { "block_size", RAD_C_GE,  1,   nullptr },
+};
+static const RadConstraint cDsaIndexStore[] = {
+    { "n",          RAD_C_GE,  4, nullptr },
+    { "n",          RAD_C_DIV, 4, nullptr },
+    { "block_size", RAD_C_GE,  1, nullptr },
+};
+static const RadConstraint cSubI32[] = {
+    { "M", RAD_C_GE, 1, nullptr },
+};
+static const RadConstraint cDsaTokenScore[] = {
+    { "n",          RAD_C_GE,  4,  nullptr },
+    { "n",          RAD_C_DIV, 4,  nullptr },
+    { "heads",      RAD_C_GE,  1,  nullptr },
+    { "heads",      RAD_C_LE,  64, nullptr },
+    { "window",     RAD_C_GE,  0,  nullptr },
+    { "block_size", RAD_C_GE,  1,  nullptr },
+    { "seqs",       RAD_C_GE,  1,  nullptr },
+    { "dtype",      RAD_C_IN,  0,  "fp8_e4m3" },
+};
+static const RadConstraint cDsaTokenSelect[] = {
+    { "topk",       RAD_C_GE, 1, nullptr },
+    { "window",     RAD_C_GE, 0, nullptr },
+    { "block_size", RAD_C_GE, 1, nullptr },
+    { "seqs",       RAD_C_GE, 1, nullptr },
+};
+static const RadConstraint cMqaAttnSparse[] = {
+    { "heads",      RAD_C_GE, 1, nullptr },
+    { "head_dim",   RAD_C_GE, 1, nullptr },
+    { "block_size", RAD_C_GE, 1, nullptr },
+    { "dtype",      RAD_C_IN, 0, "bf16,f16,f32" },
+    { "kv_dtype",   RAD_C_IN, 0, "bf16,f16,f32,fp8_ds" },
+};
+static const RadConstraint cPixtralRope[] = {
+    { "M",        RAD_C_GE,  1, nullptr },
+    { "head_dim", RAD_C_GE,  4, nullptr },
+    { "head_dim", RAD_C_DIV, 4, nullptr },
+    { "n_head",   RAD_C_GE,  1, nullptr },
+    { "dtype",    RAD_C_IN,  0, "bf16,f32" },
+};
+static const RadConstraint cEmbedAttn[] = {
+    { "M",        RAD_C_GE, 1,    nullptr },
+    { "head_dim", RAD_C_GE, 1,    nullptr },
+    { "head_dim", RAD_C_LE, 2048, nullptr },
+    { "gqa",      RAD_C_GE, 1,    nullptr },
+    { "causal",   RAD_C_EQ, 0,    nullptr },
+    { "dtype",    RAD_C_IN, 0,    "bf16,f32" },
+};
+
+#define BW_ROW_AR_DT(name_, op_, fam_, doc_, dts_, prio_, c_, init_, fini_, fn_, sh_, fuse_) { \
+    name_, op_, fam_, doc_, "any", (dts_),                                                     \
     RAD_DOMAIN_DEVICE, prio_,                                                                  \
     ARR(c_), nullptr, 0, nullptr,                                                              \
     init_, fini_, fn_, nullptr, nullptr, nullptr,                                              \
     sh_, nullptr, fuse_, 0                                                                     \
 }
+
+#define BW_ROW_AR(name_, op_, fam_, doc_, prio_, c_, init_, fini_, fn_, sh_, fuse_)            \
+    BW_ROW_AR_DT(name_, op_, fam_, doc_, "bf16,f16,f32", prio_, c_, init_, fini_, fn_, sh_, fuse_)
 
 #define BW_ROW_FULL(name_, op_, fam_, doc_, prio_, c_, init_, fn_, scratch_, lay_, relay_, sh_, unlay_, caps_) { \
     name_, op_, fam_, doc_, "any", "bf16,f16,f32",                                                                \
@@ -1204,7 +1595,7 @@ static const RadKernelInfo kBwKernels[] = {
     BW_ROW("bw_layernorm",              "layernorm",              "norm",   "sm_120 LayerNorm",                   BW_PRIO_ONLY,       cFloatDt,        bw_rad_layernorm,             bw_shape_layernorm,             0),
 
     /* Elementwise & activations */
-    BW_ROW("bw_add",                    "add",                    "elem",   "sm_120 elementwise add",             BW_PRIO_ONLY,       cFloatDt,        bw_rad_add,                   bw_shape_add,                   0),
+    BW_ROW("bw_add",                    "add",                    "elem",   "sm_120 elementwise add",             BW_PRIO_ONLY,       cFillDt,         bw_rad_add,                   bw_shape_add,                   0),
     BW_ROW("bw_mul",                    "mul",                    "elem",   "sm_120 elementwise mul",             BW_PRIO_ONLY,       cFloatDt,        bw_rad_mul,                   bw_shape_mul,                   0),
     BW_ROW("bw_mul_weight",             "mul_weight",             "elem",   "sm_120 weight multiply",             BW_PRIO_ONLY,       cFloatDt,        bw_rad_mul_weight,            bw_shape_mul_weight,            0),
     BW_ROW("bw_scale_rows",             "scale_rows",             "elem",   "sm_120 gated row scale",             BW_PRIO_ONLY,       cScaleRows,      bw_rad_scale_rows,            bw_shape_scale_rows,            0),
@@ -1373,6 +1764,9 @@ static const RadKernelInfo kBwKernels[] = {
     BW_ROW("bw_grid_embed",                     "grid_embed",                     "elem", "sm_120 bilinear 2D grid pos embed",     BW_PRIO_ONLY,       cFloatDt,      bw_rad_grid_embed,                bw_shape_grid_embed,           0),
     BW_ROW("bw_grid_embed_hw",                  "grid_embed_hw",                  "elem", "sm_120 align-false HW grid pos embed",  BW_PRIO_ONLY,       cFloatDt,      bw_rad_grid_embed_hw,             bw_shape_grid_embed_hw,        0),
     BW_ROW("bw_grid_embed_pad",                 "grid_embed_pad",                 "elem", "sm_120 zero-padded 2D grid pos embed",  BW_PRIO_ONLY,       cFloatDt,      bw_rad_grid_embed_pad,            bw_shape_grid_embed,           0),
+    BW_ROW("bw_pixtral_merge",                  "pixtral_merge",                  "vision","sm_120 spatial patch merger pack",       BW_PRIO_ONLY,       cPixtralMerge, bw_rad_pixtral_merge,             bw_shape_pixtral_merge,        0),
+    BW_ROW("bw_window_order",                   "window_order",                   "elem",  "sm_120 vision window permutation",       BW_PRIO_ONLY,       cWindowOrder,  bw_rad_window_order,              bw_shape_window_order,         0),
+    BW_ROW("bw_table_add",                      "table_add",                      "elem",  "sm_120 row plus learned table rows",     BW_PRIO_ONLY,       cTableAdd,     bw_rad_table_add,                 bw_shape_table_add,            0),
     BW_ROW("bw_pool_rows",                      "pool_rows",                      "elem", "sm_120 vision k-row mean pool",         BW_PRIO_ONLY,       cFloatDt,      bw_rad_pool_rows,                 bw_shape_pool_rows,            0),
     BW_ROW("bw_pool_cols",                      "pool_cols",                      "elem", "sm_120 vision k-col mean pool",         BW_PRIO_ONLY,       cFloatDt,      bw_rad_pool_cols,                 bw_shape_pool_cols,            0),
     BW_ROW("bw_relu",                           "relu",                           "elem", "sm_120 ReLU",                           BW_PRIO_ONLY,       cFloatDt,      bw_rad_relu,                      bw_shape_unary,                0),
@@ -1420,6 +1814,14 @@ static const RadKernelInfo kBwKernels[] = {
     BW_ROW_AR("bw_ar_oneshot_8rank_exact_host", "all_reduce", "ar", "sm_120 8-rank one-shot host-mailbox exact all-reduce",  BW_PRIO_AR_ONESHOT, cArExact8Host, bw_rad_ar_host_init,    bw_rad_ar_fini, bw_rad_all_reduce_oneshot, bw_shape_all_reduce, nullptr),
     BW_ROW_AR("bw_ar_twoshot_4rank_exact_host", "all_reduce", "ar", "sm_120 4-rank two-shot host-mailbox exact all-reduce",  BW_PRIO_AR_TWOSHOT, cArTsExact4Host, bw_rad_ar_host_init,  bw_rad_ar_fini, bw_rad_all_reduce_twoshot, bw_shape_all_reduce, nullptr),
     BW_ROW_AR("bw_ar_twoshot_8rank_exact_host", "all_reduce", "ar", "sm_120 8-rank two-shot host-mailbox exact all-reduce",  BW_PRIO_AR_TWOSHOT, cArTsExact8Host, bw_rad_ar_host_init,  bw_rad_ar_fini, bw_rad_all_reduce_twoshot, bw_shape_all_reduce, nullptr),
+    BW_ROW_AR_DT("bw_ar_gather_2rank",          "all_gather", "ar", "sm_120 2-rank one-shot P2P all-gather",                 "bf16,f16,f32,i32,u32,i8,u8", BW_PRIO_AR_ONESHOT, cArGather2,     bw_rad_ar_gather_init,      bw_rad_ar_fini, bw_rad_all_gather, bw_shape_all_gather, nullptr),
+    BW_ROW_AR_DT("bw_ar_gather_3rank",          "all_gather", "ar", "sm_120 3-rank one-shot P2P all-gather",                 "bf16,f16,f32,i32,u32,i8,u8", BW_PRIO_AR_ONESHOT, cArGather3,     bw_rad_ar_gather_init,      bw_rad_ar_fini, bw_rad_all_gather, bw_shape_all_gather, nullptr),
+    BW_ROW_AR_DT("bw_ar_gather_4rank",          "all_gather", "ar", "sm_120 4-rank one-shot P2P all-gather",                 "bf16,f16,f32,i32,u32,i8,u8", BW_PRIO_AR_ONESHOT, cArGather4,     bw_rad_ar_gather_init,      bw_rad_ar_fini, bw_rad_all_gather, bw_shape_all_gather, nullptr),
+    BW_ROW_AR_DT("bw_ar_gather_8rank",          "all_gather", "ar", "sm_120 8-rank one-shot P2P all-gather",                 "bf16,f16,f32,i32,u32,i8,u8", BW_PRIO_AR_ONESHOT, cArGather8,     bw_rad_ar_gather_init,      bw_rad_ar_fini, bw_rad_all_gather, bw_shape_all_gather, nullptr),
+    BW_ROW_AR_DT("bw_ar_gather_2rank_host",     "all_gather", "ar", "sm_120 2-rank one-shot host-mailbox all-gather",        "bf16,f16,f32,i32,u32,i8,u8", BW_PRIO_AR_ONESHOT, cArGather2Host, bw_rad_ar_gather_host_init, bw_rad_ar_fini, bw_rad_all_gather, bw_shape_all_gather, nullptr),
+    BW_ROW_AR_DT("bw_ar_gather_3rank_host",     "all_gather", "ar", "sm_120 3-rank one-shot host-mailbox all-gather",        "bf16,f16,f32,i32,u32,i8,u8", BW_PRIO_AR_ONESHOT, cArGather3Host, bw_rad_ar_gather_host_init, bw_rad_ar_fini, bw_rad_all_gather, bw_shape_all_gather, nullptr),
+    BW_ROW_AR_DT("bw_ar_gather_4rank_host",     "all_gather", "ar", "sm_120 4-rank one-shot host-mailbox all-gather",        "bf16,f16,f32,i32,u32,i8,u8", BW_PRIO_AR_ONESHOT, cArGather4Host, bw_rad_ar_gather_host_init, bw_rad_ar_fini, bw_rad_all_gather, bw_shape_all_gather, nullptr),
+    BW_ROW_AR_DT("bw_ar_gather_8rank_host",     "all_gather", "ar", "sm_120 8-rank one-shot host-mailbox all-gather",        "bf16,f16,f32,i32,u32,i8,u8", BW_PRIO_AR_ONESHOT, cArGather8Host, bw_rad_ar_gather_host_init, bw_rad_ar_fini, bw_rad_all_gather, bw_shape_all_gather, nullptr),
     BW_ROW_AR("bw_ar_rmsnorm_2rank_bf16",       "ar_rmsnorm", "ar", "sm_120 2-rank fused P2P all-reduce + residual + RMSNorm", BW_PRIO_ONLY, cArRms2,     bw_rad_ar_rmsnorm_init,      bw_rad_ar_fini, bw_rad_ar_rmsnorm, bw_shape_ar_rmsnorm, bw_fuse_ar_rmsnorm),
     BW_ROW_AR("bw_ar_rmsnorm_3rank_bf16",       "ar_rmsnorm", "ar", "sm_120 3-rank fused P2P all-reduce + residual + RMSNorm", BW_PRIO_ONLY, cArRms3,     bw_rad_ar_rmsnorm_init,      bw_rad_ar_fini, bw_rad_ar_rmsnorm, bw_shape_ar_rmsnorm, bw_fuse_ar_rmsnorm),
     BW_ROW_AR("bw_ar_rmsnorm_4rank_bf16",       "ar_rmsnorm", "ar", "sm_120 4-rank fused P2P all-reduce + residual + RMSNorm", BW_PRIO_ONLY, cArRms4,     bw_rad_ar_rmsnorm_init,      bw_rad_ar_fini, bw_rad_ar_rmsnorm, bw_shape_ar_rmsnorm, bw_fuse_ar_rmsnorm),
@@ -1434,22 +1836,84 @@ static const RadKernelInfo kBwKernels[] = {
     BW_ROW("bw_lora_expand",                    "lora_expand",                    "gemm", "sm_120 multi-LoRA tiled FP32 expand",   BW_PRIO_ONLY,       cLoraExpand,   bw_rad_lora_expand,               bw_shape_lora_expand,          0),
     BW_ROW("bw_lora_expand_mm",                 "lora_expand_mm",                 "gemm", "sm_120 multi-LoRA MMA expand",          BW_PRIO_ONLY,       cLoraExpand,   bw_rad_lora_expand_mm,            bw_shape_lora_expand_mm,       0),
 
+    /* EXL3 / KTQ Phase 1 Dense MVP (bw_ktqi.cu, KTQI_IFACE_VERSION 10) */
+    BW_ROW_FULL("bw_ktqi_dense_f16",            KTQI_OP_NT,                       "gemm", "sm_120 KTQ/EXL3 dense linear (f16 HMMA)",    BW_PRIO_GEMM_IQR,   cKtqiDenseF16, nullptr, bw_rad_ktqi_dense,   bw_rad_ktqi_dense_scratch,  bw_rad_layout_ktqi_dense,   bw_rad_relayout_ktqi_dense,   bw_shape_ktqi_dense,   bw_rad_unrelayout_ktqi_dense,   0),
+    BW_ROW_FULL("bw_ktqi_dense_a8",             KTQI_OP_NT,                       "gemm", "sm_120 KTQ/EXL3 dense linear (dp4a + IMMA)", BW_PRIO_GEMM_IQR,   cKtqiDenseA8,  nullptr, bw_rad_ktqi_dense,   bw_rad_ktqi_dense_scratch,  bw_rad_layout_ktqi_dense,   bw_rad_relayout_ktqi_dense,   bw_shape_ktqi_dense,   bw_rad_unrelayout_ktqi_dense,   0),
+    BW_ROW_FULL("bw_ktqi_actq",                 KTQI_OP_ACTQ,                     "quant","sm_120 KTQ/EXL3 multi-plane A8 quantizer",   BW_PRIO_ONLY,       cKtqiActq,     nullptr, bw_rad_ktqi_actq,    nullptr,                    bw_rad_layout_ktqi_actq,    bw_rad_relayout_ktqi_actq,    bw_shape_ktqi_actq,    bw_rad_unrelayout_ktqi_actq,    0),
+    BW_ROW_FULL("bw_ktqi_nt_prep",              KTQI_OP_PREP,                     "quant","sm_120 KTQ/EXL3 multi-suh f16 rotation",     BW_PRIO_ONLY,       cKtqiNtPrep,   nullptr, bw_rad_ktqi_nt_prep, nullptr,                    bw_rad_layout_ktqi_nt_prep, bw_rad_relayout_ktqi_nt_prep, bw_shape_ktqi_nt_prep, bw_rad_unrelayout_ktqi_nt_prep, 0),
+    BW_ROW_FULL("bw_ktqi_rerank",               KTQI_OP_RERANK,                   "select","sm_120 KTQ/EXL3 candidate head rerank",     BW_PRIO_ONLY,       cKtqiRerank,   nullptr, bw_rad_ktqi_rerank,  bw_rad_ktqi_rerank_scratch, bw_rad_layout_ktqi_dense,   bw_rad_relayout_ktqi_dense,   bw_shape_ktqi_rerank,  bw_rad_unrelayout_ktqi_dense,   0),
+
+    /* EXL3 / KTQ Phase 2 MoE & Quantized Embeddings (bw_ktqi_moe.cu, KTQI_MOE_IFACE_VERSION 7) */
+    BW_ROW_FULL("bw_ktqi_moe_gate_up",          KTQI_OP_MOE_GU,                   "moe",  "sm_120 KTQ/EXL3 routed MoE gate_up",         BW_PRIO_GEMM_IQR,   cKtqiMoeGu,    nullptr, bw_rad_ktqi_moe_gu,  bw_rad_ktqi_moe_gu_scratch, bw_rad_layout_ktqi_moe_gu,  bw_rad_relayout_ktqi_moe_gu,  bw_shape_ktqi_moe_gu,  bw_rad_unrelayout_ktqi_moe_gu,  0),
+    BW_ROW_FULL("bw_ktqi_moe_down",             KTQI_OP_MOE_DN,                   "moe",  "sm_120 KTQ/EXL3 routed MoE down",            BW_PRIO_GEMM_IQR,   cKtqiMoeDn,    nullptr, bw_rad_ktqi_moe_dn,  bw_rad_ktqi_moe_dn_scratch, bw_rad_layout_ktqi_moe_dn,  bw_rad_relayout_ktqi_moe_dn,  bw_shape_ktqi_moe_dn,  bw_rad_unrelayout_ktqi_moe_dn,  0),
+    BW_ROW_FULL("bw_ktqi_moe_up",               KTQI_OP_MOE_UP,                   "moe",  "sm_120 KTQ/EXL3 routed MoE up (relu2)",      BW_PRIO_GEMM_IQR,   cKtqiMoeUp,    nullptr, bw_rad_ktqi_moe_up,  bw_rad_ktqi_moe_up_scratch, bw_rad_layout_ktqi_moe_up,  bw_rad_relayout_ktqi_moe_up,  bw_shape_ktqi_moe_up,  bw_rad_unrelayout_ktqi_moe_up,  0),
+    BW_ROW_FULL("bw_ktqi_moe_gate_up_mod4",     KTQI_OP_MOE_GU4,                  "moe",  "sm_120 KTQ/EXL3 4-class MoE gate_up",        BW_PRIO_GEMM_IQR,   cKtqiMoeGu4,   nullptr, bw_rad_ktqi_moe_gu4, bw_rad_ktqi_moe_gu4_scratch,bw_rad_layout_ktqi_moe_gu4, bw_rad_relayout_ktqi_moe_gu4, bw_shape_ktqi_moe_gu4, bw_rad_unrelayout_ktqi_moe_gu4, 0),
+    BW_ROW_FULL("bw_ktqi_moe_down_mod4",        KTQI_OP_MOE_DN4,                  "moe",  "sm_120 KTQ/EXL3 4-class MoE down",           BW_PRIO_GEMM_IQR,   cKtqiMoeDn4,   nullptr, bw_rad_ktqi_moe_dn4, bw_rad_ktqi_moe_dn4_scratch,bw_rad_layout_ktqi_moe_dn4, bw_rad_relayout_ktqi_moe_dn4, bw_shape_ktqi_moe_dn4, bw_rad_unrelayout_ktqi_moe_dn4, 0),
+    BW_ROW_FULL("bw_ktqi_moe_down_gather",      KTQI_OP_MOE_DNG,                  "moe",  "sm_120 KTQ/EXL3 MoE down + i32 gather + HC", BW_PRIO_GEMM_IQR,   cKtqiMoeDn,    nullptr, bw_rad_ktqi_moe_dng, bw_rad_ktqi_moe_dng_scratch,bw_rad_layout_ktqi_moe_dng, bw_rad_relayout_ktqi_moe_dng, bw_shape_ktqi_moe_dng, bw_rad_unrelayout_ktqi_moe_dng, 0),
+    BW_ROW_FULL("bw_embed_ktqi",                EMBED_KTQI_OP,                    "vocab","sm_120 KTQ/EXL3 trellis embed gather",       BW_PRIO_ONLY,       cEmbedKtqi,    nullptr, bw_rad_embed_ktqi,   nullptr,                    bw_rad_layout_embed_ktqi,   nullptr,                      bw_shape_embed_ktqi,   nullptr,                        0),
+    BW_ROW_FULL("bw_embed_tq",                  EMBED_TQ_OP,                      "vocab","sm_120 FWHT-128 codebook embed gather",      BW_PRIO_ONLY,       cEmbedTq,      nullptr, bw_rad_embed_tq,     nullptr,                    bw_rad_layout_embed_tq,     nullptr,                      bw_shape_embed_tq,     nullptr,                        0),
+    {
+        "bw_host_embed_lookup_packed", EMBED_PACKED_OP, "vocab",
+        "Host ktq_hpack lossless Huffman embedding gather (Zero-VRAM)",
+        "any n_embd, n_vocab > 0", "i32/i64 tokens, ktq_hpack stream, bf16/f32 x",
+        RAD_DOMAIN_HOST, 50,
+        nullptr, 0, nullptr, 0, nullptr,
+        nullptr, nullptr, bw_rad_host_embed_lookup_packed, nullptr,
+        bw_rad_layout_embed_packed, nullptr,
+        bw_shape_embed_packed, nullptr, nullptr, 0
+    },
+
     /* Speculative maximal-coupling kernels (bw_spechub.cu) */
     BW_ROW("bw_mtp_couple_propose",             "mtp_couple_propose",             "draft","sm_120 coupled MTP propose (FP64)",     BW_PRIO_ONLY,       cSpecPropose,  bw_rad_mtp_couple_propose,        bw_shape_mtp_couple_propose,   0),
     BW_ROW("bw_mtp_couple_verify",              "mtp_couple_verify",              "draft","sm_120 coupled/RRS/block verify",       BW_PRIO_ONLY,       cSpecVerify,   bw_rad_mtp_couple_verify,         bw_shape_mtp_couple_verify,    0),
     BW_ROW("bw_dflash_couple_propose",          "dflash_couple_propose",          "draft","sm_120 DFlash2 coupled walk (FP64)",    BW_PRIO_ONLY,       cSpecDflash,   bw_rad_dflash_couple_propose,     bw_shape_dflash_couple_propose,0),
     BW_ROW("bw_mtp_trav_verify",                "mtp_trav_verify",                "draft","sm_120 Traversal Verification",         BW_PRIO_ONLY,       cSpecVerify,   bw_rad_mtp_trav_verify,           bw_shape_mtp_trav_verify,      0),
+
+    /* NemoChonk / MistralLarge5 + SDSA + Pixtral Vision (bw_ml5.cu, bw_sdsa.cu, bw_ple_vision.cu) */
+    BW_ROW("bw_sub_i32",                        "sub_i32",                        "elem", "sm_120 int32 vector minus scalar",      BW_PRIO_ONLY,       cSubI32,         bw_rad_sub_i32,                     bw_shape_sub_i32,                     0),
+    BW_ROW_AR("bw_add_rmsnorm",                 "add_rmsnorm",                    "norm", "sm_120 fused in-place add + RMSNorm",   BW_PRIO_ONLY,       cFloatDt,        nullptr, nullptr, bw_rad_add_rmsnorm, bw_shape_add_rmsnorm, bw_fuse_add_rmsnorm),
+    BW_ROW("bw_relu2_clamped",                  "relu2_clamped",                  "elem", "sm_120 tanh-clamped squared ReLU",      BW_PRIO_ONLY,       cFloatDt,        bw_rad_relu2_clamped,               bw_shape_relu2_clamped,               0),
+    BW_ROW("bw_relu2_clamped_quant_fp8",        "relu2_clamped_quant_fp8",        "quant","sm_120 relu2_clamped + E4M3 quant",     BW_PRIO_ONLY,       cFloatDt,        bw_rad_relu2_clamped_quant_fp8,     bw_shape_relu2_clamped_quant_fp8,     0),
+    BW_ROW("bw_relu2_clamped_had_quant_i8g",    "relu2_clamped_had_quant_i8g",    "quant","sm_120 relu2_clamped + FWHT-128 + i8",  BW_PRIO_ONLY,       cHadQuantI8g,    bw_rad_relu2_clamped_had_quant_i8g, bw_shape_relu2_clamped_had_quant_i8g, 0),
+    BW_ROW("bw_relu2_clamped_had_quant_iq8r",   "relu2_clamped_had_quant_i8g",    "quant","sm_120 relu2_clamped + FWHT-128 IQ8R",  BW_PRIO_ONLY,       cHadQuantIq8r,   bw_rad_relu2_clamped_had_quant_i8g, bw_shape_relu2_clamped_had_quant_i8g, 0),
+    BW_ROW("bw_wres_read",                      "wres_read",                      "norm", "sm_120 wide-residual read port",        BW_PRIO_ONLY,       cWres,           bw_rad_wres_read,                   bw_shape_wres_read,                   0),
+    BW_ROW("bw_wres_write",                     "wres_write",                     "norm", "sm_120 wide-residual write port",       BW_PRIO_ONLY,       cWres,           bw_rad_wres_write,                  bw_shape_wres_write,                  0),
+    BW_ROW("bw_wres_read_had_quant_i8g",        "wres_read_had_quant_i8g",        "quant","sm_120 wres_read + RMSNorm + FWHT i8",  BW_PRIO_ONLY,       cWresHad128,     bw_rad_wres_read_had_quant_i8g,     bw_shape_wres_read_had_quant_i8g,     0),
+    BW_ROW("bw_wres_read_had_quant_iq8r",       "wres_read_had_quant_i8g",        "quant","sm_120 wres_read + RMSNorm + IQ8R i8",  BW_PRIO_ONLY,       cWresHad256,     bw_rad_wres_read_had_quant_i8g,     bw_shape_wres_read_had_quant_i8g,     0),
+    BW_ROW("bw_gdp_gate_norm_had_quant_i8g",    "gdp_gate_norm_had_quant_i8g",    "quant","sm_120 GDP gate+RMSNorm+FWHT-128 i8",   BW_PRIO_ONLY,       cHadQuantI8g,    bw_rad_gdp_gate_norm_had_quant_i8g, bw_shape_gdp_gate_norm_had_quant_i8g, 0),
+    BW_ROW("bw_gdp_gate_norm_had_quant_iq8r",   "gdp_gate_norm_had_quant_i8g",    "quant","sm_120 GDP gate+RMSNorm+FWHT IQ8R i8",  BW_PRIO_ONLY,       cHadQuantIq8r,   bw_rad_gdp_gate_norm_had_quant_i8g, bw_shape_gdp_gate_norm_had_quant_i8g, 0),
+    BW_ROW("bw_gdp_update",                     "gdp_update",                     "gdn",  "sm_120 Gated DeltaProduct recurrence",  BW_PRIO_ONLY,       cGdpUpdate,      bw_rad_gdp_update,                  bw_shape_gdp_update,                  0),
+    BW_ROW("bw_gdp_chunk",                      "gdp_chunk",                      "gdn",  "sm_120 Gated DeltaProduct prefill",     BW_PRIO_ONLY,       cGdpChunk,       bw_rad_gdp_chunk,                   bw_shape_gdp_chunk,                   0),
+    BW_ROW("bw_dsa_quant",                      "dsa_quant",                      "attn", "sm_120 pow2 E4M3 indexer quantizer",    BW_PRIO_ONLY,       cDsaQuant,       bw_rad_dsa_quant,                   bw_shape_dsa_quant,                   0),
+    BW_ROW("bw_kv_store_fp8ds",                 "kv_store_fp8ds",                 "attn", "sm_120 528B FP8 K|V paged cache store", BW_PRIO_ONLY,       cKvStoreFp8ds,   bw_rad_kv_store_fp8ds,              bw_shape_kv_store_fp8ds,              0),
+    BW_ROW("bw_dsa_index_store",                "dsa_index_store",                "attn", "sm_120 paged U8 indexer key scatter",   BW_PRIO_ONLY,       cDsaIndexStore,  bw_rad_dsa_index_store,             bw_shape_dsa_index_store,             0),
+    BW_ROW("bw_dsa_token_score",                "dsa_token_score",                "attn", "sm_120 multi-head FP8 ReLU scorer",     BW_PRIO_ONLY,       cDsaTokenScore,  bw_rad_dsa_token_score,             bw_shape_dsa_token_score,             0),
+    BW_ROW("bw_dsa_token_select",               "dsa_token_select",               "attn", "sm_120 deterministic radix top-k sel",  BW_PRIO_ONLY,       cDsaTokenSelect, bw_rad_dsa_token_select,            bw_shape_dsa_token_select,            0),
+    BW_ROW("bw_mqa_attn_sparse",                "mqa_attn_sparse",                "attn", "sm_120 sparse MQA (bf16/fp8_ds + o_q)", BW_PRIO_ONLY,       cMqaAttnSparse,  bw_rad_mqa_attn_sparse,             bw_shape_mqa_attn_sparse,             0),
+    BW_ROW("bw_pixtral_rope",                   "pixtral_rope",                   "attn", "sm_120 Pixtral 2D axial RoPE",          BW_PRIO_ONLY,       cPixtralRope,    bw_rad_pixtral_rope,                bw_shape_pixtral_rope,                0),
+    BW_ROW("bw_embed_attn",                     "embed_attn",                     "attn", "sm_120 noncausal vision embed attn",    BW_PRIO_ONLY,       cEmbedAttn,      bw_rad_embed_attn,                  bw_shape_embed_attn,                  0),
 };
 
 extern "C" {
 
 int rad_kernel_schema_count(void) {
-    return (int)(sizeof(kBwSchemas) / sizeof(kBwSchemas[0]));
+    return (int)(sizeof(kBwSchemas) / sizeof(kBwSchemas[0])) + 7 + ktqi_moe_schema_count();
 }
 
 const RadOpSchema* rad_kernel_schema_at(int i) {
-    if (i < 0 || i >= rad_kernel_schema_count()) return nullptr;
-    return &kBwSchemas[i];
+    const int base = (int)(sizeof(kBwSchemas) / sizeof(kBwSchemas[0]));
+    const int n_moe = ktqi_moe_schema_count();
+    if (i < 0 || i >= base + 7 + n_moe) return nullptr;
+    if (i < base) return &kBwSchemas[i];
+    const int j = i - base;
+    if (j == 0) return ktqi_schema_at(0);
+    if (j == 1) return ktqi_schema_at(1);
+    if (j == 2) return ktqi_prep_schema();
+    if (j == 3) return ktqi_rerank_schema();
+    if (j == 4) return bw_embed_tq_schema();
+    if (j == 5) return bw_embed_ktqi_schema();
+    if (j == 6) return bw_embed_packed_schema();
+    return ktqi_moe_schema_at(j - 7);
 }
 
 int rad_kernel_count(void) {

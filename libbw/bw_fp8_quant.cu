@@ -1690,6 +1690,10 @@ extern "C" int bw_rad_gated_quant_fp8(const RadArgs* a, RadStream s) {
         (q->dtype != RAD_F8E4M3 && q->dtype != RAD_I8))
         return RAD_E_DTYPE;
     if (ob && !bw::is_float_dt(ob->dtype)) return RAD_E_DTYPE;
+    if (rad_args_getf_or(a, "gate_cap", 0.0) != 0.0 ||
+        rad_args_getf_or(a, "up_cap", 0.0) != 0.0 ||
+        rad_args_geti_or(a, "ue8m0", 0) != 0)
+        return RAD_E_UNSUPPORTED;
 
     const char* act_s = rad_args_gets_or(a, "act", "silu");
     int act = 0;

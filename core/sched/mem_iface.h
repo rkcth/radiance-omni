@@ -129,6 +129,17 @@ struct IKVManager {
     /* A streamed group's RadKVStream for the step batch, or null for a resident group; its addresses
      * are fixed from bring-up. */
     virtual const RadKVStream* stream_view(int32_t group) const { (void)group; return nullptr; }
+    virtual void set_stream_gate(int32_t group, bool open) const { (void)group; (void)open; }
+    virtual bool stream_gate(int32_t group) const { (void)group; return false; }
+    virtual bool stream_identity(int32_t group) const { (void)group; return false; }
+    virtual void reset_stream_identity(int32_t group) const { (void)group; }
+    virtual void note_stream_past_ring(int32_t group, int step_parity, bool past) const {
+        (void)group; (void)step_parity; (void)past;
+    }
+    virtual bool stream_past_ring(int32_t group, int step_parity) const {
+        (void)group; (void)step_parity; return false;
+    }
+    virtual void break_stream_identity(int32_t group) { (void)group; }
     /* The resolve's cumulative traffic and the rings' depth, for the metrics; zero without
      * streaming. */
     virtual int64_t  stream_misses() const { return 0; }
@@ -509,6 +520,17 @@ struct KVBinding final : IKVManager {
     int64_t pool_bytes_used(int32_t g) const override { return m->pool_bytes_used(g); }
     int64_t pool_bytes_carved(int32_t g) const override { return m->pool_bytes_carved(g); }
     const RadKVStream* stream_view(int32_t g) const override { return m->stream_view(g); }
+    void set_stream_gate(int32_t g, bool open) const override { m->set_stream_gate(g, open); }
+    bool stream_gate(int32_t g) const override       { return m->stream_gate(g); }
+    bool stream_identity(int32_t g) const override   { return m->stream_identity(g); }
+    void reset_stream_identity(int32_t g) const override { m->reset_stream_identity(g); }
+    void note_stream_past_ring(int32_t g, int parity, bool past) const override {
+        m->note_stream_past_ring(g, parity, past);
+    }
+    bool stream_past_ring(int32_t g, int parity) const override {
+        return m->stream_past_ring(g, parity);
+    }
+    void break_stream_identity(int32_t g) override   { m->break_stream_identity(g); }
     int64_t stream_misses() const override { return (int64_t)m->stream_stats().misses; }
     int64_t stream_bytes_in() const override { return (int64_t)m->stream_stats().bytes_in; }
     int64_t stream_resident_blocks() const override {
@@ -568,7 +590,7 @@ inline void media_keys(const Request& r, std::vector<MMContentKey>* out,
         /* Separate KV prefix-cache identity for Guard-1 tool/schema-suppressed turns so unsteered
          * prefill KV blocks never alias steered CAST prefill KV blocks (applies uniformly to both
          * Server and direct Engine/Scheduler callers, and only when Guard 1 is enabled). */
-        if (r.use_cast && r.cast_suppress_steer && cast_suppress_steer_on_tools) {
+        if (r.use_cast && cast_steer_suppressed(r, cast_suppress_steer_on_tools)) {
             eff_salt = ((eff_salt ^ kCastSuppressSalt) * 0x9e3779b97f4a7c15ull) | 1ull;
         }
         MMContentKey k;

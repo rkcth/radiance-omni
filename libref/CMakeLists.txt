@@ -7,7 +7,7 @@
 # (`cmake -S libref -B build -DCMAKE_PREFIX_PATH=<radiance prefix>`); see cmake/RadAddPlugin.cmake.
 if(NOT COMMAND rad_add_plugin)
   cmake_minimum_required(VERSION 3.21)
-  project(libref LANGUAGES CXX)
+  project(libref LANGUAGES C CXX)
   find_package(radiance REQUIRED)
   rad_plugin_defaults()
 endif()
@@ -24,10 +24,35 @@ if(EXISTS ${REF_GGML_DIR}/lq_ggml_planes.cpp)
   set(REF_HAVE_GGML ON)
 endif()
 
+# Phase 1 + Phase 2 KTQ / EXL3 CPU reference ops (dense, MoE, quantized embeddings, ktq_hpack).
+set(REF_KTQ_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../plugin/ktqimport)
+if(EXISTS ${REF_KTQ_DIR}/include/ktqi_abi.h AND EXISTS ${REF_KTQ_DIR}/common/ktqi_decode.c AND
+   EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/../plugin/ktqi/ktqi.h)
+  list(APPEND REF_SRC
+    ${REF_KTQ_DIR}/common/ktq_decode.c
+    ${REF_KTQ_DIR}/common/ktqi_decode.c
+    ${REF_KTQ_DIR}/common/ktq_hpack.c)
+  set_source_files_properties(
+    ${REF_KTQ_DIR}/common/ktq_decode.c
+    ${REF_KTQ_DIR}/common/ktqi_decode.c
+    ${REF_KTQ_DIR}/common/ktq_hpack.c
+    PROPERTIES COMPILE_OPTIONS "-std=c99;-ffp-contract=off;-fno-fast-math")
+  set(REF_HAVE_KTQI ON)
+endif()
+
 rad_add_plugin(libref kernels SOURCES ${REF_SRC})
 if(REF_HAVE_GGML)
   target_compile_definitions(libref PRIVATE REF_HAVE_GGML=1)
   target_include_directories(libref PRIVATE ${REF_GGML_DIR})
+endif()
+if(REF_HAVE_KTQI)
+  find_package(Threads REQUIRED)
+  target_compile_definitions(libref PRIVATE REF_HAVE_KTQI=1)
+  target_include_directories(libref PRIVATE
+    ${REF_KTQ_DIR}/include
+    ${REF_KTQ_DIR}/common
+    ${CMAKE_CURRENT_SOURCE_DIR}/../plugin/ktqi)
+  target_link_libraries(libref PRIVATE Threads::Threads)
 endif()
 
 # -ffp-contract=off is a correctness flag: rad-kbench compares kernels against this reference to a

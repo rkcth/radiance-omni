@@ -143,12 +143,17 @@ inline bool uses_modernbert_tokenizer(const RadModelMeta& meta) {
 }
 
 int meta_from_config_json(const std::string& dir, MetaOwn* out);
+/* Mistral's native params.json (no config.json): its keys flattened as config.json's are, the typed
+ * fields from Mistral's names, the arch recognised from the family's blocks ("mistrallarge5"), else
+ * "mistral". RAD_E_NOTFOUND, silently, when `dir` has no params.json. */
+int meta_from_params_json(const std::string& dir, MetaOwn* out);
 /* quantization_config's quant_method and fmt as the plugin descriptor ("fp8_e4m3"), "" without. */
 std::string quant_descriptor(const MetaOwn& m);
 int meta_merge_config_json(const std::string& dir, const std::string& prefix, MetaOwn* out);
 int meta_merge_generation_config(const std::string& dir, MetaOwn* out);
 int meta_merge_preprocessor_configs(const std::string& dir, MetaOwn* out);
-int meta_from_gguf(GgufFile& g, MetaOwn* out);
+/* `parts`: a GGUF split's other parts, searched too for the tensors some keys are read from. */
+int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>& parts = {});
 
 /* ================================================================== the checkpoint */
 class Checkpoint {
@@ -158,7 +163,8 @@ public:
     Checkpoint& operator=(const Checkpoint&) = delete;
 
     /* A .gguf, a .safetensors, a model.safetensors.index.json, or the directory holding one,
-     * plus the metadata beside it. */
+     * plus the metadata beside it. Of a GGUF split, the first part: the others are read beside
+     * it (open_gguf_parts). */
     int open(const std::string& path);
     /* Merge a second checkpoint under `prefix`: a drafter shipped as its own repository (DFlash2)
      * borrows the target's embedding and head, so it goes into the target's container with its
@@ -263,8 +269,10 @@ public:
      * describe the tool, not a served format. */
     /* PerTensor: hf_quant_config.json's per-tensor parameter groups (Inkling 2's release), which
      * decide each tensor's form and take precedence over config.json's quantization_config. */
+    /* MistralMx: Mistral's native release with `converted.PackMxfp4RoutedExperts` (params.json,
+     * NemoChonk): routed experts as `X.weight` U8 [N, K/2] beside `X.weight_scale` U8 [N, K/32]. */
     enum class Import { None, Gptq, QuarkMx, ErnieMx, CtInt4, ParoMx, ParoM2, ParoI5, ParoI4,
-                        Nvfp4, CtFp8, ModelOpt, PerTensor, Gguf, Fp8Mx };
+                        Nvfp4, CtFp8, ModelOpt, PerTensor, Gguf, Fp8Mx, MistralMx };
     Import imports() const { return import_; }
     /* The form `name` is read in: a drafter merged by add_draft ships its own quantisation (a
      * ModelOpt NVFP4 drafter beside a bf16 target), so names under its prefix take that one. */
@@ -320,6 +328,10 @@ private:
     int add_torch(std::unique_ptr<TorchZipFile> tz, const std::string& prefix);
     int add_onnx_files();
     int open_gguf(const std::string& path);
+    /* A GGUF split's other parts, opened beside its first and read with it as one checkpoint. */
+    int open_gguf_parts(const std::string& path);
+    /* `g`'s tensors into the namespace, row-major, pointing into its mapping. */
+    int add_gguf_tensors(const GgufFile& g);
     void detect_import();
     /* Inkling 2 stores each expert's gate and up rows interleaved (row 2i gate, 2i+1 up); the
      * engine reads [gate; up]. Permutes w13 and its scale rows, owned, before anything reads them. */
@@ -350,8 +362,8 @@ private:
     enum Kind { None, Gguf, SafeT } kind_ = None;
     std::string path_, dir_, tok_dir_, meta_dir_;
     GgufFile    gguf_;
-    /* A split GGUF's shards after the first (llama.cpp's gguf-split): tensors only. */
-    std::vector<std::unique_ptr<GgufFile>> gguf_more_;
+    /* A split GGUF's parts after the first (llama.cpp's gguf-split). */
+    std::vector<std::unique_ptr<GgufFile>> gguf_parts_;
     /* Long integer metadata arrays as tensor bytes (open_gguf); a deque, so data never moves. */
     std::deque<std::vector<uint8_t>> gguf_arrays_;
     MetaOwn     meta_;

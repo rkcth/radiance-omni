@@ -1292,6 +1292,7 @@ static int rad_gated_quant_fp8(const RadArgs* a, RadStream stream, bool rot, boo
     if (!(gcap >= 0.0) || !(ucap >= 0.0) || !std::isfinite(gcap) || !std::isfinite(ucap))
         return R4D_NO(RAD_E_INVAL);
     if (mode != 3 && (gcap != 0.0 || ucap != 0.0)) return R4D_NO(RAD_E_UNSUPPORTED);
+    if (r4d_geti_or(a, "ue8m0", 0) != 0) return R4D_NO(RAD_E_UNSUPPORTED);
     const int e = gated_quant_fp8_launch(r4d_addr(gu), y ? r4d_addr(y) : 0, r4d_addr(q),
                                          r4d_addr(sc), (int)M, (int)K, mode, (int)gp, (int)yp,
                                          (int)qp, (int)sp, stream, rot, q->dtype == RAD_I8, wide,

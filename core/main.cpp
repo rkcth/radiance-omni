@@ -26,6 +26,32 @@ int refuse_flags(int argc, char** argv) {
 }  // namespace
 
 int main(int argc, char** argv) {
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY — DO NOT UPSTREAM: Zero-YAML direct CLI launch for self-contained .omni bundles
+     * (`radiance [-m|--model] MODEL.omni [--port N] [--host ADDR] [--tp N]
+     *  [--max-model-len N] [--max-num-seqs N] [--gpu-memory-mib N] [--check]`). Non-.omni
+     * files (.rad, HF repos/dirs) and unsupported flags fall straight through to refuse_flags(). */
+    const rad::fleet::CliRequest cli = rad::fleet::parse_cli(argc, argv);
+    if (cli.action == rad::fleet::CliAction::Help) {
+        rad::fleet::print_reference(stdout);
+        return 0;
+    }
+    if (cli.action == rad::fleet::CliAction::NoArgs) {
+        rad::fleet::print_reference(stderr);
+        return 2;
+    }
+    if (cli.action == rad::fleet::CliAction::RefuseFlags) return refuse_flags(argc, argv);
+    if (cli.action == rad::fleet::CliAction::InvalidDirect) return 2;
+
+    const bool check = cli.check;
+    rad::fleet::FleetConfig fleet;
+    if (cli.action == rad::fleet::CliAction::DirectOmni) {
+        if (rad::fleet::load_direct_omni(cli, &fleet) != RAD_OK) return 2;
+    } else {
+        if (rad::fleet::load(cli.config_path, &fleet) != RAD_OK) return 2;
+    }
+    const std::string path = fleet.path;
+#else
     std::string path;
     bool check = false;
     for (int i = 1; i < argc; ++i) {
@@ -45,6 +71,7 @@ int main(int argc, char** argv) {
 
     rad::fleet::FleetConfig fleet;
     if (rad::fleet::load(path, &fleet) != RAD_OK) return 2;
+#endif
     if (fleet.log_set) rad::log_set_level(fleet.log);
 
     /* Keys the file may set that this build does not act on yet are refused rather than

@@ -8,11 +8,19 @@
  * meta.name tokens -- NEVER by host filesystem paths!).
  *
  * Strictly enforces:
- *   1. Verified-Only i8 KV Promotion: kv_cache_dtype="i8" is ONLY active when
- *      kv_test_status == KvTestStatus::VerifiedI8 (backed by True-BF16 KLD + long-context
- *      NIAH verification). KV-sensitive models (e.g. Inkling-2) are explicitly pinned to
- *      lossless "bf16" (PinnedBf16Sensitive); all untested/unknown models safely default
- *      to lossless "bf16" (UntestedSafeBf16).
+ *   1. Verified-Only KV Promotion:
+ *      - kv_cache_dtype="i8" is ONLY active when kv_test_status == KvTestStatus::VerifiedI8
+ *        (or as fallback from VerifiedI6r/VerifiedI4rTight) and the backend supports i8 KV.
+ *      - kv_cache_dtype="fp8" is ONLY active when kv_test_status == KvTestStatus::VerifiedFp8
+ *        and the loaded plugin advertises kv_fp8_ok.
+ *      - kv_cache_dtype="i6r" / tight-VRAM "i4r" are ONLY active when
+ *        kv_test_status == KvTestStatus::VerifiedI6r (with optional allow_tight_vram_i4r) AND
+ *        the model geometry & backend support rotated i6r/i4r KV (automatically falling back
+ *        to i8 -> bf16 when unsupported, e.g. on Blackwell libbw or other geometries).
+ *      Each verified tier is backed by empirical KLD + long-context RULER/NIAH + disjoint dev
+ *      verification. KV-sensitive models (e.g. Inkling-2) are explicitly pinned to lossless
+ *      "bf16" (PinnedBf16Sensitive); all untested/unknown models safely default to lossless
+ *      "bf16" (UntestedSafeBf16).
  *   2. Exact 4-tier sampling precedence:
  *        API Request Parameter (e.g. JSON "temperature": 0.0)
  *          > Explicit Server Config (--temp/--top-p/--top-k/--presence-penalty,
@@ -39,7 +47,10 @@ namespace rad::omni {
 enum class KvTestStatus : uint8_t {
     UntestedSafeBf16    = 0,  /* "untested-safe-bf16"    -- untested on True-BF16 KLD; safe bf16 */
     PinnedBf16Sensitive = 1,  /* "pinned-bf16-sensitive" -- empirically KV-quant sensitive; bf16 */
-    VerifiedI8          = 2,  /* "verified-i8"           -- empirically KLD + NIAH verified for i8 */
+    VerifiedI8          = 2,  /* "verified-i8"           -- empirically KLD + NIAH/RULER verified for i8 */
+    VerifiedFp8         = 3,  /* "verified-fp8"          -- empirically RULER + dev verified for native E4M3 fp8 */
+    VerifiedI6r         = 4,  /* "verified-i6r"          -- empirically KLD + RULER + dev verified for rotated i6r (fallback i8 -> bf16) */
+    VerifiedI4rTight    = 5,  /* "verified-i4r-tight"    -- empirically verified tight-VRAM rotated i4r upgrade (fallback i6r -> i8 -> bf16) */
 };
 
 const char* kv_test_status_name(KvTestStatus s);
@@ -58,8 +69,9 @@ struct ModelSamplingDefaults {
 };
 
 enum class ModelDraftPolicy : uint8_t {
-    None      = 0,  /* no model-specific draft auto-policy */
-    Qwen4Auto = 1,  /* DFlash2 -> d=7 adaptive (draft-depth-load=off); serial MTP -> d=2 + suffix:6 */
+    None            = 0,  /* no model-specific draft auto-policy */
+    Qwen4Auto       = 1,  /* DFlash2 -> d=7 adaptive (draft-depth-load=off); serial MTP -> d=2 + suffix:6 */
+    MuseBlockVerify = 2,  /* DFlash2 -> lossless draft-coupling=on + draft-verify=block */
 };
 
 struct ModelDefaultProfile {
@@ -69,7 +81,7 @@ struct ModelDefaultProfile {
     std::vector<std::string> match_tokens;      /* non-path lowercase name-token fallbacks */
 
     /* Empirically verified KV cache policy */
-    std::optional<std::string> kv_cache_dtype;  /* "i8" ONLY for VerifiedI8; "bf16" for PinnedBf16Sensitive; nullopt -> safe bf16 */
+    std::optional<std::string> kv_cache_dtype;  /* "i8" for VerifiedI8; "fp8" for VerifiedFp8; "i6r" for VerifiedI6r; "bf16" for PinnedBf16Sensitive; nullopt -> safe bf16 */
     KvTestStatus               kv_test_status = KvTestStatus::UntestedSafeBf16;
     std::string                kv_evidence;
 
@@ -80,17 +92,40 @@ struct ModelDefaultProfile {
     /* Per-model drafting policy */
     ModelDraftPolicy           draft_policy = ModelDraftPolicy::None;
     std::string                draft_evidence;
+
+    /* Optional geometry specialization & VRAM-tiered rotated KV guards (OMNI-ONLY v3.1.0). */
+    std::vector<int64_t>       match_gqa;                      /* non-empty => match only when effective per-rank GQA is listed (e.g. {6, 12} for Flash-Next) */
+    bool                       allow_tight_vram_i4r = false;   /* true => promote VerifiedI6r -> i4r on <=18 GiB cards or 32 GB tp=1 cards with <6 GiB post-weight KV headroom */
+    bool                       kv_i6r_requires_h256_gqa6_12 = false; /* true => i6r/i4r gated on exact head_dim==256 && (gqa==6 || gqa==12), falling back to i8 -> bf16 */
 };
 
 /* Static read-only registry of all known Wave-2 per-model profiles. */
 const std::vector<ModelDefaultProfile>& model_default_profiles();
 
-/* Deterministic lookup by canonical metadata (`meta.arch_id`, optional non-path `meta.name`).
+/* Compute effective per-rank GQA ratio matching `arch/common/rad_arch.h::geom_from()` across
+ * TP replication (e.g. Flash-Next 24/2 -> 12 at TP=1/2, 6 at TP=4, 3 at TP=8; Qwen3.8-27B
+ * 24/4 -> 6 at TP=1/2/4; Qwen4-35B-A3B 16/2 -> 8 at TP=1/2, 4 at TP=4). Returns 0 if unknown. */
+inline int64_t effective_model_gqa(int64_t n_head_all, int64_t n_head_kv_all, int tp) {
+    if (n_head_all <= 0) return 0;
+    const int64_t kv_all = (n_head_kv_all > 0) ? n_head_kv_all : n_head_all;
+    int64_t aw = (tp > 0) ? (int64_t) tp : 1;
+    if (aw > kv_all && (aw % kv_all) != 0) aw = kv_all * (aw / kv_all);
+    if (aw < 1) aw = 1;
+    if (aw <= kv_all) {
+        return (n_head_all % kv_all == 0) ? (n_head_all / kv_all) : 0;
+    }
+    return (n_head_all % aw == 0) ? (n_head_all / aw) : 0;
+}
+
+/* Deterministic lookup by canonical metadata (`meta.arch_id`, optional non-path `meta.name`,
+ * and optional effective per-rank `gqa` for architectures shared by distinct models such as
+ * Qwen3.8-Flash-Next vs Qwen4-35B-A3B under `qwen4exp`).
  * Exact `arch_id` match takes priority over normalized name-token fallback.
  * Filesystem-looking `model_name` inputs are rejected for token matching so host paths
  * can never influence profile selection. Returns nullptr when no profile matches. */
 const ModelDefaultProfile* match_model_profile(const std::string& model_arch,
-                                               const std::string& model_name = "");
+                                               const std::string& model_name = "",
+                                               int64_t gqa = 0);
 
 /* Pure-CPU sampling precedence resolver shared by Engine::resolve_sampling_defaults() and
  * resolve_auto_defaults():

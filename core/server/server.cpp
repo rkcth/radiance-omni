@@ -56,6 +56,7 @@ Server::Server(const Deps& d, const ServerOptions& o)
     lim_.default_thinking_budget = opt_.default_thinking_budget;
     lim_.reasoning_effort_budgets = opt_.reasoning_effort_budgets;
     lim_.default_sampling = opt_.default_sampling;
+    lim_.server_sampling_explicit_mask = opt_.server_sampling_explicit_mask;
     lim_.default_dry_breakers_set = opt_.default_dry_breakers_set;
     lim_.default_template_kwargs = opt_.default_template_kwargs;
     lim_.reasoning_effort_map = opt_.reasoning_effort_map;
@@ -111,6 +112,35 @@ bool Server::has_readonly_access(const HttpRequest& req) const {
     if (has_admin_access(req)) return true;
     if (!opt_.api_key.empty() && !opt_.dashboard_readonly_remote) return false;
     return local_operator_readonly(req);
+}
+
+/* OMNI-ONLY: Shared resolution of opt-in Client-Tools Neutral Pass-Through
+ * (`--hats-tools-neutral on`) and non-tool Guard 1 suppression (grammar/JSON-schema/FIM),
+ * used identically by both `Server::submit_all()` and TTC route suppression in `Server::serve()`.
+ * When `--hats-tools-neutral` is off (the default), client `tools` and `client_tool_history`
+ * NEVER suppress CAST steering or per-route sampling even if the `.hats` manifest sets
+ * `suppress_steer_on_tools = true`. */
+static void resolve_cast_tool_suppression(const OaiRequest& r, const Deps& deps,
+                                          bool* out_tools_neutral,
+                                          bool* out_non_tool_suppress) {
+    auto is_auto_cvec_alias = [](const std::string& nm) {
+        return nm.empty() || nm == kCvecAutoSlot || nm == kCvecDefaultSlot ||
+               nm == kCvecAutoUncensoredSlot;
+    };
+    const bool has_explicit_named_cvec =
+        !is_auto_cvec_alias(r.control_vector_name) ||
+        !is_auto_cvec_alias(r.control_vector_name2) ||
+        !is_auto_cvec_alias(r.control_vector_name3);
+    const bool tools_neutral_enabled =
+        deps.control_vector.hats_tools_neutral &&
+        deps.control_vector.hats_tools_neutral();
+    const bool has_client_tools_or_history =
+        r.client_tools_present || r.client_tool_history_present;
+    *out_tools_neutral =
+        has_client_tools_or_history && r.control_vector != 0 && !has_explicit_named_cvec &&
+        tools_neutral_enabled;
+    *out_non_tool_suppress =
+        r.cast_suppress_steer || (!r.sp.grammar.empty() && !r.tools_present);
 }
 
 HttpResponse Server::forbidden_admin(const HttpRequest& req, const char* default_msg) {
@@ -793,6 +823,20 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
         }
     }
 
+    bool tools_neutral = false;
+    bool non_tool_suppress = false;
+    resolve_cast_tool_suppression(r, deps_, &tools_neutral, &non_tool_suppress);
+    const bool effective_cast_suppress_steer = non_tool_suppress || tools_neutral;
+    const uint8_t req_explicit_mask =
+        r.sampling_explicit_mask | lim_.server_sampling_explicit_mask;
+    SamplingParams effective_sp = r.sp;
+    if (tools_neutral) {
+        SamplingParams cand = effective_sp;
+        if (hats_apply_tools_neutral_sampling(&cand, opt_.omni_profile_id, req_explicit_mask)) {
+            if (deps_.sched->admit(cand, nullptr) == RAD_OK) effective_sp = std::move(cand);
+        }
+    }
+
     int idx = 0;
     std::vector<Request> rqs;
     rqs.reserve(r.prompts.size() * (size_t)r.n);
@@ -838,9 +882,11 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
 
             Request rq;
             rq.prompt = r.prompts[p].tokens;
-            rq.sp = r.sp;
+            rq.sp = effective_sp;
             rq.sp.use_control_vector = manual_on;
             rq.use_cast = use_cast;
+            rq.sampling_explicit_mask = req_explicit_mask;
+            rq.cast_tools_neutral = tools_neutral;
             rq.npack_req_explicit = true;
             rq.npack_req_mask     = npack_req_mask;
             rq.npack_salt         = npack_salt;
@@ -849,7 +895,7 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
             rq.coproc_enable       = (r.coproc_mode > 0);
             rq.coproc_tags         = r.coproc_tags;
             rq.coproc_tenant       = r.npack_project;
-            rq.cast_suppress_steer = r.cast_suppress_steer || !r.sp.grammar.empty();
+            rq.cast_suppress_steer = effective_cast_suppress_steer;
             rq.cast_turn_ctx = r.cast_turn_ctx;
             rq.cast_last_user_hash = r.cast_last_user_hash;
             rq.cast_last_user_end_tok = r.cast_last_user_end_tok;
@@ -914,6 +960,9 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
             }
             rq.session_label = r.session_label;
             rq.reasoning_effort = r.reasoning_effort;
+            rq.reasoning_effort_explicit = r.reasoning_effort_explicit;
+            rq.max_tokens_explicit = r.max_tokens_explicit;
+            rq.cvec_explicit_off = (r.control_vector == 0);
             rq.lora_slot = lora_slot;
             rq.lora_uid = lora_uid;
             rq.parcel_in = parcel;
@@ -2482,6 +2531,8 @@ int Server::ttc_start_judge(const OaiRequest& r, TtcMode mode,
         budget = std::min<int64_t>(budget, room);
     }
     judge_req->max_tokens = (int32_t) budget;
+    judge_req->max_tokens_explicit = true;
+    judge_req->reasoning_effort_explicit = false;
     judge_req->prompts.push_back(std::move(pi));
 
     return submit_all(*judge_req, judge_gens, err);
@@ -2576,6 +2627,8 @@ int Server::ttc_start_patch(const OaiRequest& r, std::string_view route_name,
         budget = std::min<int64_t>(budget, room);
     }
     patch_req->max_tokens = (int32_t) budget;
+    patch_req->max_tokens_explicit = true;
+    patch_req->reasoning_effort_explicit = false;
     patch_req->prompts.push_back(std::move(pi));
 
     return submit_all(*patch_req, patch_gens, err);
@@ -2761,6 +2814,7 @@ int Server::ttc_start_refine(const OaiRequest& r, std::string_view route_name,
         budget = std::min<int64_t>(budget, room);
     }
     refine_req->max_tokens = (int32_t) budget;
+    refine_req->max_tokens_explicit = true;
     refine_req->cast_suppress_steer = r.cast_suppress_steer || !refine_req->sp.grammar.empty();
     refine_req->prompts.push_back(std::move(pi));
 
@@ -4004,10 +4058,14 @@ HttpResponse Server::serve(const HttpRequest& req, OaiRequest& r) {
                          r.ttc_user_prompt, sm, in_flight_.load(std::memory_order_relaxed));
     }
 
+    bool tools_neutral_suppresses_route = false;
+    bool non_tool_suppress = false;
+    resolve_cast_tool_suppression(r, deps_, &tools_neutral_suppresses_route, &non_tool_suppress);
     const bool guard1_suppresses_route =
-        (r.cast_suppress_steer || !r.sp.grammar.empty()) &&
-        (deps_.control_vector.cast_suppress_steer_on_tools &&
-         deps_.control_vector.cast_suppress_steer_on_tools());
+        tools_neutral_suppresses_route ||
+        (non_tool_suppress &&
+         (deps_.control_vector.cast_suppress_steer_on_tools &&
+          deps_.control_vector.cast_suppress_steer_on_tools()));
     if (tr.active()) {
         if (tr.route_coupled && !guard1_suppresses_route) {
             if (auto no = admit(1, req.peer, r.shape, "n")) return *no;

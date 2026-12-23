@@ -289,6 +289,12 @@ void r4d_ar_hc_write(long peer_scratch, long my_scratch, long peer_flags, long m
                      long hc, long irow, long hrow, long stream, long nblocks, long nthreads,
                      long drain, long acq, long gate, long gate_ctr, long stage = 0,
                      long chain = 0, long coded = 0);
+void r4d_ar_wres_write(long peer_scratch, long my_scratch, long peer_flags, long my_flags,
+                       long seq_ctrs, long slot_stride16, long u, long u2, long wl, long rl,
+                       long s_buf, long M, long n, long ns, long sld, long wbf16, long wst,
+                       long rbf16, long rst, double mf, long stream, long nblocks, long nthreads,
+                       long drain, long acq, long gate, long gate_ctr, long stage = 0,
+                       long chain = 0, long coded = 0);
 int  r4d_ar_coded2_ok(long n16, long slot_stride16, long stage);
 // Bytes a slot must have for the coded form of any message of up to n16 16-byte words.
 long r4d_ar_coded2_bytes(long n16);
@@ -763,6 +769,18 @@ int  r4d_ar_rmsnorm_had_quant_i8g(long peer_scratch, long my_scratch, long peer_
                                   int nblocks, int nthreads, int drain, int acq, int wire,
                                   long loc_pack, long loc_scale_off, long stage = 0,
                                   int group = 128, int chain = 0, long wp = 0);
+int  r4d_ar_gather_rmsnorm_had_quant_i8g(long peer_scratch, long my_scratch, long peer_flags,
+                                         long my_flags, long seq_ctrs, long slot_stride16,
+                                         long ye, long ew, long sorted_or_inv, long w,
+                                         long q, long s, long y, long x_out,
+                                         int M, int n, int top_k, float eps, float wadd,
+                                         int w_f32, int ew_f32, int inv_given,
+                                         int ye_ld, int ew_ld, int y_ld, int x_ld,
+                                         int q_ld, int s_ld, long stream, int nblocks,
+                                         int nthreads, int drain, int acq, long inv_scratch,
+                                         long ring_scratch, long ring_bytes, long stage = 0,
+                                         int group = 128, int chain = 0, long gate = 0,
+                                         long gate_ctr = 0, int coded = 0);
 // And with no quantiser (ar_rmsnorm): the reduction, the residual add and the norm into `y`
 // (required), bf16 only, both wires (`wire` 0 exact or 6 rotated 6-bit), no post-norm. `chain`:
 // the chained form at the decode width (1024 threads), as r4d_ar_rmsnorm_had_quant_i8g's.

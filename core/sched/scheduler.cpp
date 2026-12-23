@@ -1,6 +1,7 @@
 /* scheduler.cpp -- one decision per step. See scheduler.h for the shape and spec §7.1 for why.
  */
 #include "scheduler.h"
+#include "rad_gdn_anchor.h"
 #include "cvec.h"
 #include "npack_runtime.h"
 #include "mem/parcel.h"
@@ -14,6 +15,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <numeric>
 #include <string>
 
@@ -184,6 +186,28 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
      * must use the resolved interval, never the raw flag, so chunks split in one place. */
     if (geo) geo_ = *geo;
     else RAD_TRY(chunk_geometry_resolve(prog, cfg, &geo_));
+
+    /* A verify of more rows than an anchor-form state keeps replay records for is not served:
+     * the recurrent kernel leaves such a sequence's state and output unwritten. Every chain draft
+     * is cut to fit (the step's window, below), and the cut is said once here. */
+    verify_rows_ = RAD_SCHED_MAX_SPEC + 1;
+    for (const OpInfo& o : prog.ops) {
+        if (o.optional_declined || o.lora_declined) continue;
+        if (o.op.rfind("gdn_", 0) != 0) continue;
+        const char* form = o.base.get_s("state_form");
+        long long hk = 0, hv = 0;
+        if (!form || std::strcmp(form, "anchor") != 0 || !o.base.get_i("head_k", &hk) ||
+            !o.base.get_i("head_v", &hv))
+            continue;
+        const int64_t tmax = rad_gdn_anchor_tmax(hk, hv);
+        if (tmax > 0 && tmax < verify_rows_) verify_rows_ = (int)tmax;
+    }
+    const int req_spec = std::max(cfg_.n_spec, cfg_.draft_suffix ? cfg_.draft_suffix_max : 0);
+    if (req_spec + 1 > verify_rows_)
+        RAD_WARN("speculation: a gated-delta-net state keeps replay records for %d verified row(s) "
+                 "a sequence (abi/rad_gdn_anchor.h), so a step verifies at most %d draft(s); the "
+                 "window of %d (--num-speculative-tokens, --draft-suffix-max) is cut to that",
+                 verify_rows_, verify_rows_ - 1, req_spec);
 
     kvgeom_ = KVGeom::of(prog.kv_groups);
     for (size_t i = 0; i < kvgeom_.g.size(); ++i) {
@@ -929,6 +953,32 @@ bool Scheduler::committed_seq(uint64_t seq, uint64_t* n_out, bool* live) const {
     return false;
 }
 
+bool Scheduler::copy_output_tail(uint64_t id, size_t from, std::vector<int32_t>* out,
+                                 size_t* out_total) const {
+    if (out) out->clear();
+    if (out_total) *out_total = 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = by_id_.find(id);
+    if (it == by_id_.end()) return false;
+    const SchedReq& s = *reqs_[(size_t)it->second];
+    if (!s.req || s.req->state != ReqState::Running) return false;
+    const auto& o = s.req->output;
+    if (out_total) *out_total = o.size();
+    if (out && from < o.size()) {
+        out->assign(o.begin() + (std::ptrdiff_t)from, o.end());
+    }
+    return true;
+}
+
+bool Scheduler::seq_owns_card(uint64_t id, int32_t card) const {
+    if (card < 0) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = by_id_.find(id);
+    if (it == by_id_.end()) return false;
+    const SchedReq& s = *reqs_[(size_t)it->second];
+    return s.req && s.req->state == ReqState::Running && s.card == card;
+}
+
 int Scheduler::set_draft(uint64_t id, const int32_t* tokens, int n, const int32_t* parents) {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = by_id_.find(id);
@@ -1145,6 +1195,11 @@ void Scheduler::resolve_decode_draft_locked(SchedReq& s, Request& r, int depth) 
         }
     }
     if (!ngram && !gjump && s.n_draft > cap) s.n_draft = cap;
+    /* A chain never verifies more rows than the program serves (verify_rows_). Use the exact same
+     * pure-tree predicate as peek_decode_draft_want_locked so tree-mode requests drafting via
+     * ngram/suffix/gjump are also capped to verify_rows_ - 1. */
+    const bool tree_step = (!ngram && !suffix && !gjump) && s.draft_tree;
+    if (!tree_step && s.n_draft > verify_rows_ - 1) s.n_draft = verify_rows_ - 1;
     s.draft_ngram = ngram;
     s.draft_suffix = suffix;
     /* No verified position at or past the context end: nothing past ctx_limit_ - 1 has a
@@ -1250,6 +1305,8 @@ int Scheduler::peek_decode_draft_want_locked(SchedReq& s, const Request& r, int 
         }
     }
     if (!ngram && !gjump && n > cap) n = cap;
+    const bool dtree_peek = (!ngram && !suffix && !gjump) && s.draft_tree;
+    if (!dtree_peek && n > verify_rows_ - 1) n = verify_rows_ - 1;
     const int64_t spare = ctx_limit_ - 1 - (int64_t)r.n_computed;
     if (ctx_limit_ > 0 && n > spare) n = spare > 0 ? (int32_t)spare : 0;
 #ifdef RAD_OMNI_ONLY
@@ -1833,6 +1890,29 @@ int Scheduler::fail_prefilling(const char* why) {
     return n;
 }
 
+int Scheduler::fail_media_item(const mm::Item* item, int status, const char* why) {
+    if (!item) return 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    int n = 0;
+    for (auto& sp : reqs_) {
+        if (!sp || !sp->req || !sp->req->media) continue;
+        SchedReq& s = *sp;
+        if (s.req->state != ReqState::Running && s.req->state != ReqState::Preempted &&
+            s.req->state != ReqState::Waiting)
+            continue;
+        bool owns = false;
+        for (const mm::Placed& p : s.req->media->items)
+            if (p.item.get() == item) { owns = true; break; }
+        if (!owns) continue;
+        const bool in_flight = in_step(s) || block_holds(s.req->id) || s.export_busy();
+        close_request(s, ReqState::Failed, "media_error", in_flight,
+                      /*publish=*/false, status < 0 ? status : RAD_E_INVAL,
+                      why ? why : "media item cannot be encoded");
+        ++n;
+    }
+    return n;
+}
+
 int Scheduler::cancel(uint64_t id) {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = by_id_.find(id);
@@ -1945,6 +2025,28 @@ void Scheduler::publish_cast_route(uint64_t req_id, int32_t route) {
         s.req->state == ReqState::Failed)
         return;
     server::sink_cast_route(s.req->sink, route);
+}
+
+bool Scheduler::apply_cast_route_sampling(
+    uint64_t req_id, int32_t route, const ControlVector& cv,
+    const std::string& profile_id, bool route_sampling_enabled,
+    const std::function<bool(const SamplingParams&)>& admit_fn,
+    SamplingParams* applied_out) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = by_id_.find(req_id);
+    if (it == by_id_.end()) return false;
+    const int32_t slot = it->second;
+    if (slot < 0 || (size_t)slot >= reqs_.size() || !reqs_[(size_t)slot]) return false;
+    SchedReq& s = *reqs_[(size_t)slot];
+    if (!s.req) return false;
+    if (s.req->state == ReqState::Finished ||
+        s.req->state == ReqState::Cancelled ||
+        s.req->state == ReqState::Failed)
+        return false;
+    const bool changed = hats_apply_latched_route_to_request(
+        s.req.get(), cv, profile_id, route, route_sampling_enabled, admit_fn);
+    if (changed && applied_out) *applied_out = s.req->sp;
+    return changed;
 }
 
 void Scheduler::take_completed(std::vector<uint64_t>* out) {
@@ -2209,7 +2311,8 @@ int Scheduler::suffix_propose(SchedReq& s, int32_t* out, int* match) {
     const TokenSeq seq = history_of(r);
     const SuffixIndex::Out o =
         s.suffix_ix.propose(seq, r.id, cfg_.draft_suffix_min_match,
-                            std::min(cfg_.draft_suffix_max, (int)RAD_SCHED_MAX_SPEC),
+                            std::min({ cfg_.draft_suffix_max, (int)RAD_SCHED_MAX_SPEC,
+                                       verify_rows_ - 1 }),
                             cfg_.draft_suffix_min_score, out);
     if (match && o.n > 0) *match = o.match;
     return o.n;
@@ -2325,9 +2428,12 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
          * then read QSA's selection, which below the exactness bound holds the same keys as the
          * dense pass (summed in another order). */
         int64_t far = next;
-        if (geo_.span > 1 && span_now_ && n_computed % I == 0 &&
-            (n_computed >= I || cfg_.prefill_span_first))
-            far = n_computed + geo_.span * I;
+        if (geo_.span > 1 && span_now_ && next < INT64_MAX) {
+            if (n_computed % I == 0 && (n_computed >= I || cfg_.prefill_span_first))
+                far = n_computed + geo_.span * I;
+            else if (!geo_.exact && n_computed >= I && n_computed % I != 0)
+                far = next + (geo_.span - 1) * I;
+        }
         if (n_computed + want > far)
             want = far - n_computed;
         else if (n_computed + want > next && n_computed + want < n_target)
@@ -2770,7 +2876,8 @@ float Scheduler::cached_kv_utilisation() const {
 bool Scheduler::media_ready_for_hit(const Request& r, int32_t hit) const {
     if (!r.media) return true;
     const mm::PromptMedia& pm = *r.media;
-    const int32_t safe_hit = hit > 0 ? media_prefix_safe_reuse(pm, hit) : 0;
+    const int32_t safe_hit =
+        (cfg_.prefix_cache_media_skip && hit > 0) ? media_prefix_safe_reuse(pm, hit) : 0;
     for (size_t pi = 0; pi < pm.items.size(); ++pi) {
         const mm::Item* it = pm.items[pi].item.get();
         if (!it || it->encoded) continue;
@@ -2946,7 +3053,8 @@ int64_t Scheduler::sibling_shared_prefix(SchedReq& a, SchedReq& b, int64_t align
         ra.npack_salt != rb.npack_salt || ra.npack_req_mask != rb.npack_req_mask ||
         ra.npack_req_explicit != rb.npack_req_explicit ||
         ra.sp.use_control_vector != rb.sp.use_control_vector ||
-        ra.use_cast != rb.use_cast || ra.cast_suppress_steer != rb.cast_suppress_steer)
+        ra.use_cast != rb.use_cast || ra.cast_suppress_steer != rb.cast_suppress_steer ||
+        ra.cast_tools_neutral != rb.cast_tools_neutral)
         return 0;
     const int64_t lim = std::min((int64_t)ra.prompt.size(), (int64_t)rb.prompt.size()) - 1;
     const int64_t max_pos = (lim / align) * align;
@@ -4677,7 +4785,8 @@ const RadBatch* Scheduler::step(int* status) {
              * cached images are never re-encoded. */
             if (s.req->media) {
                 if (media_waiting_queued(s)) { ++at; continue; }
-                if (!(cfg_.prefix_cache && pc_ && media_has_skippable_span(*s.req)) &&
+                if (!(cfg_.prefix_cache && cfg_.prefix_cache_media_skip && pc_ &&
+                      media_has_skippable_span(*s.req)) &&
                     !media_ready(s, s.req->n_computed)) {
                     ++at;
                     continue;
@@ -5322,7 +5431,7 @@ bool Scheduler::media_ready(SchedReq& s, int64_t n_computed) {
         if (!p.item) continue;
         mm::Item& it = *p.item;
         if (it.encoded) continue;
-        if (media_item_covered(pm, pi, n_computed)) continue;
+        if (cfg_.prefix_cache_media_skip && media_item_covered(pm, pi, n_computed)) continue;
         if (!it.queued && enc_cache_ && prog_) {
             const bool audio = it.kind == mm::Kind::Audio;
             const RadEncoderDecl& enc = audio ? prog_->audio_encoder : prog_->encoder;

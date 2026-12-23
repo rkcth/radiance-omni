@@ -1,0 +1,42 @@
+# nemotron-3.5-embed-8b-ktq.recipe -- Nemotron-3.5-Embed-8B / Nemotron-3.5-Rerank-8B (and 1B) KTQ.
+#
+#   python3 -B -I tools/ktq_level_stamp.py <level>        # once, before converting
+#   rad-convert <checkpoint> \
+#       --recipe plugins/ktquant/recipes/nemotron-3.5-embed-8b-ktq.recipe \
+#       --set quantization_config.quant_method=ktq \
+#       --max-ctx 32768 --max-spec 0 -o nemotron-3.5-embed-8b-ktq.rad
+#
+# Quantized as ktqi (codebook mad, from <level>):
+# - All 34 Ministral3 trunk projections (attn_q, attn_k, attn_v, attn_o, ffn_gate_up, ffn_down).
+# Kept in BF16 from the checkpoint:
+# - token_embd.weight (supports embedding-placement: ram for 0 GiB VRAM), norms, score.weight
+#   (Rerank only), and the 24-layer Pixtral vision tower + Mistral3 multimodal projector (v.*).
+
+# -- KTQ trunk attention and dense MLP (from <level>)
+blk.*.attn_q.weight              ktqi  src=<level> codebook=mad
+blk.*.attn_k.weight              ktqi  src=<level> codebook=mad
+blk.*.attn_v.weight              ktqi  src=<level> codebook=mad
+blk.*.attn_o.weight              ktqi  src=<level> codebook=mad
+blk.*.ffn_gate_up.weight         ktqi  src=<level> codebook=mad
+blk.*.ffn_down.weight            ktqi  src=<level> codebook=mad
+
+# -- BF16 embeddings, norms, and optional Rerank score head
+token_embd.weight                cast  dtype=bf16
+output_norm.weight               cast  dtype=bf16
+score.weight                     cast  dtype=bf16
+blk.*.attn_norm.weight           cast  dtype=bf16
+blk.*.ffn_norm.weight            cast  dtype=bf16
+
+# -- BF16 Pixtral vision tower and Mistral3 multimodal projector (pixtral.h)
+v.patch.weight                   cast  dtype=bf16
+v.pre.weight                     cast  dtype=bf16
+v.post.weight                    cast  dtype=bf16
+v.merger.weight                  cast  dtype=bf16
+v.linear1.weight                 cast  dtype=bf16
+v.linear2.weight                 cast  dtype=bf16
+v.blk.*.n1.weight                cast  dtype=bf16
+v.blk.*.n2.weight                cast  dtype=bf16
+v.blk.*.qkv.weight               cast  dtype=bf16
+v.blk.*.out.weight               cast  dtype=bf16
+v.blk.*.gate_up.weight           cast  dtype=bf16
+v.blk.*.down.weight              cast  dtype=bf16

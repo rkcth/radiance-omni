@@ -283,6 +283,30 @@ static int row_unary(const RadTensor* X, const RadTensor* Y, int64_t n, RowFn&& 
     return RAD_OK;
 }
 
+AVX_KERNEL(relu2_clamped) {
+    if (a->n_t < 2 || !a->t[0].data || !a->t[1].data) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *y = &a->t[1];
+    const int64_t n = p_int(a, "n", numel(y));
+    const float limit = p_f32(a, "limit", 0.0f);
+    const bool rnd = p_int(a, "round", 0) != 0;
+    if (n <= 0 || !std::isfinite(limit) || !(limit > 0.0f)) return RAD_E_SHAPE;
+    const int64_t rows = rows_of(y, n);
+    if (rows <= 0 || numel(x) < rows * n) return RAD_E_SHAPE;
+
+    AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
+    for (int64_t r = 0; r < rows; ++r) {
+        const int64_t xb = rowoff(x, r, n), yb = rowoff(y, r, n);
+        const int64_t xs = laststride(x), ys = laststride(y);
+        for (int64_t i = 0; i < n; ++i) {
+            float t = limit * std::tanh(ldt(x, xb + i * xs) / limit);
+            if (rnd) t = narrow1(y->dtype, t);
+            if (!(t >= 0.0f) && !std::isnan(t)) t = 0.0f;
+            stt(y, yb + i * ys, t * t);
+        }
+    }
+    return RAD_OK;
+}
+
 AVX_KERNEL(relu) {
     if (!rad_args_have(a, 2)) return RAD_E_INVAL;
     const RadTensor *X = &a->t[0], *Y = &a->t[1];

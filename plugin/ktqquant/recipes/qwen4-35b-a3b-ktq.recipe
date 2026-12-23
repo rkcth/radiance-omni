@@ -1,0 +1,108 @@
+# qwen4-35b-a3b-ktq.recipe -- Qwen/Qwen4-35B-A3B (rev 849378c8) as the routed qwen4moe
+# KTQ build over an exllamav3 output level <level>.
+#
+# Imports KTQ (codebook mad) trellises for trunk attention/GDN linears, all routed experts
+# (40 trunk layers + MTP layer blk.40), shared experts, and lm_head. Preserves BF16 HyperConn
+# mixers, QSA indexers, PLE (layer 1 n-gram table + projections + conv1d), MTP fc/norms, and
+# the 27-block BF16 vision/video tower.
+#
+# Note on tokenizer: Qwen/Qwen4-35B-A3B ships tiktoken.model at root and HF-compatible files
+# under tokenizer-compat/. Pass --tokenizer and --chat-template to rad-convert:
+#
+#   python3 tools/ktq_level_stamp.py <level>
+#   rad-convert <checkpoint> \
+#       --recipe plugins/ktquant/recipes/qwen4-35b-a3b-ktq.recipe \
+#       --tokenizer <checkpoint>/tokenizer-compat/tokenizer.json \
+#       --chat-template <checkpoint>/tokenizer-compat/chat_template.jinja \
+#       --set quantization_config.quant_method=ktq \
+#       -o qwen4-35b-a3b-ktq.rad
+#
+# First match wins; any weight not named below stays in the dtype declared by the plugin.
+
+# -- Trunk attention and GDN linears (40 layers + MTP virtual layer blk.40).
+#    GDN in_proj_a / in_proj_b are [32, 2048] (not divisible by 128) and stay BF16.
+#    For a level quantized with mtp_bits=0, prepend `cast dtype=bf16` rules for blk.40
+#    (attn_{qg,k,v,output}, ffn_{gate_up,down}_exps.*, ffn_{gate_up,down}_shexp) above here.
+blk.*.attn_qg.weight             ktqi  src=<level> codebook=mad
+blk.*.attn_k.weight              ktqi  src=<level> codebook=mad
+blk.*.attn_v.weight              ktqi  src=<level> codebook=mad
+blk.*.attn_output.weight         ktqi  src=<level> codebook=mad
+blk.*.ssm_qkv.weight             ktqi  src=<level> codebook=mad
+blk.*.ssm_z.weight               ktqi  src=<level> codebook=mad
+blk.*.ssm_out.weight             ktqi  src=<level> codebook=mad
+
+# -- Routed MoE experts (256 experts x 40 trunk layers + MTP blk.40).
+blk.*.ffn_gate_up_exps.*.weight  ktqi  src=<level> codebook=mad
+blk.*.ffn_down_exps.*.weight     ktqi  src=<level> codebook=mad
+
+# -- Shared experts (KTQ from <level>; switch to `cast dtype=bf16` to keep BF16).
+blk.*.ffn_gate_up_shexp.weight   ktqi  src=<level> codebook=mad
+blk.*.ffn_down_shexp.weight      ktqi  src=<level> codebook=mad
+
+# -- Output head (KTQ, e.g. K8 from <level>; switch to `cast dtype=bf16` to keep BF16).
+output.weight                    ktqi  src=<level> codebook=mad
+
+# -- HyperConn (GatedResidual) mixers: trunk, output_hc, and MTP.
+*_hc_norm.weight                 cast   dtype=f32
+*_hc_down.weight                 cast   dtype=bf16
+*_hc_up.weight                   cast   dtype=bf16
+*_hc_inject.weight               cast   dtype=bf16
+
+# -- QSA sparse block indexers (trunk full-attention layers + MTP blk.40).
+blk.*.qsa_qk.weight              cast   dtype=bf16
+blk.*.qsa_q_norm.weight          cast   dtype=f32
+blk.*.qsa_k_norm.weight          cast   dtype=f32
+
+# -- PLE (Per-Layer Embedding on 0-indexed layer 1, 1-indexed ple_layer_ids=[2]).
+#    FP8 E4M3 with Alibaba's fixed global scale 0x3ba8 (0.005126953125) halves ple_ngram
+#    from 38.15 GiB (BF16) to 19.07 GiB so `ngram-placement: ram` stays resident in pinned
+#    host RAM with zero KL degradation. Switch back to `cast dtype=bf16` for BF16 PLE.
+blk.*.ple_ngram.weight           rtn    codes=fp8_e4m3 block=*x* scale=bf16 rule=fixed scale_value=0.005126953125
+blk.*.ple_key.weight             cast   dtype=bf16
+blk.*.ple_value.weight           cast   dtype=bf16
+blk.*.ple_norm_key.weight        cast   dtype=f32
+blk.*.ple_norm_query.weight      cast   dtype=f32
+blk.*.ple_norm_conv.weight       cast   dtype=f32
+blk.*.ple_conv.weight            cast   dtype=bf16
+
+# -- MTP root projections and norms (fc_hidden / fc_embedding must be BF16 or FP8 E4M3).
+mtp.fc_hidden.weight             cast   dtype=bf16
+mtp.fc_embedding.weight          cast   dtype=bf16
+mtp.pre_fc_norm_hidden.weight    cast   dtype=f32
+mtp.pre_fc_norm_embedding.weight cast   dtype=f32
+
+# -- Plain trunk weights: norms, GDN small tensors, router, shared gate, token embeddings.
+blk.*.attn_q_norm.weight         cast   dtype=f32
+blk.*.attn_k_norm.weight         cast   dtype=f32
+blk.*.ssm_norm.weight            cast   dtype=f32
+blk.*.ssm_conv1d.weight          cast   dtype=bf16
+blk.*.ssm_a_log                  cast   dtype=f32
+blk.*.ssm_dt.bias                cast   dtype=f32
+blk.*.ssm_a.weight               cast   dtype=bf16
+blk.*.ssm_b.weight               cast   dtype=bf16
+blk.*.ffn_gate_inp.weight        cast   dtype=bf16
+blk.*.ffn_gate_shexp.weight      cast   dtype=bf16
+token_embd.weight                cast   dtype=bf16
+
+# -- Vision and video tower (27 blocks, BF16).
+v.patch.weight                   cast   dtype=bf16
+v.patch.bias                     cast   dtype=bf16
+v.pos.weight                     cast   dtype=bf16
+v.blk.*.norm1.weight             cast   dtype=bf16
+v.blk.*.norm1.bias               cast   dtype=bf16
+v.blk.*.qkv.weight               cast   dtype=bf16
+v.blk.*.qkv.bias                 cast   dtype=bf16
+v.blk.*.proj.weight              cast   dtype=bf16
+v.blk.*.proj.bias                cast   dtype=bf16
+v.blk.*.norm2.weight             cast   dtype=bf16
+v.blk.*.norm2.bias               cast   dtype=bf16
+v.blk.*.fc1.weight               cast   dtype=bf16
+v.blk.*.fc1.bias                 cast   dtype=bf16
+v.blk.*.fc2.weight               cast   dtype=bf16
+v.blk.*.fc2.bias                 cast   dtype=bf16
+v.merger.norm.weight             cast   dtype=bf16
+v.merger.norm.bias               cast   dtype=bf16
+v.merger.fc1.weight              cast   dtype=bf16
+v.merger.fc1.bias                cast   dtype=bf16
+v.merger.fc2.weight              cast   dtype=bf16
+v.merger.fc2.bias                cast   dtype=bf16

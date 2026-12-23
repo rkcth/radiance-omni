@@ -37,6 +37,18 @@ BW_WEAK_STUB(bw_rad_gemm_nt)
 BW_WEAK_STUB(bw_rad_logits_gemm)
 BW_WEAK_STUB(bw_rad_logits_gemm_i8)
 BW_WEAK_STUB(bw_rad_gemm_iqr)
+BW_WEAK_STUB(bw_rad_ktqi_dense)
+BW_WEAK_STUB(bw_rad_ktqi_actq)
+BW_WEAK_STUB(bw_rad_ktqi_nt_prep)
+BW_WEAK_STUB(bw_rad_ktqi_rerank)
+BW_WEAK_STUB(bw_rad_ktqi_moe_gu)
+BW_WEAK_STUB(bw_rad_ktqi_moe_dn)
+BW_WEAK_STUB(bw_rad_ktqi_moe_up)
+BW_WEAK_STUB(bw_rad_ktqi_moe_gu4)
+BW_WEAK_STUB(bw_rad_ktqi_moe_dn4)
+BW_WEAK_STUB(bw_rad_ktqi_moe_dng)
+BW_WEAK_STUB(bw_rad_embed_ktqi)
+BW_WEAK_STUB(bw_rad_embed_tq)
 BW_WEAK_STUB(bw_rad_gemm_i8a8)
 BW_WEAK_STUB(bw_rad_gemm_w2a8)
 BW_WEAK_STUB(bw_rad_gemm_w8a8)
@@ -157,6 +169,9 @@ BW_WEAK_STUB(bw_rad_situ_mul)
 BW_WEAK_STUB(bw_rad_swiglu_step)
 BW_WEAK_STUB(bw_rad_iota)
 BW_WEAK_STUB(bw_rad_scatter_add_rows)
+BW_WEAK_STUB(bw_rad_pixtral_merge)
+BW_WEAK_STUB(bw_rad_window_order)
+BW_WEAK_STUB(bw_rad_table_add)
 BW_WEAK_STUB(bw_rad_mla_project)
 BW_WEAK_STUB(bw_rad_mla_attn)
 BW_WEAK_STUB(bw_rad_mla_attn_sparse)
@@ -180,6 +195,7 @@ BW_WEAK_STUB(bw_rad_entry_store)
 BW_WEAK_STUB(bw_rad_token_map)
 BW_WEAK_STUB(bw_rad_all_reduce_oneshot)
 BW_WEAK_STUB(bw_rad_all_reduce_twoshot)
+BW_WEAK_STUB(bw_rad_all_gather)
 BW_WEAK_STUB(bw_rad_ar_rmsnorm)
 BW_WEAK_STUB(bw_rad_lora_shrink)
 BW_WEAK_STUB(bw_rad_lora_expand)
@@ -188,12 +204,39 @@ BW_WEAK_STUB(bw_rad_mtp_couple_propose)
 BW_WEAK_STUB(bw_rad_mtp_couple_verify)
 BW_WEAK_STUB(bw_rad_dflash_couple_propose)
 BW_WEAK_STUB(bw_rad_mtp_trav_verify)
+BW_WEAK_STUB(bw_rad_sub_i32)
+BW_WEAK_STUB(bw_rad_add_rmsnorm)
+BW_WEAK_STUB(bw_rad_relu2_clamped)
+BW_WEAK_STUB(bw_rad_relu2_clamped_quant_fp8)
+BW_WEAK_STUB(bw_rad_relu2_clamped_had_quant_i8g)
+BW_WEAK_STUB(bw_rad_wres_read)
+BW_WEAK_STUB(bw_rad_wres_write)
+BW_WEAK_STUB(bw_rad_wres_read_had_quant_i8g)
+BW_WEAK_STUB(bw_rad_gdp_gate_norm_had_quant_i8g)
+BW_WEAK_STUB(bw_rad_gdp_update)
+BW_WEAK_STUB(bw_rad_gdp_chunk)
+BW_WEAK_STUB(bw_rad_dsa_quant)
+BW_WEAK_STUB(bw_rad_kv_store_fp8ds)
+BW_WEAK_STUB(bw_rad_dsa_index_store)
+BW_WEAK_STUB(bw_rad_dsa_token_score)
+BW_WEAK_STUB(bw_rad_dsa_token_select)
+BW_WEAK_STUB(bw_rad_mqa_attn_sparse)
+BW_WEAK_STUB(bw_rad_pixtral_rope)
+BW_WEAK_STUB(bw_rad_embed_attn)
 
 extern "C" __attribute__((weak)) int bw_rad_ar_init(const RadParam*, int, int, int, void** state) {
     if (state) *state = nullptr;
     return RAD_E_UNSUPPORTED;
 }
 extern "C" __attribute__((weak)) int bw_rad_ar_host_init(const RadParam*, int, int, int, void** state) {
+    if (state) *state = nullptr;
+    return RAD_E_UNSUPPORTED;
+}
+extern "C" __attribute__((weak)) int bw_rad_ar_gather_init(const RadParam*, int, int, int, void** state) {
+    if (state) *state = nullptr;
+    return RAD_E_UNSUPPORTED;
+}
+extern "C" __attribute__((weak)) int bw_rad_ar_gather_host_init(const RadParam*, int, int, int, void** state) {
     if (state) *state = nullptr;
     return RAD_E_UNSUPPORTED;
 }

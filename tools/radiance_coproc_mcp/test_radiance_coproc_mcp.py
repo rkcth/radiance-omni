@@ -882,7 +882,7 @@ class TestStepARuntimeAndErgonomics(unittest.TestCase):
         finally:
             self.backend.max_output_bytes = old_cap
 
-    def test_04_capability_class_yielding_and_exclusive_toggle(self) -> None:
+    def test_04_capability_class_yielding_keeps_omni_active(self) -> None:
         for tool_name, desc in [
             ("run_script", "Run a script in the caller-managed sandbox."),
             ("bash", "Execute shell commands in the workspace."),
@@ -897,16 +897,24 @@ class TestStepARuntimeAndErgonomics(unittest.TestCase):
             self.assertIn("omni_kb_search", routing["active_omni_names"], f"{tool_name} falsely yielded omni_kb_search")
             self.assertIn("omni_math", routing["active_omni_names"], f"{tool_name} falsely yielded omni_math")
 
-        # Unrelated client tool must NOT yield omni_lua or omni_kb_search
-        unrelated = [{"type": "function", "function": {"name": "post_slack_message", "description": "Send a message to Slack."}}]
-        r_unrel = resolve_tool_routing(unrelated, profile="core5_scoped_v2", yield_on_client_tools=True)
-        self.assertIn("omni_lua", r_unrel["active_omni_names"])
-        self.assertIn("omni_kb_search", r_unrel["active_omni_names"])
+        # Unrelated harness tools (read_file, get_weather, post_slack_message) MUST keep ALL 5 omni_* tools active
+        harness_tools = [
+            {"type": "function", "function": {"name": "read_file", "description": "Read a file from disk."}},
+            {"type": "function", "function": {"name": "get_weather", "description": "Fetch weather for a city."}},
+            {"type": "function", "function": {"name": "post_slack_message", "description": "Send a message to Slack."}},
+        ]
+        r_harness = resolve_tool_routing(harness_tools, profile="core5_scoped_v3", yield_on_client_tools=True)
+        self.assertEqual(
+            r_harness["active_omni_names"],
+            {"omni_kb_search", "omni_kb_get", "omni_math", "omni_sym", "omni_lua"},
+        )
+        merged_names = [t["function"]["name"] for t in r_harness["tools"]]
+        for expected in ("read_file", "get_weather", "post_slack_message", "omni_kb_search", "omni_lua", "omni_math"):
+            self.assertIn(expected, merged_names)
 
-        # client_tools_exclusive=True suppresses all omni_* tools
-        r_excl = resolve_tool_routing(unrelated, profile="core5_scoped_v2", client_tools_exclusive=True)
-        self.assertEqual(r_excl["active_omni_names"], set())
-        self.assertEqual([t["function"]["name"] for t in r_excl["tools"]], ["post_slack_message"])
+        # client_tools_exclusive toggle must NOT exist (strictly forbidden BFCL benchmaxxing)
+        with self.assertRaises(TypeError):
+            resolve_tool_routing(harness_tools, profile="core5_scoped_v3", client_tools_exclusive=True)  # type: ignore[call-arg]
 
     def test_05_duplicate_call_memoization_and_error_circuit_breaker(self) -> None:
         exec_calls: List[str] = []
@@ -1026,17 +1034,20 @@ class TestStepARuntimeAndErgonomics(unittest.TestCase):
         self.assertEqual(res["content"], "Final answer: 3")
         self.assertEqual(res["synthetic_rejects"], 1)
         self.assertEqual(res["tool_calls_total"], 2)  # 3rd call was NOT executed!
-        # NEVER switched to tool_choice="none" and NEVER stripped tools!
-        self.assertTrue(all(tc == "auto" for tc in seen_tool_choices), seen_tool_choices)
+        # Healthy turns stay `tool_choice="auto"` for KV prefix cache; post-rejection emergency
+        # synthesis turn escalates to `tool_choice="none"` while keeping `tools` schema intact!
+        self.assertEqual(seen_tool_choices, ["auto", "auto", "auto", "none"])
         self.assertTrue(all(n == 5 for n in seen_tools_len), seen_tools_len)
 
     def test_07_reserve_floor_admission_cap_and_low_watermark(self) -> None:
         seen_max_tokens: List[int] = []
+        seen_tools_counts: List[int] = []
         step = {"n": 0}
 
         def stub_model(messages: List[Dict[str, Any]], tools: List[Dict[str, Any]], max_tokens: int = 0, **kwargs: Any) -> Dict[str, Any]:
             step["n"] += 1
             seen_max_tokens.append(max_tokens)
+            seen_tools_counts.append(len(tools))
             if step["n"] == 1:
                 # Consume 13000 tokens out of 16384 -> remaining 3384 <= reserve_floor (3604)!
                 return {
@@ -1054,7 +1065,8 @@ class TestStepARuntimeAndErgonomics(unittest.TestCase):
                     }],
                     "usage": {"prompt_tokens": 200, "completion_tokens": 13000, "total_tokens": 13200},
                 }
-            # Round 2 MUST receive full remaining 3384 tokens AND tool phase complete notice!
+            # Round 2 MUST receive full remaining 3384 tokens, preserved tools (no KV cache busting),
+            # AND tool phase complete notice!
             self.assertIn("tool phase complete", messages[-1]["content"])
             return {
                 "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "Synthesized cleanly: 4"}}],
@@ -1071,9 +1083,10 @@ class TestStepARuntimeAndErgonomics(unittest.TestCase):
             completion_fn=stub_model,
         )
         # reserve_floor = clamp(int(0.22 * 16384), 2560, 4096) = 3604
-        # Round 1 admission cap = 16384 - 3604 = 12780; Round 2 gets full remaining 3384!
+        # Round 1 admission cap = 16384 - 3604 = 12780; Round 2 gets full remaining 3384 and keeps tools intact!
         self.assertEqual(seen_max_tokens[0], 16384 - 3604)
         self.assertEqual(seen_max_tokens[1], 16384 - 13000)
+        self.assertEqual(seen_tools_counts, [5, 5])
         self.assertEqual(res["content"], "Synthesized cleanly: 4")
         self.assertEqual(res["finish_reason"], "stop")
 
@@ -1683,8 +1696,8 @@ class TestKb5BundleUxUpgrades(unittest.TestCase):
             self.skipTest("Running against modular authoring source layout (no bundle_manifest.json)")
         bm = json.loads(bm_path.read_text(encoding="utf-8"))
         self.assertEqual(bm["layout"], "5-bundle")
-        self.assertEqual(bm["total_docs"], 38031)
-        self.assertEqual(bm["total_edges"], 58185)
+        self.assertEqual(bm["total_docs"], 38406)
+        self.assertEqual(bm["total_edges"], 84814)
         self.assertEqual(bm["kb_file_count"], 11)
         bundle_ids = [b["id"] for b in bm["bundles"]]
         self.assertEqual(bundle_ids, ["code", "cloud_infra", "db_security", "science_med", "world_ref"])
@@ -1703,7 +1716,7 @@ class TestKb5BundleUxUpgrades(unittest.TestCase):
                     self.assertTrue(obj.get("pack"))
                     self.assertTrue(obj.get("lang"))
                     self.assertIn(obj.get("region"), ("US", "EU", "global"))
-        self.assertEqual(len(seen_ids), 38031)
+        self.assertEqual(len(seen_ids), 38406)
         # Verify 0 dangling edges and 0 self-links across all 6 link files
         edge_count = 0
         for lf in sorted((DEFAULT_KB_PATH / "en").glob("*.links.jsonl")):
@@ -1714,7 +1727,7 @@ class TestKb5BundleUxUpgrades(unittest.TestCase):
                     self.assertIn(obj["src"], seen_ids)
                     self.assertIn(obj["dst"], seen_ids)
                     edge_count += 1
-        self.assertEqual(edge_count, 58185)
+        self.assertEqual(edge_count, 84814)
 
 
 class TestV300ReleasePolish(unittest.TestCase):

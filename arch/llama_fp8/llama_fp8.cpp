@@ -121,6 +121,23 @@ struct Model {
 
 static Model g_model[MAX_SLOTS];
 
+/* A Mistral config's sliding window against the context this build serves: attention over every
+ * earlier position equals attention over the last `sliding_window` of them while the context is no
+ * longer than the window. A longer bound would serve a different model without a word, so it is
+ * refused with the bound that fits. Only model_type mistral: transformers' Llama attention reads
+ * no such key, whatever a llama config carries. */
+static int check_window(const RadModelMeta* meta, const Geom& g) {
+    if (!meta->arch_id || std::strcmp(meta->arch_id, "mistral") != 0) return RAD_OK;
+    const long long win = rad_meta_geti(meta, "sliding_window", 0);
+    if (win <= 0 || g.max_ctx <= win) return RAD_OK;
+    fprintf(stderr, "radiance: llama: this checkpoint attends over a sliding window of %lld "
+                    "positions (sliding_window), and this plugin over every position, which is the "
+                    "same only up to %lld positions of context; it is declared for %lld. Convert "
+                    "with --max-ctx %lld and serve with --max-model-len %lld or less\n",
+            win, win, (long long)g.max_ctx, win, win);
+    return RAD_E_UNSUPPORTED;
+}
+
 /* The quantisation descriptor is the selection key but is checked anyway: `--arch` can override
  * the architecture id at convert time, and a plugin handed the wrong checkpoint should say which
  * half disagrees rather than fail at a name map. */
@@ -371,6 +388,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     RAD_ARCH_TRY(check_format(meta));
     /* "bf16" is the activation dtype: everything but the two GEMM operands runs at it. */
     RAD_ARCH_TRY(geom_from(m.g, meta, ctx, "bf16", RAD_BF16));
+    RAD_ARCH_TRY(check_window(meta, m.g));
 
     Geom&  g  = m.g;
     Names& nm = m.nm;
@@ -388,7 +406,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         "%lld\n", (long long)m.n_rot, (long long)g.head_dim);
         return RAD_E_INVAL;
     }
-    RAD_ARCH_TRY(yarn_from(g, meta, "", m.n_rot));
+    /* Llama 3.1-3.3's rope_type llama3 too: every rotary this plugin declares (AttnQ's `rope`)
+     * goes through decl_rotary, which passes it. */
+    RAD_ARCH_TRY(yarn_from(g, meta, "", m.n_rot, /*llama3_ok=*/true));
 
     /* ---- the KV cache. One group: every layer is full attention. */
     RadKVGroupDecl fd{};
@@ -612,6 +632,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     rad_note(b, "q, k and v are one fused [%lld, %lld] projection, rotated in place by `rope` "
                 "(q heads, then k heads); no per-head q/k norm and no output gate",
              (long long)(q_dim + 2 * kv_dim), (long long)g.n_embd);
+    if (g.llama3.factor != 0.0f)
+        rad_note(b, "rotary theta %g with llama3 frequency scaling: factor %g, low_freq_factor "
+                    "%g, high_freq_factor %g, original context %g",
+                 (double)g.theta, (double)g.llama3.factor, (double)g.llama3.low,
+                 (double)g.llama3.high, (double)g.llama3.orig);
     return RAD_OK;
 }
 
@@ -709,8 +734,11 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
 RAD_ARCH_MULTI_INSTANCE()
 RAD_ARCH_PROBE(llama_fp8)
 RAD_ARCH_PLUGIN_CLAIMS(llama_fp8, "0.1.0",
-                       "LLaMA-shaped decoders (MiniCPM5, Llama 3, and every derivative that reports "
-                       "model_type llama), dense bf16 or block-scaled fp8 weights",
-                       { "llama", "fp8_e4m3", 0, 0 },
-                       { "llama", "",         0, 0 })
+                       "LLaMA-shaped decoders (MiniCPM5, Llama 3, Mistral, and every derivative "
+                       "that reports model_type llama or mistral), dense bf16 or block-scaled fp8 "
+                       "weights",
+                       { "llama",   "fp8_e4m3", 0, 0 },
+                       { "llama",   "",         0, 0 },
+                       { "mistral", "fp8_e4m3", 0, 0 },
+                       { "mistral", "",         0, 0 })
 #endif

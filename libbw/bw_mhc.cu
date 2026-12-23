@@ -1597,6 +1597,9 @@ extern "C" int bw_rad_hc_read(const RadArgs* a, RadStream s) {
     if (std::strcmp(mix_s, "bf16") != 0 && std::strcmp(mix_s, "f16") != 0 &&
         std::strcmp(mix_s, "f32") != 0)
         return RAD_E_UNSUPPORTED;
+    /* Fixed-order per-block FP64 reduction with zero atomics natively satisfies det=1. */
+    const int64_t det = rad_args_geti_or(a, "det", 0);
+    if (det != 0 && det != 1) return RAD_E_INVAL;
 
     const int64_t n  = rad_args_geti_or(a, "n", 0);
     const int64_t hc = rad_args_geti_or(a, "hc", 0);

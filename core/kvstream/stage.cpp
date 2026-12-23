@@ -4,6 +4,7 @@
 #include "device/device.h"
 #include "kvstream/bind.h"
 #include "runtime/wtab.h"
+#include "sched/mem_iface.h"
 
 #include <algorithm>
 #include <atomic>
@@ -11,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <utility>
 
 namespace rad {
 
@@ -73,6 +75,21 @@ struct StageState {
     StagePipe  pipe;
     StageSrc   src;
     bool       warned_ride = false;
+    /* Persistent pinned host staging for ring_prefill_from_mirror (res/slot_block ramp and
+     * warm-slot CLOCK heat) so async H2D never reads pageable or reallocated thread_local memory. */
+    int32_t*   ramp_host = nullptr;
+    int64_t    ramp_cap  = 0;
+    int32_t*   heat_host = nullptr;
+    int64_t    heat_cap  = 0;
+
+    StageState() = default;
+    StageState(const StageState&) = delete;
+    StageState& operator=(const StageState&) = delete;
+
+    ~StageState() {
+        if (ramp_host) { rad_dev_free(ramp_host, RAD_MEM_HOST_PINNED); ramp_host = nullptr; ramp_cap = 0; }
+        if (heat_host) { rad_dev_free(heat_host, RAD_MEM_HOST_PINNED); heat_host = nullptr; heat_cap = 0; }
+    }
 };
 
 std::mutex g_stage_mu;
@@ -121,6 +138,14 @@ static void stage_pipe_drain(Ctx* c, StageState& st, bool sync_stream) {
     if (st.pipe.mark) rad_ride_release(st.pipe.mark, nullptr, 0);
     st.pipe.clear();
 }
+static bool ring_prefill_from_mirror(Ctx* c, KVPoolBinding* kb, const RadKVStream* st,
+                                     int64_t block_size, bool* partial, int64_t* filled,
+                                     bool* identity,
+                                     const std::vector<KVStageRun>* override_runs = nullptr);
+static bool stage_src(Ctx* ctx, int group, const RadKVGroupBatch* kvb, int layer, StageSrc* o);
+static bool dma_stage(Ctx* c);
+static bool arm_and_submit(Ctx* c, StageState& st, int group, int layer, const StageSrc& s,
+                           void* mark);
 }  /* namespace */
 
 /* A pass visits its layers in order and may ask for one layer once per attention launch, so a
@@ -144,37 +169,191 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
     st.pass.tokens = b->n_tok;
     st.pass.ctx    = b->max_ctx_len;
     st.pass.phase  = b->phase;
+    auto close_all_cov_gates = [&]() {
+        IKVManager* kv = c->kv_iface();
+        for (int j = 0; j < b->n_kv_groups; ++j) {
+            if (!b->kv[j].stream) continue;
+            if (KVPoolBinding* kbj = c->kv_binding(b->kv[j].group)) kbj->ring_ident_ok = false;
+            if (kv) kv->set_stream_gate((int32_t)b->kv[j].group, false);
+        }
+    };
     for (int i = 0; i < b->n_kv_groups; ++i) {
         if (!b->kv[i].stream) continue;
+        const int64_t cov = b->kv[i].stream->covered;
+        if (cov < 0 || cov > 2) {
+            close_all_cov_gates();
+            rad_step_fail(c, "kvstream: invalid covered mode");
+            return;
+        }
         KVPoolBinding* kb = c->kv_binding(b->kv[i].group);
-        if (!kb || !kb->has_stage) continue;
-        const bool was_stage = kb->depth == 1;
-        kv_binding_enter(*kb, kv_pass_view(b->phase, b->n_tok, b->n_seq, b->n_spec));
-        /* Back on the ring after a staged pass, the residency maps describe bytes the stage has
-         * overwritten. A staged pass copies whole layers to the pool at block-id identity (block b
-         * at base + b * block_bytes), which overlaps the ring's slots of other layers, and the
-         * copy leaves the maps alone: a decode that trusts them reads another layer's, or another
-         * request's, KV without a fault. The maps are reset, so the first ring pass resolves every
-         * live block from the mirror as a request's first pass does. `slots < blocks` holds for
-         * every stream with a stage: bringup gives a stream whose ring covers its context no
-         * mirror, no resolve and no stage. */
-        if (was_stage && kb->depth == 0) {
-            const RadKVStream* ks = b->kv[i].stream;
-            const int64_t bb     = ks->block_bytes;
-            const int64_t blocks = bb > 0 ? ks->host_layer_stride / bb : 0;
-            const int64_t layers = ks->host_layer_stride > 0
-                                       ? ks->host_bytes / ks->host_layer_stride : 0;
+        if (!kb || !kb->has_stage) {
+            if (cov != 0) {
+                close_all_cov_gates();
+                rad_step_fail(c, "kvstream: covered step entered without staged KV pool binding");
+                return;
+            }
+            continue;
+        }
+        const bool was_dirty = kb->stage_dirty;
+        const KVView view =
+            cov != 0 ? KVView::Ring : kv_pass_view(b->phase, b->n_tok, b->n_seq, b->n_spec);
+        kv_binding_enter(*kb, view);
+        /* Structural worker-authoritative invariant: every non-covered=1 entry clears
+         * ring_ident_ok immediately; only a completed covered=2 identity reset re-arms it. */
+        if (cov != 1) kb->ring_ident_ok = false;
+        if (cov != 0 && kb->depth != 0) {
+            close_all_cov_gates();
+            rad_step_fail(c, "kvstream: covered step entered non-ring pool depth");
+            return;
+        }
+        const RadKVStream* ks = b->kv[i].stream;
+        const int64_t bb     = ks->block_bytes;
+        const int64_t blocks = bb > 0 ? ks->host_layer_stride / bb : 0;
+        const int64_t layers = ks->host_layer_stride > 0
+                                   ? ks->host_bytes / ks->host_layer_stride : 0;
+        auto wipe_maps = [&]() -> bool {
+            const int r0 = rad_memset_async(ks->res, 0xff,
+                                            layers * blocks * (int64_t)sizeof(int32_t), c->stream());
+            const int r1 = rad_memset_async(ks->slot_block, 0xff,
+                                            layers * ks->slots * (int64_t)sizeof(int32_t), c->stream());
+            const int r2 = rad_memset_async(ks->slot_state, 0,
+                                            layers * ks->slots * 2 * (int64_t)sizeof(int32_t), c->stream());
+            if (r0 < 0 || r1 < 0 || r2 < 0) {
+                kb->maps_suspect = true;
+                RAD_ERR("kvstream: residency-map clear failed (res=%d slot_block=%d slot_state=%d)",
+                        r0, r1, r2);
+                return false;
+            }
+            kb->maps_suspect = false;
+            return true;
+        };
+        if (cov == 2 && kb->depth == 0) {
+            /* In-ring covered prefill reset: wipe dirty/scrambled maps and restore only
+             * pre-existing prefix blocks (if any) at block-id identity. Consume explicit
+             * has_copy_runs (so empty copy_runs unequivocally means ctx == 0, never the
+             * "empty stage_runs = whole row" fallback, and stale runs cannot carry over). */
+            const bool had_copy = std::exchange(kb->has_copy_runs, false);
+            if (!had_copy) {
+                /* Pool and maps untouched: leave stage_dirty unchanged so next Stage entry still
+                 * wipes if maps hold prior Ring CLOCK entries. */
+                close_all_cov_gates();
+                rad_step_fail(c, "kvstream: covered=2 entered without explicit copy_runs");
+                return;
+            }
+            kb->handoff_runs.clear();
             if (blocks > 0 && layers > 0 && ks->slots > 0 && ks->slots < blocks) {
-                /* A list of the pass that just ended lands before the refill, not after it. */
-                stage_pipe_drain(c, st, /*sync_stream=*/false);
-                (void)rad_memset_async(ks->res, 0xff,
-                                       layers * blocks * (int64_t)sizeof(int32_t), c->stream());
-                (void)rad_memset_async(ks->slot_block, 0xff,
-                                       layers * ks->slots * (int64_t)sizeof(int32_t),
-                                       c->stream());
-                (void)rad_memset_async(ks->slot_state, 0,
-                                       layers * ks->slots * 2 * (int64_t)sizeof(int32_t),
-                                       c->stream());
+                if (!wipe_maps()) {
+                    close_all_cov_gates();
+                    rad_step_fail(c, "kvstream: residency-map clear failed");
+                    return;
+                }
+                kb->stage_dirty = false;
+                if (!kb->copy_runs.empty()) {
+                    bool partial = false, ident = false;
+                    int64_t filled = 0;
+                    const bool ok = ring_prefill_from_mirror(c, kb, ks, b->kv[i].block_size,
+                                                             &partial, &filled, &ident,
+                                                             &kb->copy_runs);
+                    if (!ok || !ident) {
+                        if (partial || (ok && !ident)) {
+                            if (!wipe_maps()) kb->maps_suspect = true;
+                        }
+                        kb->stage_dirty = true;
+                        close_all_cov_gates();
+                        rad_step_fail(c, !ok
+                            ? "kvstream: covered ring prefill from host mirror failed"
+                            : "kvstream: covered ring prefill could not place blocks at identity");
+                        return;
+                    }
+                }
+                kb->ring_ident_ok = true;
+            } else if (blocks > 0 && layers > 0 && ks->slots >= blocks) {
+                /* Full-size ring (slots >= blocks) is identity-addressed by construction. */
+                kb->stage_dirty = false;
+                kb->maps_suspect = false;
+                kb->ring_ident_ok = true;
+            } else {
+                close_all_cov_gates();
+                rad_step_fail(c, "kvstream: covered=2 entered with degenerate ring geometry");
+                return;
+            }
+        } else if (cov == 1 && kb->depth == 0) {
+            /* Worker-authoritative identity check: covered=1 may execute ONLY if this binding
+             * completed a covered=2 reset and has not been invalidated by any Stage pass,
+             * non-covered Ring pass, or aborted/skipped earlier covered=2 batch. */
+            if (was_dirty || kb->maps_suspect || !kb->ring_ident_ok) {
+                close_all_cov_gates();
+                rad_step_fail(c, "kvstream: covered=1 entered without completed covered=2 identity reset");
+                return;
+            }
+        } else if ((was_dirty || kb->maps_suspect) && kb->depth == 0) {
+            if (blocks > 0 && layers > 0 && ks->slots > 0 && ks->slots < blocks) {
+                if (!wipe_maps()) {
+                    close_all_cov_gates();
+                    rad_step_fail(c, "kvstream: residency-map clear failed");
+                    return;
+                }
+                kb->stage_dirty = false;
+                if (was_dirty) {
+                    bool partial = false, ident = false;
+                    int64_t filled = 0;
+                    /* Warm the ring from the previous stage pass's runs as a best-effort cache
+                     * hint for kv_resolve. Never read KVManager::held_blocks() or re-open
+                     * cov_gate_ from a worker thread. */
+                    const bool ok = ring_prefill_from_mirror(c, kb, ks, b->kv[i].block_size,
+                                                             &partial, &filled, &ident);
+                    if (!ok && partial && !wipe_maps()) {
+                        kb->stage_dirty = true;
+                        close_all_cov_gates();
+                        rad_step_fail(c, "kvstream: recovery residency-map clear failed");
+                        return;
+                    }
+                }
+            } else {
+                kb->stage_dirty = false;
+                kb->maps_suspect = false;
+            }
+            kb->handoff_runs.clear();
+        } else if (kb->depth == 1 && b->draft_pass == 0) {
+            /* Entering Stage view from Ring view (or after a suspect wipe): wipe stale ring
+             * residency maps (`res[blk]`) before any staged store runs so streamed store kernels
+             * do not see stale ring slots `rs >= 0` and overwrite historical block `rs` inside the
+             * stage buffer. */
+            if ((!kb->stage_dirty || kb->maps_suspect) &&
+                blocks > 0 && layers > 0 && ks->slots > 0 && ks->slots < blocks) {
+                if (!wipe_maps()) {
+                    close_all_cov_gates();
+                    rad_step_fail(c, "kvstream: residency-map clear failed");
+                    return;
+                }
+            }
+            if (dma_stage(c) && st.pipe.inflight < 0) {
+                /* Pre-stage the first bound trunk layer at pass start so its host->VRAM stage
+                 * copy overlaps behind earlier layers instead of stalling at the first streamed
+                 * layer. Cap by meta.n_layers so draft-only layers are never speculatively
+                 * pre-staged on a trunk pass. */
+                int first = -1;
+                const int lim = (c->program() && c->program()->meta.n_layers > 0)
+                                    ? std::min((int)kb->layer_slot.size(),
+                                               (int)c->program()->meta.n_layers)
+                                    : (int)kb->layer_slot.size();
+                for (int l = 0; l < lim; ++l)
+                    if (c->kv_layer_index((int)b->kv[i].group, l) >= 0) { first = l; break; }
+                if (first >= 0 && stage_src(c, (int)b->kv[i].group, &b->kv[i], first, &st.src) &&
+                    st.src.bytes > 0) {
+                    if (kb->handoff_pass_id != st.pass_id) {
+                        kb->handoff_runs = kb->stage_runs;
+                        kb->handoff_pass_id = st.pass_id;
+                    }
+                    kb->stage_dirty = true;
+                    if (!st.pipe.done && rad_event_create_local(&st.pipe.done) < 0)
+                        st.pipe.done = nullptr;
+                    void* mark = nullptr;
+                    if (st.pipe.done && rad_ride(c->stream(), &mark) == RAD_OK) {
+                        if (!arm_and_submit(c, st, (int)b->kv[i].group, first, st.src, mark))
+                            rad_ride_release(mark, nullptr, 0);
+                    }
+                }
             }
         }
         /* The history one layer can read, up to the longest sequence's end, for the report. */
@@ -238,38 +417,76 @@ void kvstream_runs(const std::vector<const std::vector<int32_t>*>& tables, int64
 }
 
 void kvstream_step_runs(const KVManager& kv, const RadBatch* b, const std::vector<uint64_t>* seqs,
-                        std::vector<std::vector<KVStageRun>>* runs) {
-    runs->resize((size_t)std::max(0, (int)kv.n_groups()));
+                        std::vector<std::vector<KVStageRun>>* runs,
+                        const std::vector<int32_t>* seq_ctx,
+                        std::vector<std::vector<KVStageRun>>* copy_runs) {
+    const size_t ng = (size_t)std::max(0, (int)kv.n_groups());
+    runs->resize(ng);
+    if (copy_runs) copy_runs->resize(ng);
     const bool stages = b && kv_pass_view(b->phase, b->n_tok, b->n_seq, b->n_spec) == KVView::Stage;
     thread_local std::vector<const std::vector<int32_t>*> tables;
+    thread_local std::vector<std::vector<int32_t>> prev_slices;
+    thread_local std::vector<const std::vector<int32_t>*> prev_tables;
     for (int g = 0; g < kv.n_groups(); ++g) {
         std::vector<KVStageRun>& out = (*runs)[(size_t)g];
         out.clear();
+        if (copy_runs) (*copy_runs)[(size_t)g].clear();
         const RadKVStream* st = kv.stream_view(g);
         if (!st || st->block_bytes <= 0) continue;
         if (stages && seqs) {
             tables.clear();
             for (const uint64_t q : *seqs) tables.push_back(&kv.block_table(q, g));
             kvstream_runs(tables, st->block_bytes, &out);
+            if (copy_runs) {
+                if (seq_ctx && seq_ctx->size() == seqs->size()) {
+                    const KVGroupPlan* gp = kv.plan(g);
+                    const int64_t bs = (gp && gp->block_size > 0) ? gp->block_size : 1;
+                    prev_slices.resize(seqs->size());
+                    prev_tables.clear();
+                    for (size_t si = 0; si < seqs->size(); ++si) {
+                        const auto& bt = kv.block_table((*seqs)[si], g);
+                        const int64_t prev_tok = (*seq_ctx)[si];
+                        const int64_t prev_b = prev_tok > 0 ? (prev_tok + bs - 1) / bs : 0;
+                        const size_t take = (size_t)std::min<int64_t>((int64_t)bt.size(), prev_b);
+                        prev_slices[si].assign(bt.begin(), bt.begin() + (ptrdiff_t)take);
+                        if (!prev_slices[si].empty()) prev_tables.push_back(&prev_slices[si]);
+                    }
+                    if (!prev_tables.empty())
+                        kvstream_runs(prev_tables, st->block_bytes, &(*copy_runs)[(size_t)g]);
+                } else {
+                    (*copy_runs)[(size_t)g] = out;
+                }
+            }
             if (!out.empty()) continue;
         }
         const int64_t top = kv.held_top_blocks(g);
-        if (top > 0) out.push_back(KVStageRun{ 0, top * st->block_bytes });
+        if (top > 0) {
+            out.push_back(KVStageRun{ 0, top * st->block_bytes });
+            if (copy_runs) (*copy_runs)[(size_t)g] = out;
+        }
     }
 }
 
-void kvstream_bound_live(Ctx* c, const std::vector<std::vector<KVStageRun>>& runs) {
+void kvstream_bound_live(Ctx* c, const std::vector<std::vector<KVStageRun>>& runs,
+                         const std::vector<std::vector<KVStageRun>>* copy_runs) {
     if (!c) return;
     for (size_t g = 0; g < runs.size(); ++g) {
         KVPoolBinding* b = c->kv_binding((int)g);
         if (!b || !b->has_stage) continue;
         b->stage_runs = runs[g];
+        if (copy_runs && g < copy_runs->size()) {
+            b->copy_runs = (*copy_runs)[g];
+            b->has_copy_runs = true;
+        } else {
+            b->copy_runs.clear();
+            b->has_copy_runs = false;
+        }
     }
 }
 
 namespace {
 
-bool stage_src(Ctx* ctx, int group, const RadKVGroupBatch* kvb, int layer, StageSrc* o) {
+static bool stage_src(Ctx* ctx, int group, const RadKVGroupBatch* kvb, int layer, StageSrc* o) {
     const KVPoolBinding* b = ctx->kv_binding(group);
     const RadKVStream* st = kvb ? kvb->stream : nullptr;
     if (!b || !st) return false;
@@ -292,6 +509,18 @@ bool stage_src(Ctx* ctx, int group, const RadKVGroupBatch* kvb, int layer, Stage
         o->len.push_back((uint64_t)n);
         o->bytes += n;
     };
+    if (b->has_copy_runs) {
+        for (const KVStageRun& r : b->copy_runs) add(r.off, r.bytes);
+        if (clamped) {
+            static std::atomic<bool> said{false};
+            if (log_once(said))
+                RAD_WARN("kvstream: group %d stage runs reach past the host layer's end (%lld of "
+                         "%lld bytes): the stage drops what lies past it, and staged attention "
+                         "reads stale bytes there (first of possibly many)",
+                         group, (long long)end, (long long)st->host_layer_stride);
+        }
+        return true;  /* o->bytes == 0 is valid when ctx == 0 (no prior history to copy) */
+    }
     /* Only the step's ranges (stage.h, "Volume"); none set copies the row. */
     if (b->stage_runs.empty()) add(0, end);
     for (const KVStageRun& r : b->stage_runs) add(r.off, r.bytes);
@@ -311,14 +540,185 @@ bool stage_src(Ctx* ctx, int group, const RadKVGroupBatch* kvb, int layer, Stage
 }
 
 /* Whether the card has the DMA queue the pipelined path needs. */
-bool dma_stage(Ctx* c) {
+static bool dma_stage(Ctx* c) {
     return rad_xp_supported(c->device()) != 0;
+}
+
+/* Bulk-fill the ring from the host mirror at the Stage->Ring hand-off.
+ * - In-ring, all ids < slots: identity placement (block b -> slot b), opens covered mode.
+ * - In-ring, some id >= slots: densely packed from slot 0.
+ * - Over-ring (n_blocks > slots): keep initial sink (~512 tokens, capped at slots/8) plus recent
+ *   tail (slots - sink), dropping only the cold middle, packed from slot 0 as
+ *   [oldest-tail ... newest-tail | sink] with CLOCK hand reset to 0 and heat pre-warmed to 3 on
+ *   the newest tail window (~2048 tokens) + sink so CLOCK sweeps the oldest tail first. */
+static bool ring_prefill_from_mirror(Ctx* c, KVPoolBinding* kb, const RadKVStream* st,
+                                     int64_t block_size, bool* partial, int64_t* filled,
+                                     bool* identity,
+                                     const std::vector<KVStageRun>* override_runs) {
+    const int64_t bb = st->block_bytes, ls = kb->layer_stride;
+    if (partial) *partial = false;
+    if (filled) *filled = 0;
+    if (identity) *identity = false;
+    const std::vector<KVStageRun>& src_runs =
+        override_runs ? *override_runs
+                      : (!kb->handoff_runs.empty() ? kb->handoff_runs : kb->stage_runs);
+    if (src_runs.empty() || !kb->base || !st->host || bb <= 0 || ls <= 0) return false;
+    const int64_t blocks = st->host_layer_stride / bb;
+    int64_t n_blocks = 0;
+    for (const KVStageRun& r : src_runs) {
+        const int64_t b0 = r.off / bb, n = r.bytes / bb;
+        if (b0 * bb != r.off || n * bb != r.bytes || b0 < 0 || n <= 0) return false;
+        if (b0 > blocks || (b0 + n) * bb > st->host_layer_stride) return false;
+        n_blocks += n;
+    }
+    if (n_blocks <= 0) return false;
+    /* In covered=2 override mode, every run block must fit at identity (< slots) without dropping
+     * middle runs or placing any block outside [0, slots). */
+    if (override_runs) {
+        if (n_blocks > st->slots) return false;
+        for (const KVStageRun& r : src_runs) {
+            const int64_t b0 = r.off / bb, n = r.bytes / bb;
+            if (b0 + n > st->slots) return false;
+        }
+    }
+
+    std::vector<KVStageRun> kept;
+    int64_t sink_kept = 0;
+    int64_t warm_slots = 0;
+    if (n_blocks > st->slots) {
+        const int64_t bs = block_size > 0 ? block_size : 1;
+        const int64_t sink_want = std::min<int64_t>((512 + bs - 1) / bs, st->slots / 8);
+        int64_t need_sink = sink_want;
+        int64_t drop = n_blocks - st->slots;
+        std::vector<KVStageRun> sink_runs, tail_runs;
+        for (const KVStageRun& r : src_runs) {
+            int64_t off = r.off;
+            int64_t rem = r.bytes / bb;
+            if (need_sink > 0 && rem > 0) {
+                const int64_t take = std::min(need_sink, rem);
+                sink_runs.push_back({ off, take * bb });
+                off += take * bb;
+                rem -= take;
+                need_sink -= take;
+                sink_kept += take;
+            }
+            if (drop > 0 && rem > 0) {
+                const int64_t skip = std::min(drop, rem);
+                off += skip * bb;
+                rem -= skip;
+                drop -= skip;
+            }
+            if (rem > 0) tail_runs.push_back({ off, rem * bb });
+        }
+        /* Place oldest-tail .. newest-tail first, then sink at the end of the ring so CLOCK
+         * starting at hand 0 sweeps oldest-tail first and reaches newest-tail + sink last. */
+        kept.reserve(tail_runs.size() + sink_runs.size());
+        kept.insert(kept.end(), tail_runs.begin(), tail_runs.end());
+        kept.insert(kept.end(), sink_runs.begin(), sink_runs.end());
+        const int64_t tail_kept = st->slots - sink_kept;
+        const int64_t warm_tail =
+            std::min<int64_t>((2048 + bs - 1) / bs, std::max<int64_t>(0, tail_kept / 4));
+        warm_slots = std::min<int64_t>(st->slots, warm_tail + sink_kept);
+        n_blocks = st->slots;
+    }
+    const std::vector<KVStageRun>& runs = kept.empty() ? src_runs : kept;
+
+    RadStream s = c->stream();
+    StageState* ss = stage_state(c, true);
+    if (!ss) return false;
+    if (ss->ramp_cap < blocks) {
+        if (ss->ramp_host) {
+            if (rad_stream_sync(s) < 0) return false;
+            rad_dev_free(ss->ramp_host, RAD_MEM_HOST_PINNED);
+            ss->ramp_host = nullptr;
+            ss->ramp_cap = 0;
+        }
+        void* p = rad_dev_alloc(blocks * (int64_t)sizeof(int32_t), RAD_MEM_HOST_PINNED);
+        if (!p) return false;
+        ss->ramp_host = static_cast<int32_t*>(p);
+        ss->ramp_cap = blocks;
+        for (int64_t i = 0; i < blocks; ++i) ss->ramp_host[i] = (int32_t)i;
+    }
+    if (warm_slots > 0 && ss->heat_cap < warm_slots * 2) {
+        if (ss->heat_host) {
+            if (rad_stream_sync(s) < 0) return false;
+            rad_dev_free(ss->heat_host, RAD_MEM_HOST_PINNED);
+            ss->heat_host = nullptr;
+            ss->heat_cap = 0;
+        }
+        void* p = rad_dev_alloc((warm_slots * 2) * (int64_t)sizeof(int32_t), RAD_MEM_HOST_PINNED);
+        if (!p) return false;
+        ss->heat_host = static_cast<int32_t*>(p);
+        ss->heat_cap = warm_slots * 2;
+        for (int64_t i = 0; i < warm_slots * 2; i += 2) {
+            ss->heat_host[i]     = 0;  /* epoch = 0 (unvisited this call) */
+            ss->heat_host[i + 1] = 3;  /* max 2-bit heat to protect sink + recent tail */
+        }
+    }
+    const int64_t layers = st->host_bytes / st->host_layer_stride;
+    const auto n_ints = [](int64_t n) { return n * (int64_t)sizeof(int32_t); };
+
+    bool ident = true;
+    int64_t want = 0;
+    for (const KVStageRun& r : runs) {
+        const int64_t b0 = r.off / bb, n = r.bytes / bb;
+        if (b0 + n > st->slots) ident = false;
+        want += n;
+    }
+    if (identity) *identity = ident;
+    if (filled) *filled = want;
+    int64_t slot0 = 0;
+    for (int64_t l = 0; l < layers; ++l) {
+        slot0 = 0;
+        for (const KVStageRun& r : runs) {
+            const int64_t b0 = r.off / bb, n = r.bytes / bb;
+            const int64_t dst = ident ? b0 : slot0;
+            if (rad_memcpy_async((uint8_t*)kb->base + l * ls + dst * bb,
+                                 st->host + l * st->host_layer_stride + r.off, r.bytes, s) < 0) {
+                if (partial) *partial = true;
+                return false;
+            }
+            if (rad_memcpy_async(st->res + l * blocks + b0, ss->ramp_host + dst, n_ints(n),
+                                 s) < 0 ||
+                rad_memcpy_async(st->slot_block + l * st->slots + dst,
+                                 ss->ramp_host + b0, n_ints(n), s) < 0) {
+                if (partial) *partial = true;
+                return false;
+            }
+            slot0 += n;
+        }
+        if (!ident && warm_slots > 0 && slot0 >= warm_slots) {
+            const int64_t dst_warm = slot0 - warm_slots;
+            if (rad_memcpy_async(st->slot_state + (l * st->slots + dst_warm) * 2,
+                                 ss->heat_host, n_ints(warm_slots * 2), s) < 0) {
+                if (partial) *partial = true;
+                return false;
+            }
+        }
+    }
+    /* On over-ring packed hand-off, reset CLOCK hand (ctl[1]) to 0 so evictions begin at the
+     * oldest-tail end of the ring rather than wherever a previous sequence left the hand. */
+    if (!kept.empty() && !ident && st->ctl) {
+        if (rad_memset_async(st->ctl + 1, 0, (int64_t)sizeof(int32_t), s) < 0) {
+            if (partial) *partial = true;
+            return false;
+        }
+    }
+    if (trace_stage() && c->rank() == 0)
+        RAD_INFO("kv streaming: ring prefill: %lld blocks in %zu runs x %lld layers from mirror%s%s"
+                 " (warm=%lld)",
+                 (long long)slot0, runs.size(), (long long)layers,
+                 ident ? " (identity)" : "",
+                 kept.empty() ? "" : (sink_kept > 0 ? " (tail+sink, past ring)" : " (tail, past ring)"),
+                 (long long)warm_slots);
+    return true;
 }
 
 /* Arm the completion word in stream order and hand the list over. The arm (a 1 written by the
  * weight table's patch dispatch, runtime/wtab.h) is also what completes the list's ride, so the
  * list cannot write its 0 before the 1 the wait looks for. */
-bool arm_and_submit(Ctx* c, StageState& st, int group, int layer, const StageSrc& s, void* mark) {
+static bool arm_and_submit(Ctx* c, StageState& st, int group, int layer, const StageSrc& s,
+                           void* mark) {
     uint32_t* word = nullptr;
     if (!st.pipe.done || rad_event_dma(st.pipe.done, c->stream(), &word) < 0) return false;
     WtabPatch arm;
@@ -411,11 +811,46 @@ int kvstage_run(Ctx* c, int group, int layer, bool after) {
         for (int i = 0; i < b->n_kv_groups; ++i)
             if ((int)b->kv[i].group == group) { kvb = &b->kv[i]; break; }
     if (!kvb || !kvb->stream) return 0;
-    const KVPoolBinding* kb = c->kv_binding(group);
+    KVPoolBinding* kb = c->kv_binding(group);
     if (!kb || !kb->has_stage || kb->depth != 1) return 0;
 
     StageState& st = *stage_state(c, true);
     if (!after) {
+        /* This pass actually stages into this group's pool, overwriting the ring's bytes: wipe
+         * any stale ring residency maps before the first staged store can run, mark dirty for the
+         * next Stage->Ring hand-off, and snapshot this pass's exact runs. */
+        if (!kb->stage_dirty || kb->maps_suspect) {
+            const RadKVStream* ks = kvb->stream;
+            const int64_t bb      = ks->block_bytes;
+            const int64_t blocks  = bb > 0 ? ks->host_layer_stride / bb : 0;
+            const int64_t layers  = ks->host_layer_stride > 0
+                                        ? ks->host_bytes / ks->host_layer_stride : 0;
+            if (blocks > 0 && layers > 0 && ks->slots > 0 && ks->slots < blocks) {
+                const int r0 = rad_memset_async(ks->res, 0xff,
+                                                layers * blocks * (int64_t)sizeof(int32_t), c->stream());
+                const int r1 = rad_memset_async(ks->slot_block, 0xff,
+                                                layers * ks->slots * (int64_t)sizeof(int32_t), c->stream());
+                const int r2 = rad_memset_async(ks->slot_state, 0,
+                                                layers * ks->slots * 2 * (int64_t)sizeof(int32_t), c->stream());
+                if (r0 < 0 || r1 < 0 || r2 < 0) {
+                    kb->maps_suspect = true;
+                    const int err = r0 < 0 ? r0 : (r1 < 0 ? r1 : r2);
+                    RAD_ERR("kvstream: residency-map clear failed in stage run (res=%d slot_block=%d slot_state=%d)",
+                            r0, r1, r2);
+                    if (IKVManager* kv = c->kv_iface()) kv->set_stream_gate(group, false);
+                    rad_step_fail(c, "kvstream: residency-map clear failed");
+                    return err;
+                }
+                kb->maps_suspect = false;
+            }
+        }
+        if (kb->handoff_pass_id != st.pass_id) {
+            kb->handoff_runs = kb->stage_runs;
+            kb->handoff_pass_id = st.pass_id;
+        }
+        kb->stage_dirty = true;
+        if (b && b->draft_pass != 0)
+            if (IKVManager* kv = c->kv_iface()) kv->set_stream_gate(group, false);
         /* Make `layer`'s row whole. A pipelined list was handed over at the layer before; its
          * wait is a barrier on the compute stream. */
         if (st.pipe.inflight >= 0 &&
@@ -445,6 +880,10 @@ int kvstage_run(Ctx* c, int group, int layer, bool after) {
         if (!stage_src(c, group, kvb, layer, &s)) {
             rad_step_fail(c, "kv streaming: a layer needs its prefill stage but the group has no host "
                              "mirror row for it, so the attention would read an unstaged layer");
+            return 1;
+        }
+        if (s.bytes == 0) {
+            count_stage(c, st, group, layer, 0);
             return 1;
         }
         /* Nothing pipelined (the pass's first layer): copy now and wait, in the layer's prologue. */
@@ -482,16 +921,22 @@ int kvstage_run(Ctx* c, int group, int layer, bool after) {
      * streamed group or duplicate call already has a list in flight for this Ctx, leave the
      * next layer to stage on demand at its kvstage_wait. */
     if (st.pipe.inflight >= 0) return 0;
-    /* The group's next bound layer, if any. */
+    /* The group's next bound layer within this pass. On a trunk pass (draft_pass == 0), never
+     * speculatively pre-stage draft layers (>= meta.n_layers): kvstream_enter() drains inflight
+     * lists at the next pass boundary, so pre-staging a draft layer at the end of the trunk would
+     * copy its full history only to discard it. */
     int next = -1;
     const auto& ls = kb->layer_slot;
-    for (int l = layer + 1; l < (int)ls.size(); ++l)
+    const int lim = (b && b->draft_pass == 0 && c->program() && c->program()->meta.n_layers > 0)
+                        ? std::min((int)ls.size(), (int)c->program()->meta.n_layers)
+                        : (int)ls.size();
+    for (int l = layer + 1; l < lim; ++l)
         if (c->kv_layer_index(group, l) >= 0) { next = l; break; }
     if (next < 0 || !dma_stage(c)) return 0;
     if (!st.pipe.done && rad_event_create_local(&st.pipe.done) < 0) st.pipe.done = nullptr;
     if (!st.pipe.done) return 0;
     StageSrc& s = st.src;
-    if (!stage_src(c, group, kvb, next, &s)) return 0;
+    if (!stage_src(c, group, kvb, next, &s) || s.bytes == 0) return 0;
     /* No spare ride: the next layer's wait copies it on the compute stream. */
     void* mark = nullptr;
     if (rad_ride(c->stream(), &mark) != RAD_OK) {
@@ -539,7 +984,12 @@ extern "C" int rad_kv_stage_layer(RadCtx* c, rad_kvgroup group, const RadKVGroup
                                   int layer) {
     using namespace rad;
     if (!c || !kvb || !kvb->stream) return 0;
-    return kvstage_wait(static_cast<Ctx*>(c), group, kvb, layer);
+    Ctx* ctx = static_cast<Ctx*>(c);
+    if (layer < 0) {
+        const KVPoolBinding* b = ctx->kv_binding(group);
+        return (b && b->has_stage && b->depth == 1) ? 1 : 0;
+    }
+    return kvstage_wait(ctx, group, kvb, layer);
 }
 
 extern "C" int rad_kv_stage_next(RadCtx* c, rad_kvgroup group, int layer) {

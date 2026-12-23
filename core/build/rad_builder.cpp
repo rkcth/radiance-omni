@@ -231,15 +231,19 @@ rad_weight Builder::decl_weight(const char* name, const RadWeightDecl* d) {
         w.narrow = narrow;
         w.hc_quant_e4m3 = hc_quant;
     }
+    const bool unsized = allow_unsized_sources_ && ws.rank == 0;
     int64_t sr = 0, sc = 0;            /* the source's logical [rows, cols] */
-    if (w.enc_known) rad_enc_view(ws.rank, ws.shape, &sr, &sc);
+    if (w.enc_known) {
+        if (unsized) { sr = vr; sc = vc; }
+        else rad_enc_view(ws.rank, ws.shape, &sr, &sc);
+    }
     for (int k = 0; k < w.n_sel; ++k) {
         const RadEncPlane& pk = w.enc.plane[w.sel[k]];
         int64_t fr = vr, fc = vc;      /* the plane's whole extents */
         if (w.n_sel == 1) {
             w.sel_rows[k] = vr;
             w.sel_cols[k] = vc;
-            if (w.enc_known) rad_enc_plane_dims(&pk, sr, sc, &fr, &fc);
+            if (w.enc_known && !unsized) rad_enc_plane_dims(&pk, sr, sc, &fr, &fc);
         } else {
             rad_enc_plane_dims(&pk, vr, vc, &w.sel_rows[k], &w.sel_cols[k]);
             fr = sr; fc = sc;
@@ -254,7 +258,7 @@ rad_weight Builder::decl_weight(const char* name, const RadWeightDecl* d) {
         const bool reshape = w.n_sel == 1 && whole && pk.kind == RAD_PLANE_TILED &&
                              pk.block[0] == 1 && pk.block[1] == 1 &&
                              rad_dtype_bits(pk.dtype) >= 8 && fr * fc == vr * vc;
-        if (w.enc_known && whole && !reshape && (k == 0 || w.n_sel == 1) &&
+        if (w.enc_known && !unsized && whole && !reshape && (k == 0 || w.n_sel == 1) &&
             (w.n_sel == 1 ? (fr != vr || fc != vc) : (sr != vr || sc != vc)))
             return err(RAD_E_SHAPE, "weight '%s' is declared [%lld, %lld], and %s of '%s' is "
                                     "[%lld, %lld]", n.c_str(), (long long)vr, (long long)vc,
@@ -3584,6 +3588,18 @@ int rad_declare_restoration(RadBuilder* b, const RadRestorationDecl* d) {
 int rad_declare_audio_generator(RadBuilder* b, const RadAudioGenDecl* d) {
     if (!b) return RAD_E_INVAL;
     return B(b)->declare_audio_generator(d);
+}
+
+int rad_audio_kind(RadBuilder* b, int32_t kind) {
+    if (!b || kind < 0) return RAD_E_INVAL;
+    return RAD_E_UNSUPPORTED;
+}
+
+int rad_gen_recommend(RadBuilder* b, int64_t min_steps, int64_t max_steps, double min_cfg,
+                      double max_cfg) {
+    (void)min_steps; (void)max_steps; (void)min_cfg; (void)max_cfg;
+    if (!b) return RAD_E_INVAL;
+    return RAD_E_UNSUPPORTED;
 }
 
 int rad_declare_video_generator(RadBuilder* b, const RadVideoGenDecl* d) {

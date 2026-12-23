@@ -304,6 +304,12 @@ int meta_from_config_json(const std::string& dir, MetaOwn* out) {
         /* Inkling 2's loop checkpoint (`inkling2_loop`) is the one plugin's model: its loop is
          * read from loop_config, the schedule the rest of the family runs. */
         if (out->arch == "inkling2loop") out->arch = "inkling2";
+        /* Mistral Large 5 (NemoChonk Nano and Flash, `MistralLarge5ForCausalLM`) is one plugin, so
+         * a config whose model_type is only `mistral` still names it by its architecture. */
+        if (out->arch == "mistral") {
+            const char* ar = gs("architectures");
+            if (ar && std::strcmp(ar, "MistralLarge5ForCausalLM") == 0) out->arch = "mistrallarge5";
+        }
         /* ERNIE-5.5 MoE (`ernie5_5_moe`) strips underscores to `ernie55moe`, served by `ernie55`. */
         if (out->arch == "ernie55moe") out->arch = "ernie55";
         /* DeepSeek-V4.1 (`deepseek_v41`) strips underscores to `deepseekv41`, served by
@@ -374,6 +380,76 @@ int meta_from_config_json(const std::string& dir, MetaOwn* out) {
     return RAD_OK;
 }
 
+/* ---------------------------------------------------------------- params.json
+ *
+ * Mistral's native release (`consolidated*.safetensors` + `params.json` + `tekken.json`) states
+ * its geometry in Mistral's own spelling, with no config.json. */
+int meta_from_params_json(const std::string& dir, MetaOwn* out) {
+    const std::string path = dir + "/params.json";
+    Json j;
+    std::string why;
+    const int rc = read_checkpoint_json(path, &j, &why);
+    if (rc == RAD_E_NOTFOUND) return RAD_E_NOTFOUND;
+    if (rc != RAD_OK) {
+        RAD_ERR("%s: %s", path.c_str(), why.c_str());
+        return rc;
+    }
+    if (!j.is_object()) {
+        RAD_ERR("%s: not a JSON object", path.c_str());
+        return RAD_E_FORMAT;
+    }
+    flatten_json(j, "", out);
+    out->set("mistral.params_json", "1");      /* provenance: the meta came from params.json */
+
+    auto gi = [&](const char* k, int64_t dflt) -> int64_t {
+        const char* v = out->get(k);
+        return v && *v ? strtoll(v, nullptr, 10) : dflt;
+    };
+    auto gf = [&](const char* k, double dflt) -> double {
+        const char* v = out->get(k);
+        return v && *v ? strtod(v, nullptr) : dflt;
+    };
+
+    const bool mistrallarge5 = out->has("hybrid_layer_pattern") && out->has("gdp.num_householder") &&
+                               out->has("residual.wide_residual.num_residuals");
+    out->arch = mistrallarge5 ? "mistrallarge5" : "mistral";
+    out->set("model_type", out->arch);
+    if (!mistrallarge5)
+        RAD_INFO("%s: a Mistral params.json of no family recognised here; arch 'mistral' "
+                 "(pass --arch to name the plugin)", path.c_str());
+
+    RadModelMeta& m = out->m;
+    m.n_layers  = gi("n_layers", 0);
+    m.n_embd    = gi("dim", 0);
+    m.n_head    = gi("n_heads", 0);
+    m.n_head_kv = gi("n_kv_heads", m.n_head);
+    m.head_dim  = gi("head_dim", m.n_head > 0 ? m.n_embd / m.n_head : 0);
+    m.n_expert        = gi("moe.num_experts", 0);
+    m.n_expert_used   = gi("moe.num_experts_per_tok", 0);
+    m.n_expert_shared = m.n_expert ? gi("moe.num_shared_experts", 0) : 0;
+    m.n_ff            = gi("hidden_dim", 0);
+    m.n_vocab     = gi("vocab_size", 0);
+    m.n_ctx_train = gi("max_position_embeddings", 0);
+    m.rms_eps     = (float)gf("norm_eps", 1e-5);
+    m.rope_theta  = (float)gf("rope_theta", 10000.0);
+    m.rope_scale  = 1.0f;
+
+    if (gi("vision_encoder.hidden_size", 0) > 0) {
+        if (const char* v = out->get("vision_encoder.patch_size")) {
+            std::string s(v);
+            out->set("vision_config.patch_size", s);
+        }
+        if (const char* v = out->get("vision_encoder.image_size")) {
+            std::string s(v);
+            out->set("vision_config.image_size", s);
+        }
+    }
+
+    out->quant = quant_descriptor(*out);
+    out->finish();
+    return RAD_OK;
+}
+
 /* The quantisation descriptor, which with the architecture selects the plugin (spec §2.4): the
  * quant_method plus its fmt ("fp8_e4m3"), so the checkpoint, not a flag, distinguishes fp8 from
  * bf16 releases. transformers' fine-grained FP8 states no fmt (Qwen3.8-Flash-Next-FP8's config)
@@ -405,7 +481,7 @@ std::string quant_descriptor(const MetaOwn& m) {
     return q;
 }
 
-int meta_from_gguf(GgufFile& g, MetaOwn* out) {
+int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>& parts) {
     if (!g.get_str("general.architecture", &out->arch)) {
         RAD_ERR("the GGUF has no general.architecture, so no architecture plugin can be chosen");
         return RAD_E_FORMAT;
@@ -424,6 +500,11 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out) {
     auto gf = [&](const char* suffix, double dflt) -> double {
         double v = 0;
         return g.get_f64(a + "." + suffix, &v) ? v : dflt;
+    };
+    auto tensor = [&](std::string_view name) -> const GgufTensor* {
+        const GgufTensor* t = g.tensor(name);
+        for (size_t i = 0; !t && i < parts.size(); ++i) t = parts[i]->tensor(name);
+        return t;
     };
 
     RadModelMeta& m = out->m;
@@ -486,7 +567,7 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out) {
     if (a == "hy_v3") {
         /* GGUF keeps reserved vocabulary rows beyond the tokenizer string array. The model matrices
          * are authoritative for the row count (Hy-Memory has 120832 rows and 120818 strings). */
-        const GgufTensor* emb = g.tensor("token_embd.weight");
+        const GgufTensor* emb = tensor("token_embd.weight");
         if (emb && emb->n_dims >= 2) m.n_vocab = emb->ne[1];
 
         int64_t gating = 0, norm = 0;
@@ -496,15 +577,15 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out) {
         g.get_f64("hy_v3.expert_weights_scale", &route_scale);
         const int64_t expert_width = gi("expert_feed_forward_length", 0);
         const int64_t shared_width = gi("expert_shared_feed_forward_length", 0);
-        out->kv("qk_norm", g.tensor("blk.0.attn_q_norm.weight") &&
-                             g.tensor("blk.0.attn_k_norm.weight") ? "1" : "0");
+        out->kv("qk_norm", tensor("blk.0.attn_q_norm.weight") &&
+                             tensor("blk.0.attn_k_norm.weight") ? "1" : "0");
         out->kv("moe_router_use_sigmoid", gating == 2 ? "1" : "0");
-        out->kv("moe_router_enable_expert_bias", g.tensor("blk.1.exp_probs_b") ? "1" : "0");
+        out->kv("moe_router_enable_expert_bias", tensor("blk.1.exp_probs_b") ? "1" : "0");
         out->kv("enable_moe_fp32_combine", shared_width > 0 ? "1" : "0");
         out->kv("route_norm", norm ? "1" : "0");
         out->kv("router_scaling_factor", fmt("%.17g", route_scale));
-        out->kv("first_k_dense_replace", g.tensor("blk.0.ffn_gate.weight") &&
-                                           g.tensor("blk.1.ffn_gate_inp.weight") ? "1" : "0");
+        out->kv("first_k_dense_replace", tensor("blk.0.ffn_gate.weight") &&
+                                           tensor("blk.1.ffn_gate_inp.weight") ? "1" : "0");
         out->kv("num_shared_experts", shared_width > 0 ? "1" : "0");
         out->kv("expert_hidden_dim", fmt("%lld", (long long)expert_width));
         out->kv("moe_intermediate_size", fmt("%lld", (long long)(2 * expert_width)));
@@ -606,7 +687,7 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out) {
         out->kv("qwen4exp.make_ngram_vocab_size_divisible_by", fmt("%lld", (long long)ngram_div));
         if (ngram_base > 0)
             out->kv("qwen4exp.ngram_vocab_size_base", fmt("%lld", (long long)ngram_base));
-        if (const GgufTensor* table = g.tensor("per_layer_token_embd.weight");
+        if (const GgufTensor* table = tensor("per_layer_token_embd.weight");
             table && table->n_dims >= 2 && table->ne[1] % ngram_div != 0) {
             RAD_ERR("per_layer_token_embd.weight has %lld rows, not a multiple of the PLE "
                     "divisor %lld", (long long)table->ne[1], (long long)ngram_div);
@@ -743,26 +824,148 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out) {
 
 /* ================================================================== the checkpoint */
 
-int Checkpoint::open_gguf(const std::string& path) {
-    RAD_TRY(gguf_.open(path.c_str()));
-    kind_ = Gguf;
-    for (const GgufTensor& t : gguf_.tensors()) {
+int Checkpoint::add_gguf_tensors(const GgufFile& g) {
+    for (const GgufTensor& t : g.tensors()) {
+        /* One file lists a name once (GgufFile refuses it twice); a split's parts must too. */
+        if (index_.count(t.name)) {
+            const GgufFile* had = &gguf_;
+            for (const auto& p : gguf_parts_)
+                if (p.get() != &g && p->tensor(t.name)) had = p.get();
+            RAD_ERR("%s: '%s' is also in %s; a tensor of a GGUF split is in one part",
+                    g.path().c_str(), t.name.c_str(), had->path().c_str());
+            return RAD_E_FORMAT;
+        }
         SrcTensor s;
         s.name  = t.name;
         s.ggml  = t.ggml_type;
         s.rad_dtype = gguf_to_rad_dtype(t.ggml_type);
         /* GGUF is fastest-first; everything from here on is row-major. */
         for (int d = (int)t.n_dims - 1; d >= 0; --d) s.shape.push_back(t.ne[d]);
-        s.data  = gguf_.tensor_data(t);
+        s.data  = g.tensor_data(t);
         s.bytes = (int64_t)t.bytes;
         if (!s.data) {
-            RAD_ERR("%s: '%s' has no readable extent", path.c_str(), t.name.c_str());
+            RAD_ERR("%s: '%s' has no readable extent", g.path().c_str(), t.name.c_str());
             return RAD_E_FORMAT;
         }
         index_.emplace(s.name, tensors_.size());
         tensors_.push_back(std::move(s));
     }
-    RAD_TRY(meta_from_gguf(gguf_, &meta_));
+    return RAD_OK;
+}
+
+/* gguf-split writes a model as <prefix>-00001-of-0000M.gguf .. <prefix>-0000M-of-0000M.gguf: the
+ * first part holds every metadata key, and each part states split.no (from 0), split.count (M)
+ * and split.tensors.count (the tensors of all parts) and holds some of the tensors (the first part
+ * may hold none). Given the first part, the others are opened beside it by name and their tensors
+ * join the namespace, so open_gguf's metadata and layouts see the whole model. A part other than
+ * the first named, a missing part, a part whose split keys disagree with the first's, a tensor in
+ * two parts and a total other than split.tensors.count are refused. A file whose split.count is
+ * absent or below 2 is read alone, as before. */
+int Checkpoint::open_gguf_parts(const std::string& path) {
+    int64_t count = 0, no = -1, total = -1;
+    if (!gguf_.get_i64("split.count", &count) || count <= 1) return RAD_OK;
+    if (count > 65535) {
+        RAD_ERR("%s: split.count %lld exceeds maximum supported split count (65535)",
+                path.c_str(), (long long)count);
+        return RAD_E_FORMAT;
+    }
+    if (!gguf_.get_i64("split.no", &no) || no < 0 || no >= count ||
+        !gguf_.get_i64("split.tensors.count", &total) || total < 0) {
+        RAD_ERR("%s: split.count %lld without valid split.no (0..%lld) and split.tensors.count; "
+                "a GGUF split's parts state all three", path.c_str(), (long long)count,
+                (long long)(count - 1));
+        return RAD_E_FORMAT;
+    }
+    auto suffix = [&](int64_t part) {
+        return fmt("-%05lld-of-%05lld.gguf", (long long)part, (long long)count);
+    };
+    const std::string mine = suffix(no + 1);
+    const bool named = path.ends_with(mine);
+    const std::string prefix = named ? path.substr(0, path.size() - mine.size()) : "";
+    if (no != 0) {
+        const std::string first = named ? prefix + suffix(1) : "*" + suffix(1);
+        RAD_ERR("%s is part %lld of a %lld-part GGUF split; give its first part, %s, and the "
+                "others are read beside it", path.c_str(), (long long)(no + 1), (long long)count,
+                first.c_str());
+        return RAD_E_INVAL;
+    }
+    if (!named) {
+        RAD_ERR("%s is the first part of a %lld-part GGUF split, but its name does not end in %s, "
+                "so its other parts cannot be found", path.c_str(), (long long)count,
+                mine.c_str());
+        return RAD_E_INVAL;
+    }
+    const size_t base_tensors = tensors_.size();
+    auto rollback_parts = [&]() {
+        while (tensors_.size() > base_tensors) {
+            index_.erase(tensors_.back().name);
+            tensors_.pop_back();
+        }
+        gguf_parts_.clear();
+    };
+    size_t n = gguf_.tensors().size();
+    std::string parts = fmt("%s (%zu)", std::filesystem::path(path).filename().c_str(), n);
+    for (int64_t i = 1; i < count; ++i) {
+        const std::string p = prefix + suffix(i + 1);
+        std::error_code ec;
+        if (!std::filesystem::exists(p, ec)) {
+            RAD_ERR("%s: part %lld of this %lld-part GGUF split, %s, is missing", path.c_str(),
+                    (long long)(i + 1), (long long)count, p.c_str());
+            rollback_parts();
+            return RAD_E_NOTFOUND;
+        }
+        gguf_parts_.push_back(std::make_unique<GgufFile>());
+        GgufFile& g = *gguf_parts_.back();
+        if (const int rc = g.open(p.c_str()); rc < 0) {
+            rollback_parts();
+            return rc;
+        }
+        int64_t g_no = -1, g_count = -1, g_total = -1;
+        const bool have_all = g.get_i64("split.no", &g_no) &&
+                              g.get_i64("split.count", &g_count) &&
+                              g.get_i64("split.tensors.count", &g_total);
+        if (!have_all || g_no != i || g_count != count || g_total != total) {
+            RAD_ERR("%s: split.no %lld, split.count %lld and split.tensors.count %lld, but as part "
+                    "%lld of %s's split it should state %lld, %lld and %lld", p.c_str(),
+                    (long long)g_no, (long long)g_count, (long long)g_total, (long long)(i + 1),
+                    path.c_str(), (long long)i, (long long)count, (long long)total);
+            rollback_parts();
+            return RAD_E_FORMAT;
+        }
+        std::string other;
+        size_t n_other = 0;
+        for (const GgufKV& kv : g.kv())
+            if (!kv.key.starts_with("split.")) other += (n_other++ ? ", " : "") + kv.key;
+        if (n_other)
+            RAD_INFO("%s: %zu key(s) besides split.* are not read (the first part's are): %s",
+                     p.c_str(), n_other, other.c_str());
+        if (const int rc = add_gguf_tensors(g); rc < 0) {
+            rollback_parts();
+            return rc;
+        }
+        n += g.tensors().size();
+        parts += fmt(", %s (%zu)", std::filesystem::path(p).filename().c_str(),
+                     g.tensors().size());
+    }
+    if ((int64_t)n != total) {
+        RAD_ERR("%s: split.tensors.count is %lld, but the %lld parts of its GGUF split hold %zu "
+                "tensors", path.c_str(), (long long)total, (long long)count, n);
+        rollback_parts();
+        return RAD_E_FORMAT;
+    }
+    RAD_INFO("%s: a %lld-part GGUF split, read as one checkpoint of %zu tensors: %s",
+             path.c_str(), (long long)count, n, parts.c_str());
+    return RAD_OK;
+}
+
+int Checkpoint::open_gguf(const std::string& path) {
+    RAD_TRY(gguf_.open(path.c_str()));
+    kind_ = Gguf;
+    RAD_TRY(add_gguf_tensors(gguf_));
+    RAD_TRY(open_gguf_parts(path));
+    std::vector<const GgufFile*> parts;
+    for (const auto& p : gguf_parts_) parts.push_back(p.get());
+    RAD_TRY(meta_from_gguf(gguf_, &meta_, parts));
     if (meta_.arch == "bailinghybrid") RAD_TRY(bailingmoe3_layouts());
     if (meta_.arch == "qwen4exp") RAD_TRY(qwen4exp_layouts());
     return RAD_OK;
@@ -2856,6 +3059,15 @@ int Checkpoint::open_safetensors(const std::string& path) {
             if (esrgan_names(names)) return open_esrgan(false);
             if (realplksr_names(names)) return open_realplksr(false);
         }
+    } else if (!is_index && !path_exists(dir_ + "/model.safetensors.index.json") &&
+               !path_exists(dir_ + "/model.safetensors") &&
+               (path_exists(dir_ + "/consolidated.safetensors.index.json") ||
+                path_exists(dir_ + "/consolidated.safetensors"))) {
+        if (path_exists(dir_ + "/consolidated.safetensors.index.json"))
+            RAD_TRY(shard_list(dir_, dir_ + "/consolidated.safetensors.index.json", true, &shards,
+                               &owner));
+        else
+            shards.push_back(dir_ + "/consolidated.safetensors");
     } else {
         RAD_TRY(shard_list(dir_, is_index ? path : dir_ + "/model.safetensors.index.json",
                            is_index, &shards, &owner));
@@ -2863,7 +3075,10 @@ int Checkpoint::open_safetensors(const std::string& path) {
     for (const auto& sh : shards) RAD_TRY(add_shard(sh, "", owner.empty() ? nullptr : &owner));
 
     const std::string& md = meta_dir_.empty() ? dir_ : meta_dir_;
-    RAD_TRY(meta_from_config_json(md, &meta_));
+    if (!path_exists(md + "/config.json") && path_exists(md + "/params.json"))
+        RAD_TRY(meta_from_params_json(md, &meta_));
+    else
+        RAD_TRY(meta_from_config_json(md, &meta_));
     RAD_TRY(meta_merge_generation_config(md, &meta_));
     RAD_TRY(meta_merge_preprocessor_configs(md, &meta_));
     /* Both Qwen3 retrieval releases advertise Qwen3ForCausalLM. Their sentence-transformers
@@ -3218,6 +3433,17 @@ void Checkpoint::detect_import() {
         return false;
     };
     const std::string qm = qc("quant_method");
+    if (qm.empty()) {
+        const char* packed = meta_.get("converted.PackMxfp4RoutedExperts");
+        if (packed && std::strcmp(packed, "1") == 0) {
+            const char* fq = meta_.get("moe.experts_fake_quant");
+            if (!fq || std::strcmp(fq, "mxfp4") == 0) import_ = Import::MistralMx;
+            else
+                import_why_ = std::string("params.json packs the routed experts, but as '") + fq +
+                              "', not mxfp4, which is the one this reads";
+            return;
+        }
+    }
     if (qm == "fp8" && qc("expert_dtype") == "mxfp4") {
         /* ERNIE-5.5 mixed-precision checkpoint: MoE routed experts packed as I8 MXFP4 with
          * F8_E8M0 `_scale_inv` (group 32), trunk/MTP weights as 128x128 block F8_E4M3 with
@@ -3742,6 +3968,32 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
                                         "_meta' beside its exponent plane, which the checkpoint's "
                                         "m2xfp4 grid stores the subgroup multipliers in");
         return register_mxfp4(w, e, mt);
+    }
+
+    if (im == Import::MistralMx) {
+        constexpr bool kMistralMxfp4EvenLowNibble = true;
+        const SrcTensor* w = find(name);
+        if (!w) return RAD_E_NOTFOUND;
+        if (w->rad_dtype == RAD_F8E4M3 && name.ends_with(".weight") &&
+            find(name.substr(0, name.size() - 6) + "qscale_weight"))
+            return refuse(RAD_E_UNSUPPORTED, "'" + name + "' is e4m3 beside an MX qscale_weight "
+                                             "(an MXFP8 trunk), which no kernel serves; this "
+                                             "release form stores the trunk in BF16");
+        if (w->rad_dtype != RAD_U8) return RAD_E_NOTFOUND;
+        const SrcTensor* e = find(name + "_scale");
+        if (!e)
+            return refuse(RAD_E_FORMAT, "'" + name + "' is packed U8 with no '" + name +
+                                        "_scale' e8m0 plane beside it");
+        RAD_TRY(check_mxfp4_2d(w, e, RAD_U8, "e8m0 exponent plane"));
+        if (kMistralMxfp4EvenLowNibble) return register_mxfp4(w, e, nullptr);
+        sliced_.push_back(*w);
+        SrcTensor& c = sliced_.back();
+        const uint8_t* src = static_cast<const uint8_t*>(w->data);
+        c.owned_raw.resize((size_t)w->bytes);
+        for (int64_t i = 0; i < w->bytes; ++i)
+            c.owned_raw[(size_t)i] = (uint8_t)((src[i] >> 4) | (src[i] << 4));
+        c.data = c.owned_raw.data();
+        return register_mxfp4(&c, e, nullptr);
     }
 
     if (im == Import::ErnieMx) {

@@ -7,6 +7,12 @@
  */
 #include "fleet/config.h"
 #include "util/json.h"
+#ifdef RAD_OMNI_ONLY
+#include "format/omni.h"
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include <ryml.hpp>
 
@@ -1189,8 +1195,18 @@ void print_reference(FILE* to) {
     }
     fprintf(to,
         "usage: radiance --config FILE [--check]\n"
+#ifdef RAD_OMNI_ONLY
+        "       radiance [-m|--model] MODEL.omni [--port N] [--host ADDR] [--tp N]\n"
+        "                [--max-model-len N] [--max-num-seqs N] [--gpu-memory-mib N] [--check]\n"
+#endif
         "\n"
         "  --config FILE   the YAML file naming every model this process serves (docs/MULTIMODEL.md)\n"
+#ifdef RAD_OMNI_ONLY
+        /* OMNI-ONLY — DO NOT UPSTREAM */
+        "  MODEL.omni      direct zero-YAML launch for a self-contained .omni bundle (--port 1..65535,\n"
+        "                  --host ADDR, --tp 1..16, --max-model-len N, --max-num-seqs N,\n"
+        "                  --gpu-memory-mib N; non-.omni files still require --config FILE)\n"
+#endif
         "  --check         read and validate the file, print what it configures, serve nothing\n"
         "\n"
         "The file's levels, and the keys each takes:\n\n"
@@ -1413,5 +1429,513 @@ std::string yaml_from_args(int argc, char** argv) {
     emit(model, "    ");
     return y;
 }
+
+#ifdef RAD_OMNI_ONLY
+/* ------------------------------------------------------------------ direct .omni CLI launch
+ * OMNI-ONLY — DO NOT UPSTREAM: zero-YAML launch restricted strictly to self-contained .omni
+ * containers. Non-.omni paths fall straight through to upstream refuse_flags().
+ */
+namespace {
+
+inline bool is_ascii_digit(unsigned char ch) { return ch >= '0' && ch <= '9'; }
+
+inline unsigned char ascii_lower(unsigned char ch) {
+    return (ch >= 'A' && ch <= 'Z') ? (unsigned char)(ch - 'A' + 'a') : ch;
+}
+
+inline bool is_ascii_space_or_ctrl(unsigned char ch) {
+    return ch <= 0x20u || ch == 0x7fu;
+}
+
+std::string sanitize_log_str(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char ch : s) {
+        if      (ch == '\n') out += "\\n";
+        else if (ch == '\r') out += "\\r";
+        else if (ch == '\t') out += "\\t";
+        else if (ch < 0x20u || ch == 0x7fu) {
+            char buf[5];
+            snprintf(buf, sizeof(buf), "\\x%02x", ch);
+            out += buf;
+        } else {
+            out.push_back((char)ch);
+        }
+    }
+    return out;
+}
+
+bool parse_strict_i64_range(const std::string& raw, int64_t lo, int64_t hi, int64_t* out) {
+    if (raw.empty()) return false;
+    for (unsigned char ch : raw)
+        if (!is_ascii_digit(ch)) return false;
+    char* end = nullptr;
+    errno = 0;
+    const long long v = std::strtoll(raw.c_str(), &end, 10);
+    if (errno == ERANGE || !end || *end != '\0') return false;
+    if (v < lo || v > hi) return false;
+    *out = (int64_t)v;
+    return true;
+}
+
+bool parse_strict_uint_range(const std::string& raw, int lo, int hi, int* out) {
+    int64_t v = 0;
+    if (!parse_strict_i64_range(raw, lo, hi, &v)) return false;
+    *out = (int)v;
+    return true;
+}
+
+bool valid_direct_host(const std::string& host) {
+    if (host.empty() || host[0] == '-') return false;
+    for (unsigned char ch : host)
+        if (is_ascii_space_or_ctrl(ch)) return false;
+    return true;
+}
+
+std::string derive_omni_model_name(const std::string& path) {
+    const size_t slash = path.rfind('/');
+    std::string base = (slash == std::string::npos) ? path : path.substr(slash + 1);
+    if (base.size() > 5 && has_omni_extension(base)) base.resize(base.size() - 5);
+    if (base.empty() || base == "." || base == ".." || base[0] == '-' || !valid_name(base))
+        return "default";
+    return base;
+}
+
+/* Verify OMNI v1.0 magic when `path` exists on disk. Truly absent paths (both stat and lstat
+ * return ENOENT) pass through to support dry-run `--check` before mounting volumes and synthetic
+ * unit-test paths; dangling symlinks, ENOTDIR, directories, FIFOs/devices, unreadable files, and
+ * non-OMNI regular files are all rejected cleanly. */
+int verify_omni_magic_if_present(const std::string& path) {
+    const std::string safe_path = sanitize_log_str(path);
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0) {
+        const int stat_err = errno;
+        if (stat_err == ENOENT) {
+            struct stat lst{};
+            if (::lstat(path.c_str(), &lst) == 0) {
+                RAD_ERR("%s: dangling symlink (target does not exist)", safe_path.c_str());
+                return RAD_E_INVAL;
+            }
+            if (errno == ENOENT) return RAD_OK;
+            RAD_ERR("%s: cannot lstat .omni container: %s",
+                    safe_path.c_str(), std::strerror(errno));
+            return RAD_E_INVAL;
+        }
+        RAD_ERR("%s: cannot stat .omni container: %s",
+                safe_path.c_str(), std::strerror(stat_err));
+        return RAD_E_INVAL;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        RAD_ERR("%s: not a valid .omni container (expected a regular file; non-.omni sources "
+                "require --config FILE)", safe_path.c_str());
+        return RAD_E_INVAL;
+    }
+    /* Open with O_NONBLOCK and re-verify S_ISREG via fstat(fd) to prevent a TOCTOU swap to a
+     * FIFO or directory from blocking open() or bypassing the regular-file check. */
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) {
+        RAD_ERR("%s: cannot open .omni container: %s", safe_path.c_str(), std::strerror(errno));
+        return RAD_E_INVAL;
+    }
+    struct stat fst{};
+    if (::fstat(fd, &fst) != 0) {
+        const int saved = errno;
+        ::close(fd);
+        RAD_ERR("%s: cannot fstat .omni container: %s", safe_path.c_str(), std::strerror(saved));
+        return RAD_E_INVAL;
+    }
+    if (!S_ISREG(fst.st_mode)) {
+        ::close(fd);
+        RAD_ERR("%s: not a valid .omni container (expected a regular file; non-.omni sources "
+                "require --config FILE)", safe_path.c_str());
+        return RAD_E_INVAL;
+    }
+    uint8_t magic[8] = {};
+    size_t got_total = 0;
+    while (got_total < sizeof(magic)) {
+        const ssize_t n = ::read(fd, magic + got_total, sizeof(magic) - got_total);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            const int saved = errno;
+            ::close(fd);
+            RAD_ERR("%s: cannot read .omni container header: %s",
+                    safe_path.c_str(), std::strerror(saved));
+            return RAD_E_INVAL;
+        }
+        if (n == 0) break;
+        got_total += (size_t)n;
+    }
+    ::close(fd);
+    if (!rad::omni_is_magic(magic, got_total)) {
+        RAD_ERR("%s: not a valid .omni v1.0 container (missing OMNI magic header; non-.omni "
+                "containers require --config FILE)", safe_path.c_str());
+        return RAD_E_INVAL;
+    }
+    return RAD_OK;
+}
+
+}  // namespace
+
+bool has_omni_extension(const std::string& path) {
+    if (path.find('\0') != std::string::npos) return false;
+    const size_t slash = path.rfind('/');
+    const size_t base_off = (slash == std::string::npos) ? 0 : slash + 1;
+    const size_t base_len = path.size() - base_off;
+    /* Reject bare ".omni" dotfiles (no stem before ".omni") and trailing-slash dirs. */
+    if (base_len <= 5) return false;
+    const size_t ext = path.size() - 5;
+    return path[ext] == '.' &&
+           ascii_lower((unsigned char)path[ext + 1]) == 'o' &&
+           ascii_lower((unsigned char)path[ext + 2]) == 'm' &&
+           ascii_lower((unsigned char)path[ext + 3]) == 'n' &&
+           ascii_lower((unsigned char)path[ext + 4]) == 'i';
+}
+
+CliRequest parse_cli(int argc, const char* const* argv) {
+    CliRequest req;
+    if (!argv || argc <= 1) {
+        req.action = CliAction::NoArgs;
+        return req;
+    }
+
+    bool has_config = false, dup_config = false;
+    bool has_model = false, dup_model = false;
+    bool has_port = false, dup_port = false;
+    bool has_host = false, dup_host = false;
+    bool has_tp = false, dup_tp = false;
+    bool has_max_model_len = false, dup_max_model_len = false;
+    bool has_max_num_seqs = false, dup_max_num_seqs = false;
+    bool has_gpu_memory_mib = false, dup_gpu_memory_mib = false;
+    bool has_unknown = false;
+    bool check = false;
+    std::string config_path, model_path, port_raw, host_raw, tp_raw;
+    std::string max_model_len_raw, max_num_seqs_raw, gpu_memory_mib_raw, missing_val;
+
+    for (int i = 1; i < argc; ++i) {
+        if (!argv[i]) { has_unknown = true; continue; }
+        const std::string a = argv[i];
+        if (a == "--help" || a == "-h") {
+            if (!has_unknown) {
+                req.action = CliAction::Help;
+                return req;
+            }
+            continue;
+        }
+        if (a == "--check") { check = true; continue; }
+        if (a == "--config") {
+            if (i + 1 >= argc || !argv[i + 1]) { missing_val = "--config"; break; }
+            if (has_config) dup_config = true;
+            has_config = true;
+            config_path = argv[++i];
+            continue;
+        }
+        if (a == "-m" || a == "--model") {
+            if (i + 1 >= argc || !argv[i + 1]) { missing_val = a; break; }
+            const std::string val = argv[++i];
+            if (has_model) dup_model = true;
+            else { has_model = true; model_path = val; }
+            continue;
+        }
+        if (a == "--port") {
+            if (i + 1 >= argc || !argv[i + 1]) { missing_val = "--port"; break; }
+            if (has_port) dup_port = true;
+            has_port = true;
+            port_raw = argv[++i];
+            continue;
+        }
+        if (a == "--host") {
+            if (i + 1 >= argc || !argv[i + 1]) { missing_val = "--host"; break; }
+            if (has_host) dup_host = true;
+            has_host = true;
+            host_raw = argv[++i];
+            continue;
+        }
+        if (a == "--tp") {
+            if (i + 1 >= argc || !argv[i + 1]) { missing_val = "--tp"; break; }
+            if (has_tp) dup_tp = true;
+            has_tp = true;
+            tp_raw = argv[++i];
+            continue;
+        }
+        if (a == "--max-model-len") {
+            if (i + 1 >= argc || !argv[i + 1]) { missing_val = "--max-model-len"; break; }
+            if (has_max_model_len) dup_max_model_len = true;
+            has_max_model_len = true;
+            max_model_len_raw = argv[++i];
+            continue;
+        }
+        if (a == "--max-num-seqs") {
+            if (i + 1 >= argc || !argv[i + 1]) { missing_val = "--max-num-seqs"; break; }
+            if (has_max_num_seqs) dup_max_num_seqs = true;
+            has_max_num_seqs = true;
+            max_num_seqs_raw = argv[++i];
+            continue;
+        }
+        if (a == "--gpu-memory-mib") {
+            if (i + 1 >= argc || !argv[i + 1]) { missing_val = "--gpu-memory-mib"; break; }
+            if (has_gpu_memory_mib) dup_gpu_memory_mib = true;
+            has_gpu_memory_mib = true;
+            gpu_memory_mib_raw = argv[++i];
+            continue;
+        }
+        if (a.empty() || a[0] == '-') {
+            has_unknown = true;
+            continue;
+        }
+        if (has_model) dup_model = true;
+        else { has_model = true; model_path = a; }
+    }
+
+    if (has_unknown) {
+        req.action = CliAction::RefuseFlags;
+        return req;
+    }
+    if (!missing_val.empty()) {
+        if (!has_config && has_model && has_omni_extension(model_path)) {
+            if (missing_val == "--config") {
+                RAD_ERR("--config cannot be combined with direct .omni launch (%s); use either "
+                        "--config FILE or a .omni model path",
+                        sanitize_log_str(model_path).c_str());
+            } else {
+                RAD_ERR("%s requires a value", missing_val.c_str());
+            }
+            req.action = CliAction::InvalidDirect;
+        } else {
+            req.action = CliAction::RefuseFlags;
+        }
+        return req;
+    }
+
+    if (has_config) {
+        if (dup_config || config_path.empty()) {
+            req.action = CliAction::RefuseFlags;
+            return req;
+        }
+        if (has_model || has_port || has_host || has_tp ||
+            has_max_model_len || has_max_num_seqs || has_gpu_memory_mib) {
+            if (has_model && has_omni_extension(model_path)) {
+                RAD_ERR("--config cannot be combined with direct .omni launch (%s); use either "
+                        "--config FILE or a .omni model path",
+                        sanitize_log_str(model_path).c_str());
+                req.action = CliAction::InvalidDirect;
+            } else {
+                req.action = CliAction::RefuseFlags;
+            }
+            return req;
+        }
+        req.action = CliAction::ConfigFile;
+        req.config_path = std::move(config_path);
+        req.check = check;
+        return req;
+    }
+
+    if (!has_model || !has_omni_extension(model_path)) {
+        req.action = CliAction::RefuseFlags;
+        return req;
+    }
+    if (dup_model) {
+        RAD_ERR("direct .omni launch accepts only one model path (use --config FILE for "
+                "multi-model fleets)");
+        req.action = CliAction::InvalidDirect;
+        return req;
+    }
+
+    int port = 8000;
+    if (dup_port) {
+        RAD_ERR("--port may only be given once");
+        req.action = CliAction::InvalidDirect;
+        return req;
+    }
+    if (has_port && !parse_strict_uint_range(port_raw, 1, 65535, &port)) {
+        RAD_ERR("--port must be an integer in [1, 65535], not '%s'",
+                sanitize_log_str(port_raw).c_str());
+        req.action = CliAction::InvalidDirect;
+        return req;
+    }
+
+    if (dup_host) {
+        RAD_ERR("--host may only be given once");
+        req.action = CliAction::InvalidDirect;
+        return req;
+    }
+    if (has_host && !valid_direct_host(host_raw)) {
+        RAD_ERR("--host must be a non-empty address without leading '-', whitespace, or control "
+                "characters, not '%s'", sanitize_log_str(host_raw).c_str());
+        req.action = CliAction::InvalidDirect;
+        return req;
+    }
+
+    int tp = 1;
+    if (dup_tp) {
+        RAD_ERR("--tp may only be given once");
+        req.action = CliAction::InvalidDirect;
+        return req;
+    }
+    if (has_tp && !parse_strict_uint_range(tp_raw, 1, 16, &tp)) {
+        RAD_ERR("--tp must be an integer in [1, 16], not '%s'",
+                sanitize_log_str(tp_raw).c_str());
+        req.action = CliAction::InvalidDirect;
+        return req;
+    }
+
+    /* Practical engine-safe upper bounds for direct .omni CLI numeric flags (prevents
+     * max_seqs * max_ctx signed overflow while covering 16M-context & 4096-concurrency rigs). */
+    constexpr int64_t kMaxDirectModelLen = 16777216;
+    constexpr int64_t kMaxDirectNumSeqs  = 4096;
+
+    int64_t max_model_len = 0;
+    if (dup_max_model_len) {
+        RAD_ERR("--max-model-len may only be given once");
+        req.action = CliAction::InvalidDirect;
+        return req;
+    }
+    if (has_max_model_len && !parse_strict_i64_range(max_model_len_raw, 0, kMaxDirectModelLen, &max_model_len)) {
+        RAD_ERR("--max-model-len must be an integer in [0, %lld], not '%s'",
+                (long long)kMaxDirectModelLen, sanitize_log_str(max_model_len_raw).c_str());
+        req.action = CliAction::InvalidDirect;
+        return req;
+    }
+
+    int64_t max_num_seqs = 0;
+    if (dup_max_num_seqs) {
+        RAD_ERR("--max-num-seqs may only be given once");
+        req.action = CliAction::InvalidDirect;
+        return req;
+    }
+    if (has_max_num_seqs && !parse_strict_i64_range(max_num_seqs_raw, 1, kMaxDirectNumSeqs, &max_num_seqs)) {
+        RAD_ERR("--max-num-seqs must be an integer in [1, %lld], not '%s'",
+                (long long)kMaxDirectNumSeqs, sanitize_log_str(max_num_seqs_raw).c_str());
+        req.action = CliAction::InvalidDirect;
+        return req;
+    }
+
+    int64_t gpu_memory_mib = 0;
+    if (dup_gpu_memory_mib) {
+        RAD_ERR("--gpu-memory-mib may only be given once");
+        req.action = CliAction::InvalidDirect;
+        return req;
+    }
+    if (has_gpu_memory_mib && !parse_strict_i64_range(gpu_memory_mib_raw, 1, kMaxMib, &gpu_memory_mib)) {
+        RAD_ERR("--gpu-memory-mib must be an integer in [1, %lld], not '%s'",
+                (long long)kMaxMib, sanitize_log_str(gpu_memory_mib_raw).c_str());
+        req.action = CliAction::InvalidDirect;
+        return req;
+    }
+
+    req.action             = CliAction::DirectOmni;
+    req.model_path         = std::move(model_path);
+    req.check              = check;
+    req.has_port           = has_port;
+    req.port               = port;
+    req.has_host           = has_host;
+    req.host               = std::move(host_raw);
+    req.has_tp             = has_tp;
+    req.tp                 = tp;
+    req.has_max_model_len  = has_max_model_len;
+    req.max_model_len      = max_model_len;
+    req.has_max_num_seqs   = has_max_num_seqs;
+    req.max_num_seqs       = max_num_seqs;
+    req.has_gpu_memory_mib = has_gpu_memory_mib;
+    req.gpu_memory_mib     = gpu_memory_mib;
+    return req;
+}
+
+int load_direct_omni(const CliRequest& req, FleetConfig* out) {
+    if (!out || req.action != CliAction::DirectOmni || req.model_path.empty() ||
+        !has_omni_extension(req.model_path)) {
+        RAD_ERR("direct .omni launch requires a valid .omni model path");
+        return RAD_E_INVAL;
+    }
+    if (req.has_port && (req.port < 1 || req.port > 65535)) {
+        RAD_ERR("--port must be in [1, 65535], not %d", req.port);
+        return RAD_E_INVAL;
+    }
+    if (req.has_host && !valid_direct_host(req.host)) {
+        RAD_ERR("--host must be a valid non-empty address");
+        return RAD_E_INVAL;
+    }
+    if (req.has_tp && (req.tp < 1 || req.tp > 16)) {
+        RAD_ERR("--tp must be in [1, 16], not %d", req.tp);
+        return RAD_E_INVAL;
+    }
+    constexpr int64_t kMaxDirectModelLen = 16777216;
+    constexpr int64_t kMaxDirectNumSeqs  = 4096;
+    if (req.has_max_model_len && (req.max_model_len < 0 || req.max_model_len > kMaxDirectModelLen)) {
+        RAD_ERR("--max-model-len must be in [0, %lld], not %lld",
+                (long long)kMaxDirectModelLen, (long long)req.max_model_len);
+        return RAD_E_INVAL;
+    }
+    if (req.has_max_num_seqs && (req.max_num_seqs < 1 || req.max_num_seqs > kMaxDirectNumSeqs)) {
+        RAD_ERR("--max-num-seqs must be in [1, %lld], not %lld",
+                (long long)kMaxDirectNumSeqs, (long long)req.max_num_seqs);
+        return RAD_E_INVAL;
+    }
+    if (req.has_gpu_memory_mib && (req.gpu_memory_mib < 1 || req.gpu_memory_mib > kMaxMib)) {
+        RAD_ERR("--gpu-memory-mib must be in [1, %lld], not %lld",
+                (long long)kMaxMib, (long long)req.gpu_memory_mib);
+        return RAD_E_INVAL;
+    }
+    if (int s = verify_omni_magic_if_present(req.model_path); s != RAD_OK) return s;
+
+    FleetConfig fc;
+    fc.path = req.model_path;
+    fc.from_cli_omni = true;
+
+    ModelEntry e;
+    e.name = derive_omni_model_name(req.model_path);
+    if (e.name != "default") e.aliases.push_back("default");
+
+    /* Populate argv directly without YAML text serialization so spaces, colons, quotes, newlines,
+     * and YAML syntax characters in req.model_path can never cause YAML injection. */
+    std::vector<std::string> args;
+    if (req.has_host) {
+        args.push_back("--host");
+        args.push_back(req.host);
+    }
+    if (req.has_port) {
+        args.push_back("--port");
+        args.push_back(std::to_string(req.port));
+    }
+    if (req.has_gpu_memory_mib) {
+        args.push_back("--gpu-memory-mib");
+        args.push_back(std::to_string(req.gpu_memory_mib));
+    }
+    args.push_back("--served-model-name");
+    args.push_back(e.name);
+    args.push_back("--model");
+    args.push_back(req.model_path);
+    if (req.has_tp) {
+        args.push_back("--tp");
+        args.push_back(std::to_string(req.tp));
+    }
+    if (req.has_max_model_len) {
+        args.push_back("--max-model-len");
+        args.push_back(std::to_string(req.max_model_len));
+    }
+    if (req.has_max_num_seqs) {
+        args.push_back("--max-num-seqs");
+        args.push_back(std::to_string(req.max_num_seqs));
+    }
+
+    std::vector<std::string> argv_store{ "radiance" };
+    argv_store.insert(argv_store.end(), args.begin(), args.end());
+    std::vector<char*> argv;
+    argv.reserve(argv_store.size() + 1);
+    for (std::string& a : argv_store) argv.push_back(a.data());
+    argv.push_back(nullptr);
+
+    Config cfg;
+    if (config_parse((int)argv_store.size(), argv.data(), &cfg) != RAD_OK) {
+        RAD_ERR("%s: direct .omni configuration refused (see error above)",
+                sanitize_log_str(req.model_path).c_str());
+        return RAD_E_INVAL;
+    }
+    e.args = std::move(args);
+    e.cfg  = std::move(cfg);
+    fc.models.push_back(std::move(e));
+    *out = std::move(fc);
+    return RAD_OK;
+}
+#endif
 
 }  // namespace rad::fleet

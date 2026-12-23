@@ -1436,6 +1436,8 @@ extern "C" int gen_rad_conv1d_dw(const RadArgs* a, RadStream s) {
     if (!gen_contig(Wt) || (B && !gen_contig(B))) return GEN_NO(RAD_E_STRIDE);
     const long long C = gen_geti_or(a, "n", 0), K = gen_geti_or(a, "k", 0);
     const long long cdiv = gen_geti_or(a, "cu_div", 1);
+    if (gen_geti_or(a, "dil", 1) != 1 || gen_geti_or(a, "causal", 1) != 1)
+        return GEN_NO(RAD_E_UNSUPPORTED);
     if (C <= 0 || K <= 0 || cdiv <= 0 || gen_numel(Wt) < C * K || (B && gen_numel(B) < C))
         return GEN_NO(RAD_E_SHAPE);
     long long Mx = 0, My = 0;

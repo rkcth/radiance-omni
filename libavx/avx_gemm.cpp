@@ -33,6 +33,7 @@
 #include "avx_rows.h"
 
 #include <algorithm>
+#include <cmath>
 #include <vector>
 
 using namespace avx;
@@ -1193,6 +1194,111 @@ AVX_KERNEL(gemm_nt_q_gated) {
         }
         gate_bf16(row, row + n, out, n, act, tmp);
         fp8_emit(out, tmp, n, g, q, s, ob, m);
+    }
+    return RAD_OK;
+}
+
+AVX_KERNEL(gemm_nt_q_quant_fp8) {
+    if (a->n_t < 6) return RAD_E_INVAL;
+    const RadTensor *A = &a->t[0], *B = &a->t[2], *q = &a->t[4], *s = &a->t[5];
+    const RadTensor* as_ = rad_arg_in(a, 1);
+    const RadTensor* bs_ = rad_arg_in(a, 3);
+    const RadTensor* ob  = rad_arg_in(a, 6);
+    if (!A->data || !B->data || !q->data || !s->data) return RAD_E_INVAL;
+
+    const int64_t K = p_int(a, "K", B->rank >= 2 ? B->shape[B->rank - 1] : 0);
+    const int64_t N = p_int(a, "N", B->rank >= 2 ? B->shape[B->rank - 2] : 0);
+    if (K <= 0 || N <= 0) return RAD_E_SHAPE;
+    int64_t og = p_int(a, "out_group", 0);
+    if (og <= 0 || og > N) og = N;
+    const bool ue8m0 = q->dtype != RAD_I8 && p_int(a, "ue8m0", 0) != 0;
+    const int64_t ngrp = (N + og - 1) / og;
+    const int64_t M = numel(q) / N;
+    if (M <= 0 || numel(A) < M * K || numel(B) < N * K) return RAD_E_SHAPE;
+    if (numel(s) < M * ngrp) return RAD_E_SHAPE;
+    if (ob && numel(ob) < M * N) return RAD_E_SHAPE;
+
+    const bool mx = B->dtype == RAD_FP4E2M1;
+    const Scales SA = make_scales(as_, M, K, false);
+    const Scales SB = make_scales(bs_, N, K, mx);
+    const Mat ma = as_mat(A, K), mb = as_mat(B, K);
+
+    static thread_local std::vector<float> plane;
+    if (plane.size() < (size_t)(M * N)) plane.resize((size_t)(M * N));
+    RadTensor Y{};
+    Y.data = plane.data();
+    Y.dtype = RAD_F32;
+    Y.rank = 2;
+    Y.shape[0] = M; Y.shape[1] = N;
+    Y.stride[0] = N; Y.stride[1] = 1;
+    const int rc = gemm_q_drive(ma, mb, &SA, &SB, &Y, nullptr, M, N, K);
+    if (rc != RAD_OK) return rc;
+
+    const float* P = plane.data();
+    AVX_PARALLEL_FOR_IF(M * N >= AVX_PAR_MIN)
+    for (int64_t m = 0; m < M; ++m) {
+        float* row = scratch_f32((size_t)N);
+        float* tmp = scratch_f32_b((size_t)N);
+        for (int64_t j = 0; j < N; ++j) row[j] = rad_bf16_to_f32(rad_f32_to_bf16(P[m * N + j]));
+        fp8_emit(row, tmp, N, og, q, s, ob, m, ue8m0);
+    }
+    return RAD_OK;
+}
+
+AVX_KERNEL(gemm_nt_q_relu2_had_i8g) {
+    if (a->n_t < 6) return RAD_E_INVAL;
+    const RadTensor *A = &a->t[0], *B = &a->t[2], *q = &a->t[4], *s = &a->t[5];
+    const RadTensor* as_ = rad_arg_in(a, 1);
+    const RadTensor* bs_ = rad_arg_in(a, 3);
+    const RadTensor* ob  = rad_arg_in(a, 6);
+    if (!A->data || !B->data || !q->data || !s->data) return RAD_E_INVAL;
+    if (q->dtype != RAD_I8) return RAD_E_DTYPE;
+
+    const int64_t K = p_int(a, "K", B->rank >= 2 ? B->shape[B->rank - 1] : 0);
+    const int64_t N = p_int(a, "N", B->rank >= 2 ? B->shape[B->rank - 2] : 0);
+    const float limit = p_f32(a, "limit", 0.0f);
+    const bool round = p_int(a, "round", 0) != 0;
+    const int64_t g = p_int(a, "group", 128);
+    if (K <= 0 || N <= 0 || !std::isfinite(limit) || !(limit > 0.0f)) return RAD_E_SHAPE;
+    if ((g != 128 && g != 256) || N % g != 0) return RAD_E_SHAPE;
+    const int64_t ngrp = N / g;
+    const int64_t M = numel(q) / N;
+    if (M <= 0 || numel(A) < M * K || numel(B) < N * K) return RAD_E_SHAPE;
+    if (numel(s) < M * ngrp) return RAD_E_SHAPE;
+    if (ob && numel(ob) < M * N) return RAD_E_SHAPE;
+
+    const bool mx = B->dtype == RAD_FP4E2M1;
+    const Scales SA = make_scales(as_, M, K, false);
+    const Scales SB = make_scales(bs_, N, K, mx);
+    const Mat ma = as_mat(A, K), mb = as_mat(B, K);
+
+    static thread_local std::vector<float> plane;
+    if (plane.size() < (size_t)(M * N)) plane.resize((size_t)(M * N));
+    RadTensor Y{};
+    Y.data = plane.data();
+    Y.dtype = RAD_F32;
+    Y.rank = 2;
+    Y.shape[0] = M; Y.shape[1] = N;
+    Y.stride[0] = N; Y.stride[1] = 1;
+    const int rc = gemm_q_drive(ma, mb, &SA, &SB, &Y, nullptr, M, N, K);
+    if (rc != RAD_OK) return rc;
+
+    const float* P = plane.data();
+    const int64_t rw = g > 128 ? 128 : g;
+    AVX_PARALLEL_FOR_IF(M * N >= AVX_PAR_MIN)
+    for (int64_t m = 0; m < M; ++m) {
+        float* row = scratch_f32((size_t)N);
+        float* tmp = scratch_f32_b((size_t)N);
+        for (int64_t j = 0; j < N; ++j) {
+            const float x = rad_bf16_to_f32(rad_f32_to_bf16(P[m * N + j]));
+            float t = limit * std::tanh(x / limit);
+            if (round) t = rad_bf16_to_f32(rad_f32_to_bf16(t));
+            if (!(t >= 0.0f) && !std::isnan(t)) t = 0.0f;
+            row[j] = rad_bf16_to_f32(rad_f32_to_bf16(t * t));
+        }
+        if (ob) out_row(ob, rowoff(ob, m, N), N, row);
+        fwht_row(row, N, rw);
+        fp8_emit(row, tmp, N, g, q, s, nullptr, m, false);
     }
     return RAD_OK;
 }

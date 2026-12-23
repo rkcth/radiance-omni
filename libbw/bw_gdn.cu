@@ -2386,6 +2386,8 @@ extern "C" int bw_rad_conv1d_dw(const RadArgs* a, RadStream s) {
     const int64_t C    = rad_args_geti_or(a, "n", 0);
     const int64_t K    = rad_args_geti_or(a, "k", 0);
     const int64_t cdiv = rad_args_geti_or(a, "cu_div", 1);
+    if (rad_args_geti_or(a, "dil", 1) != 1 || rad_args_geti_or(a, "causal", 1) != 1)
+        return RAD_E_UNSUPPORTED;
     const int64_t S    = rad_tensor_numel(cu) - 1;
     const int64_t My   = (C > 0) ? bw::tensor_rows_for(y, C) : 0;
     const int64_t Mx   = (C > 0) ? bw::tensor_rows_for(x, C) : 0;

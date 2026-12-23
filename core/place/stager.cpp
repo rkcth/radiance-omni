@@ -70,10 +70,12 @@ int PrefillStager::init(const Program& prog, const Plan& plan, Mover* mover, cha
     if (layers_.empty()) return RAD_OK;
 
     first_of_.assign(prog.ops.size(), -1);
-    last_of_.assign(prog.ops.size(), -1);
+    span_of_.assign(prog.ops.size(), -1);
     for (size_t i = 0; i < layers_.size(); ++i) {
         if ((size_t)layers_[i].first_op < first_of_.size()) first_of_[(size_t)layers_[i].first_op] = (int32_t)i;
-        if ((size_t)layers_[i].last_op < last_of_.size()) last_of_[(size_t)layers_[i].last_op] = (int32_t)i;
+        for (int32_t op = std::max<int32_t>(layers_[i].first_op, 0);
+             op <= layers_[i].last_op && (size_t)op < span_of_.size(); ++op)
+            span_of_[(size_t)op] = (int32_t)i;
     }
 
     mover_ = mover;
@@ -133,6 +135,7 @@ bool PrefillStager::begin_pass(const RadBatch* b) {
     next_ = 0;
     first_li_ = -1;
     last_li_ = -1;
+    active_li_ = -1;
     for (int32_t& g : gate_li_) g = -1;
     return true;
 }
@@ -280,7 +283,7 @@ int PrefillStager::before_op(rad_op h, RadStream s, bool* resync) {
         first_op_ = false;
         if (rebase_) RAD_TRY(rebase(s));
         const auto it = std::lower_bound(layers_.begin(), layers_.end(), (int32_t)h,
-                                         [](const Layer& L, int32_t op) { return L.first_op < op; });
+                                         [](const Layer& L, int32_t op) { return L.last_op < op; });
         if (it != layers_.end()) {
             next_ = (int32_t)(it - layers_.begin());
             first_li_ = next_;
@@ -294,15 +297,27 @@ int PrefillStager::before_op(rad_op h, RadStream s, bool* resync) {
         }
     }
 
-    if ((size_t)h >= first_of_.size()) return RAD_OK;
-    const int32_t li = first_of_[(size_t)h];
-    if (li < 0) return RAD_OK;
+    if ((size_t)h >= first_of_.size()) {
+        active_li_ = -1;
+        return RAD_OK;
+    }
+    int32_t li = first_of_[(size_t)h];
+    if (li < 0) {
+        const int32_t sl = (size_t)h < span_of_.size() ? span_of_[(size_t)h] : -1;
+        if (sl < 0) {
+            active_li_ = -1;
+            return RAD_OK;
+        }
+        if (sl == active_li_) return RAD_OK;
+        li = sl;
+    }
     /* A layer started again after a later one (a looped trunk runs a range of layers twice): the
      * layers retired in between are published at their pool slots, but an op table takes that
      * only at a resync, and without one the second run would read ring places a later copy may
      * lap. */
     if (li < last_li_) *resync = true;
     last_li_ = li;
+    active_li_ = li;
     /* The run's arrival at this layer paces the copies kLead layers on. */
     RAD_TRY(rad_event_record(gate_[li % kGates], s));
     gate_li_[li % kGates] = li;
@@ -326,12 +341,12 @@ int PrefillStager::before_op(rad_op h, RadStream s, bool* resync) {
     return RAD_OK;
 }
 
-/* A layer's last op: record `free` behind it so a lapping copy can start as early as possible.
- * The op may repeat for another pass of rows, moving `free` again, which is why the copies are
- * retired only when the next layer starts. */
+/* Any op inside a layer's [first_op, last_op] span: advance `free` behind it so `free` always
+ * tracks the true final GPU op issued for the layer regardless of declaration order or fused vs
+ * unfused projection selection (fixes R3 / #1351 after_op race). */
 int PrefillStager::after_op(rad_op h, RadStream s) {
-    if ((size_t)h >= last_of_.size()) return RAD_OK;
-    const int32_t li = last_of_[(size_t)h];
+    if ((size_t)h >= span_of_.size()) return RAD_OK;
+    const int32_t li = span_of_[(size_t)h];
     if (li < 0) return RAD_OK;
     for (int32_t i : ring_order_) {
         Place& p = place_[i];
@@ -451,9 +466,14 @@ int FileStager::init(const Program& prog, const Plan& plan, Mover* mover,
         return RAD_E_STATE;
     }
     first_of_.assign(prog.ops.size(), -1);
-    for (size_t i = 0; i < layers_.size(); ++i)
+    span_of_.assign(prog.ops.size(), -1);
+    for (size_t i = 0; i < layers_.size(); ++i) {
         if ((size_t)layers_[i].first_op < first_of_.size())
             first_of_[(size_t)layers_[i].first_op] = (int32_t)i;
+        for (int32_t op = std::max<int32_t>(layers_[i].first_op, 0);
+             op <= layers_[i].last_op && (size_t)op < span_of_.size(); ++op)
+            span_of_[(size_t)op] = (int32_t)i;
+    }
     mover_ = mover;
     if (wide) {
         std::vector<int32_t> more;
@@ -477,10 +497,12 @@ bool FileStager::begin_pass(const RadBatch* b) {
     if (!armed_) return false;
     holds_[0] = holds_[1] = -1;
     cur_ = -1;
+    cur_entry_ = RAD_NULL_HANDLE;
     first_op_ = true;
     pass_kind_ = b->draft_pass;
     last_issued_ = -1;
     whole_ = whole_rows_ > 0 && b->n_tok >= whole_rows_;
+    deposit_ = !(b->phase == RAD_PHASE_PREFILL && b->n_tok > 0);
     return true;
 }
 
@@ -532,7 +554,7 @@ int FileStager::start(int32_t li, RadStream s, bool* resync) {
     holds_[b] = li;
     *resync = true;
     RAD_TRY(mover_->stage_file_units(L.units, buf_[b], cap_, free_rec_[b] ? free_[b] : nullptr,
-                                     done_[b], &rd_[b], ecnt, n_expert, protect, 3));
+                                     done_[b], &rd_[b], ecnt, n_expert, protect, 3, deposit_));
     pending_[b] = rd_[b].copied;
     return RAD_OK;
 }
@@ -557,7 +579,7 @@ int FileStager::top_up(int32_t li, RadStream s, bool* resync) {
                                  cur_ >= 0 ? layers_[(size_t)cur_].layer : -1 };
     *resync = true;
     const int rc = mover_->stage_file_units(again_, buf_[b], cap_, nullptr, done_[b], &rd_[b],
-                                            ecnt, n_expert, protect, 3);
+                                            ecnt, n_expert, protect, 3, deposit_);
     if (rc < 0) {
         rd_[b].skipped.swap(again_);
         again_.clear();
@@ -600,7 +622,7 @@ int FileStager::before_op(rad_op h, RadStream s, bool* resync) {
     if (first_op_) {
         first_op_ = false;
         const auto it = std::lower_bound(layers_.begin(), layers_.end(), (int32_t)h,
-                                         [](const Layer& L, int32_t op) { return L.first_op < op; });
+                                         [](const Layer& L, int32_t op) { return L.last_op < op; });
         if (it != layers_.end()) {
             const int32_t li = (int32_t)(it - layers_.begin());
             if (will_issue(li) && !counted(li)) RAD_TRY(start(li, s, resync));
@@ -608,8 +630,13 @@ int FileStager::before_op(rad_op h, RadStream s, bool* resync) {
     }
 
     if ((size_t)h >= first_of_.size()) return RAD_OK;
-    const int32_t li = first_of_[(size_t)h];
-    if (li < 0) return RAD_OK;
+    int32_t li = first_of_[(size_t)h];
+    if (li < 0) {
+        const int32_t sl = (size_t)h < span_of_.size() ? span_of_[(size_t)h] : -1;
+        if (sl < 0) return RAD_OK;
+        if (sl == cur_) return h == cur_entry_ ? top_up(sl, s, resync) : RAD_OK;
+        li = sl;
+    }
     if (li == cur_) return top_up(li, s, resync);
 
     /* Entering layer `li`: the layer before is behind every op issued so far on this stream. */
@@ -620,6 +647,7 @@ int FileStager::before_op(rad_op h, RadStream s, bool* resync) {
     if (holds_[li & 1] != li) RAD_TRY(start(li, s, resync));
     RAD_TRY(wait(li & 1, s));
     cur_ = li;
+    cur_entry_ = h;
 
     const int32_t next = li + 1;
     if ((size_t)next < layers_.size() && will_issue(next) && !counted(next))

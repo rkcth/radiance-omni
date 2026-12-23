@@ -41,6 +41,9 @@ public:
      * (the tables placed in host memory), made and waited for as for a load's pools, and counted
      * from here until the load ends. False when it cannot be had, and nothing is counted. */
     virtual bool host_room(int64_t bytes) { (void)bytes; return true; }
+    /* Non-waiting variant of host_room(): runs one immediate eviction + reservation pass without
+     * sleeping another load_timeout_ms when checking fallback candidates after host_room() waited. */
+    virtual bool try_host_room(int64_t bytes) { return host_room(bytes); }
     /* All that is counted for this load, about to be pinned, once more. It was there when counted,
      * and the load may have waited minutes for its VRAM since. False when it cannot be had: pinning
      * anyway gets the process killed by the kernel. */

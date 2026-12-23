@@ -142,6 +142,7 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `prefix-cache-mib` | auto | Host RAM budget for evicted prefix-cache blocks & checkpoints |
 | `prefix-cache-save` | off | Write-on-close snapshot of host KV tier & checkpoints on graceful stop, verified and reloaded at next start (zero serving-time SSD writes) |
 | `prefix-cache-save-keep` | `false` | Keep verified `prefix-cache-save` file on disk after startup load instead of unlinking it (protects against post-restart crash) |
+| `prefix-cache-media-skip` | `true` | Skip the media encoder for rows a prefix-cache hit already covers (false always encodes, for debugging) |
 | `checkpoint-interval` | `2048` | Token interval between linear-attention state checkpoints |
 | `checkpoint-dir` / `checkpoint-io` | off / `direct` | Back linear-attention checkpoints on a sparse file in `checkpoint-dir` (`direct` or `buffered` I/O) instead of pinned host RAM |
 | `checkpoint-staging-slots` | `2` | Pinned staging ring depth (`2..32`) for `checkpoint-dir`; raise to prevent dropped checkpoints under fast prefill or concurrent requests |

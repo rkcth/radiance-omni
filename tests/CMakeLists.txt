@@ -19,7 +19,7 @@
 # depending on core/build/'s builder. With the archive linked, a new ABI call missing from the fake
 # would pull in rad_builder.cpp.o and collide on every rad_decl_* symbol; without it the error is a
 # single undefined reference.
-set(RAD_TESTS_NO_CORE qwen3vl_arch_test minimaxh3_limits_test ltx2_vocoder_names_test wan_arch_test wan_vae_test wan_denoiser_test wan_conditioning_test arch_test bailing_hybrid_arch_test breeze_arch_test fishomni_arch_test flint_arch_test ricursive_arch_test glm5next_test deepseek41_test hyv4flash_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test museglimmer_test nemotron35_test spark25_arch_test nemotronh_test qwen25_vit_test)
+set(RAD_TESTS_NO_CORE qwen3vl_arch_test minimaxh3_limits_test ltx2_vocoder_names_test wan_arch_test wan_vae_test wan_denoiser_test wan_conditioning_test arch_test bailing_hybrid_arch_test breeze_arch_test fishomni_arch_test flint_arch_test ricursive_arch_test glm5next_test deepseek41_test hyv4flash_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test museglimmer_test nemotron35_test spark25_arch_test nemotronh_test qwen25_vit_test mistrallarge5_moe_test mistrallarge5_sdsa_test mistrallarge5_test mistrallarge5_vision_test)
 
 # Pure header-only / standalone host tests grouped into rad_suite_standalone (zero rad_core link).
 set(RAD_SUITE_STANDALONE_TESTS
@@ -39,10 +39,11 @@ set(RAD_SUITE_CORE_TESTS
     config_test cputail_test cvec_test diag_test diagnose_test engine_base_refill_test
     engine_memory_guard_test engine_quiet_test fleet_config_test gguf_pair_test gpu_family_test hostbench_test
     hostmem_test issue_div_test kernel_contract_test kld_test kv_i4r_test kv_prefix_state_test
-    kv_window_test mtp_block_test mtp_rrs_test p4b_kv_ring_test place_test plugin_options_test
+    kv_window_test mtp_block_test mtp_rrs_test omni_cli_launch_test p4b_kv_ring_test place_test plugin_options_test
     plugin_test shard_auto_test share_test spechub_wiring_test systemone_test xstats_test yarn_test)
 set(RAD_SUITE_TEXT_TESTS
-    adversarial_input_test chat_test chatparse_harmony_test ernie55_chat_test json_test
+    adversarial_input_test chat_test chatparse_harmony_test chatparse_muse_test ernie55_chat_test json_test
+    mistrallarge5_chat_test
     precompiled_test readout_test spark25_chat_test text_split_test text_test tokenizer_regex_test
     trigger_test wire_test)
 set(RAD_SUITE_FORMAT_TESTS
@@ -55,7 +56,7 @@ set(RAD_SUITE_MISC_TESTS
     spechub_dflash_couple_test)
 set(RAD_SUITE_SERVER_TESTS
     dashboard_test documents_test filter_edits_test front_test images_test lifecycle_test server_test shapes_test
-    speech_stream_test speech_test stream_test transport_test videos_test)
+    speech_stream_test speech_test stream_test think_exit_effort_muse_test think_loop_breaker_test transport_test videos_test)
 set(RAD_SUITE_SCHED_TESTS
     audio_gen_test gen_test sched_test shape_test video_gen_test)
 set(RAD_SUITE_E2E_TESTS
@@ -241,6 +242,7 @@ set(RAD_TEST_CPU_BUDGET_tokenizer_test 20)  # the reference encoder over every c
 set(RAD_TEST_CPU_BUDGET_arch_test 15)  # every plugin's graph declared; ~10.8 s with the batched-tower case
 set(RAD_TEST_CPU_BUDGET_device_test 30)  # on a card, the paging and remap cases spin in stream waits: ~10 s; with no card (the image's test stage) they copy, write and compare on the host: 17-19 s
 set(RAD_TEST_CPU_BUDGET_glm5next_test 20)  # GLM-5.3-Flash's graphs and op schemas: ~4.8 s built by GCC 16, ~10.1 s by GCC 14 (the image's Ubuntu)
+set(RAD_TEST_CPU_BUDGET_declare_matrix_test 40)  # full 3-backend (libr4d/libr3d/libhalo) declare matrix (ABI-50 Wave 1 subset)
 
 # Binaries whose OpenMP team is busy for most of their run, so a parallel ctest counts them as a
 # team's worth of slots rather than one.
@@ -404,6 +406,19 @@ foreach(t ${RAD_TESTS})
     continue()
   elseif(n IN_LIST RAD_TESTS_NO_CORE)
     add_executable(${n} ${t} $<TARGET_OBJECTS:rad_test_util>)
+    if(n STREQUAL "mistrallarge5_vision_test")
+      # The tower on host kernels, mistral_common's processor, and (opt-in) the release itself.
+      target_sources(${n} PRIVATE ${CMAKE_SOURCE_DIR}/core/mm/processor.cpp
+                                 ${CMAKE_SOURCE_DIR}/core/mm/imaging.cpp
+                                 ${CMAKE_SOURCE_DIR}/core/util/rowpool.cpp
+                                 ${CMAKE_SOURCE_DIR}/core/mm/item.cpp
+                                 ${CMAKE_SOURCE_DIR}/core/mm/media.cpp
+                                 ${CMAKE_SOURCE_DIR}/core/format/safetensors.cpp)
+      target_compile_options(${n} PRIVATE -ffunction-sections -fdata-sections)
+      target_link_options(${n} PRIVATE -Wl,--gc-sections)
+      target_link_libraries(${n} PRIVATE rad_json rad_simd ${CMAKE_DL_LIBS})
+      add_dependencies(${n} libref)
+    endif()
     if(n STREQUAL "nemotron35_test")
       target_sources(${n} PRIVATE ${CMAKE_SOURCE_DIR}/core/mm/processor.cpp
                                  ${CMAKE_SOURCE_DIR}/core/util/rowpool.cpp
@@ -862,7 +877,7 @@ endforeach()
 
 # arch_test and nemotronh_test read libref's vocabulary from $RADIANCE_HOME/kernels to check that
 # each architecture declares on it, and glm5next_test checks both libref and libavx schemas.
-foreach(t arch_test breeze_arch_test glm5next_test deepseek41_test hyv4flash_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test nemotronh_test bw_attn_tc_test bw_lora_test bw_fp8_fp4_test grammar_jump_test)
+foreach(t arch_test breeze_arch_test glm5next_test deepseek41_test hyv4flash_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test nemotronh_test mistrallarge5_moe_test mistrallarge5_sdsa_test mistrallarge5_test mistrallarge5_vision_test bw_attn_tc_test bw_lora_test bw_fp8_fp4_test grammar_jump_test)
   if(TARGET libref AND TARGET ${t})
     add_dependencies(${t} libref)
   endif()
@@ -904,6 +919,26 @@ endif()
 
 if(TARGET dfly2_test)
   set_target_properties(dfly2_test PROPERTIES ENABLE_EXPORTS ON)
+endif()
+
+# declare_matrix_test loads real GPU kernel .so(s) (libr4d/libr3d/libhalo) + libgeneric + libref +
+# libquant + real architecture plugins into rad::Registry and verifies zero device-band misses
+# across authentic recipe encodings (IQR-V4, IQ8R, FP8, MXFP4, BF16) without needing a GPU.
+if(TARGET declare_matrix_test)
+  target_compile_definitions(declare_matrix_test PRIVATE
+    RAD_MATRIX_HOME="${RAD_PLUGIN_OUT}" RAD_MATRIX_RECIPES="${CMAKE_SOURCE_DIR}/data/recipes")
+  target_link_libraries(declare_matrix_test PRIVATE ktq_import_headers)
+  set_target_properties(declare_matrix_test PROPERTIES ENABLE_EXPORTS ON)
+  foreach(_dm_dep libref libquant libgeneric libr4d libr3d libhalo libbw ktqi qwen4exp_fp8 qwen35_fp8
+                  qwen35_bf16 gemma4 gemma4_bf16 gemma4_ktq museglimmer museglimmer_ktq ernie55 mistrallarge5)
+    if(TARGET ${_dm_dep})
+      add_dependencies(declare_matrix_test ${_dm_dep})
+    endif()
+  endforeach()
+  set_tests_properties(declare_matrix_test PROPERTIES
+    LABELS "unit;fast"
+    SKIP_RETURN_CODE 77
+    TIMEOUT 120)
 endif()
 
 # ================================================================== the device selftest
@@ -1105,11 +1140,14 @@ set_tests_properties(ops_doc PROPERTIES
 # libr3d and libhalo are only loaded beside the others where a build has gfx11 targets (the image
 # builds all five). tests/kernel_schema_sync.sh diffs every one this build produced at once.
 set(RAD_SCHEMA_SYNC_PLUGINS)
-foreach(p libref libavx libgeneric libr4d libr3d libhalo libr2d libcdna libv20 libbw glm spechub lora_plain exl3i)
+foreach(p libref libavx libgeneric libr4d libr3d libhalo libr2d libcdna libv20 libbw glm spechub lora_plain exl3i ktqi)
   if(TARGET ${p})
     list(APPEND RAD_SCHEMA_SYNC_PLUGINS ${RAD_PLUGIN_OUT}/kernels/${p}.so)
   endif()
 endforeach()
+if(TARGET ktqi_schema_probe AND NOT TARGET ktqi)
+  list(APPEND RAD_SCHEMA_SYNC_PLUGINS ${RAD_PLUGIN_OUT}/testkernels/ktqiprobe/ktqi_schema_probe.so)
+endif()
 if(TARGET bw_schema_probe)
   list(APPEND RAD_SCHEMA_SYNC_PLUGINS ${RAD_PLUGIN_OUT}/testkernels/bwprobe/bw_schema_probe.so)
 endif()

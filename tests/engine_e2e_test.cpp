@@ -1170,6 +1170,9 @@ TEST(lfm3_iq8r_container_tracks_the_bf16_one) {
     std::string blog, qlog;
     REQUIRE_EQ(convert(d / "bf16.rad", false, &blog), 0);
     REQUIRE_EQ(convert(d / "iq8r.rad", true, &qlog), 0);
+    /* LFM3 ties its head: the bf16 container holds the table once and both entries name it, so
+     * what is served below reads the head through the embedding's bytes. */
+    CHECK(blog.find("I shared   1 weight(s) name another's planes") != std::string::npos);
     /* 2 conv layers x 4 linears and 2 attention layers x 6; the gate is not among them */
     CHECK(qlog.find("20 quantised by the recipe") != std::string::npos);
 

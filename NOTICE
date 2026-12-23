@@ -501,9 +501,45 @@ SQLite 3.55.0 amalgamation (vendor/sqlite3):
 Public Domain (https://www.sqlite.org/copyright.html).
 
 Offline Knowledge Base & Skillpacks Bundle (data/coproc_kb/omni_kb_bundle.tar.gz):
-85 audited primary-source KB packs (38,031 docs, 58,185 cross-linked edges) and 87
+85 audited primary-source KB packs (38,406 docs, 84,814 cross-linked edges) and 87
 .skillpack directories. Complete per-pack SPDX provenance and attributions are
 provided in data/coproc_kb/PROVENANCE_LICENSES.md (installed to
 share/doc/radiance/third_party/coproc_kb.PROVENANCE_LICENSES.md) and per-pack
 share/radiance/skillpacks/*/NOTICE files. Radiance Omni's Apache-2.0 code license
 covers engine and tool source code, never third-party data files.
+
+
+radiance-ktq (EXL3 / KTQ Plugins)
+---------------------------------
+
+Copyright 2026 keptn42 and the radiance-ktq contributors
+Licensed under the Apache License, Version 2.0.
+
+Under Apache License 2.0 Section 4(d), any redistribution of radiance-ktq
+source files, modified derivatives, or compiled plugin binaries (.so) must
+retain this NOTICE file and the SPDX-FileCopyrightText copyright headers in
+each file.
+
+The KTQ (Knapsack Trellis Quant) and EXL3-V3 compatible plugins integrated
+under plugin/ktqimport, plugin/ktq_arch, plugin/ktqi, plugin/ktqquant, and
+plugin/gemma4_ktq derive from keptn42/radiance-ktq (tag ktq-2.11.0-r0.7.2,
+Apache-2.0; full verbatim upstream NOTICE preserved in
+LICENSES/NOTICE-radiance-ktq) and incorporate contributions from:
+
+- keptn42: KTQ plugin architecture (ktqi, gemma4_ktq, ktqquant), ktq_hpack
+  lossless canonical Huffman host-table codec, and ABI 52 OOT monorepo
+- Deadcode and the Radiance contributors: Radiance plugin ABI, reference
+  architectures, and the computed `mad` codebook / byte-sum `iqr_gemv_kernel`
+  decode form
+- Hero422: EXL3-V3 `mad` quantization stack (rad-exl3-mix), foundational RDNA 4
+  dense kernels and performance optimizations, and ktqquant importer base
+- Dylan Johnston (radiance-exl3, Copyright 2026 Dylan Johnston, Apache-2.0):
+  routed-expert MoE op contract (`ktqi_moe_abi.h`), host reference (`moe_ref.c`),
+  device MoE kernel foundation (`ktqi_moe.hip.h`, `ktqr4d_common.hip.h`, `moe.c`),
+  and architecture wiring (`rad_block_moe_q_ktq.h`)
+- Turboderp (exllamav3, Copyright (c) 2025 turboderp, MIT License — see
+  LICENSES/MIT-exllamav3.txt): EXL3 trellis wire format and Hadamard decode
+  specification (clean-room C/HIP/CUDA transcriptions in `plugin/ktqimport/`,
+  `plugin/ktqi/`, `libref/ref_ktqi.cpp`, and `libbw/bw_ktqi*`)
+- Nunze: ktqi 4-class `_mod4` MoE ops, zero-spill `planes_of`, and RateFrac
+  JOIN 3-load path

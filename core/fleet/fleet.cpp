@@ -442,6 +442,9 @@ private:
         bool host_room(int64_t bytes) override {
             return f->load_host_room(*m, bytes, 0, /*reserve=*/true);
         }
+        bool try_host_room(int64_t bytes) override {
+            return f->load_host_room(*m, bytes, 0, /*reserve=*/true, /*wait=*/false);
+        }
         bool host_pools_room() override {
             const int64_t own = m->pools_held.load();
             return f->load_host_room(*m, own, own);
@@ -609,7 +612,8 @@ private:
                           bool take_busy = false, int64_t own = 0, bool evict = true);
     /* Parked models give back their snapshot stores, in `parked` order, until `need` is free. */
     bool   release_spares(const std::vector<Model*>& parked, int64_t need);
-    bool   load_host_room(Model& m, int64_t need, int64_t own = 0, bool reserve = false);
+    bool   load_host_room(Model& m, int64_t need, int64_t own = 0, bool reserve = false,
+                          bool wait = true);
     bool   loading_beside(const Model& m);
     bool   alone_on_host(const Model& m);
     int64_t host_held();
@@ -2045,7 +2049,7 @@ bool Fleet::alone_on_host(const Model& m) {
 
 /* Room to pin `need` during a load. As in the load's first wait, beside another load in flight
  * parked and idle models go only after ten seconds, once a load counted twice has passed. */
-bool Fleet::load_host_room(Model& m, int64_t need, int64_t own, bool reserve) {
+bool Fleet::load_host_room(Model& m, int64_t need, int64_t own, bool reserve, bool wait) {
     // A new pool must reserve the room in the same critical section that found it. A check
     // of already reserved pools (own) does not count them a second time.
     auto commit_reservation = [&] {
@@ -2075,7 +2079,8 @@ bool Fleet::load_host_room(Model& m, int64_t need, int64_t own, bool reserve) {
     bool ok = false;
     /* Holding no VRAM it can wait as long as for VRAM. Past its grant, a minute at most: it holds its
      * VRAM here, which what pins the memory may be waiting for, and the failed start lets go of it. */
-    const int64_t tries = warm ? 1 : own == 0 ? std::max<int64_t>(fc_.load_timeout_ms / 200, 300) : 300;
+    const int64_t tries =
+        (warm || !wait) ? 1 : own == 0 ? std::max<int64_t>(fc_.load_timeout_ms / 200, 300) : 300;
     const Raised flag(m.waiting_host);
     const WaitClock wait_clock(m.wait_since_ns);
     for (int64_t i = 0; i < tries && !ok && !g_stop.load(); ++i) {
@@ -2084,8 +2089,8 @@ bool Fleet::load_host_room(Model& m, int64_t need, int64_t own, bool reserve) {
         const bool exact = !warm && !loading_beside(m);
         {
             std::lock_guard<std::recursive_mutex> room(room_mu_);
-            ok = make_host_room(need, &m, !warm, !warm && (exact || i >= 50),
-                                !warm && (i >= 150 || (exact && i >= 10)), own);
+            ok = make_host_room(need, &m, !warm, !warm && (exact || !wait || i >= 50),
+                                !warm && (!wait || i >= 150 || (exact && i >= 10)), own);
             if (ok) commit_reservation();
         }
         if (ok || i + 1 >= tries) break;
@@ -3351,6 +3356,11 @@ std::string Fleet::check(const std::string& text, const std::string& origin, Fle
 }
 
 std::string Fleet::reload() {
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY — DO NOT UPSTREAM: direct .omni CLI launches have no YAML file on disk; refuse
+     * SIGHUP / POST /admin/reload cleanly instead of trying to read the multi-GB .omni binary. */
+    if (std::string reason = rad::fleet::reload_refusal_reason(fc_); !reason.empty()) return reason;
+#endif
     std::string text;
     if (!read_file_bytes(fc_.path, &text))
         return fc_.path + ": cannot read the configuration: " + std::strerror(errno);
@@ -4401,6 +4411,28 @@ int Fleet::run() {
 }
 
 }  // namespace
+
+#ifdef RAD_OMNI_ONLY
+std::string reload_refusal_reason(const FleetConfig& fc) {
+    if (!fc.from_cli_omni) return {};
+    std::string safe;
+    safe.reserve(fc.path.size());
+    for (unsigned char ch : fc.path) {
+        if      (ch == '\n') safe += "\\n";
+        else if (ch == '\r') safe += "\\r";
+        else if (ch == '\t') safe += "\\t";
+        else if (ch < 0x20u || ch == 0x7fu) {
+            char buf[5];
+            snprintf(buf, sizeof(buf), "\\x%02x", ch);
+            safe += buf;
+        } else {
+            safe.push_back((char)ch);
+        }
+    }
+    return safe + ": launched directly from .omni CLI (no YAML file to reload); "
+                  "restart with --config FILE to use live reload";
+}
+#endif
 
 int run(FleetConfig& fc) {
     Fleet f(std::move(fc));

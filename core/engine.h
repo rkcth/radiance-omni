@@ -22,6 +22,7 @@
 #include "rad_spechub.h"   /* RadMtpCoupleDraw/State: the coupled MTP wire rows */
 #include "cpu_loop_breaker.h"
 #include "cvec.h"
+#include "think_loop_breaker.h"
 #include "cvec_softshield.h"
 #include "npack_runtime.h"
 #include "coproc_runtime.h"
@@ -314,13 +315,17 @@ public:
 
     /* Opt-in Zero-VRAM Pure-CPU Loop-Breaker live telemetry (`--loop-breaker off|on|c1`). */
     struct LoopBreakerStats {
-        bool        enabled   = false;
-        std::string mode      = "off";
-        bool        c2_exit   = false;
-        int64_t     c1_stage1 = 0;
-        int64_t     c1_stage2 = 0;
-        int64_t     c2_nudge  = 0;
-        int64_t     c2_stage2 = 0;
+        bool        enabled             = false;
+        std::string mode                = "off";
+        bool        c2_exit             = false;
+        int64_t     c1_stage1           = 0;
+        int64_t     c1_stage2           = 0;
+        int64_t     c2_nudge            = 0;
+        int64_t     c2_stage2           = 0;
+        /* OMNI-ONLY — DO NOT UPSTREAM: Thinking-Only Soft Loop Breaker telemetry. */
+        bool        think_loop_enabled  = false;
+        int64_t     think_loop_triggers = 0;
+        int64_t     think_loop_exits    = 0;
     };
     LoopBreakerStats loop_breaker_stats() const;
 
@@ -338,6 +343,7 @@ private:
     /* Per KV group, the ranges a staged pass of the next step copies (kvstream_step_runs), refilled
      * in place each step. */
     std::vector<std::vector<KVStageRun>> stage_runs_;
+    std::vector<std::vector<KVStageRun>> stage_copy_runs_;
     /* The tiers' work in flight: the host-memory copies the transfer streams are running. */
     std::unique_ptr<TierPump> pump_;
     /* ---- disaggregated prefill (docs/DISAGG.md). */
@@ -939,6 +945,21 @@ private:
         ~Readback();
     };
     Readback             readback_;
+    /* Pinned landing buffer for an encoder pass's output rows (and aux planes). A device-to-host
+     * copy into pageable memory bounces through the runtime's staging buffer and stalls the step
+     * loop, the reason Readback above is pinned. Reused across passes. */
+    struct PinnedBytes {
+        void* p = nullptr;
+        int64_t bytes = 0;
+        PinnedBytes() = default;
+        PinnedBytes(const PinnedBytes&) = delete;
+        PinnedBytes& operator=(const PinnedBytes&) = delete;
+        PinnedBytes(PinnedBytes&&) = delete;
+        PinnedBytes& operator=(PinnedBytes&&) = delete;
+        void* reserve(int64_t want);
+        ~PinnedBytes();
+    };
+    PinnedBytes          enc_readback_;
     /* Embedding program (rad_declare_pooled): no sampler; a step's answer is the pooled buffer's
      * first n_seq rows. `pooled_host_` is their pinned landing area, [max_seqs, pooled_dim_] f32;
      * collect_pooled copies them behind the step and hands each row to its sink after the
@@ -1338,13 +1359,46 @@ private:
     };
     int32_t                        think_exit_default_tok_ = -1;
     ReasoningSpan                  think_exit_default_span_{};
+    bool                           is_muse_chat_fmt_ = false;
+    CastMuseChannelInfo            muse_think_channel_{};
+    bool                           think_exit_any_active_ = false;
     std::vector<ThinkExitRow>      think_exit_rows_;
     std::vector<SampleForcedRow>   think_exit_forced_;
     std::vector<ThinkExitPending>  think_exit_pending_;
     std::unordered_map<uint64_t, uint8_t> think_exit_force_pos_;
+    bool effective_effort_think_cap_enabled() const;
+    bool effective_think_loop_enabled() const;
     void stage_think_exit_rows(const StepPlan& plan, const StepOut& so);
     int  issue_think_exit_rows(Rank& r);
     void think_exit_commit_step(const StepPlan& plan, const StepOut& so,
+                                const Scheduler::StepResult& res);
+    /* OMNI-ONLY — DO NOT UPSTREAM: Thinking-Only Soft Loop Breaker per-sequence state,
+     * Stage-1 CAST brevity-expert route override state, and Prometheus counters. */
+    struct ThinkLoopRouteWrite {
+        uint64_t seq       = 0;
+        int32_t  card      = -1;
+        int32_t  raw_route = -1;
+    };
+    struct ThinkLoopPending {
+        uint64_t            seq        = 0;
+        int32_t             card       = -1;
+        bool                is_prefill = false;
+        bool                is_muse    = false;
+        CastThinkExitConfig cfg{};
+    };
+    std::unordered_map<uint64_t, ThinkLoopStreamTracker> think_loop_states_;
+    std::vector<ThinkLoopPending>                        think_loop_pending_;
+    std::vector<int32_t>                                 think_loop_tail_buf_;
+    bool                                                 think_loop_any_active_ = false;
+    std::atomic<int64_t>                                 think_loop_triggers_{0};
+    std::atomic<int64_t>                                 think_loop_exits_{0};
+    std::array<int32_t,  kCastMaxSeqSlots>               think_loop_base_route_{};
+    std::array<uint64_t, kCastMaxSeqSlots>               think_loop_base_route_seq_{};
+    std::array<int32_t,  kCastMaxSeqSlots>               think_loop_steer_phase_{};
+    std::array<uint64_t, kCastMaxSeqSlots>               think_loop_steer_seq_{};
+    std::vector<ThinkLoopRouteWrite>                     think_loop_route_writes_;
+    int  issue_think_loop_route_writes();
+    void think_loop_commit_step(const StepPlan& plan, const StepOut& so,
                                 const Scheduler::StepResult& res);
 
     /* Opt-in HATS v3 Zero-KL Gated Rank-2 Margin Multilingual Vocab Guard

@@ -124,6 +124,11 @@ struct VirtualEntry {
 
 struct FleetConfig {
     std::string path;               /* the file read, for messages */
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY — DO NOT UPSTREAM: true when synthesized by load_direct_omni() (no YAML file on
+     * disk to re-read on SIGHUP or POST /admin/reload). */
+    bool        from_cli_omni = false;
+#endif
 
     /* server.log: Info, Debug or Trace. Unset (`log_set` false), the level RADIANCE_LOG chose
      * stands. */
@@ -202,5 +207,58 @@ void print_reference(FILE* to);
 
 /* Durations: "250ms", "30s", "30m", "2h"; a bare number is seconds. False on anything else. */
 bool parse_duration_ms(const std::string& s, int64_t* out_ms);
+
+#ifdef RAD_OMNI_ONLY
+/* OMNI-ONLY — DO NOT UPSTREAM: Zero-YAML direct CLI launch for self-contained .omni containers.
+ *
+ * Accepted direct-launch forms (strictly mutually exclusive with --config):
+ *   radiance /path/to/model.omni [--port N] [--host ADDR] [--tp N]
+ *            [--max-model-len N] [--max-num-seqs N] [--gpu-memory-mib N] [--check]
+ *   radiance -m /path/to/model.omni [...]
+ *   radiance --model /path/to/model.omni [...]
+ *
+ * Non-.omni paths (e.g. .rad or HF repo/directory) and unsupported flags return RefuseFlags so
+ * main() falls straight through to upstream refuse_flags() requiring --config FILE.
+ */
+enum class CliAction {
+    Help,          /* -h / --help -> print_reference(stdout), exit 0 */
+    NoArgs,        /* argc <= 1   -> print_reference(stderr), exit 2 */
+    ConfigFile,    /* --config FILE [--check] */
+    DirectOmni,    /* .omni model path [+ optional direct flags] */
+    RefuseFlags,   /* non-.omni path or unsupported CLI flags -> refuse_flags(), exit 2 */
+    InvalidDirect, /* .omni direct launch error already logged via RAD_ERR -> exit 2 */
+};
+
+struct CliRequest {
+    CliAction   action             = CliAction::NoArgs;
+    std::string config_path;         /* set when action == ConfigFile */
+    std::string model_path;          /* set when action == DirectOmni */
+    bool        check              = false;
+    bool        has_port           = false;
+    int         port               = 8000;
+    bool        has_host           = false;
+    std::string host;
+    bool        has_tp             = false;
+    int         tp                 = 1;
+    bool        has_max_model_len  = false;
+    int64_t     max_model_len      = 0;
+    bool        has_max_num_seqs   = false;
+    int64_t     max_num_seqs       = 0;
+    bool        has_gpu_memory_mib = false;
+    int64_t     gpu_memory_mib     = 0;
+};
+
+/* Case-insensitive check for a non-bare .omni filename extension (e.g. "foo.omni" is true;
+ * ".omni", "/dir/.omni", "foo.rad", and "foo.omni/" are false). */
+bool has_omni_extension(const std::string& path);
+
+/* Parse radiance's command line into a CliRequest without touching the filesystem. */
+CliRequest parse_cli(int argc, const char* const* argv);
+
+/* Validate an existing .omni file's OMNI v1.0 magic header (when present on disk) and synthesize
+ * a FleetConfig directly via config_parse() (zero YAML string interpolation, immune to injection).
+ * Returns RAD_OK, or RAD_E_INVAL after logging a clear RAD_ERR. Leaves *out untouched on failure. */
+int load_direct_omni(const CliRequest& req, FleetConfig* out);
+#endif
 
 }  // namespace rad::fleet

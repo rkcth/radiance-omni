@@ -58,8 +58,8 @@ std::vector<Row> cpp_rows() {
     };
 }
 
-/* The layout at RAD_ABI_VERSION 50 / RAD_FORMAT_VER 2 (see the file header). */
-constexpr uint32_t kTableAbi = 50, kTableFormat = 2;
+/* The layout at RAD_ABI_VERSION 52 / RAD_FORMAT_VER 2 (see the file header). */
+constexpr uint32_t kTableAbi = 52, kTableFormat = 2;
 const AbiRow kTable[] = {
 #include "abi_layout_table.h"
 };
@@ -240,14 +240,16 @@ TEST(the_draft_head_and_expert_split_fields_are_appended_past_the_old_end) {
 TEST(the_checkpoint_cut_fields_are_appended_past_the_old_ends) {
     CHECK_EQ(offsetof(RadArchProbe, ckpt_snap_ok), (size_t)124);
     CHECK_EQ(offsetof(RadArchProbe, gen_filter), (size_t)188);   /* ABI 49 */
-    CHECK_EQ(sizeof(RadArchProbe), (size_t)192);
+    CHECK_EQ(offsetof(RadArchProbe, step_rows), (size_t)192);    /* ABI 52 */
+    CHECK_EQ(sizeof(RadArchProbe), (size_t)200);
     CHECK_EQ(offsetof(RadBatch, ckpt_cut), (size_t)480);
     CHECK_EQ(offsetof(RadBatch, ckpt_cu), (size_t)488);
     CHECK_EQ(offsetof(RadBatch, vl_mask), (size_t)496);
     CHECK_EQ(offsetof(RadBatch, n_mm_aux), (size_t)504);
     CHECK_EQ(offsetof(RadBatch, mm_aux), (size_t)512);
     CHECK_EQ(offsetof(RadBatch, filt_b), (size_t)544);           /* ABI 49 */
-    CHECK_EQ(sizeof(RadBatch), (size_t)552);
+    CHECK_EQ(offsetof(RadBatch, mm_cu), (size_t)552);            /* ABI 52 */
+    CHECK_EQ(sizeof(RadBatch), (size_t)560);
     CHECK_EQ(offsetof(RadEncoderDecl, n_aux), (size_t)64);
     CHECK_EQ(offsetof(RadEncoderDecl, aux_out), (size_t)72);
 }
@@ -278,7 +280,7 @@ TEST(the_logit_normal_schedule_and_qwen_positions_are_appended_past_the_declarat
     CHECK_EQ(offsetof(RadGeneratorDecl, rope_scheme), (size_t)448);
     CHECK_EQ(offsetof(RadGeneratorDecl, rope_img_offset), (size_t)452);
     CHECK_EQ(offsetof(RadGeneratorDecl, ref_latent_scale), (size_t)456);
-    CHECK_EQ(sizeof(RadGeneratorDecl), (size_t)464);
+    CHECK_EQ(sizeof(RadGeneratorDecl), (size_t)536);             /* ABI 52 */
 }
 
 /* What sharding a model's replicated trunk trades, and what it answers with: the plugin's shard

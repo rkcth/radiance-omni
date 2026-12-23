@@ -701,6 +701,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--debug-draft-oracle", { "/o.txt", "--spec-ngram", "4" } },
         { "--prefix-cache-mib", { "256" } }, { "--prefix-cache-ttl", { "60" } },
         { "--prefix-cache-save", { "/c.pcs" } }, { "--prefix-cache-save-keep", {} },
+        { "--prefix-cache-media-skip", { "false" } },
         { "--prefill-model", { "pre" } },
         { "--handoff-pool-mib", { "512" } }, { "--handoff-p2p-mib", { "512" } },
         { "--handoff-min-tokens", { "2048" } },
@@ -827,6 +828,10 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--hats-think-exit-routine-max", { "1536" } },
         { "--hats-think-exit-diag-reserve", { "1024" } },
         { "--hats-think-exit-routine-reserve", { "2048" } },
+        { "--hats-effort-think-cap", { "off" } },
+        { "--hats-think-loop-exit", { "on" } },
+        { "--hats-route-sampling", { "off" } },
+        { "--hats-tools-neutral", { "on" } },
 #endif
         { "--lpm-sibling-window", { "16" } },
         { "--msg-boundary-ckpt", { "on" } },

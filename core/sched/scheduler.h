@@ -294,8 +294,9 @@ public:
 
     /* The batch the last build produced for one rank; see BatchBuilder::batch_for. */
     const RadBatch* batch_for(int rank) const { return builder_.batch_for(rank); }
-    /* See BatchBuilder::step_seqs. */
+    /* See BatchBuilder::step_seqs / step_seq_ctx. */
     const std::vector<uint64_t>* step_seqs(const RadBatch* b) const { return builder_.step_seqs(b); }
+    const std::vector<int32_t>*  step_seq_ctx(const RadBatch* b) const { return builder_.step_seq_ctx(b); }
     /* See BatchBuilder::out_ids_identity. */
     bool out_ids_identity(const RadBatch* b) const { return builder_.out_ids_identity(b); }
     /* The advance's view of that build on one rank; see BatchBuilder::advance_args. Also carries
@@ -327,11 +328,20 @@ public:
      * group's resolve latched overflow, so their selection tables no longer address the pool
      * (docs/KV-STREAMING.md §3.4). */
     int      fail_prefilling(const char* why);
+    /* Fail every live request that owns `item` (an oversized or unencodable media item), without
+     * taking down the engine or unrelated requests. */
+    int      fail_media_item(const mm::Item* item, int status, const char* why);
     /* Whether the request is still admitted and Running, read under the lock. */
     bool     running(uint64_t id) const;
     /* What the step just committed left for `seq`, copied by commit under the lock. False when
      * that step carried no such sequence. */
     bool     committed_seq(uint64_t seq, uint64_t* n_out, bool* live) const;
+    /* Copy newly committed output tokens `output[from .. end)` for a live Running request under
+     * the scheduler lock (safe against concurrent reap()/cancel(); never touches retired pointers). */
+    bool     copy_output_tail(uint64_t id, size_t from, std::vector<int32_t>* out,
+                              size_t* out_total = nullptr) const;
+    /* True iff `id` is currently Running and owns card slot `card` (read under the scheduler lock). */
+    bool     seq_owns_card(uint64_t id, int32_t card) const;
 
     /* Requests that reached a terminal state since the last call, oldest first, swapped into
      * `out` under the lock (old contents discarded). Only the engine consumes it, to drop
@@ -755,6 +765,16 @@ public:
     /* Safely publish a deferred CAST route to a request's sink under Scheduler::mu_, skipping
      * requests that were already cancelled, failed, or finished. */
     void    publish_cast_route(uint64_t req_id, int32_t route);
+    /* OMNI-ONLY: Safely apply HATS per-route sampling to an active request under Scheduler::mu_
+     * after prefill latches `route`, respecting explicit API/CLI overrides (`sampling_explicit_mask`)
+     * and skipping cancelled/finished/failed or `cast_tools_neutral` requests. Returns true if the
+     * request's effective SamplingParams changed (and writes the updated values to `applied_out`
+     * when non-null). */
+    bool    apply_cast_route_sampling(
+                uint64_t req_id, int32_t route, const struct ControlVector& cv,
+                const std::string& profile_id, bool route_sampling_enabled,
+                const std::function<bool(const SamplingParams&)>& admit_fn = nullptr,
+                SamplingParams* applied_out = nullptr);
     std::vector<int32_t> take_cond_proj_trace() { return builder_.take_cond_proj_trace(); }
     /* Whether the step just planned leaves a prompt with at least the stager's smallest pass still
      * to prefill, so the next step most likely carries a chunk the stager arms for. */
@@ -921,6 +941,10 @@ private:
     /* --draft-suffix: the suffix proposal for `s`'s next step, over its committed history, into
      * `out` (RAD_SCHED_MAX_SPEC entries). Returns its length, 0 for none. */
     int suffix_propose(SchedReq& s, int32_t* out, int* match = nullptr);
+    /* The rows one sequence's chain verify may carry: 1 + RAD_SCHED_MAX_SPEC, or fewer when a
+     * gated-delta-net op keeps its state under the anchor form, whose replay records hold
+     * rad_gdn_anchor_tmax rows (abi/rad_gdn_anchor.h). Set by init() from the program's ops. */
+    int verify_rows_ = RAD_SCHED_MAX_SPEC + 1;
     /* The same lookup into `out` rather than s.draft, the match counted up to `match_cap`; never the
      * oracle's ids. For the hybrid, which must not touch a head's published proposal until it
      * takes the lookup's. */

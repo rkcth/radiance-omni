@@ -29,6 +29,12 @@
 #include "ref_ops.h"
 #include "rad_host_planes.h"
 #include "rad_abi_layout.h"
+#ifdef REF_HAVE_KTQI
+#include "ktqi_abi.h"
+#include "ktqi_moe_abi.h"
+#include "ktqi_rerank.h"
+#include "ktqi.h"
+#endif
 
 static const RadConstraint cPagedBlock[] = { RAD_CGE("block_size", 1) };
 
@@ -278,6 +284,18 @@ SIMPLE("ref_kda_update", "kda_update", "gdn",
 SIMPLE("ref_ssd_update", "ssd_update", "gdn",
        "Mamba-2 scalar-decay recurrence and candidate rollback", DT_FLOAT,
        ref_ssd_update),
+SIMPLE("ref_gdp_update", "gdp_update", "gdn",
+       "gated DeltaProduct, n Householder steps a token, and candidate rollback", DT_FLOAT,
+       ref_gdp_update),
+SIMPLE("ref_gdp_chunk", "gdp_chunk", "gdn",
+       "gated DeltaProduct prefill in the chunked WY form", DT_FLOAT,
+       ref_gdp_chunk),
+SIMPLE("ref_wres_read", "wres_read", "norm",
+       "NemoChonk wide residual read port: sigmoid(read_logit)-weighted sum of the streams",
+       DT_FLOAT, ref_wres_read),
+SIMPLE("ref_wres_write", "wres_write", "norm",
+       "NemoChonk wide residual write port: retention-discounted streams plus the gained branch",
+       DT_FLOAT, ref_wres_write),
 ROWL("ref_hc_read", "hc_read", "norm",
      "gated residual read: grouped norm, low-rank gate, stream mix",
      DT_FLOAT ", or mixing matrices of E4M3 / int8 codes with a scale plane, joined",
@@ -396,6 +414,15 @@ SIMPLE("ref_dsa_token_select", "dsa_token_select", "attn",
 SIMPLE("ref_mla_attn_sparse", "mla_attn_sparse", "attn",
        "sparse causal absorbed MLA attention over physical KV slots", DT_FLOAT,
        ref_mla_attn_sparse),
+SIMPLE("ref_dsa_quant", "dsa_quant", "attn",
+       "power-of-two E4M3 rows with no transform (NemoChonk's indexer q and k)", DT_ANY,
+       ref_dsa_quant),
+SIMPLE("ref_kv_store_fp8ds", "kv_store_fp8ds", "attn",
+       "one K/V head into the FP8 row with per-128 power-of-two scales", DT_ANY,
+       ref_kv_store_fp8ds),
+SIMPLE("ref_mqa_attn_sparse", "mqa_attn_sparse", "attn",
+       "sparse MQA over per-row token slots, distinct K and V, no positions", DT_FLOAT,
+       ref_mqa_attn_sparse),
 SIMPLE("ref_swiglu_clamped", "swiglu_clamped", "elem", "asymmetrically clipped SwiGLU", DT_FLOAT,
        ref_swiglu_clamped),
 SIMPLE("ref_silu_mul", "silu_mul", "elem", "silu-gated product over a fused gate_up", DT_FLOAT,
@@ -425,6 +452,20 @@ SIMPLE("ref_pool_cols", "pool_cols", "elem", "mean of every k consecutive column
 SIMPLE("ref_point_fourier", "point_fourier", "elem", "a point's sines and cosines at octaves",
        DT_FLOAT, ref_point_fourier),
 SIMPLE("ref_relu", "relu", "elem", "max(x, 0)", DT_FLOAT, ref_relu),
+SIMPLE("ref_relu2_clamped", "relu2_clamped", "elem", "max(limit tanh(x / limit), 0)^2",
+       DT_FLOAT, ref_relu2_clamped),
+SIMPLE("ref_relu2_clamped_quant_fp8", "relu2_clamped_quant_fp8", "quant",
+       "max(limit tanh(x / limit), 0)^2, then the E4M3 quantiser",
+       "bf16 in, fp8_e4m3 out, f32 scale", ref_relu2_clamped_quant_fp8),
+SIMPLE("ref_relu2_clamped_had_quant_i8g", "relu2_clamped_had_quant_i8g", "quant",
+       "max(limit tanh(x / limit), 0)^2, then FWHT128 and per-group int8 quantiser",
+       "bf16 in, int8 out, f32 scale", ref_relu2_clamped_had_quant_i8g),
+SIMPLE("ref_wres_read_had_quant_i8g", "wres_read_had_quant_i8g", "quant",
+       "wide-residual read, RMSNorm, FWHT128, and per-group int8 quantiser",
+       "bf16 streams in, int8 out, f32 scale", ref_wres_read_had_quant_i8g),
+SIMPLE("ref_gdp_gate_norm_had_quant_i8g", "gdp_gate_norm_had_quant_i8g", "quant",
+       "GDP silu(z)*o, per-head RMSNorm, gain, FWHT128, and per-group int8 quantiser",
+       "bf16 z/o in, int8 out, f32 scale", ref_gdp_gate_norm_had_quant_i8g),
 SIMPLE("ref_clamp", "clamp", "elem", "x clamped to two weight scalars", DT_FLOAT, ref_clamp),
 SIMPLE("ref_conv2d", "conv2d", "elem", "segment-wise 2-D convolution, channels innermost",
        DT_FLOAT, ref_conv2d),
@@ -495,6 +536,12 @@ ROW("ref_gemm_nt_q_gated", "gemm_nt_q_gated", "gemm",
     "gemm_nt_q over a gate_up plane with the gated quantiser in the epilogue",
     "fp8_e4m3 operands, fp8_e4m3 out, f32 scale", cGemmQGatedFp8, 1,
     nullptr, nullptr, ref_gemm_nt_q_gated, nullptr),
+SIMPLE("ref_gemm_nt_q_quant_fp8", "gemm_nt_q_quant_fp8", "gemm",
+       "gemm_nt_q with per-group E4M3 activation quantisation in the epilogue",
+       "i8 / fp8_e4m3 operands, fp8_e4m3 out, f32 scale", ref_gemm_nt_q_quant_fp8),
+SIMPLE("ref_gemm_nt_q_relu2_had_i8g", "gemm_nt_q_relu2_had_i8g", "gemm",
+       "gemm_nt_q with clamped relu^2, FWHT128 and per-group int8 quantisation in the epilogue",
+       "i8 operands, int8 out, f32 scale", ref_gemm_nt_q_relu2_had_i8g),
 SIMPLE("ref_dflash_select", "dflash_select", "draft",
        "DFlash2's greedy walk over the candidate lattice",
        "i32 candidates, bf16 codebooks, i32 tokens out", ref_dflash_select),
@@ -666,6 +713,9 @@ SIMPLE("ref_router_topk_scatter", "router_topk_scatter", "moe",
 SIMPLE("ref_router_gemm_topk_scatter", "router_gemm_topk_scatter", "moe",
        "the router GEMM, the selection and the sort in one op, run as exactly the launches",
        DT_FLOAT, ref_router_gemm_topk_scatter),
+SIMPLE("ref_router_sigmoid_gemm_topk_scatter", "router_sigmoid_gemm_topk_scatter", "moe",
+       "the bf16 router GEMM, sigmoid selection and stable counting sort in one op",
+       DT_FLOAT, ref_router_sigmoid_gemm_topk_scatter),
 SIMPLE("ref_moe_gemm", "moe_gemm", "moe", "grouped GEMM over the expert-sorted rows", DT_FLOAT,
        ref_moe_gemm),
 ROW_CB("ref_moe_gemm_q", "moe_gemm_q", "moe",
@@ -674,6 +724,9 @@ ROW_CB("ref_moe_gemm_q", "moe_gemm_q", "moe",
 ROW_CB("ref_moe_gemm_q_mod4", "moe_gemm_q_mod4", "moe",
        "grouped GEMM over the expert-sorted rows, quantised operands, four classes by number mod 4",
        DT_FLOAT_CB, ref_moe_gemm_q_mod4),
+ROW_CB("ref_moe_gemm_q_relu2_fp8", "moe_gemm_q_relu2_fp8", "moe",
+       "moe_gemm_q with clamped relu^2 and per-group E4M3 activation quantisation in the epilogue",
+       DT_FLOAT_CB, ref_moe_gemm_q_relu2_fp8),
 SIMPLE("ref_moe_gather", "moe_gather", "moe", "weighted scatter back to token order", DT_FLOAT,
        ref_moe_gather),
 SIMPLE("ref_rope_table", "rope_table", "attn", "cos/sin at each position's own row", DT_FLOAT,
@@ -1086,6 +1139,83 @@ SIMPLE("ref_rope_rows", "rope_rows", "attn", "rope under its row-form name", DT_
        "bf16 in, i8 out, f32 scale, bf16 out_bf16", ref_swiglu_clamped_had_quant_i8g),
 };
 
+#ifdef REF_HAVE_KTQI
+/* Kept in a separate table from kKernels so mguard_build_kernel_schema_subset(kKernels, ...)
+ * never breaks when standard ops are appended to kKernels. */
+static const RadKernelInfo kKtqiKernels[] = {
+    { "ref_ktqi_dense", KTQI_OP_NT, "gemm",
+      "KTQ / EXL3 dense linear CPU oracle (f16, a8t, a8g<G>, aq, stacked suh1, row spans, R16)",
+      SHAPE_ANY, "ktqi (rate=, codebook=mad); a f16|bf16; y bf16|f16|f32",
+      RAD_DOMAIN_HOST, 0, nullptr, 0, nullptr, 0, nullptr,
+      nullptr, nullptr, ref_ktqi_dense, nullptr,
+      ref_ktqi_layout, ref_ktqi_relayout, ref_ktqi_dense_shape, ref_ktqi_unrelayout },
+    { "ref_ktqi_actq", KTQI_OP_ACTQ, "quant",
+      "KTQ / EXL3 multi-plane A8 activation quantiser CPU oracle (all pre stages, sandwich norm, int8/xb)",
+      SHAPE_ANY, "x f16|bf16; s0..s5 f16; out u8",
+      RAD_DOMAIN_HOST, 0, nullptr, 0, nullptr, 0, nullptr,
+      nullptr, nullptr, ref_ktqi_actq, nullptr, nullptr, nullptr, ref_ktqi_actq_shape },
+    { "ref_ktqi_nt_prep", KTQI_OP_PREP, "quant",
+      "KTQ / EXL3 single-read multi-suh f16 rotation CPU oracle",
+      SHAPE_ANY, "x f16|bf16; s0..s5 f16; out f16",
+      RAD_DOMAIN_HOST, 0, nullptr, 0, nullptr, 0, nullptr,
+      nullptr, nullptr, ref_ktqi_nt_prep, nullptr, nullptr, nullptr, ref_ktqi_nt_prep_shape },
+    { "ref_ktqi_rerank", KTQI_OP_RERANK, "select",
+      "KTQ / EXL3 logit rerank CPU oracle (candidate-only 128-row Hadamard block decode + sort)",
+      SHAPE_ANY, "ktqi (rate=, codebook=mad); x bf16|f16; idx i32; val, pairs f32",
+      RAD_DOMAIN_HOST, 0, nullptr, 0, nullptr, 0, nullptr,
+      nullptr, nullptr, ref_ktqi_rerank, nullptr,
+      ref_ktqi_layout, ref_ktqi_relayout, ref_ktqi_rerank_shape, ref_ktqi_unrelayout },
+    { "ref_moe_ktq_gate_up", KTQI_OP_MOE_GU, "moe",
+      "KTQ / EXL3 routed experts gate_up CPU oracle (stacked suh/suh1, silu/gelu_tanh, limit, h_rot)",
+      SHAPE_ANY, "ktqi (rate in dtype, codebook=mad); a f16|bf16; h f16",
+      RAD_DOMAIN_HOST, 0, nullptr, 0, nullptr, 0, nullptr,
+      nullptr, nullptr, ref_moe_ktq_gate_up, nullptr, nullptr, nullptr, ref_moe_ktq_gate_up_shape },
+    { "ref_moe_ktq_down", KTQI_OP_MOE_DN, "moe",
+      "KTQ / EXL3 routed experts down CPU oracle (h_rot=0/1, bf16 out)",
+      SHAPE_ANY, "ktqi (rate in dtype, codebook=mad); h f16; y bf16",
+      RAD_DOMAIN_HOST, 0, nullptr, 0, nullptr, 0, nullptr,
+      nullptr, nullptr, ref_moe_ktq_down, nullptr, nullptr, nullptr, ref_moe_ktq_down_shape },
+    { "ref_moe_ktq_up", KTQI_OP_MOE_UP, "moe",
+      "KTQ / EXL3 routed experts ungated up CPU oracle (relu2, optional tanh clamp, h_rot)",
+      SHAPE_ANY, "ktqi (rate in dtype, codebook=mad); a f16|bf16; h f16",
+      RAD_DOMAIN_HOST, 0, nullptr, 0, nullptr, 0, nullptr,
+      nullptr, nullptr, ref_moe_ktq_up, nullptr, nullptr, nullptr, ref_moe_ktq_up_shape },
+    { "ref_moe_ktq_gate_up_mod4", KTQI_OP_MOE_GU4, "moe",
+      "KTQ / EXL3 4-class routed experts gate_up CPU oracle (e mod 4 ETP)",
+      SHAPE_ANY, "ktqi (rate in dtype, codebook=mad); a f16|bf16; h f16",
+      RAD_DOMAIN_HOST, 0, nullptr, 0, nullptr, 0, nullptr,
+      nullptr, nullptr, ref_moe_ktq_gate_up_mod4, nullptr, nullptr, nullptr, ref_moe_ktq_gate_up_mod4_shape },
+    { "ref_moe_ktq_down_mod4", KTQI_OP_MOE_DN4, "moe",
+      "KTQ / EXL3 4-class routed experts down CPU oracle (e mod 4 ETP)",
+      SHAPE_ANY, "ktqi (rate in dtype, codebook=mad); h f16; y bf16",
+      RAD_DOMAIN_HOST, 0, nullptr, 0, nullptr, 0, nullptr,
+      nullptr, nullptr, ref_moe_ktq_down_mod4, nullptr, nullptr, nullptr, ref_moe_ktq_down_mod4_shape },
+    { "ref_moe_ktq_down_gather", KTQI_OP_MOE_DNG, "moe",
+      "KTQ / EXL3 routed experts down + gather + optional shared expert & HyperConn write CPU oracle",
+      SHAPE_ANY, "ktqi (rate in dtype, codebook=mad); h f16; ew f32|bf16; y/sh/sg/inj/hc_h bf16",
+      RAD_DOMAIN_HOST, 0, nullptr, 0, nullptr, 0, nullptr,
+      nullptr, nullptr, ref_moe_ktq_down_gather, nullptr, nullptr, nullptr, ref_moe_ktq_down_gather_shape },
+    { "ref_embed_ktqi", "embed_ktqi", "vocab",
+      "KTQ / EXL3 trellis token-embedding gather CPU oracle (natural & r16)",
+      SHAPE_ANY, "i32 tokens, u32 record, f16 suh/svh, bf16 x",
+      RAD_DOMAIN_HOST, 0, nullptr, 0, nullptr, 0, nullptr,
+      nullptr, nullptr, ref_embed_ktqi, nullptr,
+      ref_embed_ktqi_layout, nullptr, ref_embed_ktqi_shape },
+    { "ref_embed_tq", "embed_tq", "vocab",
+      "Affine fwht128 table-quantised token-embedding gather CPU oracle (1..8 bits)",
+      SHAPE_ANY, "i32 tokens, uB codes, bf16 scale, f32 table, bf16 x",
+      RAD_DOMAIN_HOST, 0, nullptr, 0, nullptr, 0, nullptr,
+      nullptr, nullptr, ref_embed_tq, nullptr,
+      ref_embed_tq_layout, nullptr, ref_embed_tq_shape },
+    { "ref_embed_lookup_packed", "embed_lookup_packed", "vocab",
+      "Per-row lossless canonical Huffman ktq_hpack host lookup CPU oracle",
+      SHAPE_ANY, "i32/i64 tokens, u8 header/stream, i64 offsets, optional bf16/f32 scale, bf16/f32 x",
+      RAD_DOMAIN_HOST, 0, nullptr, 0, nullptr, 0, nullptr,
+      nullptr, nullptr, ref_embed_lookup_packed, nullptr,
+      ref_embed_lookup_packed_layout, nullptr, ref_embed_lookup_packed_shape },
+};
+#endif
+
 /* ================================================================== plugin exports */
 static const RadPluginInfo kInfo = {
     RAD_PLUGIN_KERNEL,
@@ -1110,19 +1240,45 @@ static const MguardKernelSchemaSubset& plugin_schemas(void) {
     return sub;
 }
 extern "C" int rad_kernel_schema_count(void) {
+#ifdef REF_HAVE_KTQI
+    return plugin_schemas().count + 4 + 3 + ktqi_moe_schema_count();
+#else
     return plugin_schemas().count;
+#endif
 }
 extern "C" const RadOpSchema* rad_kernel_schema_at(int i) {
     const MguardKernelSchemaSubset& sub = plugin_schemas();
-    if (i < 0 || i >= sub.count) return nullptr;
-    return sub.items[i];
+    if (i < 0) return nullptr;
+    if (i < sub.count) return sub.items[i];
+#ifdef REF_HAVE_KTQI
+    const int j = i - sub.count;
+    if (j == 0) return ktqi_schema_at(0);
+    if (j == 1) return ktqi_schema_at(1);
+    if (j == 2) return ktqi_prep_schema();
+    if (j == 3) return ktqi_rerank_schema();
+    if (j == 4) return ref_embed_tq_schema();
+    if (j == 5) return ref_embed_ktqi_schema();
+    if (j == 6) return ref_embed_packed_schema();
+    return ktqi_moe_schema_at(j - 7);
+#endif
+    return nullptr;
 }
 extern "C" int rad_kernel_count(void) {
+#ifdef REF_HAVE_KTQI
+    return (int)(sizeof(kKernels) / sizeof(kKernels[0])) + (int)(sizeof(kKtqiKernels) / sizeof(kKtqiKernels[0]));
+#else
     return (int)(sizeof(kKernels) / sizeof(kKernels[0]));
+#endif
 }
 extern "C" const RadKernelInfo* rad_kernel_at(int i) {
+    const int base = (int)(sizeof(kKernels) / sizeof(kKernels[0]));
     if (i < 0 || i >= rad_kernel_count()) return nullptr;
-    return &kKernels[i];
+    if (i < base) return &kKernels[i];
+#ifdef REF_HAVE_KTQI
+    return &kKtqiKernels[i - base];
+#else
+    return nullptr;
+#endif
 }
 /* The rows that join the other ranks (ref_collective.cpp), via RadKernelCollectiveFn; covers the
  * all-gather as well as the all-reduce. */
