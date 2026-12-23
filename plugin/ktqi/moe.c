@@ -1034,9 +1034,11 @@ static int op_shape(int op, const RadParam* p, int n_p, int operand, RadOpdDesc*
     } else if (operand == at->sorted) {
         desc(out, RAD_I32, 1, (int64_t[]){ T }, RAD_FILL_INDEX);
         out->idx_max = T;
+        out->flags = RAD_OPD_F_IDX_UNIQUE;
     } else if (operand == at->offset) {
         desc(out, RAD_I32, 1, (int64_t[]){ g.n_expert + 1 }, RAD_FILL_INDEX);
         out->idx_max = T + 1;
+        out->flags = RAD_OPD_F_IDX_PREFIX;
     } else if (op == KTQI_MOE_DOWN_GATHER && operand == KTQI_DNG_EW) {
         desc(out, RAD_F32, 2, (int64_t[]){ g.M, g.top_k }, RAD_FILL_NORMAL);
     } else if (op == KTQI_MOE_DOWN_GATHER && operand == KTQI_DNG_SH) {
@@ -1052,7 +1054,19 @@ static int op_shape(int op, const RadParam* p, int n_p, int operand, RadOpdDesc*
         desc(out, RAD_BF16, 2, (int64_t[]){ g.M, (g.hc > 0 ? g.hc : 1) * g.y_cols }, RAD_FILL_NORMAL);
         if (g.hc <= 0) out->flags = RAD_OPD_F_ABSENT;
     } else if (pl >= 0) {
+        if (cls >= g.n_class) {
+            memset(out, 0, sizeof *out);
+            out->idx_const = -1;
+            out->flags = RAD_OPD_F_ABSENT;
+            return RAD_OK;
+        }
         const int64_t ent = ktqi_moe_class_entries(g.n_expert, g.n_class, cls);
+        if (ent <= 0) {
+            memset(out, 0, sizeof *out);
+            out->idx_const = -1;
+            out->flags = RAD_OPD_F_ABSENT;
+            return RAD_OK;
+        }
         const int64_t Nc = g.N_q[cls], Kc = g.K_q[cls], yc = gate_up ? Nc / 2 : Nc;
         if (pl == KTQI_MP_RECORD) {
             desc(out, RAD_U32, 3, (int64_t[]){ ent, Nc / 16, ktqi_row_words(Kc, g.m) }, RAD_FILL_INDEX);

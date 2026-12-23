@@ -826,8 +826,8 @@ extern "C" int RAD_FUSE_FN(fuse_qk_norm_rope_gate_kv_store_streamed)(const RadPa
         s.mirror(p, n_p, "M").mirror(p, n_p, "head_dim").mirror(p, n_p, "n_head_kv")
          .mirror(p, n_p, "block_size").mirror(p, n_p, "kv_dtype")
          .mirror_opt(p, n_p, "k_scale").mirror_opt(p, n_p, "v_scale");
-        /* k_out, v, slot_mapping, kv_cache, res, host */
-        return s.wire({ 7, 9, 10, 11, 12, 13 });
+        /* k_out, v, slot_mapping, kv_cache, res, host, optional slot_block */
+        return s.wire({ 7, 9, 10, 11, 12, 13, opt(14) });
     }
     default:
         return RAD_E_NOTFOUND;
