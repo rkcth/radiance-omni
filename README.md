@@ -2,13 +2,37 @@
 
 **Radiance Omni** ([`github.com/rkcth/radiance-omni`](https://github.com/rkcth/radiance-omni) · [`codeberg.org/rkcth/radiance-omni`](https://codeberg.org/rkcth/radiance-omni)) is a multi-vendor community fork of [`StillDeadcode/radiance`](https://codeberg.org/StillDeadcode/radiance) written in C++20, HIP, and CUDA. It serves language and vision-language models, embeddings, rerankers, speech recognition, text-to-speech, music, image, video, and 3D generation behind one process and one port — across **AMD RDNA4 / RDNA3 / Strix Halo / RDNA2**, **NVIDIA Blackwell (`sm_120`)**, and **x86-64 CPU**.
 
-> **Release `v3.0.0`:** **Radiance Omni `v3.0.0`** brings plug-and-play `.omni` bundles with **Two Built-In Modes (`auto` & `auto_uncensored`)**, HATS/CAST + `think_exit` reasoning optimization, smart zero-config defaults (`T=0.6` Qwen coding defaults + lossless disk PLE via `io_uring`), and the bundled 5-bundle offline knowledge & coprocessor tool suite (`omni_5`) — all built directly on top of upstream **`StillDeadcode/radiance`** (`v2.7.0` + `v2.8.0` parity) with warm gratitude and full attribution to Deadcode and the Radiance community. See **[`docs/RELEASE_NOTES_v3.0.0.md`](docs/RELEASE_NOTES_v3.0.0.md)** and [`NOTICE`](NOTICE).
+> **Release `v3.1.0`:** **Radiance Omni `v3.1.0`** brings plug-and-play `.omni` bundles (**Muse-Glimmer-1.5-30B `80.16%`**, **NemoChonk-Nano-95B-A7B `77.79%`**, **Qwen3.8-27B 16 GB EXL3**, **Qwen4-35B-A3B**, **Qwen3.8-Flash-Next**) with **Zero-YAML 1-Command Launch**, **Two Built-In Modes (`auto` & `auto_uncensored`)**, full AMD RDNA4 + NVIDIA Blackwell (`sm_120`) parity, and the bundled 5-bundle offline knowledge & coprocessor tool suite (`omni_5`, `38,406` docs) — all built directly on top of upstream **`StillDeadcode/radiance`** (`v2.11.0` parity) and **`keptn42/radiance-ktq`** with warm gratitude and full attribution. See **[`docs/RELEASE_NOTES_v3.1.0.md`](docs/RELEASE_NOTES_v3.1.0.md)** and [`NOTICE`](NOTICE).
 
 > **Quick Install (Prebuilt Docker Containers — No Compiling Required):**
+> - **2-Command Linux CLI (AMD & NVIDIA Blackwell):** See **[Quick Install (2 Commands)](#quick-install-2-commands)** below (`install.sh` + `radiance-omni`)
 > - **AMD GPUs (RX 9000 / RX 7000 / Strix Halo) & CPU:** **[`docs/INSTALL_AMD_DOCKER.md`](docs/INSTALL_AMD_DOCKER.md)**
 > - **NVIDIA Blackwell GPUs (RTX 5060 Ti / 5070 Ti / 5080 / 5090 / RTX PRO 6000):** **[`docs/INSTALL_NVIDIA_DOCKER.md`](docs/INSTALL_NVIDIA_DOCKER.md)**
+> - **Offline Knowledge Base Catalog (`87` packs / `38,406` docs):** **[`docs/KNOWLEDGE_BASE_CATALOG.md`](docs/KNOWLEDGE_BASE_CATALOG.md)**
 
 Its HTTP and WebSocket API serves OpenAI-compatible (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/images/*`, `/v1/audio/*`, `/v1/videos`, `/v1/realtime`), Anthropic-compatible (`/v1/messages`), reranking/metrics (`/v1/rerank`, `/metrics`, `/tokenize`), and legacy completion (`/completion`, `/infill`, `/props`) endpoints. Architectures, kernel libraries, and quantisers are `.so` plugins using a stable C ABI (ABI 52, [`docs/PLUGIN.md`](docs/PLUGIN.md)).
+
+---
+
+## Quick Install (2 Commands)
+
+Install the self-contained `radiance-omni` Linux CLI (`~/.local/bin/radiance-omni`, pure Python 3 stdlib, zero `sudo`, zero `pip` deps) and launch any `.omni` model without memorizing Docker flags:
+
+```bash
+# 1. Install the CLI and check GPU / driver / Docker readiness (Linux Mint, Ubuntu, Fedora, Arch)
+curl -fsSL https://raw.githubusercontent.com/rkcth/radiance-omni/main/install.sh | sh
+
+# 2. Browse curated .omni bundles & VRAM tiers, then run your chosen model
+radiance-omni list
+radiance-omni run qwen3.8-27b                 # auto-picks 16gb vs 32gb variant, verifies SHA-256!
+# Optional: add `--with-tools` on `:blackwell-v3.1.0` to also start the bundled omni_5 KB/tool proxy
+#           (slim FROM-scratch AMD `:v3.1.0` omits python3; run `radiance-omni-proxy` on the host)
+```
+
+Helpful CLI commands:
+- `radiance-omni doctor` — checks OS/distro (including Linux Mint `UBUNTU_CODENAME`), kernel `>= 6.12` (AMD RDNA4), NVIDIA driver `>= 570` / Blackwell `sm_120`, Docker & `render`/`video` groups, and free disk space with copy-paste fixes.
+- `radiance-omni run <model> --dry-run` — previews the resolved variant, pinned GHCR image (`:v3.1.0` / `:blackwell-v3.1.0`), and exact `docker run` command before downloading.
+- `radiance-omni update --check` — zero-telemetry, compatibility-gated check against [`docs/omni_manifest.json`](docs/omni_manifest.json) for both engine upgrades and compatible `.omni` updates.
 
 ---
 
@@ -338,6 +362,7 @@ ctest --preset full   # host + gpu + out-of-tree plugin rebuild (oot)
 | [`docs/GUIDE.md`](docs/GUIDE.md) | Configuration keys, memory/TP/context/speculation/TTC tuning, HTTP & WS API reference |
 | [`docs/OMNI_DEFAULTS.md`](docs/OMNI_DEFAULTS.md) | Radiance Omni lossless Smart Auto-Defaults, opt-out switches, and `/server_info` schema *(OMNI-ONLY)* |
 | [`docs/KNOWLEDGE_BASE_CATALOG.md`](docs/KNOWLEDGE_BASE_CATALOG.md) | Complete catalog of all 87 bundled offline knowledge packs, included libraries/versions, and monthly refresh / issue-request process *(OMNI-ONLY)* |
+| [`docs/omni_manifest.json`](docs/omni_manifest.json) | Versioned `.omni` bundle catalog (verified SHA-256s, byte sizes, VRAM tiers, `min_engine_semver`, and `container_abi`) used by `radiance-omni` *(OMNI-ONLY)* |
 | [`docs/MULTILINGUAL_GUARD_QWEN4.md`](docs/MULTILINGUAL_GUARD_QWEN4.md) | Qwen4-35B-A3B Multilingual Vocab Guard `v2` architecture, zero-sync GPU kernels, and live A/B benchmarks *(OMNI-ONLY)* |
 | [`docs/RELEASE_NOTES_v3.1.0.md`](docs/RELEASE_NOTES_v3.1.0.md) | `v3.1.0` release notes: Which `.omni` picker, EXL3/KTQ & NemoChonk on AMD + Blackwell, Muse 1.5 Tier-1, Zero-YAML `.omni` CLI + VRAM-aware auto-defaults, hardened `radiance-omni-proxy` |
 | [`docs/RELEASE_NOTES_v3.0.0.md`](docs/RELEASE_NOTES_v3.0.0.md) | `v3.0.0` release notes: QualityBench `N=1,324`, two built-in `.omni` modes (`auto` & `auto_uncensored`), 5-bundle offline KB, RDNA4 fixes, and attribution |

@@ -1,0 +1,2810 @@
+#!/usr/bin/env python3
+"""radiance-omni — Zero-friction Linux CLI for Radiance Omni.
+
+OMNI-ONLY — DO NOT UPSTREAM (Omni-Only: true (do not upstream))
+
+Pure Python 3 standard library (zero pip dependencies). Provides:
+  - `radiance-omni doctor`  (--json, --brief)
+  - `radiance-omni list`    (--json)
+  - `radiance-omni run`     (<model>, --port, --variant, --tp, --with-tools, --dry-run, --no-pull, --models-dir)
+  - `radiance-omni update`  (--check, --quiet, --json, --refresh, --manifest-url)
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import grp
+import hashlib
+import http.client
+import json
+import math
+import os
+import pwd
+import re
+import shlex
+import shutil
+import struct
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+import zlib
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+CLI_VERSION = "3.1.1"
+PINNED_ENGINE_SEMVER = "3.1.0"
+PINNED_ENGINE_TAG = "v3.1.0"
+CONTAINER_ABI = 1
+DEFAULT_MANIFEST_URL = (
+    "https://raw.githubusercontent.com/rkcth/radiance-omni/main/docs/omni_manifest.json"
+)
+DEFAULT_IMAGE_AMD = f"ghcr.io/rkcth/radiance-omni:{PINNED_ENGINE_TAG}"
+DEFAULT_IMAGE_NVIDIA = f"ghcr.io/rkcth/radiance-omni:blackwell-{PINNED_ENGINE_TAG}"
+DEFAULT_IMAGE_CPU = f"ghcr.io/rkcth/radiance-omni:{PINNED_ENGINE_TAG}"
+
+OMNI_MAGIC = b"OMNI\x00\x00\x00\x01"
+OMNI_FOOTER_MAGIC = b"OMNIFTR\x01"
+OMNI_SEC_MANIFEST = 5
+OMNI_SEC_FLAG_TOMBSTONE = 1 << 2
+
+# Safety margin above exact model byte size before starting a download (512 MiB).
+DOWNLOAD_DISK_MARGIN_BYTES = 512 * 1024 * 1024
+
+SAFE_OMNI_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.omni$")
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+RDNA4_PCI_RE = re.compile(r"^(?:0x)?75[59][0-9a-f]$", re.IGNORECASE)
+STRICT_SEMVER_RE = re.compile(r"^[vV]?\d+\.\d+\.\d+(?:-[A-Za-z0-9._-]+)?(?:\+[A-Za-z0-9._-]+)?$")
+SAFE_IMAGE_REF_RE = re.compile(
+    r"^(?:[A-Za-z0-9][A-Za-z0-9._-]*(?::\d{1,5})?/)?[A-Za-z0-9][A-Za-z0-9._/-]*(?::[A-Za-z0-9._-]+)?(?:@sha256:[0-9a-f]{64})?$"
+)
+SAFE_TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+SAFE_HOST_RE = re.compile(r"^(?:\[[0-9A-Fa-f:%]+\]|[A-Za-z0-9][A-Za-z0-9._:%-]*)$")
+
+# Exact embedded copy of docs/omni_manifest.json (verified identical by tests).
+EMBEDDED_MANIFEST: Dict[str, Any] = {
+    "schema_version": 1,
+    "updated_at": "2026-12-23",
+    "latest_engine_semver": "3.1.0",
+    "latest_engine_tag": "v3.1.0",
+    "container_abi": 1,
+    "images": {
+        "amd": "ghcr.io/rkcth/radiance-omni:v3.1.0",
+        "nvidia_blackwell": "ghcr.io/rkcth/radiance-omni:blackwell-v3.1.0",
+        "cpu": "ghcr.io/rkcth/radiance-omni:v3.1.0",
+    },
+    "models": [
+        {
+            "id": "muse",
+            "aliases": ["muse", "muse-glimmer", "muse-1.5", "muse-glimmer-1.5"],
+            "name": "Muse-Glimmer-1.5-30B",
+            "highlights": "80.16% QualityBench avg (all-time local record: 95.93% IFEval, 84.57% LCB6, 93.33% AIME, 92.50% BFCL), 80-128 tok/s",
+            "recommended_for": "Highest overall benchmark quality on 32 GB GPUs (AMD R9700 / RTX 5090)",
+            "default_variant": "32gb",
+            "variants": {
+                "32gb": {
+                    "label": "KTQ m500 (32 GB)",
+                    "filename": "muse-glimmer-1.5-30b-ktq-m500-tp1-v1.omni",
+                    "hf_repo": "rkcth/Muse-Glimmer-1.5-30B-Radiance-Omni",
+                    "url": "https://huggingface.co/rkcth/Muse-Glimmer-1.5-30B-Radiance-Omni/resolve/main/muse-glimmer-1.5-30b-ktq-m500-tp1-v1.omni",
+                    "size_bytes": 27052630592,
+                    "sha256": "b412628cfe99ce675b291973c2146a70a7f9fbeb254208a11bff9db41bec993a",
+                    "directory_sha256": "c510980a817d8885dbd4e97b975b3228b70fc6eacc5201a86b2a44b02ac0c615",
+                    "artifact_version": 1,
+                    "artifact_semver": "3.1.0",
+                    "min_engine_semver": "3.1.0",
+                    "container_abi": 1,
+                    "hardware_tier": "32 GB",
+                    "min_vram_gb": 32,
+                    "min_ram_gb": 16,
+                    "default_tp": 1,
+                    "available_on_hf": True,
+                }
+            },
+        },
+        {
+            "id": "nemochonk",
+            "aliases": ["nemochonk", "nemochonk-95b", "mistral-5-nano"],
+            "name": "NemoChonk-Nano-95B-A7B",
+            "highlights": "77.79% QualityBench avg (96.67% AIME, 93.72% IFEval, 79.43% LCB6), 677 tok/s TP=2 or 47.3 tok/s tiered on 16 GB + 64 GB RAM",
+            "recommended_for": "Ultra-fast reasoning MoE on 2x 32 GB / 96 GB, or max intelligence on 16 GB + 64 GB RAM",
+            "default_variant": "iq8r",
+            "variants": {
+                "iq8r": {
+                    "label": "IQ8R + MTP-3 (16 GB tiered / 2x 32 GB / 96 GB)",
+                    "filename": "nemochonk-nano-95b-a7b-iq8r-v1.omni",
+                    "hf_repo": "rkcth/NemoChonk-Nano-95B-A7B-Radiance-Omni",
+                    "url": "https://huggingface.co/rkcth/NemoChonk-Nano-95B-A7B-Radiance-Omni/resolve/main/nemochonk-nano-95b-a7b-iq8r-v1.omni",
+                    "size_bytes": 59232604736,
+                    "sha256": "e6ef845e36580eec6406b9961b8a52dc80e1e5a8cc1d563d050d9300afdd9e6f",
+                    "directory_sha256": "3b2b0b9dfbe801e7cc61c04306fe18aadd2d6cc54b45e37cdf4125aea77f0e1d",
+                    "artifact_version": 1,
+                    "artifact_semver": "3.1.0",
+                    "min_engine_semver": "3.1.0",
+                    "container_abi": 1,
+                    "hardware_tier": "16 GB + 64 GB RAM / 2x 32 GB / 96 GB",
+                    "min_vram_gb": 16,
+                    "recommended_vram_gb": 64,
+                    "min_ram_gb": 64,
+                    "default_tp": 1,
+                    "available_on_hf": True,
+                }
+            },
+        },
+        {
+            "id": "qwen3.8-27b",
+            "aliases": ["qwen3.8-27b", "qwen38-27b", "qwen27b"],
+            "name": "Qwen3.8-27B",
+            "highlights": "71.75% QualityBench avg (81.67% AIME, 92.24% IFEval, 64.00% LCB6), DFlash2 + Vision; 102 tok/s on 16 GB EXL3",
+            "recommended_for": "Best overall 16 GB GPU model (EXL3 3.50 bpw) or W8A8 dense all-rounder on 32 GB",
+            "default_variant": "auto",
+            "variants": {
+                "16gb": {
+                    "label": "EXL3 3.50 bpw QAD (16 GB)",
+                    "filename": "qwen3.8-27b-exl3-3.50bpw-16gb-v1.omni",
+                    "hf_repo": "rkcth/Qwen3.8-27B-Radiance-Omni",
+                    "url": "https://huggingface.co/rkcth/Qwen3.8-27B-Radiance-Omni/resolve/main/qwen3.8-27b-exl3-3.50bpw-16gb-v1.omni",
+                    "size_bytes": 14356677184,
+                    "sha256": "19edc6acd73642e0c88077b883635686d82cd7ea239dcf51c6803689080aa0ad",
+                    "directory_sha256": "58cb5635e2c80e6135f73eda7e341d4c3077b84b863931b09549ea5e4fe230fa",
+                    "artifact_version": 1,
+                    "artifact_semver": "3.1.0",
+                    "min_engine_semver": "3.1.0",
+                    "container_abi": 1,
+                    "hardware_tier": "16 GB",
+                    "min_vram_gb": 16,
+                    "min_ram_gb": 16,
+                    "default_tp": 1,
+                    "available_on_hf": True,
+                },
+                "32gb": {
+                    "label": "IQ8R + DFlash2 (32 GB)",
+                    "filename": "qwen3.8-27b-iq8r-dflash-v2.omni",
+                    "hf_repo": "rkcth/Qwen3.8-27B-Radiance-Omni",
+                    "url": "https://huggingface.co/rkcth/Qwen3.8-27B-Radiance-Omni/resolve/main/qwen3.8-27b-iq8r-dflash-v2.omni",
+                    "size_bytes": 30894973504,
+                    "sha256": "3f9b5409f4d54cfc8efaf08827af48a1909453a885a79902460ac241b9c91012",
+                    "directory_sha256": "acb64fdd7e9f34a30d06ecee5e5e5027812473bdcc461fe0bdb76d434b1ba484",
+                    "artifact_version": 6,
+                    "artifact_semver": "2.0.0",
+                    "min_engine_semver": "3.0.0",
+                    "container_abi": 1,
+                    "hardware_tier": "32 GB",
+                    "min_vram_gb": 32,
+                    "min_ram_gb": 32,
+                    "default_tp": 1,
+                    "available_on_hf": True,
+                },
+            },
+        },
+        {
+            "id": "qwen4",
+            "aliases": ["qwen4", "qwen4-35b", "qwen4-35b-a3b"],
+            "name": "Qwen4-35B-A3B",
+            "highlights": "70.46% QualityBench avg (88.33% AIME, 33.11% BCB-Hard, 90.75% BFCL), 757 tok/s batch, lossless 0 B VRAM disk PLE",
+            "recommended_for": "Fastest coding + tools + vision MoE on 32 GB (or 16 GB tiered with fp8ple)",
+            "default_variant": "auto",
+            "variants": {
+                "bf16ple": {
+                    "label": "SuperQuant RCO4.3 BF16-PLE (32 GB, lossless disk PLE)",
+                    "filename": "qwen4-35b-a3b-superquant-rco43-bf16ple-df2-v3.omni",
+                    "hf_repo": "rkcth/Qwen4-35B-A3B-Radiance-Omni",
+                    "url": "https://huggingface.co/rkcth/Qwen4-35B-A3B-Radiance-Omni/resolve/main/qwen4-35b-a3b-superquant-rco43-bf16ple-df2-v3.omni",
+                    "size_bytes": 65194029632,
+                    "sha256": "a1064e7ca53ca81ce9973c6c3a60909c840f686fdadbd9dbbadcb23a1ca5313b",
+                    "directory_sha256": "d9bb91a210f3d21b8adb96e7ee4b0c2931b792583c198b545da8313ad4dc08e4",
+                    "artifact_version": 10,
+                    "artifact_semver": "3.0.0",
+                    "min_engine_semver": "3.0.0",
+                    "container_abi": 1,
+                    "hardware_tier": "32 GB",
+                    "min_vram_gb": 32,
+                    "min_ram_gb": 16,
+                    "default_tp": 1,
+                    "available_on_hf": True,
+                },
+                "fp8ple": {
+                    "label": "SuperQuant RCO4.3 FP8-PLE (16 GB / compact disk)",
+                    "filename": "qwen4-35b-a3b-superquant-rco43-df2-v3.omni",
+                    "hf_repo": "rkcth/Qwen4-35B-A3B-Radiance-Omni",
+                    "url": "https://huggingface.co/rkcth/Qwen4-35B-A3B-Radiance-Omni/resolve/main/qwen4-35b-a3b-superquant-rco43-df2-v3.omni",
+                    "size_bytes": 44706562624,
+                    "sha256": "af9b1d41371758d3847c61f415ed29e55de375e77ed3c1206a2001339453de55",
+                    "directory_sha256": "863df584d23755eab5ee2cc7f57cd5249a1a8f5d0c2317e0c1c15d92e4a97096",
+                    "artifact_version": 7,
+                    "artifact_semver": "3.0.0",
+                    "min_engine_semver": "3.0.0",
+                    "container_abi": 1,
+                    "hardware_tier": "16 GB / 32 GB",
+                    "min_vram_gb": 16,
+                    "min_ram_gb": 32,
+                    "default_tp": 1,
+                    "available_on_hf": True,
+                },
+            },
+        },
+        {
+            "id": "qwen3.8-flash-next",
+            "aliases": ["qwen3.8-flash-next", "qfn", "flash-next"],
+            "name": "Qwen3.8-Flash-Next",
+            "highlights": "76.49% QualityBench avg (95.00% AIME, 91.75% BFCL, 92.61% IFEval), Vision + native MTP + auto i6r KV",
+            "recommended_for": "Massive vision + long-context MoE on 2x 32 GB / 96 GB workstations",
+            "default_variant": "iqr-v4",
+            "variants": {
+                "iqr-v4": {
+                    "label": "IQR-v4 + MTP (2x 32 GB / 96 GB)",
+                    "filename": "qwen3.8-next-flash-iqr-v4-v2.omni",
+                    "hf_repo": "rkcth/Qwen3.8-Flash-Next-Radiance-Omni",
+                    "url": "https://huggingface.co/rkcth/Qwen3.8-Flash-Next-Radiance-Omni/resolve/main/qwen3.8-next-flash-iqr-v4-v2.omni",
+                    "size_bytes": 121717682752,
+                    "sha256": "8f33f39fe0f125ca79f6406c05f4d35c1af05e0e83ac2a777f57d1828e0a1181",
+                    "directory_sha256": "13fa9b12cb7936653e2aa1d002b7e405dadf1b20e1e49e4f6fbe529c366e7d73",
+                    "artifact_version": 9,
+                    "artifact_semver": "2.0.0",
+                    "min_engine_semver": "3.0.0",
+                    "container_abi": 1,
+                    "hardware_tier": "2x 32 GB / 96 GB",
+                    "min_vram_gb": 64,
+                    "min_ram_gb": 128,
+                    "default_tp": 2,
+                    "available_on_hf": True,
+                }
+            },
+        },
+        {
+            "id": "gemma4",
+            "aliases": ["gemma4", "gemma-4", "gemma4-31b", "gemma-4-31b-it"],
+            "name": "Gemma-4-31B-it",
+            "highlights": "Dense 31B W4A8 + DFlash (d=15) + Vision; engine support ships in v3.1.0, public HF .omni bundle queued for v3.2.0",
+            "recommended_for": "Gemma 4 dense 31B on 32 GB (or 16 GB layer-tiered); pass a local .omni path today",
+            "default_variant": "w4a8",
+            "variants": {
+                "w4a8": {
+                    "label": "W4A8 + DFlash (32 GB; HF upload queued v3.2.0)",
+                    "filename": "gemma4-31b-it-w4a8-df-v2.omni",
+                    "hf_repo": "rkcth/Gemma-4-31B-it-Radiance-Omni",
+                    "url": "https://huggingface.co/rkcth/Gemma-4-31B-it-Radiance-Omni/resolve/main/gemma4-31b-it-w4a8-df-v2.omni",
+                    "size_bytes": 23511626176,
+                    "sha256": "ba9ea4661f05d53a779fd393ef1e0bb64ddd9ed1a2f8b92f433e32aab6d982d7",
+                    "directory_sha256": "0c00b21ad31f87affcecd94b623da6da505c7113bdd1258bc4d999899f011777",
+                    "artifact_version": 2,
+                    "artifact_semver": "2.0.0",
+                    "min_engine_semver": "3.0.0",
+                    "container_abi": 1,
+                    "hardware_tier": "32 GB",
+                    "min_vram_gb": 32,
+                    "min_ram_gb": 32,
+                    "default_tp": 1,
+                    "available_on_hf": False,
+                    "status": "upcoming_v3.2.0",
+                }
+            },
+        },
+    ],
+}
+
+
+# ---------------------------------------------------------------------------
+# Injectable system probe environment (for clean, deterministic unit tests)
+# ---------------------------------------------------------------------------
+
+
+@dataclasses.dataclass
+class CmdResult:
+    returncode: int
+    stdout: str
+    stderr: str = ""
+
+
+class SystemProbe:
+    """Abstraction over OS/hardware/Docker/filesystem calls for deterministic testing."""
+
+    def read_text(self, path: str) -> Optional[str]:
+        try:
+            return Path(path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+
+    def path_exists(self, path: str) -> bool:
+        return os.path.exists(path)
+
+    def path_access(self, path: str, mode: int) -> bool:
+        return os.access(path, mode)
+
+    def list_dir(self, path: str) -> List[str]:
+        try:
+            return sorted(os.listdir(path))
+        except OSError:
+            return []
+
+    def uname_release(self) -> str:
+        try:
+            return os.uname().release
+        except AttributeError:
+            return ""
+
+    def which(self, binary: str) -> Optional[str]:
+        return shutil.which(binary)
+
+    def run_cmd(self, argv: Sequence[str], timeout: float = 5.0) -> CmdResult:
+        try:
+            proc = subprocess.run(
+                list(argv),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+            return CmdResult(proc.returncode, proc.stdout, proc.stderr)
+        except FileNotFoundError:
+            return CmdResult(127, "", f"{argv[0]}: not found")
+        except subprocess.TimeoutExpired:
+            return CmdResult(124, "", "command timed out")
+        except OSError as exc:
+            return CmdResult(1, "", str(exc))
+
+    def current_user(self) -> str:
+        try:
+            return pwd.getpwuid(self.current_euid()).pw_name
+        except (KeyError, AttributeError, OSError):
+            return os.environ.get("USER") or os.environ.get("LOGNAME") or "user"
+
+    def current_euid(self) -> int:
+        try:
+            return os.geteuid()
+        except AttributeError:
+            return 1000
+
+    def session_groups(self) -> List[str]:
+        names: List[str] = []
+        try:
+            gids = set(os.getgroups())
+            gids.add(os.getegid())
+            for gid in gids:
+                try:
+                    names.append(grp.getgrgid(gid).gr_name)
+                except KeyError:
+                    pass
+        except OSError:
+            pass
+        return sorted(set(names))
+
+    def configured_groups(self) -> List[str]:
+        user = self.current_user()
+        names: set[str] = set(self.session_groups())
+        try:
+            for entry in grp.getgrall():
+                if user in entry.gr_mem:
+                    names.add(entry.gr_name)
+        except OSError:
+            pass
+        return sorted(names)
+
+    def disk_free_bytes(self, path: Path) -> Optional[int]:
+        cur = path
+        while not cur.exists():
+            parent = cur.parent
+            if parent == cur:
+                break
+            cur = parent
+        try:
+            return int(shutil.disk_usage(cur).free)
+        except OSError:
+            return None
+
+    def fetch_url(self, url: str, timeout: float = 3.0) -> bytes:
+        def _check_url_allowed(u: str) -> None:
+            p = urllib.parse.urlparse(u)
+            if p.scheme == "https":
+                return
+            if p.scheme == "http" and p.hostname in ("127.0.0.1", "localhost", "::1"):
+                return
+            raise ValueError(f"Unsupported or insecure URL (HTTPS required): {u!r}")
+
+        _check_url_allowed(url)
+
+        class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+                _check_url_allowed(newurl)
+                return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+        opener = urllib.request.build_opener(_HttpsOnlyRedirectHandler())
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": f"radiance-omni-cli/{CLI_VERSION}",
+                "Accept": "application/json",
+            },
+        )
+        with opener.open(req, timeout=timeout) as resp:
+            _check_url_allowed(resp.geturl())
+            return resp.read(2 * 1024 * 1024)
+
+    def check_ghcr_tag(self, repo: str, tag: str, timeout: float = 3.0) -> str:
+        """Anonymous zero-telemetry OCI manifest HEAD check against ghcr.io.
+
+        Returns one of: 'available', 'not_found', 'auth_error', 'offline'.
+        """
+        try:
+            quoted_repo = urllib.parse.quote(repo, safe="/")
+            tok_url = f"https://ghcr.io/token?scope=repository:{quoted_repo}:pull"
+            tok_data = json.loads(self.fetch_url(tok_url, timeout=timeout).decode("utf-8"))
+            token = tok_data.get("token") if isinstance(tok_data, dict) else None
+            if not isinstance(token, str) or not token:
+                return "auth_error"
+            manifest_url = f"https://ghcr.io/v2/{quoted_repo}/manifests/{urllib.parse.quote(tag, safe='')}"
+
+            class _GhcrHttpsOnlyRedirect(urllib.request.HTTPRedirectHandler):
+                def redirect_request(self, r: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+                    new_p = urllib.parse.urlparse(newurl)
+                    if new_p.scheme != "https" or not new_p.hostname:
+                        raise ValueError("Insecure redirect rejected")
+                    new_req = super().redirect_request(r, fp, code, msg, headers, newurl)
+                    if new_req is not None and new_p.netloc != urllib.parse.urlparse(r.full_url).netloc:
+                        # Never leak Authorization cross-origin on CDN redirects
+                        new_req.remove_header("Authorization")
+                        new_req.unredirected_hdrs.pop("Authorization", None)
+                    return new_req
+
+            req = urllib.request.Request(
+                manifest_url,
+                method="HEAD",
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Accept": (
+                        "application/vnd.oci.image.index.v1+json, "
+                        "application/vnd.oci.image.manifest.v1+json, "
+                        "application/vnd.docker.distribution.manifest.list.v2+json, "
+                        "application/vnd.docker.distribution.manifest.v2+json"
+                    ),
+                    "User-Agent": f"radiance-omni-cli/{CLI_VERSION}",
+                },
+            )
+            opener = urllib.request.build_opener(_GhcrHttpsOnlyRedirect())
+            with opener.open(req, timeout=timeout) as resp:
+                if urllib.parse.urlparse(resp.geturl()).scheme != "https":
+                    return "offline"
+                return "available" if 200 <= resp.status < 300 else "not_found"
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return "not_found"
+            if exc.code in (401, 403):
+                return "auth_error"
+            return "offline"
+        except (
+            urllib.error.URLError,
+            http.client.HTTPException,
+            TimeoutError,
+            OSError,
+            ValueError,
+            json.JSONDecodeError,
+        ):
+            return "offline"
+
+
+# ---------------------------------------------------------------------------
+# Utility helpers (semver, validation, paths, manifest loading)
+# ---------------------------------------------------------------------------
+
+
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def validate_safe_omni_filename(filename: Any) -> str:
+    """Ensure filename is a strict basename ending in .omni with zero path traversal."""
+    if not isinstance(filename, str):
+        raise ValueError("Invalid .omni filename (must be a string)")
+    if "/" in filename or "\\" in filename or ".." in filename or "\x00" in filename:
+        raise ValueError(f"Unsafe .omni filename (path traversal rejected): {filename!r}")
+    if not SAFE_OMNI_FILENAME_RE.fullmatch(filename):
+        raise ValueError(f"Invalid .omni filename: {filename!r}")
+    return filename
+
+
+def _encode_suffix_tokens(suffix: str) -> Tuple[Tuple[int, Any], ...]:
+    tokens: List[Tuple[int, Any]] = []
+    for part in re.split(r"[.\-_]+", suffix.strip().lower()):
+        if not part:
+            continue
+        for chunk in re.findall(r"\d+|[a-z]+", part):
+            if chunk.isdigit():
+                tokens.append((0, int(chunk)))
+            else:
+                tokens.append((1, chunk))
+    return tuple(tokens)
+
+
+def parse_semver(version: str) -> Tuple[int, int, int, int, Tuple[Tuple[int, Any], ...]]:
+    """Parse SemVer with prerelease and `-omni.N` post-release precedence.
+
+    Ordering:
+      3.2.0-rc1 < 3.2.0 < 3.2.0-omni.1 < 3.2.0-omni.2 < 3.2.1
+    """
+    cleaned = (version or "").strip()
+    if cleaned.startswith(("v", "V")):
+        cleaned = cleaned[1:]
+    # Strip build metadata (+...)
+    cleaned = cleaned.split("+", 1)[0]
+    m = re.match(r"^(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-(.+))?$", cleaned)
+    if not m:
+        return (0, 0, 0, 1, ())
+    major = int(m.group(1))
+    minor = int(m.group(2) or 0)
+    patch = int(m.group(3) or 0)
+    suffix = m.group(4)
+    if not suffix:
+        return (major, minor, patch, 1, ())
+    low = suffix.lower()
+    if low.startswith("omni"):
+        # Radiance Omni overlay releases (e.g. 3.1.0-omni.1) sort above bare 3.1.0
+        return (major, minor, patch, 2, _encode_suffix_tokens(low))
+    # Standard SemVer prereleases (e.g. -alpha, -beta, -rc1) sort below final release
+    return (major, minor, patch, 0, _encode_suffix_tokens(low))
+
+
+def parse_kernel_version(release: str) -> Tuple[int, int, int]:
+    m = re.match(r"^(\d+)\.(\d+)(?:\.(\d+))?", (release or "").strip())
+    if not m:
+        return (0, 0, 0)
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+
+
+def format_gib(num_bytes: int) -> str:
+    return f"{num_bytes / (1024 ** 3):.2f} GiB"
+
+
+def default_cache_dir() -> Path:
+    xdg = (os.environ.get("XDG_CACHE_HOME") or "").strip()
+    base = Path(xdg).expanduser() if xdg else (Path.home() / ".cache")
+    return base.resolve() / "radiance-omni"
+
+
+def default_models_dir(override: Optional[str] = None) -> Path:
+    if override:
+        return Path(override).expanduser().resolve()
+    env_dir = (os.environ.get("RADIANCE_OMNI_MODELS_DIR") or "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+    return (default_cache_dir() / "models").resolve()
+
+
+def _is_strict_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def validate_safe_image_ref(image: Any) -> str:
+    if not isinstance(image, str) or not SAFE_IMAGE_REF_RE.fullmatch(image) or ".." in image:
+        raise ValueError(f"Unsafe or invalid container image reference: {image!r}")
+    return image
+
+
+def validate_safe_tag(tag: Any, label: str = "tag") -> str:
+    if not isinstance(tag, str) or not SAFE_TAG_RE.fullmatch(tag):
+        raise ValueError(f"Unsafe or invalid {label}: {tag!r}")
+    return tag
+
+
+def validate_strict_semver(val: Any, field: str) -> str:
+    if not isinstance(val, str) or not STRICT_SEMVER_RE.fullmatch(val.strip()):
+        raise ValueError(f"Manifest field '{field}' must be a valid semver string, got: {val!r}")
+    return val.strip()
+
+
+def validate_manifest(data: Any) -> Dict[str, Any]:
+    """Strictly validate omni_manifest.json schema and security invariants."""
+    if not isinstance(data, dict):
+        raise ValueError("Manifest root must be a JSON object")
+    sv = data.get("schema_version")
+    if not _is_strict_int(sv) or sv != 1:
+        raise ValueError(f"Unsupported manifest schema_version: {sv!r}")
+    validate_strict_semver(data.get("latest_engine_semver"), "latest_engine_semver")
+    if data.get("latest_engine_tag") is not None:
+        validate_safe_tag(data.get("latest_engine_tag"), "latest_engine_tag")
+    cabi = data.get("container_abi")
+    if not _is_strict_int(cabi) or cabi < 1:
+        raise ValueError(f"Manifest has invalid container_abi: {cabi!r}")
+    images = data.get("images")
+    if images is not None and not isinstance(images, dict):
+        raise ValueError("Manifest images field must be an object")
+    if isinstance(images, dict):
+        for k, v in images.items():
+            if not isinstance(k, str) or not k.strip():
+                raise ValueError(f"Invalid image key in manifest: {k!r}")
+            validate_safe_image_ref(v)
+    models = data.get("models")
+    if not isinstance(models, list) or not models:
+        raise ValueError("Manifest models must be a non-empty list")
+
+    for model in models:
+        if not isinstance(model, dict):
+            raise ValueError("Manifest model entry must be an object")
+        mid = model.get("id")
+        if not isinstance(mid, str) or not mid.strip():
+            raise ValueError("Manifest model missing string id")
+        if model.get("aliases") is not None:
+            aliases = model["aliases"]
+            if not isinstance(aliases, list) or not all(isinstance(a, str) and a.strip() for a in aliases):
+                raise ValueError(f"Manifest model '{mid}' has invalid aliases list")
+        if model.get("default_variant") is not None and not isinstance(model["default_variant"], str):
+            raise ValueError(f"Manifest model '{mid}' has invalid default_variant")
+        variants = model.get("variants")
+        if not isinstance(variants, dict) or not variants:
+            raise ValueError(f"Manifest model '{mid}' missing variants object")
+        for vkey, vdata in variants.items():
+            if not isinstance(vkey, str) or not isinstance(vdata, dict):
+                raise ValueError(f"Manifest model '{mid}' has invalid variant '{vkey}'")
+            validate_safe_omni_filename(vdata.get("filename"))
+            url = vdata.get("url")
+            if url is not None:
+                if not isinstance(url, str) or not url.startswith("https://"):
+                    raise ValueError(f"Manifest variant '{mid}/{vkey}' has non-HTTPS URL: {url!r}")
+            sha = vdata.get("sha256")
+            if not isinstance(sha, str) or not SHA256_HEX_RE.fullmatch(sha.lower()):
+                raise ValueError(f"Manifest variant '{mid}/{vkey}' has invalid sha256")
+            dsha = vdata.get("directory_sha256")
+            if dsha is not None and (not isinstance(dsha, str) or not SHA256_HEX_RE.fullmatch(dsha.lower())):
+                raise ValueError(f"Manifest variant '{mid}/{vkey}' has invalid directory_sha256")
+            sz = vdata.get("size_bytes")
+            if not _is_strict_int(sz) or sz <= 0:
+                raise ValueError(f"Manifest variant '{mid}/{vkey}' has invalid size_bytes")
+            av = vdata.get("artifact_version")
+            if not _is_strict_int(av) or av < 1:
+                raise ValueError(f"Manifest variant '{mid}/{vkey}' has invalid artifact_version")
+            validate_strict_semver(vdata.get("artifact_semver"), f"{mid}/{vkey}.artifact_semver")
+            validate_strict_semver(vdata.get("min_engine_semver"), f"{mid}/{vkey}.min_engine_semver")
+            vcabi = vdata.get("container_abi")
+            if not _is_strict_int(vcabi) or vcabi < 1:
+                raise ValueError(f"Manifest variant '{mid}/{vkey}' has invalid container_abi")
+            if vdata.get("available_on_hf") is not None and not isinstance(vdata["available_on_hf"], bool):
+                raise ValueError(f"Manifest variant '{mid}/{vkey}' has invalid available_on_hf")
+            if vdata.get("default_tp") is not None and (
+                not _is_strict_int(vdata["default_tp"]) or not (1 <= vdata["default_tp"] <= 16)
+            ):
+                raise ValueError(f"Manifest variant '{mid}/{vkey}' has invalid default_tp")
+            for num_field in ("min_vram_gb", "min_ram_gb", "recommended_vram_gb"):
+                nv = vdata.get(num_field)
+                if nv is not None and (not _is_strict_number(nv) or nv < 0):
+                    raise ValueError(f"Manifest variant '{mid}/{vkey}' has invalid {num_field}")
+    return data
+
+
+def _save_manifest_cache(manifest: Dict[str, Any], cache_path: Optional[Path] = None) -> None:
+    cpath = cache_path or (default_cache_dir() / "omni_manifest.json")
+    try:
+        cpath.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cpath.parent / f".omni_manifest.tmp.{os.getpid()}"
+        tmp.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, cpath)
+    except OSError:
+        pass
+
+
+def load_local_manifest(cache_path: Optional[Path] = None) -> Dict[str, Any]:
+    """Load validated cached omni_manifest.json if newer than or equal to EMBEDDED_MANIFEST."""
+    cpath = cache_path or (default_cache_dir() / "omni_manifest.json")
+    if cpath.is_file():
+        try:
+            raw = json.loads(cpath.read_text(encoding="utf-8"))
+            data = validate_manifest(raw)
+            if data.get("container_abi") == CONTAINER_ABI:
+                cached_key = (
+                    parse_semver(str(data.get("latest_engine_semver", "0.0.0"))),
+                    str(data.get("updated_at") or ""),
+                )
+                embedded_key = (
+                    parse_semver(str(EMBEDDED_MANIFEST["latest_engine_semver"])),
+                    str(EMBEDDED_MANIFEST.get("updated_at") or ""),
+                )
+                if cached_key >= embedded_key:
+                    return data
+        except (OSError, json.JSONDecodeError, ValueError):
+            pass
+    return EMBEDDED_MANIFEST
+
+
+def iter_manifest_variants(manifest: Dict[str, Any]) -> List[Tuple[Dict[str, Any], str, Dict[str, Any]]]:
+    out: List[Tuple[Dict[str, Any], str, Dict[str, Any]]] = []
+    for model in manifest.get("models") or []:
+        variants = model.get("variants") or {}
+        for vkey, vdata in variants.items():
+            out.append((model, vkey, vdata))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# OS / Hardware / Docker probes (`radiance-omni doctor`)
+# ---------------------------------------------------------------------------
+
+
+def parse_os_release(text: Optional[str]) -> Dict[str, str]:
+    info: Dict[str, str] = {}
+    if not text:
+        return info
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        v = v.strip()
+        if len(v) >= 2 and ((v[0] == '"' and v[-1] == '"') or (v[0] == "'" and v[-1] == "'")):
+            v = v[1:-1]
+        info[k.strip()] = v
+    return info
+
+
+def detect_ram_gib(probe: SystemProbe) -> Optional[float]:
+    txt = probe.read_text("/proc/meminfo")
+    if not txt:
+        return None
+    for line in txt.splitlines():
+        if line.startswith("MemTotal:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                return round(int(parts[1]) / (1024 * 1024), 1)
+    return None
+
+
+def detect_nvidia_gpus(probe: SystemProbe) -> Tuple[List[Dict[str, Any]], Optional[str], bool]:
+    """Return (gpus, driver_version, lspci_saw_blackwell_without_driver)."""
+    gpus: List[Dict[str, Any]] = []
+    driver_version: Optional[str] = None
+    saw_blackwell_no_driver = False
+
+    if probe.which("nvidia-smi"):
+        res = probe.run_cmd(
+            [
+                "nvidia-smi",
+                "--query-gpu=name,memory.total,driver_version,compute_cap",
+                "--format=csv,noheader,nounits",
+            ],
+            timeout=5.0,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            for line in res.stdout.strip().splitlines():
+                parts = [p.strip() for p in line.split(",")]
+                if len(parts) < 4:
+                    continue
+                name, mem_mib_s, drv, cc_s = parts[0], parts[1], parts[2], parts[3]
+                try:
+                    vram_mib = int(float(mem_mib_s))
+                except ValueError:
+                    vram_mib = 0
+                try:
+                    cc_val = float(cc_s)
+                except ValueError:
+                    cc_val = 0.0
+                driver_version = driver_version or drv
+                gpus.append(
+                    {
+                        "vendor": "nvidia",
+                        "name": name,
+                        "vram_gib": round(vram_mib / 1024.0, 1),
+                        "vram_mib": vram_mib,
+                        "driver_version": drv,
+                        "compute_cap": cc_s,
+                        "is_blackwell": cc_val >= 12.0,
+                    }
+                )
+
+    if not gpus and probe.which("lspci"):
+        res = probe.run_cmd(["lspci", "-nn"], timeout=5.0)
+        if res.returncode == 0:
+            for line in res.stdout.splitlines():
+                low = line.lower()
+                if "nvidia" in low and ("vga" in low or "3d" in low or "display" in low):
+                    is_bw = bool(re.search(r"10de:2[bc][0-9a-f]{2}|rtx 50|gb20\d|blackwell", low))
+                    if is_bw:
+                        saw_blackwell_no_driver = True
+                    gpus.append(
+                        {
+                            "vendor": "nvidia",
+                            "name": line.split(":", 2)[-1].strip(),
+                            "vram_gib": 0.0,
+                            "vram_mib": 0,
+                            "driver_version": None,
+                            "compute_cap": None,
+                            "is_blackwell": is_bw,
+                        }
+                    )
+
+    return gpus, driver_version, saw_blackwell_no_driver
+
+
+def _is_rdna4_pci(dev_id: str) -> bool:
+    return bool(dev_id and RDNA4_PCI_RE.fullmatch(dev_id.strip()))
+
+
+def detect_amd_gpus(probe: SystemProbe) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Return (amd_gpus, gfx_targets). Handles AM5 Ryzen iGPU + unbound RDNA4 hybrid rigs."""
+    gpus: List[Dict[str, Any]] = []
+    # Preserve per-device occurrences (do NOT deduplicate homogeneous 2x gfx1201 rigs)
+    gfx_per_device: List[str] = []
+
+    if probe.which("rocminfo"):
+        res = probe.run_cmd(["rocminfo"], timeout=5.0)
+        if res.returncode == 0:
+            for m in re.finditer(r"^\s*Name:\s*(gfx\d+[0-9a-z]*)\b", res.stdout, re.MULTILINE):
+                gfx_per_device.append(m.group(1))
+            if not gfx_per_device:
+                for m in re.finditer(r"\b(gfx\d+[0-9a-z]*)\b", res.stdout):
+                    gfx_per_device.append(m.group(1))
+
+    drm_entries = probe.list_dir("/sys/class/drm")
+    seen_pci_ids: set[str] = set()
+    for entry in drm_entries:
+        if not re.fullmatch(r"card\d+", entry):
+            continue
+        dev_dir = f"/sys/class/drm/{entry}/device"
+        vendor = (probe.read_text(f"{dev_dir}/vendor") or "").strip().lower()
+        if vendor != "0x1002":
+            continue
+        pci_dev = (probe.read_text(f"{dev_dir}/device") or "").strip().lower()
+        if pci_dev:
+            seen_pci_ids.add(pci_dev)
+        vram_raw = (probe.read_text(f"{dev_dir}/mem_info_vram_total") or "").strip()
+        vram_bytes = int(vram_raw) if vram_raw.isdigit() else 0
+        vram_gib = round(vram_bytes / (1024 ** 3), 1) if vram_bytes else 0.0
+        gpus.append(
+            {
+                "vendor": "amd",
+                "card": entry,
+                "name": f"AMD GPU ({entry}, PCI {pci_dev or 'unknown'})",
+                "pci_device": pci_dev,
+                "vram_gib": vram_gib,
+                "vram_mib": int(vram_bytes // (1024 * 1024)) if vram_bytes else 0,
+                "gfx": None,
+                "is_rdna4": _is_rdna4_pci(pci_dev),
+            }
+        )
+
+    # Filter out small iGPUs (< 4 GiB) when discrete AMD GPUs (>= 8 GiB) are present.
+    discrete = [g for g in gpus if g["vram_gib"] >= 8.0]
+    if discrete:
+        gpus = discrete
+    else:
+        # Also run lspci fallback when no discrete AMD card was bound in /sys/class/drm
+        # (e.g., AM5 Ryzen 0.5 GiB iGPU bound on kernel 6.8 while RX 9070 / R9700 is unbound!).
+        if probe.which("lspci"):
+            res = probe.run_cmd(["lspci", "-nn"], timeout=5.0)
+            if res.returncode == 0:
+                lspci_discrete: List[Dict[str, Any]] = []
+                for line in res.stdout.splitlines():
+                    low = line.lower()
+                    if ("amd" in low or "ati" in low or "1002:" in low) and (
+                        "vga" in low or "3d" in low or "display" in low
+                    ):
+                        m = re.search(r"1002:([0-9a-f]{4})", low)
+                        dev_id = f"0x{m.group(1)}" if m else ""
+                        if dev_id and dev_id in seen_pci_ids:
+                            continue
+                        is_rdna4 = _is_rdna4_pci(dev_id) or "rx 90" in low or "r9700" in low
+                        lspci_discrete.append(
+                            {
+                                "vendor": "amd",
+                                "name": line.split(":", 2)[-1].strip(),
+                                "pci_device": dev_id,
+                                "vram_gib": 0.0,
+                                "vram_mib": 0,
+                                "gfx": None,
+                                "is_rdna4": is_rdna4,
+                            }
+                        )
+                if lspci_discrete:
+                    # Prefer newly discovered unbound discrete/RDNA4 cards over tiny iGPU stubs
+                    if any(g["is_rdna4"] for g in lspci_discrete):
+                        gpus = [g for g in lspci_discrete if g["is_rdna4"]]
+                    elif not gpus:
+                        gpus = lspci_discrete
+
+    # Assign per-card gfx targets cleanly (skip obvious iGPU gfx1036 when discrete/RDNA4 cards are present)
+    has_discrete_or_rdna4 = bool(discrete) or any(g.get("is_rdna4") for g in gpus)
+    filtered_gfx = [t for t in gfx_per_device if not (has_discrete_or_rdna4 and t == "gfx1036")]
+    assign_gfx = filtered_gfx if filtered_gfx else ([] if has_discrete_or_rdna4 else gfx_per_device)
+    for idx, g in enumerate(gpus):
+        if idx < len(assign_gfx):
+            g["gfx"] = assign_gfx[idx]
+        elif len(set(assign_gfx)) == 1 and assign_gfx:
+            g["gfx"] = assign_gfx[0]
+        if g["gfx"] and str(g["gfx"]).startswith("gfx12"):
+            g["is_rdna4"] = True
+
+    unique_gfx = list(dict.fromkeys(assign_gfx))
+    return gpus, unique_gfx
+
+
+def _distro_family(os_info: Dict[str, str]) -> str:
+    did = (os_info.get("ID") or "").lower()
+    like = (os_info.get("ID_LIKE") or "").lower()
+    if did == "linuxmint":
+        return "mint"
+    if did in ("ubuntu", "debian", "pop", "elementary", "zorin") or "debian" in like or "ubuntu" in like:
+        return "debian"
+    if did in ("fedora", "rhel", "centos", "rocky", "almalinux") or "fedora" in like or "rhel" in like:
+        return "fedora"
+    if did in ("arch", "cachyos", "endeavouros", "manjaro", "garuda") or "arch" in like:
+        return "arch"
+    return "linux"
+
+
+def _docker_install_fix(family: str, need_amd_groups: bool) -> str:
+    groups = "docker,video,render" if need_amd_groups else "docker"
+    if family in ("mint", "debian"):
+        return (
+            f"sudo apt update && sudo apt install -y docker.io curl && "
+            f"sudo systemctl enable --now docker && sudo usermod -aG {groups} \"$USER\""
+        )
+    if family == "fedora":
+        return (
+            f"sudo dnf install -y moby-engine curl && "
+            f"sudo systemctl enable --now docker && sudo usermod -aG {groups} \"$USER\""
+        )
+    if family == "arch":
+        return (
+            f"sudo pacman -S --needed docker curl && "
+            f"sudo systemctl enable --now docker && sudo usermod -aG {groups} \"$USER\""
+        )
+    return f"Install Docker Engine, start dockerd, and run: sudo usermod -aG {groups} \"$USER\""
+
+
+def _nvidia_ctk_fix(family: str, os_info: Dict[str, str]) -> str:
+    if family in ("mint", "debian"):
+        mint_note = ""
+        if family == "mint":
+            vcode = os_info.get("VERSION_CODENAME") or "mint"
+            ucode = os_info.get("UBUNTU_CODENAME")
+            dcode = os_info.get("DEBIAN_CODENAME")
+            if ucode:
+                mint_note = (
+                    f"# Linux Mint sets VERSION_CODENAME={vcode} (Mint repos) and UBUNTU_CODENAME={ucode} "
+                    f"(Ubuntu-base repos); use NVIDIA's generic stable/deb/$(ARCH) repo (no distro codename):\n  "
+                )
+            elif dcode:
+                mint_note = (
+                    f"# LMDE sets VERSION_CODENAME={vcode} and DEBIAN_CODENAME={dcode}; "
+                    f"use NVIDIA's generic stable/deb/$(ARCH) repo (no distro codename):\n  "
+                )
+        return (
+            f"{mint_note}"
+            "curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey | "
+            "sudo gpg --dearmor --yes -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg && "
+            "curl -sL https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list | "
+            "sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' | "
+            "sudo tee /etc/apt/sources.list.d/nvidia-container-toolkit.list >/dev/null && "
+            "sudo apt update && sudo apt install -y nvidia-container-toolkit && "
+            "sudo nvidia-ctk runtime configure --runtime=docker && sudo systemctl restart docker"
+        )
+    if family == "fedora":
+        return (
+            "curl -sL https://nvidia.github.io/libnvidia-container/stable/rpm/nvidia-container-toolkit.repo | "
+            "sudo tee /etc/yum.repos.d/nvidia-container-toolkit.repo >/dev/null && "
+            "sudo dnf install -y nvidia-container-toolkit && "
+            "sudo nvidia-ctk runtime configure --runtime=docker && sudo systemctl restart docker"
+        )
+    if family == "arch":
+        return (
+            "sudo pacman -S --needed nvidia-container-toolkit && "
+            "sudo nvidia-ctk runtime configure --runtime=docker && sudo systemctl restart docker"
+        )
+    return "Install nvidia-container-toolkit and run: sudo nvidia-ctk runtime configure --runtime=docker && sudo systemctl restart docker"
+
+
+def run_doctor_probe(probe: SystemProbe, models_dir: Path, *, check_registry: bool = False) -> Dict[str, Any]:
+    checks: List[Dict[str, Any]] = []
+
+    def add_check(name: str, status: str, message: str, fix: Optional[str] = None) -> None:
+        item: Dict[str, Any] = {"name": name, "status": status, "message": message}
+        if fix:
+            item["fix"] = fix
+        checks.append(item)
+
+    # 1. OS & Distro (explicit Linux Mint UBUNTU_CODENAME / DEBIAN_CODENAME vs VERSION_CODENAME handling)
+    os_info = parse_os_release(probe.read_text("/etc/os-release"))
+    family = _distro_family(os_info)
+    pretty_os = os_info.get("PRETTY_NAME") or os_info.get("NAME") or "Linux"
+    if family == "mint":
+        vcode = os_info.get("VERSION_CODENAME") or "unknown"
+        ucode = os_info.get("UBUNTU_CODENAME")
+        dcode = os_info.get("DEBIAN_CODENAME")
+        if ucode:
+            add_check(
+                "os",
+                "PASS",
+                f"{pretty_os} (VERSION_CODENAME={vcode}, UBUNTU_CODENAME={ucode} — Ubuntu-base apt repos use UBUNTU_CODENAME)",
+            )
+        elif dcode:
+            add_check(
+                "os",
+                "PASS",
+                f"{pretty_os} (VERSION_CODENAME={vcode}, DEBIAN_CODENAME={dcode} — Debian-base apt repos use DEBIAN_CODENAME)",
+            )
+        else:
+            add_check("os", "PASS", f"{pretty_os} (VERSION_CODENAME={vcode})")
+    else:
+        add_check("os", "PASS", pretty_os)
+
+    # 2. Kernel version
+    krel = probe.uname_release() or "unknown"
+    kver = parse_kernel_version(krel)
+
+    # 3. GPU probes
+    nv_gpus, nv_driver, saw_bw_no_drv = detect_nvidia_gpus(probe)
+    amd_gpus, gfx_targets = detect_amd_gpus(probe)
+    ram_gib = detect_ram_gib(probe)
+
+    # Ignore tiny integrated AMD display GPUs (< 4 GiB, non-RDNA4) when a discrete NVIDIA GPU is present
+    # (prevents false [FIX] amd_kfd failures on AM5 Ryzen + RTX 5070 Ti / 5090 systems!).
+    if nv_gpus:
+        amd_gpus = [g for g in amd_gpus if g.get("vram_gib", 0.0) >= 4.0 or g.get("is_rdna4")]
+
+    has_amd = len(amd_gpus) > 0
+    has_nvidia = len(nv_gpus) > 0
+    has_rdna4 = any(g.get("is_rdna4") for g in amd_gpus)
+
+    # Select primary recommended backend (non-Blackwell NVIDIA falls back cleanly to CPU!)
+    if has_nvidia and any(g.get("is_blackwell") for g in nv_gpus):
+        backend = "nvidia"
+    elif has_amd:
+        backend = "amd"
+    else:
+        backend = "cpu"
+
+    # Kernel check (specifically >= 6.12 for AMD RDNA4)
+    if has_rdna4 and kver < (6, 12, 0):
+        fix_k = (
+            "Open Linux Mint Update Manager -> View -> Linux Kernels -> install Kernel 6.12+ and reboot."
+            if family == "mint"
+            else "Upgrade to Linux kernel 6.12+ (HWE kernel) for AMD RDNA4 (RX 9000 / R9700) support and reboot."
+        )
+        add_check("kernel", "FIX", f"Linux {krel} (< 6.12 required for AMD RDNA4)", fix_k)
+    else:
+        note = " (>= 6.12 RDNA4 ready)" if has_rdna4 else ""
+        add_check("kernel", "PASS", f"Linux {krel}{note}")
+
+    # Probe Docker early so NVIDIA runtime check can also inspect `docker info` when daemon.json is 0600
+    docker_bin = probe.which("docker")
+    docker_reachable = False
+    docker_version = ""
+    docker_err = ""
+    if docker_bin:
+        dinfo = probe.run_cmd(["docker", "info", "--format", "{{.ServerVersion}}"], timeout=5.0)
+        if dinfo.returncode == 0 and dinfo.stdout.strip():
+            docker_reachable = True
+            docker_version = dinfo.stdout.strip()
+        else:
+            docker_err = (dinfo.stderr or dinfo.stdout or "daemon unavailable").strip().splitlines()[0]
+
+    # GPU summary & vendor-specific checks
+    if has_nvidia:
+        gpu_desc = ", ".join(
+            f"{g['name']} ({g['vram_gib']:.1f} GiB, CC {g['compute_cap'] or '?'})" for g in nv_gpus
+        )
+        drv_major = 0
+        if nv_driver:
+            m = re.match(r"^(\d+)", nv_driver)
+            if m:
+                drv_major = int(m.group(1))
+        has_blackwell = any(g.get("is_blackwell") for g in nv_gpus)
+        if saw_bw_no_drv or (not nv_driver and has_blackwell):
+            fix_drv = (
+                "Open Linux Mint Driver Manager -> select nvidia-driver-570-open (or newer) -> reboot."
+                if family == "mint"
+                else "Install NVIDIA open-kernel driver 570+ (e.g. nvidia-driver-570-open) and reboot."
+            )
+            add_check("gpu_nvidia", "FIX", f"NVIDIA GPU detected ({gpu_desc}) but nvidia-smi/driver is unavailable", fix_drv)
+        elif not has_blackwell:
+            add_check(
+                "gpu_nvidia",
+                "WARN",
+                f"{gpu_desc} — driver {nv_driver or 'unknown'}, compute capability < 12.0 (Blackwell sm_120 required for GPU image; CPU fallback active)",
+            )
+        elif drv_major < 570:
+            fix_drv = (
+                "Open Linux Mint Driver Manager -> upgrade to nvidia-driver-570-open (or newer) -> reboot."
+                if family == "mint"
+                else "Upgrade NVIDIA driver to >= 570 (open-kernel driver) and reboot."
+            )
+            add_check("gpu_nvidia", "FIX", f"{gpu_desc} — driver {nv_driver} (< 570 required for Blackwell)", fix_drv)
+        else:
+            add_check("gpu_nvidia", "PASS", f"{gpu_desc} — NVIDIA driver {nv_driver} (Blackwell sm_120 ready)")
+
+        # NVIDIA Container Toolkit check only required when running Blackwell GPU backend
+        if has_blackwell:
+            # Detect broken Linux Mint apt list referencing Mint's VERSION_CODENAME (e.g. wilma/xia/virginia)
+            if family == "mint":
+                mint_codenames = {
+                    (os_info.get("VERSION_CODENAME") or "").lower(),
+                    "wilma",
+                    "xia",
+                    "virginia",
+                    "vera",
+                    "vanessa",
+                    "victoria",
+                    "zara",
+                }
+                mint_codenames.discard("")
+                for apt_list in (
+                    "/etc/apt/sources.list.d/nvidia-container-toolkit.list",
+                    "/etc/apt/sources.list.d/libnvidia-container.list",
+                ):
+                    apt_txt = probe.read_text(apt_list)
+                    if not apt_txt:
+                        continue
+                    bad_code = None
+                    for raw_line in apt_txt.splitlines():
+                        active = raw_line.split("#", 1)[0].strip().lower()
+                        if not active or not active.startswith("deb") or "stable/deb" in active:
+                            continue
+                        for c in sorted(mint_codenames):
+                            if re.search(rf"(?:/|\s){re.escape(c)}(?:/|\s|$)", active):
+                                bad_code = c
+                                break
+                        if bad_code:
+                            break
+                    if bad_code:
+                        add_check(
+                            "nvidia_apt_source",
+                            "FIX",
+                            f"{apt_list} references Linux Mint codename '{bad_code}' (causes apt 404 errors)",
+                            f"sudo rm -f {apt_list} && {_nvidia_ctk_fix('debian', os_info)}",
+                        )
+                        break
+
+            ctk_bin = probe.which("nvidia-ctk")
+            daemon_json = probe.read_text("/etc/docker/daemon.json") or ""
+            ctk_configured = "nvidia" in daemon_json.lower()
+            if not ctk_configured and docker_reachable:
+                rinfo = probe.run_cmd(["docker", "info", "--format", "{{json .Runtimes}}"], timeout=5.0)
+                if rinfo.returncode == 0 and "nvidia" in (rinfo.stdout or "").lower():
+                    ctk_configured = True
+            if not ctk_configured and (
+                probe.path_exists("/etc/cdi/nvidia.yaml") or probe.path_exists("/var/run/cdi/nvidia.yaml")
+            ):
+                ctk_configured = True
+
+            if ctk_bin and ctk_configured:
+                add_check("nvidia_container_toolkit", "PASS", "nvidia-container-toolkit installed and Docker NVIDIA runtime configured")
+            elif ctk_bin:
+                add_check(
+                    "nvidia_container_toolkit",
+                    "FIX",
+                    "nvidia-ctk found, but Docker runtime is not configured yet",
+                    "sudo nvidia-ctk runtime configure --runtime=docker && sudo systemctl restart docker",
+                )
+            else:
+                add_check(
+                    "nvidia_container_toolkit",
+                    "FIX",
+                    "nvidia-container-toolkit is not installed (required for Docker --gpus all)",
+                    _nvidia_ctk_fix(family, os_info),
+                )
+
+    if has_amd:
+        gpu_desc = ", ".join(
+            f"{g['name']} ({g['vram_gib']:.1f} GiB" + (f", {g['gfx']}" if g.get("gfx") else "") + ")"
+            for g in amd_gpus
+        )
+        add_check("gpu_amd", "PASS", gpu_desc)
+
+        kfd_exists = probe.path_exists("/dev/kfd")
+        kfd_rw = kfd_exists and probe.path_access("/dev/kfd", os.R_OK | os.W_OK)
+        sess_groups = set(probe.session_groups())
+        conf_groups = set(probe.configured_groups())
+        is_root = probe.current_euid() == 0
+
+        missing_conf = [g for g in ("render", "video") if g not in conf_groups]
+        missing_sess = [g for g in ("render", "video") if g not in sess_groups]
+
+        if not kfd_exists:
+            add_check(
+                "amd_kfd",
+                "FIX",
+                "/dev/kfd not found (amdgpu ROCm kernel driver not loaded)",
+                "Ensure Linux kernel >= 6.12 with amdgpu loaded, then reboot.",
+            )
+        elif kfd_rw or is_root:
+            if missing_sess and not is_root:
+                add_check(
+                    "amd_kfd",
+                    "WARN",
+                    f"/dev/kfd accessible, but current session lacks group(s): {', '.join(missing_sess)}",
+                    "sudo usermod -aG render,video \"$USER\" && sg render -c 'radiance-omni doctor'",
+                )
+            else:
+                add_check("amd_kfd", "PASS", "/dev/kfd accessible and user is in render/video groups")
+        else:
+            if missing_conf:
+                add_check(
+                    "amd_kfd",
+                    "FIX",
+                    f"/dev/kfd exists but user lacks {', '.join(missing_conf)} group membership",
+                    "sudo usermod -aG render,video \"$USER\" && sg render -c 'radiance-omni doctor'",
+                )
+            else:
+                add_check(
+                    "amd_kfd",
+                    "FIX",
+                    "User is in render/video in /etc/group, but current login session needs refresh",
+                    "sg render -c 'radiance-omni run <model>'  # (or log out and back in)",
+                )
+
+    if not has_nvidia and not has_amd:
+        add_check(
+            "gpu",
+            "WARN",
+            "No AMD or NVIDIA GPU detected — CPU fallback mode (libavx/libref) will be used",
+        )
+
+    # 4. Docker availability & group membership
+    sess_groups = set(probe.session_groups())
+    conf_groups = set(probe.configured_groups())
+    is_root = probe.current_euid() == 0
+
+    if not docker_bin:
+        add_check(
+            "docker",
+            "FIX",
+            "Docker CLI not found",
+            _docker_install_fix(family, need_amd_groups=has_amd),
+        )
+    elif docker_reachable:
+        add_check("docker", "PASS", f"Docker daemon reachable (v{docker_version})")
+    elif not is_root and "docker" not in conf_groups:
+        add_check(
+            "docker",
+            "FIX",
+            "Docker is installed, but user is not in the 'docker' group",
+            "sudo usermod -aG docker \"$USER\" && newgrp docker  # (or run: sg docker -c 'radiance-omni doctor')",
+        )
+    elif not is_root and "docker" not in sess_groups:
+        add_check(
+            "docker",
+            "FIX",
+            "User is in 'docker' group, but current shell session needs refresh",
+            "newgrp docker  # (or: sg docker -c 'radiance-omni doctor', or log out and back in)",
+        )
+    else:
+        add_check(
+            "docker",
+            "FIX",
+            f"Docker daemon not reachable ({docker_err or 'daemon unavailable'})",
+            "sudo systemctl enable --now docker",
+        )
+
+    # 5. Pinned GHCR container image pull readiness (only when explicitly requested by `doctor`, never in `list`/`dry-run`)
+    if check_registry:
+        pinned_img = (
+            DEFAULT_IMAGE_NVIDIA
+            if backend == "nvidia"
+            else (DEFAULT_IMAGE_CPU if backend == "cpu" else DEFAULT_IMAGE_AMD)
+        )
+        img_cached = False
+        if docker_reachable:
+            insp = probe.run_cmd(["docker", "image", "inspect", pinned_img], timeout=5.0)
+            img_cached = insp.returncode == 0
+        if img_cached:
+            add_check("container_image", "PASS", f"{pinned_img} is already cached locally")
+        else:
+            img_tag = pinned_img.rsplit(":", 1)[-1] if ":" in pinned_img else PINNED_ENGINE_TAG
+            tag_state = probe.check_ghcr_tag("rkcth/radiance-omni", img_tag, timeout=3.0)
+            if tag_state == "available":
+                add_check("container_image", "PASS", f"{pinned_img} is available on GHCR")
+            elif tag_state == "not_found":
+                add_check(
+                    "container_image",
+                    "WARN",
+                    f"{pinned_img} is not published on GHCR yet (release CI build may still be running)",
+                    "Check https://github.com/rkcth/radiance-omni/actions for build progress, "
+                    "or wait a few minutes and retry `docker pull " + pinned_img + "`.",
+                )
+            elif tag_state == "auth_error":
+                add_check(
+                    "container_image",
+                    "WARN",
+                    f"Anonymous GHCR check returned auth error for {pinned_img} (package may be private/not yet public or behind a proxy)",
+                    "Check https://github.com/rkcth/radiance-omni/actions (and if `docker pull` fails with `denied`, run `docker logout ghcr.io`).",
+                )
+            else:
+                add_check(
+                    "container_image",
+                    "WARN",
+                    f"Could not check {pinned_img} on GHCR (offline/timeout); will verify during `docker pull`",
+                )
+
+    # 6. Free disk space in models dir
+    free_bytes = probe.disk_free_bytes(models_dir)
+    if free_bytes is None:
+        add_check("disk", "WARN", f"Could not inspect free disk space at {models_dir}")
+    else:
+        free_gib = free_bytes / (1024 ** 3)
+        if free_gib < 20.0:
+            add_check(
+                "disk",
+                "WARN",
+                f"Only {free_gib:.1f} GiB free in {models_dir} (smallest 16 GB .omni needs 13.4 GiB; 32 GB models need 25-61 GiB)",
+                "Free disk space or pass --models-dir /path/to/larger/drive (or set RADIANCE_OMNI_MODELS_DIR)",
+            )
+        else:
+            add_check("disk", "PASS", f"{free_gib:.1f} GiB free in {models_dir}")
+
+    statuses = [c["status"] for c in checks]
+    overall = "FIX" if "FIX" in statuses else ("WARN" if "WARN" in statuses else "PASS")
+
+    active_gpus = nv_gpus if backend == "nvidia" else (amd_gpus if backend == "amd" else [])
+    gpu_count = len(active_gpus)
+    per_gpu_vram_gib = max((g.get("vram_gib", 0.0) for g in active_gpus), default=0.0)
+    total_vram_gib = round(sum(g.get("vram_gib", 0.0) for g in active_gpus), 1)
+
+    return {
+        "cli_version": CLI_VERSION,
+        "pinned_engine_semver": PINNED_ENGINE_SEMVER,
+        "overall": overall,
+        "backend": backend,
+        "os": {
+            "pretty_name": pretty_os,
+            "id": os_info.get("ID", ""),
+            "version_codename": os_info.get("VERSION_CODENAME", ""),
+            "ubuntu_codename": os_info.get("UBUNTU_CODENAME", ""),
+            "debian_codename": os_info.get("DEBIAN_CODENAME", ""),
+            "family": family,
+        },
+        "kernel": krel,
+        "ram_gib": ram_gib,
+        "gpu_count": gpu_count,
+        "per_gpu_vram_gib": per_gpu_vram_gib,
+        "total_vram_gib": total_vram_gib,
+        "nvidia_gpus": nv_gpus,
+        "amd_gpus": amd_gpus,
+        "amd_gfx_targets": gfx_targets,
+        "models_dir": str(models_dir),
+        "free_disk_bytes": free_bytes,
+        "checks": checks,
+    }
+
+
+def cmd_doctor(args: argparse.Namespace, probe: SystemProbe) -> int:
+    mdir = default_models_dir(getattr(args, "models_dir", None))
+    report = run_doctor_probe(probe, mdir, check_registry=True)
+
+    if args.json:
+        print(json.dumps(report, indent=2))
+        return 0 if report["overall"] != "FIX" else 1
+
+    if args.brief:
+        print(f"Radiance Omni Doctor (CLI v{CLI_VERSION}, engine {PINNED_ENGINE_SEMVER}) — {report['overall']}")
+        for c in report["checks"]:
+            print(f"  [{c['status']:4s}] {c['name']}: {c['message']}")
+            if c.get("fix"):
+                first_fix = c["fix"].splitlines()[0]
+                print(f"         Fix: {first_fix}")
+        return 0 if report["overall"] != "FIX" else 1
+
+    print(f"Radiance Omni Hardware & Environment Doctor (CLI v{CLI_VERSION}, pinned engine v{PINNED_ENGINE_SEMVER})")
+    print("=" * 78)
+    ram_str = f"{report['ram_gib']:.1f} GiB" if report["ram_gib"] is not None else "unknown"
+    print(
+        f"Detected backend: {report['backend']} | GPUs: {report['gpu_count']} "
+        f"({report['per_gpu_vram_gib']:.1f} GiB/card, {report['total_vram_gib']:.1f} GiB total) | RAM: {ram_str}"
+    )
+    print("-" * 78)
+    for c in report["checks"]:
+        print(f"[{c['status']:4s}] {c['name']:24s} {c['message']}")
+        if c.get("fix"):
+            for line in c["fix"].splitlines():
+                print(f"       -> {line}")
+    print("-" * 78)
+    if report["overall"] == "PASS":
+        print("Ready! Run `radiance-omni list` to pick a model, then `radiance-omni run <model>`.")
+        return 0
+    if report["overall"] == "WARN":
+        print("Ready with warnings (see WARN lines above). Run `radiance-omni list` to choose a model.")
+        return 0
+    print("Action needed: resolve the [FIX] item(s) above, then re-run `radiance-omni doctor`.")
+    return 1
+
+
+# ---------------------------------------------------------------------------
+# Catalog listing (`radiance-omni list`)
+# ---------------------------------------------------------------------------
+
+
+def _fit_badge(
+    model_id: str,
+    variant: Dict[str, Any],
+    hw: Dict[str, Any],
+) -> str:
+    if not variant.get("available_on_hf", True):
+        return "LOCAL/UPCOMING"
+    total_vram = float(hw.get("total_vram_gib", 0.0))
+    per_gpu_vram = float(hw.get("per_gpu_vram_gib", 0.0))
+    gpu_count = int(hw.get("gpu_count", 0))
+    ram_gib = hw.get("ram_gib")
+    if total_vram <= 0 or hw.get("backend") == "cpu":
+        return "CPU"
+    tp = _resolve_tp(None, {"model_id": model_id}, hw, str(hw.get("backend", "cpu")))
+    eff_vram = (per_gpu_vram * min(tp, max(1, gpu_count))) if per_gpu_vram > 0 else total_vram
+    min_vram = float(variant.get("min_vram_gb", 16))
+    rec_vram = float(variant.get("recommended_vram_gb", min_vram))
+    min_ram = float(variant.get("min_ram_gb", 16))
+    size_gib = float(variant.get("size_bytes") or 0) / (1024 ** 3)
+    needs_ram = (
+        (rec_vram > min_vram and eff_vram < (rec_vram - 2.0))
+        or (rec_vram <= min_vram and (size_gib <= 0 or eff_vram < (size_gib + 8.0)))
+    )
+    ram_ok = (ram_gib is None) or (not needs_ram) or (float(ram_gib) >= (min_ram - 4.0))
+    if eff_vram >= (rec_vram - 2.0) and ram_ok:
+        return "FITS"
+    if eff_vram >= (min_vram - 2.0) and ram_ok:
+        return "TIERED"
+    return "NEEDS MORE VRAM/RAM"
+
+
+def cmd_list(args: argparse.Namespace, probe: SystemProbe) -> int:
+    manifest = load_local_manifest()
+    mdir = default_models_dir(getattr(args, "models_dir", None))
+    hw = run_doctor_probe(probe, mdir)
+
+    if args.json:
+        print(json.dumps(manifest, indent=2))
+        return 0
+
+    print(f"Radiance Omni Curated .omni Catalog (engine v{manifest.get('latest_engine_semver', PINNED_ENGINE_SEMVER)})")
+    if hw["gpu_count"] > 0:
+        print(
+            f"Detected hardware: {hw['gpu_count']}x {hw['backend'].upper()} "
+            f"({hw['per_gpu_vram_gib']:.1f} GiB/card, {hw['total_vram_gib']:.1f} GiB total)"
+        )
+    print("Pick whichever model fits your task & hardware — run with: radiance-omni run <alias> [--variant <v>]")
+    print("=" * 94)
+
+    for m in manifest.get("models") or []:
+        aliases = ", ".join(m.get("aliases") or [m["id"]])
+        print(f"\n{m['id']}  —  {m['name']}  (aliases: {aliases})")
+        print(f"  Highlights:  {m.get('highlights', '')}")
+        print(f"  Best for:    {m.get('recommended_for', '')}")
+        for vkey, v in (m.get("variants") or {}).items():
+            badge = _fit_badge(m["id"], v, hw)
+            sz_str = format_gib(int(v.get("size_bytes", 0)))
+            print(
+                f"    --variant {vkey:8s} | {v.get('hardware_tier', ''):22s} | {sz_str:10s} | "
+                f"[{badge}] | {v.get('filename', '')}"
+            )
+    print("\nTip: pass `--dry-run` to inspect the exact Docker command before downloading or starting.")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# .omni binary inspection & update checker (`radiance-omni update --check`)
+# ---------------------------------------------------------------------------
+
+
+def inspect_omni_file(path: Path) -> Optional[Dict[str, Any]]:
+    """Read and integrity-verify frozen-ABI v1.0 OmniHeader, OmniFooter, directory Merkle hash, and manifest."""
+    try:
+        file_size = path.stat().st_size
+        if file_size < 128:
+            return None
+        with path.open("rb") as f:
+            hdr = f.read(64)
+            if len(hdr) != 64 or hdr[:8] != OMNI_MAGIC:
+                return None
+            (
+                _magic,
+                hdr_major,
+                hdr_minor,
+                hdr_art_ver,
+                _flags,
+                _sec_align,
+                _created_epoch,
+                _weights_off,
+                _weights_sz,
+                _footer_hint,
+                hdr_crc,
+                _reserved,
+            ) = struct.unpack("<8sHHIIIQQQQII", hdr)
+            calc_crc = zlib.crc32(hdr[:56]) & 0xFFFFFFFF
+            if calc_crc != hdr_crc:
+                return None
+
+            f.seek(file_size - 64)
+            ftr = f.read(64)
+            if len(ftr) != 64 or ftr[:8] != OMNI_FOOTER_MAGIC:
+                return None
+            (
+                _fmagic,
+                ftr_major,
+                ftr_minor,
+                ftr_art_ver,
+                dir_off,
+                dir_sz,
+                sec_cnt,
+                dir_sha,
+            ) = struct.unpack("<8sHHIQII32s", ftr)
+
+            # Enforce header/footer ABI consistency and valid section directory bounds
+            if hdr_major != ftr_major or ftr_major < 1 or ftr_art_ver < 1:
+                return None
+            if sec_cnt == 0 or sec_cnt > 256 or dir_sz != sec_cnt * 128:
+                return None
+            if dir_off + dir_sz > file_size - 64:
+                return None
+
+            f.seek(dir_off)
+            dir_bytes = f.read(dir_sz)
+            if len(dir_bytes) != dir_sz:
+                return None
+
+            # Enforce footer Merkle directory_sha256 integrity
+            calc_dir_sha = hashlib.sha256(ftr[:32] + dir_bytes).digest()
+            if calc_dir_sha != dir_sha:
+                return None
+
+            manifest_meta: Dict[str, Any] = {}
+            for idx in range(sec_cnt):
+                eb = dir_bytes[idx * 128 : (idx + 1) * 128]
+                stype, sflags, _sname, _sav, _srsv, soff, ssz, _spad, _sgen, _ssha = struct.unpack(
+                    "<II48sIIQQQQ32s", eb
+                )
+                if sflags & OMNI_SEC_FLAG_TOMBSTONE:
+                    continue
+                if stype == OMNI_SEC_MANIFEST:
+                    if not (0 < ssz <= 1024 * 1024 and soff + ssz <= file_size):
+                        return None
+                    f.seek(soff)
+                    try:
+                        parsed_meta = json.loads(f.read(ssz).decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        return None
+                    if not isinstance(parsed_meta, dict):
+                        return None
+                    manifest_meta = parsed_meta
+                    break
+
+        sidecar_sha = _read_verified_sidecar_sha256(path)
+        raw_semver = manifest_meta.get("artifact_semver")
+        art_semver = str(raw_semver) if isinstance(raw_semver, str) and raw_semver.strip() else "0.0.0"
+        return {
+            "path": str(path),
+            "filename": path.name,
+            "size_bytes": file_size,
+            "container_abi": int(ftr_major),
+            "format_minor": int(ftr_minor),
+            "header_crc_ok": True,
+            "directory_sha_ok": True,
+            "artifact_version": int(ftr_art_ver),
+            "artifact_semver": art_semver,
+            "model_name": str(manifest_meta.get("model_name") or ""),
+            "directory_sha256": dir_sha.hex(),
+            "sha256": sidecar_sha,
+        }
+    except OSError:
+        return None
+
+
+def _sidecar_path(omni_path: Path) -> Path:
+    return Path(f"{omni_path}.sha256.json")
+
+
+def _read_verified_sidecar_sha256(omni_path: Path) -> Optional[str]:
+    """Read our own size+mtime+filename-bound .sha256.json digest cache ONLY (no plain .sha256 bypass)."""
+    try:
+        st = omni_path.stat()
+    except OSError:
+        return None
+    sc = _sidecar_path(omni_path)
+    if sc.is_file():
+        try:
+            data = json.loads(sc.read_text(encoding="utf-8"))
+            if (
+                isinstance(data, dict)
+                and data.get("filename") == omni_path.name
+                and data.get("size_bytes") == st.st_size
+                and data.get("mtime_ns") == st.st_mtime_ns
+                and isinstance(data.get("sha256"), str)
+                and SHA256_HEX_RE.fullmatch(data["sha256"].lower())
+            ):
+                return data["sha256"].lower()
+        except (OSError, json.JSONDecodeError):
+            pass
+    return None
+
+
+def _write_sidecar_sha256(omni_path: Path, sha256_hex: str) -> None:
+    try:
+        st = omni_path.stat()
+        payload = {
+            "filename": omni_path.name,
+            "size_bytes": st.st_size,
+            "mtime_ns": st.st_mtime_ns,
+            "sha256": sha256_hex.lower(),
+        }
+        tmp = Path(f"{omni_path}.sha256.json.tmp.{os.getpid()}")
+        tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, _sidecar_path(omni_path))
+    except OSError:
+        pass
+
+
+def _is_remote_newer(local_info: Dict[str, Any], remote_var: Dict[str, Any]) -> bool:
+    rem_sha = (remote_var.get("sha256") or "").lower()
+    loc_sha = (local_info.get("sha256") or "").lower()
+    if rem_sha and loc_sha and rem_sha == loc_sha:
+        return False
+
+    rem_dir = (remote_var.get("directory_sha256") or "").lower()
+    loc_dir = (local_info.get("directory_sha256") or "").lower()
+    if rem_dir and loc_dir and rem_dir == loc_dir:
+        return False
+
+    loc_sem = parse_semver(str(local_info.get("artifact_semver", "0.0.0")))
+    rem_sem = parse_semver(str(remote_var.get("artifact_semver", "0.0.0")))
+    if rem_sem > loc_sem:
+        return True
+    if rem_sem == loc_sem:
+        loc_av = int(local_info.get("artifact_version", 0))
+        rem_av = int(remote_var.get("artifact_version", 0))
+        if rem_av > loc_av:
+            return True
+        if rem_av < loc_av:
+            return False
+        if rem_dir and loc_dir and rem_dir != loc_dir:
+            return True
+        if rem_sha and loc_sha and rem_sha != loc_sha:
+            return True
+    return False
+
+
+def _match_local_to_remote(
+    local_info: Dict[str, Any], manifest: Dict[str, Any]
+) -> Optional[Tuple[Dict[str, Any], str, Dict[str, Any]]]:
+    """Match a local .omni file to its catalog entry (exact filename first, then version-stem match)."""
+    fname = local_info["filename"]
+    for model, vkey, vdata in iter_manifest_variants(manifest):
+        if vdata.get("filename") == fname:
+            return (model, vkey, vdata)
+    base_local = re.sub(r"-v\d+\.omni$", "", fname)
+    for model, vkey, vdata in iter_manifest_variants(manifest):
+        rf = str(vdata.get("filename") or "")
+        base_remote = re.sub(r"-v\d+\.omni$", "", rf)
+        if base_local and base_local == base_remote:
+            return (model, vkey, vdata)
+    return None
+
+
+def evaluate_updates(
+    probe: SystemProbe,
+    manifest_url: str,
+    models_dir: Path,
+    local_engine_semver: str = PINNED_ENGINE_SEMVER,
+    local_container_abi: int = CONTAINER_ABI,
+    timeout: float = 3.0,
+    save_cache: bool = False,
+) -> Dict[str, Any]:
+    """Fetch remote manifest (zero telemetry), strictly validate it, and classify updates."""
+    offline = False
+    error_msg: Optional[str] = None
+    manifest: Optional[Dict[str, Any]] = None
+
+    try:
+        raw = probe.fetch_url(manifest_url, timeout=timeout)
+        parsed = json.loads(raw.decode("utf-8"))
+        manifest = validate_manifest(parsed)
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError, json.JSONDecodeError) as exc:
+        offline = True
+        error_msg = str(exc)
+
+    if offline or manifest is None:
+        return {
+            "offline": True,
+            "error": error_msg,
+            "manifest_url": manifest_url,
+            "local_engine_semver": local_engine_semver,
+            "local_container_abi": local_container_abi,
+            "latest_engine_semver": None,
+            "engine_update_available": False,
+            "compatible_updates": [],
+            "engine_gated_updates": [],
+            "up_to_date": [],
+        }
+
+    if save_cache and manifest.get("container_abi") == local_container_abi:
+        _save_manifest_cache(manifest)
+
+    latest_engine = str(manifest.get("latest_engine_semver") or local_engine_semver)
+    latest_tag = str(manifest.get("latest_engine_tag") or f"v{latest_engine}")
+    engine_update = parse_semver(latest_engine) > parse_semver(local_engine_semver)
+
+    compatible_updates: List[Dict[str, Any]] = []
+    engine_gated_updates: List[Dict[str, Any]] = []
+    up_to_date: List[Dict[str, Any]] = []
+
+    omni_files: List[Path] = []
+    if models_dir.is_dir():
+        omni_files = sorted(p for p in models_dir.iterdir() if p.is_file() and p.name.endswith(".omni"))
+
+    # Inspect all local .omni files first so upgraded -v2 files suppress ghost alerts for older -v1 siblings
+    local_infos: List[Tuple[Path, Dict[str, Any]]] = []
+    for opath in omni_files:
+        linfo = inspect_omni_file(opath)
+        if linfo:
+            local_infos.append((opath, linfo))
+
+    up_to_date_keys: set[Tuple[str, str]] = set()
+    for opath, local_info in local_infos:
+        matched = _match_local_to_remote(local_info, manifest)
+        if not matched:
+            continue
+        model, vkey, remote_var = matched
+        if not remote_var.get("available_on_hf", True):
+            continue
+        if not _is_remote_newer(local_info, remote_var):
+            up_to_date_keys.add((model["id"], vkey))
+            up_to_date.append(
+                {
+                    "model_id": model["id"],
+                    "variant": vkey,
+                    "local_file": opath.name,
+                    "artifact_semver": local_info["artifact_semver"],
+                    "artifact_version": local_info["artifact_version"],
+                }
+            )
+
+    seen_update_keys: set[Tuple[str, str]] = set()
+    for opath, local_info in local_infos:
+        matched = _match_local_to_remote(local_info, manifest)
+        if not matched:
+            continue
+        model, vkey, remote_var = matched
+        if not remote_var.get("available_on_hf", True):
+            continue
+        key = (model["id"], vkey)
+        if key in up_to_date_keys or key in seen_update_keys:
+            continue
+        if not _is_remote_newer(local_info, remote_var):
+            continue
+        seen_update_keys.add(key)
+
+        min_eng = str(remote_var["min_engine_semver"])
+        req_abi = int(remote_var["container_abi"])
+        eng_ok = parse_semver(local_engine_semver) >= parse_semver(min_eng)
+        abi_ok = local_container_abi == req_abi
+
+        entry = {
+            "model_id": model["id"],
+            "variant": vkey,
+            "local_file": opath.name,
+            "local_artifact_semver": local_info["artifact_semver"],
+            "local_artifact_version": local_info["artifact_version"],
+            "remote_file": remote_var["filename"],
+            "remote_artifact_semver": remote_var["artifact_semver"],
+            "remote_artifact_version": remote_var["artifact_version"],
+            "remote_sha256": remote_var["sha256"],
+            "min_engine_semver": min_eng,
+            "required_container_abi": req_abi,
+        }
+        if eng_ok and abi_ok:
+            compatible_updates.append(entry)
+        else:
+            reasons: List[str] = []
+            if not eng_ok:
+                reasons.append(f"requires engine >= v{min_eng} (installed: v{local_engine_semver})")
+            if not abi_ok:
+                reasons.append(f"requires container_abi {req_abi} (installed: {local_container_abi})")
+            entry["gate_reason"] = "; ".join(reasons)
+            engine_gated_updates.append(entry)
+
+    images = manifest.get("images") or {}
+    return {
+        "offline": False,
+        "error": None,
+        "manifest_url": manifest_url,
+        "local_engine_semver": local_engine_semver,
+        "local_container_abi": local_container_abi,
+        "latest_engine_semver": latest_engine,
+        "latest_engine_tag": latest_tag,
+        "engine_update_available": engine_update,
+        "pull_commands": {
+            "amd": f"docker pull {images.get('amd', f'ghcr.io/rkcth/radiance-omni:{latest_tag}')}",
+            "nvidia_blackwell": f"docker pull {images.get('nvidia_blackwell', f'ghcr.io/rkcth/radiance-omni:blackwell-{latest_tag}')}",
+        },
+        "compatible_updates": compatible_updates,
+        "engine_gated_updates": engine_gated_updates,
+        "up_to_date": up_to_date,
+    }
+
+
+def cmd_update(args: argparse.Namespace, probe: SystemProbe) -> int:
+    mdir = default_models_dir(getattr(args, "models_dir", None))
+    res = evaluate_updates(
+        probe=probe,
+        manifest_url=args.manifest_url,
+        models_dir=mdir,
+        local_engine_semver=args.engine_version,
+        local_container_abi=args.container_abi,
+        timeout=3.0,
+        save_cache=bool(getattr(args, "refresh", False)),
+    )
+
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0
+
+    # --quiet mode: 100% silent unless a STRICTLY COMPATIBLE .omni update exists!
+    if args.quiet:
+        if not res["offline"] and res["compatible_updates"]:
+            for upd in res["compatible_updates"]:
+                print(
+                    f"[radiance-omni] Compatible update ready for {upd['model_id']} ({upd['variant']}): "
+                    f"{upd['local_file']} -> {upd['remote_file']} (v{upd['remote_artifact_semver']}). "
+                    f"Run `radiance-omni update --check` for details."
+                )
+        return 0
+
+    if res["offline"]:
+        print(f"Update check skipped (offline / manifest unreachable: {res['error']}).")
+        return 0
+
+    print(
+        f"Radiance Omni Update Check (installed engine: v{res['local_engine_semver']}, "
+        f"container ABI: {res['local_container_abi']})"
+    )
+    print("=" * 78)
+
+    if res["engine_update_available"]:
+        print(
+            f"[ENGINE UPDATE] New Radiance Omni release available: "
+            f"v{res['local_engine_semver']} -> v{res['latest_engine_semver']}"
+        )
+        print("  Note: Docker does NOT auto-pull `:latest` or pinned tags. Upgrade with:")
+        print(f"    AMD / CPU:        {res['pull_commands']['amd']}")
+        print(f"    NVIDIA Blackwell: {res['pull_commands']['nvidia_blackwell']}")
+    else:
+        print(f"[ENGINE] Up to date (v{res['local_engine_semver']}).")
+
+    if res["compatible_updates"]:
+        print("\n[COMPATIBLE .omni UPDATES READY NOW]")
+        for upd in res["compatible_updates"]:
+            print(
+                f"  - {upd['model_id']} ({upd['variant']}): {upd['local_file']} "
+                f"(v{upd['local_artifact_semver']} r{upd['local_artifact_version']}) -> "
+                f"{upd['remote_file']} (v{upd['remote_artifact_semver']} r{upd['remote_artifact_version']})"
+            )
+            print(f"    Refresh with: radiance-omni run {upd['model_id']} --variant {upd['variant']} --refresh")
+    else:
+        print("\n[COMPATIBLE .omni UPDATES] None ready for currently installed models.")
+
+    if res["engine_gated_updates"]:
+        print("\n[NEWER .omni UPDATES UNLOCKED AFTER UPGRADING ENGINE]")
+        for upd in res["engine_gated_updates"]:
+            print(
+                f"  - {upd['model_id']} ({upd['variant']}): {upd['remote_file']} "
+                f"(v{upd['remote_artifact_semver']} r{upd['remote_artifact_version']}) — {upd['gate_reason']}"
+            )
+        print("  Upgrade the engine image first, then re-run `radiance-omni update --check`.")
+
+    if res["up_to_date"]:
+        names = ", ".join(u["local_file"] for u in res["up_to_date"])
+        print(f"\n[UP TO DATE] {names}")
+
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Model resolution, resumable download + SHA-256 verification, & Docker run
+# ---------------------------------------------------------------------------
+
+
+def _select_auto_variant(
+    model: Dict[str, Any], hw: Dict[str, Any], models_dir: Path, probe: SystemProbe
+) -> str:
+    variants = model.get("variants") or {}
+    mid = model["id"]
+    per_vram = float(hw.get("per_gpu_vram_gib", 0.0))
+    total_vram = float(hw.get("total_vram_gib", 0.0))
+    gpu_count = int(hw.get("gpu_count", 0))
+
+    if mid == "qwen3.8-27b":
+        # 32gb IQ8R requires >=30 GiB on a single card (TP=1); 16 GB / 24 GB / 2x 16 GB use fast 16gb EXL3
+        if per_vram >= 30.0:
+            return "32gb"
+        return "16gb"
+
+    if mid == "qwen4":
+        bf16_fname = variants.get("bf16ple", {}).get("filename")
+        # Keep using bf16ple if already downloaded on disk (avoids re-downloading fp8ple when disk dips <70 GiB!)
+        if bf16_fname and (models_dir / bf16_fname).is_file() and (per_vram >= 30.0 or per_vram == 0.0):
+            return "bf16ple"
+        free_bytes = probe.disk_free_bytes(models_dir)
+        free_gib = (free_bytes / (1024 ** 3)) if free_bytes is not None else 100.0
+        if per_vram >= 30.0 and free_gib >= 70.0:
+            return "bf16ple"
+        return "fp8ple"
+
+    dvar = model.get("default_variant")
+    if dvar and dvar in variants:
+        return str(dvar)
+    return next(iter(variants.keys()))
+
+
+def _safe_target_in_models_dir(models_dir: Path, filename: str) -> Path:
+    safe_name = validate_safe_omni_filename(filename)
+    base_dir = models_dir.resolve()
+    target = (base_dir / safe_name).resolve()
+    if target.parent != base_dir:
+        raise ValueError(f"Refusing to write outside models directory: {filename!r}")
+    return target
+
+
+def resolve_model_spec(
+    spec: str,
+    variant_arg: Optional[str],
+    manifest: Dict[str, Any],
+    hw: Dict[str, Any],
+    models_dir: Path,
+    probe: SystemProbe,
+    sha256_override: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Resolve short alias, local .omni file, or HF repo/file specifier."""
+    raw = (spec or "").strip()
+    if not raw:
+        raise ValueError("Model specifier cannot be empty.")
+
+    norm_sha_override: Optional[str] = None
+    if sha256_override is not None:
+        cand_sha = sha256_override.strip().lower()
+        if not SHA256_HEX_RE.fullmatch(cand_sha):
+            raise ValueError(f"--sha256 must be a 64-character lowercase hex digest, got: {sha256_override!r}")
+        norm_sha_override = cand_sha
+
+    # 1. Existing local .omni file or explicit local path (/, ./, ../, ~/)
+    cand_path = Path(raw).expanduser()
+    is_explicit_local = raw.startswith(("/", "./", "../", "~/"))
+    if raw.endswith(".omni") and (cand_path.is_file() or is_explicit_local):
+        resolved_path = cand_path.resolve()
+        return {
+            "source": "local",
+            "model_id": resolved_path.stem,
+            "variant": variant_arg or "local",
+            "filename": resolved_path.name,
+            "local_path": resolved_path,
+            "url": None,
+            "size_bytes": resolved_path.stat().st_size if resolved_path.is_file() else None,
+            "sha256": norm_sha_override,
+            "default_tp": 1,
+            "available_on_hf": True,
+        }
+
+    # 2. Curated catalog alias
+    low = raw.lower()
+    for model in manifest.get("models") or []:
+        aliases = [str(a).lower() for a in (model.get("aliases") or [])]
+        if low == str(model["id"]).lower() or low in aliases:
+            variants = model.get("variants") or {}
+            if variant_arg:
+                vkey = variant_arg.lower()
+                if vkey not in variants:
+                    valid = ", ".join(variants.keys())
+                    raise ValueError(
+                        f"Unknown variant '{variant_arg}' for model '{model['id']}'. Valid variants: {valid}"
+                    )
+            else:
+                vkey = _select_auto_variant(model, hw, models_dir, probe)
+            vdata = variants[vkey]
+            fname = validate_safe_omni_filename(vdata.get("filename"))
+            target_path = _safe_target_in_models_dir(models_dir, fname)
+            return {
+                "source": "catalog",
+                "model_id": model["id"],
+                "model_name": model.get("name", model["id"]),
+                "variant": vkey,
+                "variant_label": vdata.get("label", vkey),
+                "filename": fname,
+                "local_path": target_path,
+                "url": vdata.get("url"),
+                "hf_repo": vdata.get("hf_repo"),
+                "size_bytes": int(vdata.get("size_bytes", 0)),
+                "sha256": norm_sha_override or (str(vdata.get("sha256") or "").lower() or None),
+                "directory_sha256": vdata.get("directory_sha256"),
+                "default_tp": int(vdata.get("default_tp", 1)),
+                "min_vram_gb": float(vdata.get("min_vram_gb", 16)),
+                "recommended_vram_gb": float(vdata.get("recommended_vram_gb", vdata.get("min_vram_gb", 16))),
+                "min_ram_gb": float(vdata.get("min_ram_gb", 16)),
+                "available_on_hf": bool(vdata.get("available_on_hf", True)),
+                "status": vdata.get("status"),
+            }
+
+    # 3. Direct HF repo/file syntax: org/repo:file.omni or org/repo/file.omni or https://huggingface.co/.../*.omni
+    if raw.startswith("https://huggingface.co/") and raw.endswith(".omni"):
+        parsed = urllib.parse.urlparse(raw)
+        if parsed.hostname != "huggingface.co":
+            raise ValueError(f"Unsupported HuggingFace host: {parsed.hostname!r}")
+        fname = validate_safe_omni_filename(os.path.basename(parsed.path))
+        return {
+            "source": "hf_url",
+            "model_id": Path(fname).stem,
+            "variant": variant_arg or "custom",
+            "filename": fname,
+            "local_path": _safe_target_in_models_dir(models_dir, fname),
+            "url": raw,
+            "size_bytes": None,
+            "sha256": norm_sha_override,
+            "default_tp": 1,
+            "available_on_hf": True,
+        }
+
+    m_colon = re.fullmatch(r"([A-Za-z0-9._-]+/[A-Za-z0-9._-]+):([A-Za-z0-9._-]+\.omni)", raw)
+    if m_colon:
+        repo, fname = m_colon.group(1), validate_safe_omni_filename(m_colon.group(2))
+        if ".." in repo:
+            raise ValueError(f"Unsafe HuggingFace model specifier: {raw}")
+        return {
+            "source": "hf_repo",
+            "model_id": repo,
+            "variant": variant_arg or "custom",
+            "filename": fname,
+            "hf_repo": repo,
+            "local_path": _safe_target_in_models_dir(models_dir, fname),
+            "url": f"https://huggingface.co/{repo}/resolve/main/{fname}",
+            "size_bytes": None,
+            "sha256": norm_sha_override,
+            "default_tp": 1,
+            "available_on_hf": True,
+        }
+
+    m_slash = re.fullmatch(r"([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)/([A-Za-z0-9._-]+\.omni)", raw)
+    if m_slash:
+        repo, fname = m_slash.group(1), validate_safe_omni_filename(m_slash.group(2))
+        if ".." in repo:
+            raise ValueError(f"Unsafe HuggingFace model specifier: {raw}")
+        return {
+            "source": "hf_repo",
+            "model_id": repo,
+            "variant": variant_arg or "custom",
+            "filename": fname,
+            "hf_repo": repo,
+            "local_path": _safe_target_in_models_dir(models_dir, fname),
+            "url": f"https://huggingface.co/{repo}/resolve/main/{fname}",
+            "size_bytes": None,
+            "sha256": norm_sha_override,
+            "default_tp": 1,
+            "available_on_hf": True,
+        }
+
+    known = ", ".join(m["id"] for m in (manifest.get("models") or []))
+    raise ValueError(
+        f"Unknown model '{spec}'. Pass a catalog alias ({known}), a local .omni path, or 'org/repo:file.omni'."
+    )
+
+
+def compute_file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(4 * 1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def verify_file_sha256(
+    path: Path,
+    expected_sha256: str,
+    allow_sidecar_fastpath: bool = True,
+    write_sidecar: bool = True,
+) -> None:
+    """Verify SHA-256 against manifest. Raises ValueError on any mismatch."""
+    expected = expected_sha256.lower().strip()
+    if allow_sidecar_fastpath:
+        cached = _read_verified_sidecar_sha256(path)
+        if cached is not None:
+            if cached != expected:
+                raise ValueError(
+                    f"SHA-256 verification FAILED for {path.name} (cached digest mismatch):\n"
+                    f"  expected: {expected}\n  actual:   {cached}"
+                )
+            return
+
+    print(f"Verifying SHA-256 of {path.name} ...", flush=True)
+    actual = compute_file_sha256(path)
+    if actual != expected:
+        raise ValueError(
+            f"SHA-256 verification FAILED for {path.name}:\n"
+            f"  expected: {expected}\n  actual:   {actual}\n"
+            f"Refusing to launch an unverified or corrupted .omni file."
+        )
+    if write_sidecar:
+        _write_sidecar_sha256(path, actual)
+
+
+def _build_curl_config_stdin(url: str, hf_token: str) -> Optional[str]:
+    """Build curl `-K -` stdin config for HF_TOKEN without exposing secrets in argv or cross-origin redirects."""
+    if not hf_token:
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in hf_token):
+        raise ValueError("HF_TOKEN contains unsafe control characters")
+    parsed = urllib.parse.urlparse(url)
+    if parsed.hostname != "huggingface.co":
+        return None
+    escaped = hf_token.replace("\\", "\\\\").replace('"', '\\"')
+    # `oauth2-bearer` is stripped automatically by curl on cross-origin CDN redirects and kept out of argv.
+    return f'oauth2-bearer = "{escaped}"\n'
+
+
+def ensure_model_downloaded(
+    resolved: Dict[str, Any],
+    probe: SystemProbe,
+    models_dir: Path,
+    *,
+    allow_unverified: bool = False,
+    refresh: bool = False,
+) -> Path:
+    """Ensure model is present on disk, resumable-downloading and SHA-256 verifying as needed."""
+    expected_sha = resolved.get("sha256")
+    expected_size = resolved.get("size_bytes")
+
+    if resolved["source"] == "local":
+        target = Path(resolved["local_path"]).resolve()
+        if not target.is_file():
+            raise FileNotFoundError(f"Local .omni file not found: {target}")
+        if expected_sha:
+            verify_file_sha256(target, expected_sha)
+        return target
+
+    # Strictly contain downloaded files inside models_dir
+    fname = validate_safe_omni_filename(resolved["filename"])
+    target = _safe_target_in_models_dir(models_dir, fname)
+
+    if not expected_sha and not allow_unverified:
+        raise ValueError(
+            f"Mandatory SHA-256 verification required for custom artifact '{fname}'. "
+            f"Pass `--sha256 <64-hex>` or explicitly opt in with `--allow-unverified`."
+        )
+
+    if target.is_file():
+        size_ok = (not expected_size) or (target.stat().st_size == expected_size)
+        if size_ok:
+            if not expected_sha:
+                return target
+            try:
+                verify_file_sha256(target, expected_sha, allow_sidecar_fastpath=True)
+                return target
+            except ValueError:
+                if not refresh:
+                    raise
+                print(f"Existing {target.name} differs from refreshed manifest; downloading updated artifact ...", flush=True)
+        elif not refresh:
+            raise ValueError(
+                f"Existing file {target} has unexpected size ({target.stat().st_size} B != {expected_size} B). "
+                f"Remove it or pass `--refresh` to re-download cleanly."
+            )
+        else:
+            print(f"Existing {target.name} size differs from refreshed manifest; downloading updated artifact ...", flush=True)
+
+    if not resolved.get("available_on_hf", True):
+        raise ValueError(
+            f"{resolved.get('model_name', resolved['model_id'])} ({fname}) is not yet published on "
+            f"HuggingFace (status: {resolved.get('status', 'upcoming')}). Pass a local .omni file path instead."
+        )
+
+    url = resolved.get("url")
+    if not url or not str(url).startswith("https://"):
+        raise ValueError(f"No valid HTTPS download URL for {fname}")
+
+    if not probe.which("curl"):
+        raise RuntimeError("curl is required to download .omni models (install curl and retry).")
+
+    models_dir.resolve().mkdir(parents=True, exist_ok=True)
+    part_path = Path(f"{target}.part")
+    already_bytes = part_path.stat().st_size if part_path.is_file() else 0
+
+    # Handle oversized or already-complete .part files cleanly (avoids HTTP 416 resume loops!)
+    skip_curl = False
+    if expected_size and already_bytes > int(expected_size):
+        try:
+            part_path.unlink()
+        except OSError:
+            pass
+        already_bytes = 0
+    elif expected_size and already_bytes == int(expected_size):
+        skip_curl = True
+
+    if not skip_curl:
+        if expected_size:
+            remaining = max(0, int(expected_size) - already_bytes)
+            needed = remaining + DOWNLOAD_DISK_MARGIN_BYTES
+            free_bytes = probe.disk_free_bytes(models_dir)
+            if free_bytes is not None and free_bytes < needed:
+                raise RuntimeError(
+                    f"Insufficient free disk space in {models_dir}: "
+                    f"need {format_gib(needed)} ({format_gib(remaining)} remaining + 0.50 GiB margin), "
+                    f"only {format_gib(free_bytes)} available."
+                )
+
+        curl_cmd = [
+            "curl",
+            "-fL",
+            "-C",
+            "-",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--tlsv1.2",
+            "--retry",
+            "3",
+            "--retry-delay",
+            "2",
+        ]
+        if sys.stderr.isatty():
+            curl_cmd.append("--progress-bar")
+        else:
+            curl_cmd.append("-sS")
+
+        hf_token = (os.environ.get("HF_TOKEN") or "").strip()
+        curl_stdin = _build_curl_config_stdin(str(url), hf_token)
+        if curl_stdin is not None:
+            curl_cmd.extend(["-K", "-"])
+        curl_cmd.extend(["-o", str(part_path), "--", str(url)])
+
+        print(
+            f"Downloading {fname} ({format_gib(expected_size) if expected_size else 'unknown size'}) "
+            f"into {models_dir} ...",
+            flush=True,
+        )
+        proc = subprocess.run(curl_cmd, input=curl_stdin, text=True if curl_stdin is not None else False, check=False)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"curl download failed with exit code {proc.returncode} (partial file kept at {part_path} for resume)."
+            )
+
+    if expected_size and part_path.stat().st_size != int(expected_size):
+        actual_sz = part_path.stat().st_size
+        try:
+            part_path.unlink()
+        except OSError:
+            pass
+        raise ValueError(
+            f"Downloaded file size mismatch for {fname}: expected {expected_size} B, got {actual_sz} B (corrupt partial removed)."
+        )
+
+    if expected_sha:
+        try:
+            verify_file_sha256(part_path, expected_sha, allow_sidecar_fastpath=False, write_sidecar=False)
+        except ValueError:
+            try:
+                part_path.unlink()
+            except OSError:
+                pass
+            raise
+
+    os.replace(part_path, target)
+    if expected_sha:
+        _write_sidecar_sha256(target, expected_sha)
+    return target
+
+
+def build_docker_run_command(
+    model_path: Path,
+    backend: str,
+    image: str,
+    port: int,
+    tools_port: int,
+    tp: int,
+    with_tools: bool,
+    container_name: str,
+    detach: bool,
+    host: str = "127.0.0.1",
+) -> List[str]:
+    """Construct the hardened docker run command with all mandatory safety & GPU flags."""
+    validate_safe_image_ref(image)
+    validate_safe_tag(container_name, "container_name")
+    if not (1 <= port <= 65535):
+        raise ValueError(f"--port must be in [1, 65535], got {port}")
+    if with_tools and (not (1 <= tools_port <= 65535) or tools_port == port):
+        raise ValueError(f"--tools-port must be in [1, 65535] and different from --port ({port})")
+    if not (1 <= tp <= 16):
+        raise ValueError(f"--tp must be in [1, 16], got {tp}")
+    if not host or not SAFE_HOST_RE.fullmatch(host) or host.startswith("-"):
+        raise ValueError(f"Invalid --host value: {host!r}")
+
+    abs_model = model_path.expanduser().resolve()
+    host_dir = str(abs_model.parent)
+    if ":" in host_dir or any(ord(c) < 0x20 for c in host_dir):
+        raise ValueError(
+            f"Model directory path contains unsupported characters (':' or control chars) for Docker bind mount: {host_dir!r}"
+        )
+    container_model = f"/models/{abs_model.name}"
+
+    cmd: List[str] = ["docker", "run"]
+    if detach:
+        cmd.extend(["-d", "--name", container_name])
+    else:
+        cmd.extend(["--rm", "--name", container_name])
+
+    # Mandatory safety, memory, IPC, and io_uring performance flags
+    cmd.extend(
+        [
+            "--network",
+            "host",
+            "--init",
+            "--ipc=host",
+            "--ulimit",
+            "core=0:0",
+            "--ulimit",
+            "memlock=-1",
+            "-e",
+            "HSA_ENABLE_COREDUMP=0",
+            "--security-opt",
+            "seccomp=unconfined",
+        ]
+    )
+
+    if backend == "amd":
+        cmd.extend(
+            [
+                "--device",
+                "/dev/kfd",
+                "--device",
+                "/dev/dri",
+                "--group-add",
+                "video",
+                "--group-add",
+                "render",
+            ]
+        )
+    elif backend == "nvidia":
+        cmd.extend(["--gpus", "all"])
+
+    cmd.extend(["-v", f"{host_dir}:/models:ro"])
+
+    # DirectOmni CLI arguments (loopback-bound by default; hats-tools-neutral defaults strictly OFF in v3.1.0!)
+    rad_args = ["radiance", container_model, "--host", host, "--port", str(port)]
+    if tp > 1:
+        rad_args.extend(["--tp", str(tp)])
+
+    if with_tools:
+        # Start radiance and bundled omni_5 proxy in the SAME container without a separate docker exec.
+        # Keeps --hats-tools-neutral off (v3.1.0 engine default) and omni_* tools active alongside caller tools.
+        bare_host = host[1:-1] if (host.startswith("[") and host.endswith("]")) else host
+        upstream_host = "127.0.0.1" if bare_host in ("0.0.0.0", "::", "") else (f"[{bare_host}]" if ":" in bare_host else bare_host)
+        rad_cmd_str = " ".join(shlex.quote(a) for a in rad_args)
+        proxy_args = [
+            "radiance-omni-proxy",
+            "--host",
+            host,
+            "--port",
+            str(tools_port),
+            "--upstream",
+            f"http://{upstream_host}:{port}",
+            "--mode",
+            "omni_5",
+        ]
+        proxy_cmd_str = " ".join(shlex.quote(a) for a in proxy_args)
+        missing_tools_msg = (
+            "radiance-omni: error: --with-tools requires python3 and radiance-omni-proxy inside the container "
+            f"(included in :blackwell-v3.1.0; slim AMD :v3.1.0 omits python3 — run host radiance-omni-proxy "
+            f"--upstream http://{upstream_host}:{port} --port {tools_port} --mode omni_5 instead)."
+        )
+        wrapper = (
+            "if ! command -v python3 >/dev/null 2>&1 || ! command -v radiance-omni-proxy >/dev/null 2>&1; then "
+            f"echo {shlex.quote(missing_tools_msg)} >&2; exit 1; fi; "
+            f"{rad_cmd_str} & R_PID=$!; "
+            f"{proxy_cmd_str} & P_PID=$!; "
+            "trap 'kill $P_PID $R_PID 2>/dev/null || true; wait $R_PID 2>/dev/null || true' INT TERM; "
+            "sleep 1; "
+            "if ! kill -0 $P_PID 2>/dev/null; then "
+            "echo 'radiance-omni: error: radiance-omni-proxy exited unexpectedly.' >&2; "
+            "kill $R_PID 2>/dev/null || true; wait $R_PID 2>/dev/null || true; exit 1; fi; "
+            "wait $R_PID; RC=$?; kill $P_PID 2>/dev/null || true; exit $RC"
+        )
+        cmd.extend(["--entrypoint", "/bin/sh", image, "-c", wrapper])
+    else:
+        cmd.append(image)
+        cmd.extend(rad_args[1:])  # ENTRYPOINT is already ["radiance"]
+
+    return cmd
+
+
+def _resolve_backend_and_image(
+    backend_arg: str, image_arg: Optional[str], hw: Dict[str, Any], manifest: Dict[str, Any]
+) -> Tuple[str, str]:
+    backend = hw["backend"] if backend_arg == "auto" else backend_arg
+    if image_arg:
+        return backend, image_arg
+    images = manifest.get("images") or {}
+    if backend == "nvidia":
+        return backend, str(images.get("nvidia_blackwell", DEFAULT_IMAGE_NVIDIA))
+    if backend == "amd":
+        return backend, str(images.get("amd", DEFAULT_IMAGE_AMD))
+    return "cpu", str(images.get("cpu", DEFAULT_IMAGE_CPU))
+
+
+def _resolve_tp(tp_arg: Optional[int], resolved: Dict[str, Any], hw: Dict[str, Any], backend: str) -> int:
+    if tp_arg is not None:
+        return int(tp_arg)
+    gpu_count = int(hw.get("gpu_count", 0))
+    per_vram = float(hw.get("per_gpu_vram_gib", 0.0))
+    if backend == "nvidia" and not all(g.get("is_blackwell") for g in (hw.get("nvidia_gpus") or [])):
+        return 1
+    mid = resolved.get("model_id")
+    # Auto-enable TP=2 for large MoEs on multi-GPU rigs:
+    # - qwen3.8-flash-next (113 GiB): any >=2 GPUs with >=24 GiB/card (including 2x 32 GB and 2x 96 GB)
+    # - nemochonk (55 GiB): >=2 GPUs with 24..63 GiB/card (2x 32 GB; single 96 GB stays TP=1)
+    if mid == "qwen3.8-flash-next" and gpu_count >= 2 and per_vram >= 24.0:
+        return 2
+    if mid == "nemochonk" and gpu_count >= 2 and 24.0 <= per_vram < 64.0:
+        return 2
+    return 1
+
+
+def _check_hardware_fit(resolved: Dict[str, Any], hw: Dict[str, Any], backend: str, tp: int = 1) -> Optional[str]:
+    """Return a clear diagnostic if detected GPU/RAM cannot fit the requested catalog variant at resolved TP."""
+    if resolved.get("source") != "catalog" or backend == "cpu":
+        return None
+    gpu_count = int(hw.get("gpu_count", 0))
+    per_vram = float(hw.get("per_gpu_vram_gib", 0.0))
+    total_vram = float(hw.get("total_vram_gib", 0.0))
+    if total_vram <= 0:
+        return None
+    if gpu_count > 0 and tp > gpu_count:
+        return (
+            f"Requested --tp {tp}, but only {gpu_count} compatible GPU(s) were detected. "
+            f"Pass `--force` to override."
+        )
+    # For TP=1 on multi-GPU rigs, only one card's VRAM (per_vram) is usable!
+    eff_vram = (per_vram * min(tp, max(1, gpu_count))) if per_vram > 0 else total_vram
+    min_vram = float(resolved.get("min_vram_gb", 0.0))
+    rec_vram = float(resolved.get("recommended_vram_gb", min_vram))
+    min_ram = float(resolved.get("min_ram_gb", 0.0))
+    ram_gib = hw.get("ram_gib")
+    size_gib = float(resolved.get("size_bytes") or 0) / (1024 ** 3)
+    if min_vram > 0 and eff_vram < (min_vram - 2.0):
+        tp_hint = f" (try `--tp 2` across {gpu_count} GPUs)" if (tp == 1 and gpu_count >= 2 and total_vram >= min_vram - 2.0) else ""
+        return (
+            f"{resolved.get('model_name', resolved['model_id'])} ({resolved['variant']}) requires at least "
+            f"{min_vram:.0f} GiB VRAM, but TP={tp} only provides {eff_vram:.1f} GiB{tp_hint}. "
+            f"Pass `--force` to override or pick a smaller variant with `radiance-omni list`."
+        )
+    # Enforce min_ram_gb whenever the model cannot fit entirely in effective VRAM (or is explicitly tiered)
+    needs_ram_for_tiering = (
+        (rec_vram > min_vram and eff_vram < (rec_vram - 2.0))
+        or (rec_vram <= min_vram and (size_gib <= 0 or eff_vram < (size_gib + 8.0)))
+    )
+    if min_ram > 0 and ram_gib is not None and needs_ram_for_tiering and float(ram_gib) < (min_ram - 4.0):
+        return (
+            f"{resolved.get('model_name', resolved['model_id'])} ({resolved['variant']}) requires at least "
+            f"{min_ram:.0f} GiB system RAM for this configuration, but only {float(ram_gib):.1f} GiB was detected. "
+            f"Pass `--force` to override."
+        )
+    return None
+
+
+def _check_preflight_readiness(hw: Dict[str, Any], backend: str) -> Optional[str]:
+    """Block expensive downloads when critical Docker/GPU prerequisites are in FIX state."""
+    blocking_names = {"docker"}
+    if backend == "nvidia":
+        blocking_names.update({"gpu_nvidia", "nvidia_container_toolkit"})
+    elif backend == "amd":
+        blocking_names.update({"kernel", "amd_kfd"})
+
+    fixes = [c for c in (hw.get("checks") or []) if c.get("status") == "FIX" and c.get("name") in blocking_names]
+    if not fixes:
+        return None
+    lines = ["Environment prerequisites are not ready (refusing to start download/launch):"]
+    for f in fixes:
+        lines.append(f"  [FIX] {f['name']}: {f['message']}")
+    lines.append("Run `radiance-omni doctor` for exact copy-paste fixes (or pass `--force` to bypass).")
+    return "\n".join(lines)
+
+
+def _print_docker_pull_failure_hint(image: str, pull_rc: int) -> None:
+    print(f"radiance-omni run: error: `docker pull {image}` failed (exit {pull_rc}).", file=sys.stderr)
+    if image.startswith(("ghcr.io/rkcth/radiance-omni:", "ghcr.io/rkcth/radiance-omni@")):
+        print(
+            "  Troubleshooting:\n"
+            "    - If Docker reported `manifest unknown`, this release tag's GitHub Actions build may still be finishing:\n"
+            "      check https://github.com/rkcth/radiance-omni/actions and retry once the build turns green.\n"
+            "    - If Docker reported `denied` / `unauthorized`, clear any expired local GHCR credentials:\n"
+            "      docker logout ghcr.io\n"
+            "    - To test an alternate tag, pass `--image ghcr.io/rkcth/radiance-omni:<tag>`.",
+            file=sys.stderr,
+        )
+
+
+def cmd_run(args: argparse.Namespace, probe: SystemProbe) -> int:
+    mdir = default_models_dir(getattr(args, "models_dir", None))
+
+    # Optionally refresh manifest cache before resolving model
+    if getattr(args, "refresh", False) and not args.dry_run:
+        evaluate_updates(
+            probe=probe,
+            manifest_url=args.manifest_url,
+            models_dir=mdir,
+            local_engine_semver=PINNED_ENGINE_SEMVER,
+            local_container_abi=CONTAINER_ABI,
+            timeout=3.0,
+            save_cache=True,
+        )
+
+    manifest = load_local_manifest()
+    hw = run_doctor_probe(probe, mdir)
+
+    try:
+        resolved = resolve_model_spec(
+            args.model,
+            args.variant,
+            manifest,
+            hw,
+            mdir,
+            probe,
+            sha256_override=getattr(args, "sha256", None),
+        )
+    except ValueError as exc:
+        print(f"radiance-omni run: error: {exc}", file=sys.stderr)
+        return 2
+
+    backend, image = _resolve_backend_and_image(args.backend, args.image, hw, manifest)
+    tp = _resolve_tp(args.tp, resolved, hw, backend)
+    port = int(args.port)
+    tools_port = int(args.tools_port) if args.tools_port is not None else (port + 1)
+    container_name = args.name or f"radiance-omni-{port}"
+    host = str(getattr(args, "host", "127.0.0.1"))
+
+    model_path = Path(resolved["local_path"])
+    try:
+        docker_cmd = build_docker_run_command(
+            model_path=model_path,
+            backend=backend,
+            image=image,
+            port=port,
+            tools_port=tools_port,
+            tp=tp,
+            with_tools=bool(args.with_tools),
+            container_name=container_name,
+            detach=bool(args.detach),
+            host=host,
+        )
+    except ValueError as exc:
+        print(f"radiance-omni run: error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.dry_run:
+        print("Radiance Omni Dry-Run Plan")
+        print("=" * 78)
+        print(f"  Model:        {resolved.get('model_name', resolved['model_id'])} (variant: {resolved['variant']})")
+        if not resolved.get("available_on_hf", True):
+            print(
+                f"  Status:       [STAGED / LOCAL FILE REQUIRED] Not yet published on HF "
+                f"({resolved.get('status', 'upcoming')}); provide a local .omni path to run today."
+            )
+        print(f"  File:         {model_path}")
+        if resolved.get("size_bytes"):
+            print(f"  Size:         {format_gib(int(resolved['size_bytes']))}")
+        if resolved.get("sha256"):
+            print(f"  SHA-256:      {resolved['sha256']} (mandatory verification enabled)")
+        elif resolved["source"] != "local":
+            print("  SHA-256:      none (requires --sha256 <64-hex> or --allow-unverified on real run)")
+        print(f"  Backend:      {backend} (TP={tp})")
+        print(f"  Image:        {image} (pinned release tag)")
+        print(f"  Engine URL:   http://{host}:{port}/v1  (WebUI: http://{host}:{port})")
+        if args.with_tools:
+            print(f"  Tools Proxy:  http://{host}:{tools_port}/v1  (mode=omni_5, hats-tools-neutral=off)")
+        fit_err = _check_hardware_fit(resolved, hw, backend, tp=tp)
+        if fit_err:
+            print(f"  Warning:      {fit_err}")
+        print("\nResolved command:")
+        if not args.no_pull:
+            print(f"  docker pull {shlex.quote(image)}")
+        print("  " + " ".join(shlex.quote(tok) for tok in docker_cmd))
+        return 0
+
+    # Pre-download readiness & hardware-fit gates (avoid multi-GiB download before failing!)
+    if not getattr(args, "force", False):
+        preflight_err = _check_preflight_readiness(hw, backend)
+        if preflight_err:
+            print(f"radiance-omni run: error: {preflight_err}", file=sys.stderr)
+            return 1
+        fit_err = _check_hardware_fit(resolved, hw, backend, tp=tp)
+        if fit_err:
+            print(f"radiance-omni run: error: {fit_err}", file=sys.stderr)
+            return 1
+
+    # Quiet compatibility-gated update notification (100% silent unless compatible update ready)
+    if not args.no_update_check:
+        try:
+            upd = evaluate_updates(
+                probe=probe,
+                manifest_url=args.manifest_url,
+                models_dir=mdir,
+                local_engine_semver=PINNED_ENGINE_SEMVER,
+                local_container_abi=CONTAINER_ABI,
+                timeout=2.0,
+            )
+            if not upd["offline"] and upd["compatible_updates"]:
+                for item in upd["compatible_updates"]:
+                    if item["model_id"] == resolved["model_id"]:
+                        print(
+                            f"[radiance-omni] Compatible update available for {item['model_id']}: "
+                            f"{item['local_file']} -> {item['remote_file']} (v{item['remote_artifact_semver']}).",
+                            file=sys.stderr,
+                        )
+        except Exception:
+            pass
+
+    if not probe.which("docker"):
+        print("radiance-omni run: error: docker not found. Run `radiance-omni doctor` for install steps.", file=sys.stderr)
+        return 1
+
+    # When --with-tools is requested, pull (unless --no-pull) and verify container python3+proxy support
+    # BEFORE downloading a multi-GiB .omni file so unsupported images fail in seconds!
+    pulled_already = False
+    if args.with_tools:
+        if not args.no_pull:
+            print(f"Pulling pinned container image {image} ...", flush=True)
+            pull_rc = subprocess.call(["docker", "pull", image])
+            if pull_rc != 0:
+                _print_docker_pull_failure_hint(image, pull_rc)
+                return pull_rc
+            pulled_already = True
+        else:
+            insp = probe.run_cmd(["docker", "image", "inspect", image], timeout=5.0)
+            if insp.returncode != 0:
+                print(
+                    f"radiance-omni run: error: local image '{image}' not found (remove `--no-pull` or run `docker pull {image}`).",
+                    file=sys.stderr,
+                )
+                return 1
+        tprobe = probe.run_cmd(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--ulimit",
+                "core=0:0",
+                "-e",
+                "HSA_ENABLE_COREDUMP=0",
+                "--entrypoint",
+                "/bin/sh",
+                image,
+                "-c",
+                "command -v python3 >/dev/null 2>&1 && command -v radiance-omni-proxy >/dev/null 2>&1",
+            ],
+            timeout=15.0,
+        )
+        if tprobe.returncode != 0:
+            upstream_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else (f"[{host}]" if ":" in host else host)
+            print(
+                f"radiance-omni run: error: container image '{image}' does not bundle python3 + radiance-omni-proxy "
+                f"(the FROM scratch slim AMD image omits python3). Run without `--with-tools` and launch "
+                f"`radiance-omni-proxy --upstream http://{upstream_host}:{port} --port {tools_port} --mode omni_5` on the host.",
+                file=sys.stderr,
+            )
+            return 1
+
+    try:
+        ready_path = ensure_model_downloaded(
+            resolved,
+            probe,
+            mdir,
+            allow_unverified=bool(getattr(args, "allow_unverified", False)),
+            refresh=bool(getattr(args, "refresh", False)),
+        )
+    except (ValueError, FileNotFoundError, RuntimeError, OSError) as exc:
+        print(f"radiance-omni run: error: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        docker_cmd = build_docker_run_command(
+            model_path=ready_path,
+            backend=backend,
+            image=image,
+            port=port,
+            tools_port=tools_port,
+            tp=tp,
+            with_tools=bool(args.with_tools),
+            container_name=container_name,
+            detach=bool(args.detach),
+            host=host,
+        )
+    except ValueError as exc:
+        print(f"radiance-omni run: error: {exc}", file=sys.stderr)
+        return 2
+
+    if not args.no_pull and not pulled_already:
+        print(f"Pulling pinned container image {image} ...", flush=True)
+        pull_rc = subprocess.call(["docker", "pull", image])
+        if pull_rc != 0:
+            _print_docker_pull_failure_hint(image, pull_rc)
+            return pull_rc
+
+    print(f"Starting Radiance Omni on http://{host}:{port} ...", flush=True)
+    if args.with_tools:
+        print(f"Bundled omni_5 tools/KB proxy starting on http://{host}:{tools_port}/v1 ...", flush=True)
+    return int(subprocess.call(docker_cmd))
+
+
+# ---------------------------------------------------------------------------
+# Argument parser & entrypoint
+# ---------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog="radiance-omni",
+        description="Zero-friction Linux CLI for Radiance Omni (.omni models, AMD ROCm & NVIDIA Blackwell).",
+    )
+    ap.add_argument("--version", action="version", version=f"radiance-omni {CLI_VERSION} (pinned engine v{PINNED_ENGINE_SEMVER})")
+    sub = ap.add_subparsers(dest="command")
+
+    # doctor
+    p_doc = sub.add_parser("doctor", help="Check OS, kernel, GPU/VRAM/driver, Docker, and disk readiness.")
+    p_doc.add_argument("--json", action="store_true", help="Output structured JSON report.")
+    p_doc.add_argument("--brief", action="store_true", help="Compact summary for quick post-install checks.")
+    p_doc.add_argument("--models-dir", default=None, help="Model cache directory to check disk space on.")
+
+    # list
+    p_list = sub.add_parser("list", help="List curated v3.1.0 .omni bundles, VRAM tiers, and highlights.")
+    p_list.add_argument("--json", action="store_true", help="Output catalog as JSON.")
+    p_list.add_argument("--models-dir", default=None, help=argparse.SUPPRESS)
+
+    # run
+    p_run = sub.add_parser("run", help="Download (with SHA-256 verification) and run a .omni model.")
+    p_run.add_argument("model", help="Short alias (e.g. muse, nemochonk, qwen3.8-27b, qwen4), org/repo:file.omni, or local .omni path.")
+    p_run.add_argument("--host", default="127.0.0.1", help="Bind address for engine & proxy (default: 127.0.0.1).")
+    p_run.add_argument("--port", type=int, default=8000, help="Radiance server port (default: 8000).")
+    p_run.add_argument("--tools-port", type=int, default=None, help="Port for --with-tools omni_5 proxy (default: port + 1).")
+    p_run.add_argument("--variant", default=None, help="Explicit model variant (e.g. 16gb, 32gb, bf16ple, fp8ple).")
+    p_run.add_argument("--tp", type=int, default=None, help="Tensor parallelism degree (1..16).")
+    p_run.add_argument("--with-tools", action="store_true", help="Also start bundled omni_5 offline KB/tool proxy in the same command.")
+    p_run.add_argument("--dry-run", action="store_true", help="Print resolved model, image, and docker command without running.")
+    p_run.add_argument("--no-pull", action="store_true", help="Skip `docker pull` before launching.")
+    p_run.add_argument("--models-dir", default=None, help="Directory for cached .omni models (default: ~/.cache/radiance-omni/models).")
+    p_run.add_argument("--backend", choices=("auto", "amd", "nvidia", "cpu"), default="auto", help="Override detected GPU backend.")
+    p_run.add_argument("--image", default=None, help="Override pinned GHCR container image.")
+    p_run.add_argument("--name", default=None, help="Docker container name (default: radiance-omni-<port>).")
+    p_run.add_argument("-d", "--detach", action="store_true", help="Run container in detached background mode.")
+    p_run.add_argument("--sha256", default=None, help="Expected 64-hex SHA-256 digest for custom HF/URL .omni artifacts.")
+    p_run.add_argument("--allow-unverified", action="store_true", help="Allow launching a custom non-catalog .omni without SHA-256 verification.")
+    p_run.add_argument("--refresh", action="store_true", help="Refresh manifest cache and atomically replace outdated same-filename .omni files.")
+    p_run.add_argument("--force", action="store_true", help="Bypass preflight doctor/VRAM fit gates.")
+    p_run.add_argument("--no-update-check", action="store_true", help="Skip quiet startup update check.")
+    p_run.add_argument("--manifest-url", default=DEFAULT_MANIFEST_URL, help=argparse.SUPPRESS)
+
+    # update
+    p_upd = sub.add_parser("update", help="Check for compatible .omni and engine updates (zero telemetry).")
+    p_upd.add_argument("--check", action="store_true", default=True, help="Check for updates without modifying models.")
+    p_upd.add_argument("--refresh", action="store_true", help="Update the local cached omni_manifest.json when compatible.")
+    p_upd.add_argument("--quiet", action="store_true", help="Stay 100%% silent unless a strictly compatible .omni update exists.")
+    p_upd.add_argument("--json", action="store_true", help="Output update status as JSON.")
+    p_upd.add_argument("--manifest-url", default=DEFAULT_MANIFEST_URL, help="Manifest JSON URL.")
+    p_upd.add_argument("--engine-version", default=PINNED_ENGINE_SEMVER, help="Override detected local engine semver.")
+    p_upd.add_argument("--container-abi", type=int, default=CONTAINER_ABI, help="Override local .omni container ABI.")
+    p_upd.add_argument("--models-dir", default=None, help="Model directory to scan for local .omni files.")
+
+    return ap
+
+
+def main(argv: Optional[Sequence[str]] = None, probe: Optional[SystemProbe] = None) -> int:
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    p = probe or SystemProbe()
+
+    if args.command == "doctor":
+        return cmd_doctor(args, p)
+    if args.command == "list":
+        return cmd_list(args, p)
+    if args.command == "run":
+        return cmd_run(args, p)
+    if args.command == "update":
+        return cmd_update(args, p)
+
+    ap.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
