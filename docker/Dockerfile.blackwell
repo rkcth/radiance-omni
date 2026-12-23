@@ -93,6 +93,8 @@ RUN --mount=type=cache,id=radiance-cuda-ccache,target=/ccache \
  && cmake --build /build ${JOBS:+-j${JOBS}} \
  && ccache -s \
  && DESTDIR=/stage cmake --install /build \
+ && rm -f /stage/opt/radiance/share/radiance/kernels/glm.so \
+          /stage/opt/radiance/share/radiance/kernels/spechub.so \
  && mkdir -p /stage/opt/radiance/share/radiance/recipes \
  && cp data/recipes/*.recipe /stage/opt/radiance/share/radiance/recipes/ \
  && elves=$(find /stage/opt/radiance -type f -exec sh -c 'head -c4 "$1" | grep -q ELF' _ {} \; -print) \
