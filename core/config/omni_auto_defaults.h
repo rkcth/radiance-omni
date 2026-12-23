@@ -24,6 +24,7 @@
 
 #include "config/omni_model_profiles.h"
 #include "gen_config.h"
+#include "mem/vram_budget.h"
 #include "rad_core.h"
 #include "rad_builder.h"   /* RadArchProbe */
 
@@ -246,6 +247,44 @@ void refresh_post_plan_defaults(const Config& cfg,
                                 int64_t final_max_ctx,
                                 ResolvedDefaults* rd,
                                 bool host_pool_reverted = false);
+
+/* Result of checking whether an omni-auto max-model-len must step down to fit exact VramFacts
+ * in Engine::plan() (before broker_->grant() or vram_budget_resolve()). */
+struct PlanRestepResult {
+    bool                   stepped        = false;
+    int64_t                old_ctx        = 0;
+    int64_t                new_ctx        = 0;
+    int64_t                new_kv_floor   = 0;
+    bool                   new_kv_streams = false;
+    std::vector<VramFacts> new_facts;
+};
+
+using PlanCandProbeFn = std::function<bool(int64_t cand,
+                                           Config* trial_cfg,
+                                           std::vector<VramFacts>* trial_facts,
+                                           int64_t* cand_kv_floor,
+                                           bool* cand_kv_streams)>;
+
+/* Pure transactional max-model-len re-step selector used by Engine::plan().
+ * Immediate O(1) no-op (returns stepped=false without invoking probe_cand) whenever:
+ *   - !model_eligible (media generators with gen_rows > 0, embedding/reranker models)
+ *   - model_n_ctx_train <= 0
+ *   - user explicitly set --max-model-len
+ *   - !cfg.omni_defaults, cfg.kv_resident > 0 (declare()-baked kv_resolve blocks),
+ *     deterministic, kld, calib, or cvec capture is active
+ *   - cur_ctx <= kMaxCtxStepFloor
+ *   - vram_budget_trial returns RAD_E_INVAL (let vram_budget_resolve report invalid flags)
+ *   - current context already fits VramBudget (and vram_budget_need <= trial_base_cfg.vram_claim
+ *     when check_fleet_need is true). */
+PlanRestepResult plan_restep_max_ctx(const Config& cfg,
+                                     int64_t model_n_ctx_train,
+                                     bool model_eligible,
+                                     bool cvec_cap,
+                                     const Config& trial_base_cfg,
+                                     const std::vector<VramFacts>& check_facts,
+                                     int64_t kv_floor,
+                                     bool check_fleet_need,
+                                     const PlanCandProbeFn& probe_cand);
 
 }  /* namespace rad::omni */
 

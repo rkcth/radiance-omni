@@ -12493,11 +12493,31 @@ void test_ktqi_phase2(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStrea
         double err = 0.0;
         if (tok_in) {
             std::vector<float> fr(y_ref.size()), fb(y_bw.size());
+            double sum_sq_diff = 0.0, sum_sq_ref = 0.0;
+            bool nonfinite = false;
             for (size_t i = 0; i < y_ref.size(); ++i) {
                 fr[i] = ktq_half_to_float(y_ref[i]);
                 fb[i] = ktq_half_to_float(y_bw[i]);
+                if (!std::isfinite(fr[i]) || !std::isfinite(fb[i])) {
+                    nonfinite = true;
+                } else {
+                    const double d = static_cast<double>(fr[i]) - static_cast<double>(fb[i]);
+                    const double r = static_cast<double>(fr[i]);
+                    sum_sq_diff += d * d;
+                    sum_sq_ref  += r * r;
+                }
             }
-            err = f32_rel_check(fr, fb, 2e-2, 5e-3);
+            /* Match BF16 down's 1e-2 abs floor for single-element FP16 quadratic silu(g)*u
+             * rounding while enforcing a strict 5e-3 RMS relative error guard across all
+             * elements so no real kernel bug can hide behind the abs floor. */
+            if (nonfinite) {
+                err = std::numeric_limits<double>::infinity();
+            } else {
+                const double elem_err  = f32_rel_check(fr, fb, 2e-2, 1e-2);
+                const double rms_rel   = std::sqrt(sum_sq_diff) / std::max(std::sqrt(sum_sq_ref), 1e-12);
+                const double rms_ratio = rms_rel / 5e-3;
+                err = std::max(elem_err, rms_ratio);
+            }
         } else {
             err = bf16_ulp_check(y_ref, y_bw, 2.0, 1e-2);
         }

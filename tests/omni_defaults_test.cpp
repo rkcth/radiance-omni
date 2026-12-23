@@ -3838,6 +3838,305 @@ TEST(v310_zeroyaml_vram_aware_ctx_seqs_and_vision_offload) {
         CHECK_EQ(j16["settings"]["vision-tower-placement"]["value"], std::string("vram"));
         CHECK_EQ(j16["settings"]["host-pool-mib"]["value"], std::string("0"));
         CHECK_EQ(j16["settings"]["max-model-len"]["value"], std::string("16384"));
+        CHECK(rd16.find("max-model-len")->reason.find("plan fallback") != std::string::npos);
+    }
+}
+
+TEST(v310_blackwell_16gb_i8_kv_plan_restep_without_vision_fallback) {
+    /* Regression test for P0 Blackwell 16 GB OOM:
+     * Qwen3.8-27B 3.50 bpw on NVIDIA Blackwell (libbw: i8 KV instead of AMD i4r, plus DFlash2
+     * kv_draft + real CUDA context/queues/arena) under --gpu-memory-mib 15360.
+     * Engine::declare()'s 1280 MiB overhead estimate keeps max-model-len=32768, which slightly
+     * overflows exact VramFacts in Engine::plan() even when vision_fell_back==false and
+     * hp_reverted==false. plan_restep_max_ctx() MUST step 32768 -> 16384 (or 8192) cleanly in
+     * BOTH Fleet mode (before broker_->grant()) and standalone mode (before vram_budget_resolve()). */
+    constexpr int64_t kMiB = 1ll << 20;
+    constexpr int64_t kGiB = 1ll << 30;
+    auto empty_env = [](const char*) -> const char* { return nullptr; };
+
+    /* 1. Resolve defaults for Qwen3.8-27B 3.50 bpw on Blackwell sm_120 under --gpu-memory-mib 15360. */
+    omni::AutoPolicyContext bw16{};
+    bw16.gpu_arch                       = "sm_120";
+    bw16.device_backend                 = "cuda";
+    bw16.model_arch                     = "qwen35";
+    bw16.model_name                     = "Qwen3.8-27B-EXL3-3.50bpw";
+    bw16.model_n_ctx_train              = 262144;
+    bw16.model_head_dim                 = 256;
+    bw16.model_gqa                      = 6;
+    bw16.tp                             = 1;
+    bw16.n_cards                        = 1;
+    bw16.min_card_vram_bytes            = 96LL * kGiB; /* RTX PRO 6000 emulating 16 GB */
+    bw16.min_card_free_vram_bytes       = 15360LL * kMiB;
+    bw16.vram_co_resident               = 0;
+    bw16.host_mem_avail_bytes           = 64LL * kGiB;
+    bw16.host_mem_usable_bytes          = 56LL * kGiB;
+    bw16.has_kv_i8_ops                  = true;
+    bw16.has_kv_i6r_ops                 = false;
+    bw16.has_kv_i4r_ops                 = false;
+    bw16.static_weight_bytes_per_card   = (int64_t)(12.40 * kGiB);
+    bw16.vision_tower_bytes_per_card    = (int64_t)(0.85 * kGiB);
+    bw16.static_weights_include_vision  = false;
+    bw16.embed_bytes_per_card           = (int64_t)(0.65 * kGiB);
+    bw16.has_dflash2                    = true;
+
+    Config cfg;
+    cfg.gpu_memory_mib                  = 15360;
+    cfg.given["--gpu-memory-mib"]       = "yaml";
+    cfg.max_seqs                        = 2;
+    cfg.given["--max-num-seqs"]         = "yaml";
+    cfg.embedding_placement             = TablePlacement::Ram;
+    cfg.embedding_placement_given       = true;
+    cfg.tower_placement                 = TablePlacement::Ram;
+    cfg.given["--vision-tower-placement"] = "yaml";
+
+    omni::ResolvedDefaults rd;
+    omni::resolve_auto_defaults(bw16, &cfg, &rd, empty_env);
+    CHECK_EQ(cfg.kv_cache_dtype, std::string("i8"));
+    CHECK_EQ(cfg.max_tok, 512);
+    CHECK_EQ(cfg.max_ctx, 32768);
+
+    /* Helper: synthetic KV bytes for Blackwell i8 KV + DFlash2 kv_draft + GDN fixed state.
+     * At 32768 tokens: kv_fixed (384 MiB) + 32768 * 48 KiB (1536 MiB) = 1920 MiB -> overflows 15360 MiB.
+     * At 16384 tokens: kv_fixed (384 MiB) + 16384 * 48 KiB (768 MiB)  = 1152 MiB -> fits 15360 MiB! */
+    constexpr int64_t kKvFixed      = 384LL * kMiB;
+    constexpr int64_t kKvBytesPerTok = 48LL * 1024LL;
+    auto fill_kv_for_ctx = [&](int64_t ctx, int64_t seqs, VramFacts* f) {
+        f->kv_fixed   = kKvFixed;
+        f->kv_one     = kKvFixed + ctx * kKvBytesPerTok;
+        f->kv_ceiling = kKvFixed + seqs * ctx * kKvBytesPerTok;
+    };
+
+    VramFacts base_f{};
+    base_f.capacity     = 96LL * kGiB;
+    base_f.free         = 96LL * kGiB - 384LL * kMiB; /* realistic CUDA context + code objects */
+    base_f.arena        = 536LL * kMiB;
+    base_f.staging      = 96LL * kMiB;
+    base_f.n_queues     = 3;
+    base_f.queue_bytes  = 48LL * kMiB;
+    base_f.statics      = 12900LL * kMiB; /* dense static weights after RAM emb + vision */
+    base_f.experts      = 0;
+    base_f.expert_floor = 0;
+    base_f.lends        = false;
+    fill_kv_for_ctx(cfg.max_ctx, cfg.max_seqs, &base_f);
+
+    int probe_calls = 0;
+    auto make_probe = [&]() -> omni::PlanCandProbeFn {
+        return [&](int64_t cand, Config* trial_cfg, std::vector<VramFacts>* trial_facts,
+                   int64_t* cand_kv_floor, bool* cand_kv_streams) -> bool {
+            ++probe_calls;
+            fill_kv_for_ctx(cand, trial_cfg->max_seqs, &(*trial_facts)[0]);
+            *cand_kv_floor   = (*trial_facts)[0].kv_one;
+            *cand_kv_streams = false;
+            return true;
+        };
+    };
+
+    /* 2. Fleet mode (pre-broker_->grant()): ask.need at 32768 exceeds 15360 MiB -> steps to 16384! */
+    {
+        Config broker_trial_cfg = cfg;
+        broker_trial_cfg.vram_claim = cfg.gpu_memory_mib * kMiB;
+        std::vector<VramFacts> on_card = { base_f };
+        int64_t need_before = 0, want_before = 0;
+        vram_budget_need(on_card, &need_before, &want_before);
+        CHECK(need_before > broker_trial_cfg.vram_claim);
+
+        probe_calls = 0;
+        const omni::PlanRestepResult r = omni::plan_restep_max_ctx(
+            cfg, bw16.model_n_ctx_train, /*model_eligible=*/true, /*cvec_cap=*/false,
+            broker_trial_cfg, on_card, on_card[0].kv_one,
+            /*check_fleet_need=*/true, make_probe());
+        REQUIRE(r.stepped);
+        CHECK_EQ(r.old_ctx, 32768);
+        CHECK_EQ(r.new_ctx, 16384);
+        CHECK_EQ(r.new_kv_floor, kKvFixed + 16384LL * kKvBytesPerTok);
+        REQUIRE_EQ(r.new_facts.size(), 1u);
+
+        int64_t need_after = 0, want_after = 0;
+        vram_budget_need(r.new_facts, &need_after, &want_after);
+        CHECK(need_after <= broker_trial_cfg.vram_claim);
+
+        Config after_cfg = broker_trial_cfg;
+        after_cfg.max_ctx = r.new_ctx;
+        VramBudget vb{};
+        REQUIRE_EQ(vram_budget_resolve(after_cfg, r.new_facts, &vb), RAD_OK);
+        CHECK(vb.kv >= r.new_kv_floor);
+
+        /* Verify refresh_post_plan_defaults() uses exact-VRAM-budget wording when !vision && !hp. */
+        omni::ResolvedDefaults rd_copy = rd;
+        omni::refresh_post_plan_defaults(after_cfg, /*vision_fell_back_to_vram=*/false,
+                                         r.new_ctx, &rd_copy, /*host_pool_reverted=*/false);
+        REQUIRE(rd_copy.find("max-model-len") != nullptr);
+        CHECK_EQ(rd_copy.find("max-model-len")->value, std::string("16384"));
+        CHECK(rd_copy.find("max-model-len")->reason.find("exact device VRAM budget") != std::string::npos);
+
+        /* Calling again after stepping MUST be an immediate O(1) no-op (0 probe calls)! */
+        probe_calls = 0;
+        const omni::PlanRestepResult r2 = omni::plan_restep_max_ctx(
+            after_cfg, bw16.model_n_ctx_train, /*model_eligible=*/true, /*cvec_cap=*/false,
+            after_cfg, r.new_facts, r.new_kv_floor,
+            /*check_fleet_need=*/true, make_probe());
+        CHECK(!r2.stepped);
+        CHECK_EQ(probe_calls, 0);
+    }
+
+    /* 3. Standalone mode (pre-vram_budget_resolve()): tighter card where 16384 still overflows -> steps to 8192! */
+    {
+        VramFacts tighter = base_f;
+        tighter.statics = 13200LL * kMiB; /* leaves ~984 MiB elastic -> 16384 (1152 MiB) overflows, 8192 (768 MiB) fits */
+        fill_kv_for_ctx(cfg.max_ctx, cfg.max_seqs, &tighter);
+
+        probe_calls = 0;
+        const omni::PlanRestepResult r = omni::plan_restep_max_ctx(
+            cfg, bw16.model_n_ctx_train, /*model_eligible=*/true, /*cvec_cap=*/false,
+            cfg, { tighter }, tighter.kv_one,
+            /*check_fleet_need=*/false, make_probe());
+        REQUIRE(r.stepped);
+        CHECK_EQ(r.old_ctx, 32768);
+        CHECK_EQ(r.new_ctx, 8192);
+        CHECK_EQ(probe_calls, 2); /* probed 16384 (still short), then 8192 (fits) */
+
+        Config after_cfg = cfg;
+        after_cfg.max_ctx = r.new_ctx;
+        VramBudget vb{};
+        REQUIRE_EQ(vram_budget_resolve(after_cfg, r.new_facts, &vb), RAD_OK);
+        CHECK(vb.kv >= r.new_kv_floor);
+    }
+
+    /* 4. Fleet 2-MiB rounding boundary guard: vram_budget_trial fits by 1 MiB, but vram_budget_need (+2 MiB)
+     *    exceeds vram_claim by 1 MiB -> check_fleet_need=true MUST step down so Fleet::grant() succeeds! */
+    {
+        VramFacts edge = base_f;
+        edge.statics = 0;
+        int64_t zero_need = 0, zero_want = 0;
+        vram_budget_need({ edge }, &zero_need, &zero_want);
+        /* Set statics so fixed + statics + kv_one == 15359 MiB (trial fits by 1 MiB, need == 15361 MiB > 15360 MiB). */
+        edge.statics = (15360LL * kMiB - zero_need) + 1LL * kMiB;
+        int64_t edge_need = 0, edge_want = 0;
+        vram_budget_need({ edge }, &edge_need, &edge_want);
+        REQUIRE_EQ(edge_need, 15361LL * kMiB);
+
+        Config claim_cfg = cfg;
+        claim_cfg.vram_claim = 15360LL * kMiB;
+        VramBudget trial_b{};
+        REQUIRE_EQ(vram_budget_trial(claim_cfg, { edge }, &trial_b), RAD_OK);
+        CHECK(trial_b.kv >= edge.kv_one); /* raw trial barely passes, but Fleet::grant() would fail! */
+
+        const omni::PlanRestepResult r = omni::plan_restep_max_ctx(
+            cfg, bw16.model_n_ctx_train, /*model_eligible=*/true, /*cvec_cap=*/false,
+            claim_cfg, { edge }, edge.kv_one,
+            /*check_fleet_need=*/true, make_probe());
+        REQUIRE(r.stepped);
+        CHECK_EQ(r.new_ctx, 16384);
+        int64_t post_need = 0, post_want = 0;
+        vram_budget_need(r.new_facts, &post_need, &post_want);
+        CHECK(post_need <= claim_cfg.vram_claim);
+    }
+
+    /* 5. O(1) no-op guards: media generators/embeddings (!model_eligible), unknown n_ctx_train,
+     *    explicit user --max-model-len, --no-omni-defaults, --kv-resident > 0, deterministic,
+     *    cvec capture, floor (8192), and invalid --gpu-memory-mib (> capacity) MUST NOT step! */
+    {
+        auto expect_noop = [&](const Config& c, bool cvec_cap,
+                               bool model_eligible = true, int64_t n_ctx_train = 262144) {
+            probe_calls = 0;
+            const omni::PlanRestepResult r = omni::plan_restep_max_ctx(
+                c, n_ctx_train, model_eligible, cvec_cap, c, { base_f }, base_f.kv_one,
+                /*check_fleet_need=*/false, make_probe());
+            CHECK(!r.stepped);
+            CHECK_EQ(probe_calls, 0);
+        };
+
+        /* Media generators (gen_rows > 0) and embedding models are NEVER re-stepped. */
+        expect_noop(cfg, false, /*model_eligible=*/false, 33600);
+        expect_noop(cfg, false, /*model_eligible=*/true,  /*n_ctx_train=*/0);
+
+        Config c_user = cfg;
+        c_user.given["--max-model-len"] = "cli";
+        expect_noop(c_user, false);
+
+        Config c_off = cfg;
+        c_off.omni_defaults = false;
+        expect_noop(c_off, false);
+
+        /* --kv-resident > 0 bakes kv_resolve blocks at declare() time; never shrink post-declare. */
+        Config c_kvres = cfg;
+        c_kvres.kv_resident = 4096;
+        expect_noop(c_kvres, false);
+
+        Config c_det = cfg;
+        c_det.deterministic = true;
+        expect_noop(c_det, false);
+
+        expect_noop(cfg, /*cvec_cap=*/true);
+
+        Config c_floor = cfg;
+        c_floor.max_ctx = omni::kMaxCtxStepFloor;
+        expect_noop(c_floor, false);
+
+        Config c_bad_mem = cfg;
+        c_bad_mem.gpu_memory_mib = 200000; /* > 96 GiB capacity -> RAD_E_INVAL */
+        expect_noop(c_bad_mem, false);
+    }
+
+    /* 6. Regression: --max-num-seqs 1 with non-MiB-aligned kv_ceiling (e.g. +4 KiB RAD_ALIGN_UNIT
+     *    so MiB-rounded kv_one > kv_ceiling by up to 1 MiB - 1 B):
+     *    - On a spacious card (96 GiB), MUST be an immediate O(1) no-op (0 probe calls, never crush to 8192!).
+     *    - On a tight card (elastic < kv_ceiling), MUST still step down cleanly! */
+    {
+        Config c1 = cfg;
+        c1.max_seqs = 1;
+        c1.max_ctx  = 131072;
+        c1.gpu_memory_mib = 0;
+        c1.given.erase("--gpu-memory-mib");
+
+        auto fill_1seq_unaligned = [&](int64_t ctx, VramFacts* f) {
+            f->kv_fixed   = 4096; /* RAD_ALIGN_UNIT -> non-MiB-aligned ceiling */
+            f->kv_ceiling = f->kv_fixed + ctx * kKvBytesPerTok;
+            f->kv_one     = ((f->kv_ceiling + kMiB - 1) / kMiB) * kMiB; /* strictly > kv_ceiling! */
+        };
+
+        VramFacts spacious = base_f;
+        fill_1seq_unaligned(c1.max_ctx, &spacious);
+        REQUIRE(spacious.kv_one > spacious.kv_ceiling);
+
+        probe_calls = 0;
+        const omni::PlanRestepResult r_ok = omni::plan_restep_max_ctx(
+            c1, bw16.model_n_ctx_train, /*model_eligible=*/true, /*cvec_cap=*/false,
+            c1, { spacious }, spacious.kv_one, /*check_fleet_need=*/false,
+            [&](int64_t cand, Config*, std::vector<VramFacts>* tf,
+                int64_t* floor_out, bool* streams_out) -> bool {
+                ++probe_calls;
+                fill_1seq_unaligned(cand, &(*tf)[0]);
+                *floor_out   = (*tf)[0].kv_one;
+                *streams_out = false;
+                return true;
+            });
+        CHECK(!r_ok.stepped);
+        CHECK_EQ(probe_calls, 0);
+
+        /* Now constrain VRAM to 15360 MiB where 131072 (6 GiB KV) overflows, 16384 (768 MiB KV) fits! */
+        Config c1_tight = c1;
+        c1_tight.gpu_memory_mib = 15360;
+        c1_tight.given["--gpu-memory-mib"] = "cli";
+        probe_calls = 0;
+        const omni::PlanRestepResult r_step = omni::plan_restep_max_ctx(
+            c1_tight, bw16.model_n_ctx_train, /*model_eligible=*/true, /*cvec_cap=*/false,
+            c1_tight, { spacious }, spacious.kv_one, /*check_fleet_need=*/false,
+            [&](int64_t cand, Config*, std::vector<VramFacts>* tf,
+                int64_t* floor_out, bool* streams_out) -> bool {
+                ++probe_calls;
+                fill_1seq_unaligned(cand, &(*tf)[0]);
+                *floor_out   = (*tf)[0].kv_one;
+                *streams_out = false;
+                return true;
+            });
+        REQUIRE(r_step.stepped);
+        CHECK_EQ(r_step.new_ctx, 16384);
+        Config c1_after = c1_tight;
+        c1_after.max_ctx = r_step.new_ctx;
+        VramBudget vb1{};
+        REQUIRE_EQ(vram_budget_resolve(c1_after, r_step.new_facts, &vb1), RAD_OK);
+        CHECK(c1_after.vram_kv_mib * kMiB >= r_step.new_kv_floor);
     }
 }
 

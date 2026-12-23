@@ -3530,12 +3530,16 @@ void refresh_post_plan_defaults(const Config& cfg,
     }
 
     if (final_max_ctx > 0) {
+        const bool placement_fallback = vision_fell_back_to_vram || host_pool_reverted;
+        const char* ctx_reason = placement_fallback
+            ? "re-stepped after plan fallback so 1-sequence KV fits beside on-card weights"
+            : "re-stepped to fit exact device VRAM budget so 1-sequence KV fits beside on-card weights";
         if (ResolvedDefault* e = find_mut("max-model-len")) {
             const std::string v = std::to_string(final_max_ctx);
             if (e->value != v) {
                 e->value             = v;
                 e->source            = DefaultSource::AutoHw;
-                e->reason            = "re-stepped after plan fallback so 1-sequence KV fits beside on-card weights";
+                e->reason            = ctx_reason;
                 e->changed_from_base = (v != e->base_value);
             }
         } else if (rd->ctx.model_n_ctx_train > 0 && final_max_ctx < rd->ctx.model_n_ctx_train) {
@@ -3545,12 +3549,93 @@ void refresh_post_plan_defaults(const Config& cfg,
             e.value             = std::to_string(final_max_ctx);
             e.source            = DefaultSource::AutoHw;
             e.opt_out_hint      = "--max-model-len " + e.base_value;
-            e.reason            = "re-stepped after plan fallback so 1-sequence KV fits beside on-card weights";
+            e.reason            = ctx_reason;
             e.changed_from_base = true;
             rd->entries.push_back(std::move(e));
         }
     }
     (void)cfg;
+}
+
+PlanRestepResult plan_restep_max_ctx(const Config& cfg,
+                                     int64_t model_n_ctx_train,
+                                     bool model_eligible,
+                                     bool cvec_cap,
+                                     const Config& trial_base_cfg,
+                                     const std::vector<VramFacts>& check_facts,
+                                     int64_t kv_floor,
+                                     bool check_fleet_need,
+                                     const PlanCandProbeFn& probe_cand) {
+    PlanRestepResult res;
+    const auto mit = cfg.given.find("--max-model-len");
+    const bool user_set_ctx =
+        (mit != cfg.given.end() && mit->second.rfind("omni-auto", 0) != 0);
+    const int64_t cur_ctx = cfg.max_ctx > 0 ? cfg.max_ctx : model_n_ctx_train;
+    res.old_ctx = cur_ctx;
+    if (!model_eligible || model_n_ctx_train <= 0 || user_set_ctx || !cfg.omni_defaults ||
+        cfg.kv_resident > 0 || cfg.deterministic || cfg.kld() || cfg.calib() || cvec_cap ||
+        cur_ctx <= kMaxCtxStepFloor || !probe_cand)
+        return res;
+
+    /* Match vram_budget.cpp's actual contract: when all experts fit (b.experts >=
+     * b.expert_ceiling), AllVram needs no slab spares and b.experts is capped at
+     * b.expert_ceiling (never falsely treated as short of expert_floor > expert_ceiling). */
+    auto experts_short = [](const VramBudget& b) -> bool {
+        if (b.expert_ceiling <= 0 || b.expert_floor <= 0) return false;
+        if (b.experts >= b.expert_ceiling) return false;
+        const int64_t req = b.lends ? b.expert_floor : std::min(b.expert_floor, b.expert_ceiling);
+        return b.experts < req;
+    };
+
+    auto eval_fit = [&](const Config& c, const std::vector<VramFacts>& vf,
+                        int64_t req_kv_floor, int* out_st) -> bool {
+        VramBudget b{};
+        const int st = vram_budget_trial(c, vf, &b);
+        if (out_st) *out_st = st;
+        if (st != RAD_OK) return false;
+        /* When max_seqs == 1 (or pure-stateful / window-capped caches), kv_ceiling can sit just
+         * below whole-MiB-rounded kv_one (e.g. +4 KiB RAD_ALIGN_UNIT -> +1 MiB). vram_budget_trial
+         * caps b.kv at b.kv_ceiling while vram_budget_resolve rounds cfg.vram_kv_mib up to cover
+         * it; clamp the trial floor to b.kv_ceiling so spacious 1-seq runs are never crushed! */
+        const int64_t kv_needed =
+            (b.kv_ceiling > 0) ? std::min(req_kv_floor, b.kv_ceiling) : req_kv_floor;
+        if (b.kv < kv_needed || experts_short(b)) return false;
+        /* In Fleet mode with explicit --gpu-memory-mib, Fleet::grant() rejects
+         * claim < ask.need where vram_budget_need() includes +2 MiB for MiB pool rounding. */
+        if (check_fleet_need && b.capacity > 0 && c.vram_claim > 0) {
+            int64_t need = 0, want = 0;
+            vram_budget_need(vf, &need, &want);
+            if (need > c.vram_claim) return false;
+        }
+        return true;
+    };
+
+    int tst = RAD_OK;
+    const bool already_fits = eval_fit(trial_base_cfg, check_facts, kv_floor, &tst);
+    if (tst == RAD_E_INVAL || already_fits) return res;
+
+    static constexpr int64_t kStepLadder[] = { 131072, 65536, 32768, 16384, 8192 };
+    for (int64_t cand : kStepLadder) {
+        if (cand >= cur_ctx) continue;
+        std::vector<VramFacts> trial_check = check_facts;
+        int64_t cand_kv_floor = 0;
+        bool cand_kv_streams = false;
+        Config trial_cfg = trial_base_cfg;
+        trial_cfg.max_ctx = cand;
+        if (!probe_cand(cand, &trial_cfg, &trial_check, &cand_kv_floor, &cand_kv_streams))
+            continue;
+        int cst = RAD_OK;
+        const bool fits = eval_fit(trial_cfg, trial_check, cand_kv_floor, &cst);
+        if (fits || cand == kMaxCtxStepFloor) {
+            res.stepped        = true;
+            res.new_ctx        = cand;
+            res.new_kv_floor   = cand_kv_floor;
+            res.new_kv_streams = cand_kv_streams;
+            res.new_facts      = std::move(trial_check);
+            return res;
+        }
+    }
+    return res;
 }
 
 const ResolvedDefault* ResolvedDefaults::find(const std::string& key) const {

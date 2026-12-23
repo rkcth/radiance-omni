@@ -4753,89 +4753,80 @@ int Engine::plan() {
                                             : expert_vram_floor(wfs[i], eff_room);
             }
         };
-        /* Match vram_budget.cpp's actual contract: when all experts fit (b.experts >=
-         * b.expert_ceiling), AllVram needs no slab spares and b.experts is capped at
-         * b.expert_ceiling (never falsely treated as short of expert_floor > expert_ceiling). */
-        auto experts_short = [](const VramBudget& b) -> bool {
-            if (b.expert_ceiling <= 0 || b.expert_floor <= 0) return false;
-            if (b.experts >= b.expert_ceiling) return false;
-            const int64_t req = b.lends ? b.expert_floor : std::min(b.expert_floor, b.expert_ceiling);
-            return b.experts < req;
-        };
-        /* Transactional max-model-len re-step helper: invoked when an omni-auto vision-tower RAM
-         * offload (or fleet host-pool spill) falls back, ensuring 1-sequence KV fits beside the
-         * actual on-card statics before broker_->grant() or vram_budget_resolve(). */
+        /* Transactional max-model-len re-step helper: verifies omni-auto max-model-len fits
+         * exact on-card VramFacts before broker_->grant() or vram_budget_resolve() (whether due
+         * to tighter real device/KV/DFlash2 overhead than declare()'s estimate or a plan placement
+         * fallback). Immediate O(1) no-op whenever user set --max-model-len, omni-defaults is off,
+         * or cur_ctx already fits. */
         auto maybe_restep_max_ctx = [&](const Config& trial_base_cfg,
                                         const std::vector<VramFacts>& check_facts,
-                                        bool vision_reverted, bool hp_reverted) {
-            const auto mit = cfg_.given.find("--max-model-len");
-            const bool user_set_ctx =
-                (mit != cfg_.given.end() && mit->second.rfind("omni-auto", 0) != 0);
+                                        bool vision_reverted, bool hp_reverted,
+                                        bool check_fleet_need) -> bool {
             const char* cap_env = std::getenv("RADIANCE_CVEC_CAPTURE_FILE");
             const bool cvec_cap = (cap_env && cap_env[0] != '\0');
-            const int64_t cur_ctx = cfg_.max_ctx > 0 ? cfg_.max_ctx : meta_.n_ctx_train;
-            if (user_set_ctx || !cfg_.omni_defaults || cfg_.deterministic || cfg_.kld() ||
-                cfg_.calib() || cvec_cap || cur_ctx <= rad::omni::kMaxCtxStepFloor)
-                return;
-            VramBudget tb{};
-            const int tst = vram_budget_trial(trial_base_cfg, check_facts, &tb);
-            const bool need_restep =
-                (tst != RAD_OK) || (tb.kv < kv_floor) || experts_short(tb);
-            if (!need_restep) return;
-            static constexpr int64_t kStepLadder[] = { 131072, 65536, 32768, 16384, 8192 };
-            const int64_t MiB = 1ll << 20;
-            for (int64_t cand : kStepLadder) {
-                if (cand >= cur_ctx) continue;
-                std::vector<VramFacts> trial_check = check_facts;
-                int64_t cand_kv_floor = 0;
-                bool probe_ok = true;
-                Config trial_cfg = trial_base_cfg;
-                trial_cfg.max_ctx = cand;
-                for (size_t ri = 0; ri < ranks_.size(); ++ri) {
-                    KVManager kp;
-                    kp.set_drafter_window_snapshot(drafter_window_snap(ranks_[ri]->program));
-                    if (declare_ring_windows(kp, ranks_[ri]->program) != RAD_OK ||
-                        kp.plan_groups(ranks_[ri]->program.kv_groups, trial_cfg) != RAD_OK ||
-                        kvstream_cap_probe(kp, trial_cfg, ranks_[ri]->program, cand) != RAD_OK) {
-                        probe_ok = false;
-                        break;
-                    }
-                    trial_check[ri].kv_ceiling = kp.ceiling(cand);
-                    trial_check[ri].kv_fixed   = kp.fixed_bytes();
-                    const int64_t need =
-                        kp.pool_mib_for_tokens(cand, (trial_check[ri].kv_ceiling + MiB - 1) / MiB);
-                    if (need < 0 && trial_check[ri].kv_ceiling > 0) {
-                        probe_ok = false;
-                        break;
-                    }
-                    trial_check[ri].kv_one = need >= 0 ? need * MiB : 0;
-                    cand_kv_floor = std::max(cand_kv_floor, trial_check[ri].kv_one);
-                }
-                if (!probe_ok) continue;
-                VramBudget ctb{};
-                const int cst = vram_budget_trial(trial_cfg, trial_check, &ctb);
-                const bool fits =
-                    (cst == RAD_OK) && (ctb.kv >= cand_kv_floor) && !experts_short(ctb);
-                if (fits || cand == rad::omni::kMaxCtxStepFloor) {
-                    RAD_INFO("omni-defaults: re-stepped --max-model-len %lld -> %lld after "
-                             "plan placement fallback",
-                             (long long)cur_ctx, (long long)cand);
-                    cfg_.max_ctx = cand;
-                    cfg_.kv_streams = trial_cfg.kv_streams;
-                    cfg_.given["--max-model-len"] = "omni-auto (hw-vram)";
-                    for (size_t ri = 0; ri < facts.size(); ++ri) {
-                        facts[ri].kv_ceiling = trial_check[ri].kv_ceiling;
-                        facts[ri].kv_fixed   = trial_check[ri].kv_fixed;
-                        facts[ri].kv_one     = trial_check[ri].kv_one;
-                    }
-                    kv_floor = cand_kv_floor;
-                    decide("--max-model-len", std::to_string(cand),
-                           "omni-auto [auto-hw]: re-stepped after plan placement fallback");
-                    rad::omni::refresh_post_plan_defaults(cfg_, vision_reverted, cand,
-                                                          &resolved_defaults_, hp_reverted);
+            bool model_eligible =
+                (arch_probe_.gen_rows <= 0) && !is_embedding_model_meta(meta_);
+            for (const auto& r : ranks_) {
+                if (!r) continue;
+                if (r->program.is_generator() || r->program.is_audio_generator() ||
+                    r->program.is_video_generator() || r->program.is_image_filter() ||
+                    r->program.is_restoration() || r->program.is_shape_generator()) {
+                    model_eligible = false;
                     break;
                 }
             }
+            const int64_t MiB = 1ll << 20;
+            const rad::omni::PlanRestepResult r = rad::omni::plan_restep_max_ctx(
+                cfg_, meta_.n_ctx_train, model_eligible, cvec_cap, trial_base_cfg, check_facts,
+                kv_floor, check_fleet_need,
+                [&](int64_t cand, Config* trial_cfg, std::vector<VramFacts>* trial_check,
+                    int64_t* cand_kv_floor, bool* cand_kv_streams) -> bool {
+                    int64_t floor_max = 0;
+                    bool any_streams = false;
+                    for (size_t ri = 0; ri < ranks_.size() && ri < trial_check->size(); ++ri) {
+                        KVManager kp;
+                        kp.set_drafter_window_snapshot(drafter_window_snap(ranks_[ri]->program));
+                        if (declare_ring_windows(kp, ranks_[ri]->program) != RAD_OK ||
+                            kp.plan_groups(ranks_[ri]->program.kv_groups, *trial_cfg) != RAD_OK ||
+                            kvstream_cap_probe(kp, *trial_cfg, ranks_[ri]->program, cand) != RAD_OK) {
+                            return false;
+                        }
+                        any_streams = any_streams || trial_cfg->kv_streams;
+                        (*trial_check)[ri].kv_ceiling = kp.ceiling(cand);
+                        (*trial_check)[ri].kv_fixed   = kp.fixed_bytes();
+                        const int64_t need = kp.pool_mib_for_tokens(
+                            cand, ((*trial_check)[ri].kv_ceiling + MiB - 1) / MiB);
+                        if (need < 0 && (*trial_check)[ri].kv_ceiling > 0) return false;
+                        (*trial_check)[ri].kv_one = need >= 0 ? need * MiB : 0;
+                        floor_max = std::max(floor_max, (*trial_check)[ri].kv_one);
+                    }
+                    trial_cfg->kv_streams = any_streams;
+                    *cand_kv_floor        = floor_max;
+                    *cand_kv_streams      = any_streams;
+                    return true;
+                });
+            if (!r.stepped) return false;
+            const bool placement_fallback = vision_reverted || hp_reverted;
+            RAD_INFO("omni-defaults: re-stepped --max-model-len %lld -> %lld %s",
+                     (long long)r.old_ctx, (long long)r.new_ctx,
+                     placement_fallback ? "after plan placement fallback"
+                                        : "to fit exact device VRAM budget");
+            cfg_.max_ctx = r.new_ctx;
+            cfg_.kv_streams = r.new_kv_streams;
+            cfg_.given["--max-model-len"] = "omni-auto (hw-vram)";
+            for (size_t ri = 0; ri < facts.size() && ri < r.new_facts.size(); ++ri) {
+                facts[ri].kv_ceiling = r.new_facts[ri].kv_ceiling;
+                facts[ri].kv_fixed   = r.new_facts[ri].kv_fixed;
+                facts[ri].kv_one     = r.new_facts[ri].kv_one;
+            }
+            kv_floor = r.new_kv_floor;
+            decide("--max-model-len", std::to_string(r.new_ctx),
+                   placement_fallback
+                       ? "omni-auto [auto-hw]: re-stepped after plan placement fallback"
+                       : "omni-auto [auto-hw]: re-stepped to fit exact device VRAM budget");
+            rad::omni::refresh_post_plan_defaults(cfg_, vision_reverted, r.new_ctx,
+                                                  &resolved_defaults_, hp_reverted);
+            return true;
         };
 #endif
         if (broker_) {
@@ -4943,14 +4934,17 @@ int Engine::plan() {
                     on_card[i].statics -= tower_pin_bytes(wfs[i], emb_at);
             }
 #ifdef RAD_OMNI_ONLY
-            /* Re-step omni-auto max-model-len BEFORE broker_->grant() if broker fallback returned
-             * the vision tower or host spill pool back onto the card. Evaluate against the post-
-             * eviction VRAM budget the fleet will grant (not stale pre-eviction free VRAM). */
-            if (broker_reverted_vision_any || broker_reverted_hp_any) {
+            /* Always check omni-auto max-model-len against exact on-card VramFacts BEFORE
+             * broker_->grant() (whether declare()'s overhead estimate slightly undercounted
+             * real CUDA/i8-KV/DFlash2/arena bytes or a broker fallback moved tables back onto
+             * the card). Evaluate against the post-eviction VRAM budget the fleet will grant
+             * (not stale pre-eviction free VRAM). */
+            {
                 const int64_t MiB = 1ll << 20;
                 Config broker_trial_cfg = cfg_;
                 std::vector<VramFacts> broker_trial_facts = on_card;
-                if (cfg_.gpu_memory_mib > 0) {
+                const bool explicit_gpu_mem = (cfg_.gpu_memory_mib > 0);
+                if (explicit_gpu_mem) {
                     broker_trial_cfg.vram_claim = cfg_.gpu_memory_mib * MiB;
                     for (VramFacts& f : broker_trial_facts)
                         f.free = std::max(f.free, broker_trial_cfg.vram_claim);
@@ -4958,12 +4952,14 @@ int Engine::plan() {
                     for (VramFacts& f : broker_trial_facts)
                         if (f.capacity > 0) f.free = f.capacity;
                 }
-                maybe_restep_max_ctx(broker_trial_cfg, broker_trial_facts,
-                                     broker_reverted_vision_any, broker_reverted_hp_any);
-                for (size_t i = 0; i < on_card.size(); ++i) {
-                    on_card[i].kv_ceiling = facts[i].kv_ceiling;
-                    on_card[i].kv_fixed   = facts[i].kv_fixed;
-                    on_card[i].kv_one     = facts[i].kv_one;
+                if (maybe_restep_max_ctx(broker_trial_cfg, broker_trial_facts,
+                                         broker_reverted_vision_any, broker_reverted_hp_any,
+                                         /*check_fleet_need=*/explicit_gpu_mem)) {
+                    for (size_t i = 0; i < on_card.size(); ++i) {
+                        on_card[i].kv_ceiling = facts[i].kv_ceiling;
+                        on_card[i].kv_fixed   = facts[i].kv_fixed;
+                        on_card[i].kv_one     = facts[i].kv_one;
+                    }
                 }
             }
 #endif
@@ -5068,14 +5064,37 @@ int Engine::plan() {
             for (size_t i = 0; i < facts.size(); ++i)
                 facts[i].statics -= tower_pin_bytes(wfs[i], cfg_.embedding_resolved);
 #ifdef RAD_OMNI_ONLY
-        /* If an omni-auto vision-tower RAM offload or fleet host-pool spill fell back, re-check
-         * 1-sequence fit against the real on-card statics & granted claim and step cfg_.max_ctx
-         * down transactionally before vram_budget_resolve(). */
+        /* Always check omni-auto max-model-len against exact final VramFacts before
+         * vram_budget_resolve() so real device context/KV/DFlash2/arena overhead (or any
+         * vision-tower / host-pool fallback) steps cfg_.max_ctx down transactionally instead
+         * of failing OOM. Immediate O(1) no-op when user set --max-model-len or cur_ctx fits. */
         const bool vision_fell_back = (tower_was_omni_ram && cfg_.tower_resolved == TablePlacement::Vram);
-        if (vision_fell_back || broker_reverted_vision_any || broker_reverted_hp_any) {
-            maybe_restep_max_ctx(cfg_, facts,
+        if (maybe_restep_max_ctx(cfg_, facts,
                                  vision_fell_back || broker_reverted_vision_any,
-                                 broker_reverted_hp_any);
+                                 broker_reverted_hp_any,
+                                 /*check_fleet_need=*/false) &&
+            broker_ && cfg_.kv_reserve > 0) {
+            /* Keep Fleet VMem flex KV reservation consistent with the re-stepped context. */
+            int64_t kv_fixed = 0, kv_ceiling = 0;
+            for (const VramFacts& f : facts) {
+                kv_fixed   = std::max(kv_fixed, f.kv_fixed);
+                kv_ceiling = std::max(kv_ceiling, f.kv_ceiling);
+            }
+            const int64_t eff_ctx = cfg_.max_ctx ? cfg_.max_ctx : meta_.n_ctx_train;
+            const int64_t max_tokens = (eff_ctx > 0 && cfg_.max_seqs > INT64_MAX / eff_ctx)
+                                           ? INT64_MAX
+                                           : (int64_t)cfg_.max_seqs * eff_ctx;
+            const int64_t fmax = broker_->flex_kv_max_tokens();
+            if (fmax != 0 && max_tokens > 0 && kv_ceiling > kv_fixed) {
+                const int64_t t = fmax < 0 ? max_tokens : std::min(fmax, max_tokens);
+                cfg_.kv_reserve = kv_fixed +
+                                  (int64_t)((double)(kv_ceiling - kv_fixed) * (double)t /
+                                            (double)max_tokens) +
+                                  ((int64_t)64 << 20);
+                decide("kv flex", humanb(cfg_.kv_reserve),
+                       fmt("the cache may grow to %lld tokens into memory no model holds",
+                           (long long)t));
+            }
         }
 #else
         (void)tower_was_omni_ram;
