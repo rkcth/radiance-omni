@@ -1000,4 +1000,232 @@ TEST(mistrallarge5_hats_cast_v3_and_fusion_guards) {
     }
 }
 
+TEST(dflash2_tlwu_probe_taps_head_modes_and_causal_depth) {
+    auto make_df2 = [](bool strip_mtp) {
+        Chonk f;
+        if (strip_mtp) {
+            f.kv.set("mtp.n_layers", "0");
+            f.kv.set("mtp.depth", "0");
+        }
+        f.kv.set("draft.architectures", "DFlash2DraftModel");
+        f.kv.set("draft.num_hidden_layers", "5");
+        f.kv.set("draft.hidden_size", "3072");
+        f.kv.set("draft.intermediate_size", "6144");
+        f.kv.set("draft.num_attention_heads", "16");
+        f.kv.set("draft.num_key_value_heads", "2");
+        f.kv.set("draft.head_dim", "128");
+        f.kv.set("draft.sliding_window", "2048");
+        f.kv.set("draft.use_sliding_window", "1");
+        f.kv.set("draft.layer_types",
+                 "sliding_attention,sliding_attention,sliding_attention,sliding_attention,sliding_attention");
+        f.kv.set("draft.is_causal", "1");
+        f.kv.set("draft.rms_norm_eps", "1e-6");
+        f.kv.set("draft.rope_theta", "10000.0");
+        f.kv.set("draft.dflash_config.block_size", "16");
+        f.kv.set("draft.dflash_config.mask_token_id", "999");
+        f.kv.set("draft.dflash_config.conv_kernel_size", "2");
+        f.kv.set("draft.dflash_config.conv_group_size", "16");
+        f.kv.set("draft.dflash_config.selector_rank", "256");
+        f.kv.set("draft.dflash_config.selector_top_k", "32");
+        f.kv.set("draft.dflash_config.tap_mode", "readout");
+        /* 9-sublayer fixture `M-M*EMEM-`: mixers at 0, 2, 3, 5, 7; final readout = 9. */
+        f.kv.set("draft.dflash_config.target_layer_ids", "3,5,9");
+        return f;
+    };
+
+    /* 1. probe(): DFlash2 sets draft_depth=15, draft_depth_fixed=1, tree_pays=0; MTP stays unfixed. */
+    {
+        Chonk f_df = make_df2(true);
+        RadArchProbe p{};
+        REQUIRE_EQ(mistrallarge5::probe(f_df.meta(), &p), RAD_OK);
+        CHECK_EQ(p.draft_depth, 15);
+        CHECK_EQ(p.draft_depth_fixed, 1);
+        CHECK_EQ(p.tree_pays, 0);
+
+        Chonk f_mtp;
+        RadArchProbe pm{};
+        REQUIRE_EQ(mistrallarge5::probe(f_mtp.meta(), &pm), RAD_OK);
+        CHECK_EQ(pm.draft_depth, 3);
+        CHECK_EQ(pm.draft_depth_fixed, 0);
+    }
+
+    auto i8h_enc = []() {
+        RadEncoding e{};
+        rad_enc_clear(&e);
+        rad_enc_copy_str(e.scheme, "affine");
+        rad_enc_copy_str(e.transform, "fwht128");
+        rad_enc_add_plane(&e, "codes", RAD_I8, 1, 1);
+        rad_enc_add_plane(&e, "scale", RAD_BF16, 1, 128);
+        return e;
+    };
+    auto i8_head_enc = []() {
+        RadEncoding e{};
+        rad_enc_clear(&e);
+        rad_enc_copy_str(e.scheme, "affine");
+        rad_enc_add_plane(&e, "codes", RAD_I8, 1, 1);
+        rad_enc_add_plane(&e, "scale", RAD_BF16, 1, 128);
+        return e;
+    };
+    auto u2_head_enc = []() {
+        RadEncoding e{};
+        rad_enc_clear(&e);
+        rad_enc_copy_str(e.scheme, "affine");
+        rad_enc_add_plane(&e, "codes", RAD_U2, 1, 1);
+        rad_enc_add_plane(&e, "scale", RAD_F16, 1, 128);
+        rad_enc_add_plane(&e, "zero", RAD_U8, 1, 128);
+        return e;
+    };
+
+    auto set_encs = [&](RadBuilder& b, bool with_u2_draft_head) {
+        const RadEncoding i8h = i8h_enc();
+        const RadEncoding i8_lm = i8_head_enc();
+        const RadEncoding u2 = u2_head_enc();
+        const RadEncoding exps = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
+        b.encs = {
+            { "ffn_gate_up_exps", exps }, { "ffn_down_exps", exps },
+            { "gdp_in.weight", i8h }, { "gdp_out.weight", i8h },
+            { "attn_qkv.weight", i8h }, { "attn_output.weight", i8h },
+            { "attn_idx_wq_b.weight", i8h },
+            { "ffn_up.weight", i8h }, { "ffn_down.weight", i8h },
+            { "ffn_latent_in.weight", i8h }, { "ffn_latent_out.weight", i8h },
+            { "ffn_up_shexp.weight", i8h }, { "ffn_down_shexp.weight", i8h },
+            { "dflash.fc.weight", i8h },
+            { "dflash.blk.", i8h },
+            { "output.weight", i8_lm },
+        };
+        if (with_u2_draft_head) b.encs.push_back({ "dflash.draft_head.weight", u2 });
+        b.encs.push_back({ "", rad_enc_plain(RAD_BF16) });
+    };
+
+    /* 2. Target-only load (max_spec=0) of an MTP-stripped DFlash2 container succeeds cleanly. */
+    {
+        Chonk f = make_df2(true);
+        RadBuilder b;
+        set_encs(b, false);
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.max_spec = 0;
+        ctx.kv_dtype = RAD_F8E4M3;
+        REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+        const auto& m = *mistrallarge5::models[0];
+        CHECK(!m.have_df && !m.have_mtp);
+    }
+
+    /* 3. Mode A (U2 + rerank) and Mode B (shared w_thead, F32 dlog) at d=15 and causal d=7,
+     *    TP1 and TP2, with fp8 trunk KV verifying draft KV is strictly RAD_KV_WINDOW + RAD_BF16,
+     *    and verifying b_dfsrc per-tap declaration order (no arena aliasing). */
+    for (bool u2_mode : { true, false }) {
+        for (int max_spec : { 15, 7 }) {
+            for (int world : { 1, 2 }) {
+                Chonk f = make_df2(true);
+                RadBuilder b;
+                set_encs(b, u2_mode);
+                RadBuildCtx ctx = build_ctx(0, world);
+                ctx.max_spec = max_spec;
+                ctx.kv_dtype = RAD_F8E4M3;
+                ctx.draft_coupling = 1;
+                REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+                const auto& m = *mistrallarge5::models[0];
+                CHECK(m.have_df && !m.have_mtp);
+                CHECK_EQ(m.df.cfg.block, (int64_t)(max_spec + 1));
+                CHECK_EQ(m.df.cfg.causal, 1);
+                CHECK_EQ(m.df.cfg.window, 2048ll);
+                CHECK(std::strcmp(m.df.g.kv_dtype, "bf16") == 0);
+                if (u2_mode) {
+                    CHECK(m.df.w_thead == 0);
+                    CHECK(m.df.w_lm == m.head);
+                } else {
+                    CHECK(m.df.w_thead == m.head);
+                    CHECK(m.df.w_lm == 0);
+                }
+                /* Verify KV group for draft is RAD_KV_WINDOW + RAD_BF16 despite fp8 trunk KV. */
+                REQUIRE(m.kv_draft > 0 && m.kv_draft <= (rad_kvgroup)b.kv_groups.size());
+                const auto& kg = b.kv_groups[(size_t)(m.kv_draft - 1)];
+                CHECK_EQ(kg.d.kind, (int)RAD_KV_WINDOW);
+                CHECK_EQ(kg.d.dtype, (uint32_t)RAD_BF16);
+                CHECK_EQ(kg.d.window, 2048ll);
+
+                /* Verify per-tap ops live in execution order before head_op and df.op_qsrc. */
+                CHECK(m.layers[2].op_tap > 0);      /* sublayer 3 = block 2 (*) */
+                CHECK(m.layers[3].op_tap > 0);      /* sublayer 5 = block 3 (M) */
+                CHECK(m.op_tap_final > 0);          /* sublayer 9 = final readout */
+                CHECK(m.layers[2].op_tap < m.layers[3].op_tap);
+                CHECK(m.layers[3].op_tap < m.op_tap_final);
+                CHECK(m.op_tap_final < m.head_op);
+                CHECK(m.head_op < m.df.op_qsrc);
+
+                /* Step trunk, context pass (-1), and query pass (+1) for 2 sequences. */
+                auto pk_trunk = kit(b, { 1, 1 }, { 4 });
+                auto pk_ctx = kit(b, { 1, 1 }, { 4 });
+                pk_ctx->b.draft_pass = -1;
+                auto pk_qry = kit(b, {}, { max_spec + 1, max_spec + 1 });
+                pk_qry->b.draft_pass = 1;
+                pk_qry->b.n_out = 2 * max_spec;
+                auto v = run_passes(b, mistrallarge5::step,
+                                    { pk_trunk.get(), pk_ctx.get(), pk_qry.get() }, 0, world);
+                CHECK_PASSES(b, v);
+            }
+        }
+    }
+
+    /* 4. Refusal checks: unsupported tap_mode and non-mixer target_layer_id. */
+    {
+        Chonk f = make_df2(true);
+        f.kv.set("draft.dflash_config.tap_mode", "block_readout");
+        RadBuilder b;
+        set_encs(b, false);
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.max_spec = 15;
+        CHECK_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_E_UNSUPPORTED);
+    }
+    {
+        Chonk f = make_df2(true);
+        f.kv.set("draft.dflash_config.target_layer_ids", "1,9"); /* 1 is '-' FFN, not a mixer */
+        RadBuilder b;
+        set_encs(b, false);
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.max_spec = 15;
+        CHECK_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_E_UNSUPPORTED);
+    }
+
+    /* 5. Multimodal Pixtral + DFlash2: vision tower layer groups (n_sub + 1 .. + vis_layers - 1)
+     *    and DFlash2 layer groups (n_sub + 1 + vis_layers ..) MUST be strictly disjoint so
+     *    --vision-tower-placement ram never merges vision and drafter weights into shared MoveUnits. */
+    {
+        Chonk f = make_df2(true);
+        f.kv.set("vision_encoder.mm_projector_id", "patch_merge");
+        f.kv.set("vision_encoder.add_pre_mm_projector_layer_norm", "1");
+        f.kv.set("vision_encoder.adapter_bias", "0");
+        f.kv.set("vision_encoder.num_channels", "3");
+        f.kv.set("vision_encoder.hidden_size", "1024");
+        f.kv.set("vision_encoder.intermediate_size", "4096");
+        f.kv.set("vision_encoder.num_attention_heads", "16");
+        f.kv.set("vision_encoder.num_hidden_layers", "4");
+        f.kv.set("vision_encoder.patch_size", "14");
+        f.kv.set("vision_encoder.image_size", "1540");
+        f.kv.set("vision_encoder.spatial_merge_size", "2");
+        f.kv.set("vision_encoder.rope_theta", "10000");
+        f.kv.set("vision_encoder.norm_eps", "1e-5");
+        RadBuilder b;
+        set_encs(b, true);
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.max_spec = 15;
+        ctx.max_enc_patches = 64;
+        REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+        std::set<int32_t> vis_layers, df_layers;
+        int dh_maps = 0;
+        for (const RecWeight& w : b.weights) {
+            if (w.name.rfind("v.blk.", 0) == 0 && w.d.group.layer >= 0)
+                vis_layers.insert(w.d.group.layer);
+            if (w.name.rfind("dflash.blk.", 0) == 0 && w.d.group.layer >= 0)
+                df_layers.insert(w.d.group.layer);
+        }
+        for (const RecMap& mp : b.maps)
+            if (mp.declared == "dflash.draft_head.weight") ++dh_maps;
+        CHECK(!vis_layers.empty());
+        CHECK(!df_layers.empty());
+        for (int32_t vl : vis_layers) CHECK(df_layers.count(vl) == 0);
+        CHECK_EQ(dh_maps, 1);
+    }
+}
+
 RAD_TEST_MAIN()

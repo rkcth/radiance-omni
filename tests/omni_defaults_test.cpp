@@ -2861,6 +2861,40 @@ TEST(v310_museglimmer_and_nemochonk_verified_profiles) {
         omni::resolve_auto_defaults(ctx, &c_cap, &rd_cap,
                                     map_env({ { "RADIANCE_CVEC_CAPTURE_FILE", "/tmp/cap.bin" } }));
         CHECK_EQ(c_cap.kv_cache_dtype, std::string("bf16"));
+
+        /* 5b. NemoChonk DFlash2 vs MTP-3 draft defaults:
+         *     - MTP-3 (has_dflash2 == false) keeps draft-coupling=off, draft-verify=token.
+         *     - DFlash2 (has_dflash2 == true, draft_depth=15, couple ops ready) auto-enables
+         *       lossless --draft-coupling on + --draft-verify block, respecting opt-outs. */
+        CHECK(!c_fp8.draft_coupling);
+        CHECK(!c_fp8.draft_verify_block);
+
+        auto df2_ctx = make_nemochonk_ctx("mistrallarge5");
+        df2_ctx.has_dflash2 = true;
+        df2_ctx.has_dflash_couple_ops = true;
+        df2_ctx.probe.draft_depth = 15;
+        df2_ctx.probe.draft_depth_fixed = 1;
+        df2_ctx.probe.tree_pays = 0;
+
+        Config c_df2;
+        REQUIRE_EQ(parse_cli({}, &c_df2), RAD_OK);
+        omni::ResolvedDefaults rd_df2;
+        omni::resolve_auto_defaults(df2_ctx, &c_df2, &rd_df2, empty_env);
+        CHECK(c_df2.draft_coupling);
+        CHECK(c_df2.draft_verify_block);
+        REQUIRE(rd_df2.find("draft-coupling") != nullptr);
+        CHECK_EQ(rd_df2.find("draft-coupling")->source, omni::DefaultSource::AutoModel);
+        REQUIRE(rd_df2.find("draft-verify") != nullptr);
+        CHECK_EQ(rd_df2.find("draft-verify")->value, std::string("block"));
+        CHECK_EQ(rd_df2.find("draft-verify")->source, omni::DefaultSource::AutoModel);
+
+        /* Opt-out via --draft-verify token keeps draft-coupling off and verify=token. */
+        Config c_df2_tok;
+        REQUIRE_EQ(parse_cli({ "--draft-verify", "token" }, &c_df2_tok), RAD_OK);
+        omni::ResolvedDefaults rd_df2_tok;
+        omni::resolve_auto_defaults(df2_ctx, &c_df2_tok, &rd_df2_tok, empty_env);
+        CHECK(!c_df2_tok.draft_verify_block);
+        CHECK(!c_df2_tok.draft_coupling);
     }
 
     /* 6. Token-fallback safety: unknown arch_id MUST NEVER match VerifiedI8/VerifiedFp8/MuseBlockVerify! */

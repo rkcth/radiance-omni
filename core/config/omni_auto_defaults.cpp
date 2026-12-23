@@ -1646,11 +1646,14 @@ void resolve_qwen4_dflash2(const ModelDefaultProfile* profile,
                 !(user_coupling && !cfg->draft_coupling) &&
                 user_verify && cfg->draft_verify_block;
 
+            const std::string p_tag = profile->profile_id + " DFlash2";
+            const std::string p_name = profile->display_name + " DFlash2";
+
             if (muse_auto_apply) {
                 cfg->draft_coupling = true;
-                cfg->given["--draft-coupling"] = "omni-auto (museglimmer-1.5 DFlash2)";
+                cfg->given["--draft-coupling"] = "omni-auto (" + p_tag + ")";
                 cfg->draft_verify_block = true;
-                cfg->given["--draft-verify"] = "omni-auto (museglimmer-1.5 DFlash2)";
+                cfg->given["--draft-verify"] = "omni-auto (" + p_tag + ")";
             }
 
             /* 1. draft-coupling */
@@ -1673,13 +1676,13 @@ void resolve_qwen4_dflash2(const ModelDefaultProfile* profile,
                                               ? DefaultSource::LegacyOptinIgnored
                                               : DefaultSource::UserOverride;
                     e.reason            = (muse_policy_active && muse_user_matches_auto)
-                                              ? "matches Muse Glimmer 1.5 DFlash2 lossless coupled block-verify default"
+                                              ? ("matches " + p_name + " lossless coupled block-verify default")
                                               : "explicitly enabled by user";
                     e.changed_from_base = true;
                 } else if (muse_auto_apply) {
                     e.value             = "on";
                     e.source            = DefaultSource::AutoModel;
-                    e.reason            = "Muse Glimmer 1.5 DFlash2 lossless coupled block verify (+15.0% overall / +17.5% code, 4.172 tok/step)";
+                    e.reason            = p_name + " lossless coupled block verify";
                     e.changed_from_base = true;
                 } else if (cfg->draft_coupling) {
                     e.value             = "on";
@@ -1687,7 +1690,7 @@ void resolve_qwen4_dflash2(const ModelDefaultProfile* profile,
                                               ? DefaultSource::LegacyOptinIgnored
                                               : DefaultSource::UserOverride;
                     e.reason            = (muse_policy_active && muse_user_matches_auto)
-                                              ? "matches Muse Glimmer 1.5 DFlash2 lossless coupled block-verify default"
+                                              ? ("matches " + p_name + " lossless coupled block-verify default")
                                               : "implied by user --draft-verify / --draft-depth adaptive / --spec-online-estimator on";
                     e.changed_from_base = true;
                 } else if (master_disabled && !mode_blocks_block_verify && !muse_user_blocks) {
@@ -1723,7 +1726,7 @@ void resolve_qwen4_dflash2(const ModelDefaultProfile* profile,
                                               ? DefaultSource::LegacyOptinIgnored
                                               : DefaultSource::UserOverride;
                     e.reason            = (muse_policy_active && muse_user_matches_auto)
-                                              ? "matches Muse Glimmer 1.5 DFlash2 lossless block-verify default (+15.0% overall / +17.5% code)"
+                                              ? ("matches " + p_name + " lossless block-verify default")
                                               : "explicitly enabled by user";
                     e.changed_from_base = true;
                 } else if (user_verify && cfg->draft_verify_traversal) {
@@ -1736,13 +1739,13 @@ void resolve_qwen4_dflash2(const ModelDefaultProfile* profile,
                     e.source            = muse_policy_active ? DefaultSource::OptOut
                                                              : DefaultSource::LegacyOptinIgnored;
                     e.reason            = muse_policy_active
-                                              ? "explicitly opted out of Muse Glimmer 1.5 block verify (--draft-verify token)"
+                                              ? ("explicitly opted out of " + p_name + " block verify (--draft-verify token)")
                                               : "matches base token verify default";
                     e.changed_from_base = false;
                 } else if (muse_auto_apply) {
                     e.value             = "block";
                     e.source            = DefaultSource::AutoModel;
-                    e.reason            = "Muse Glimmer 1.5 DFlash2 lossless block verification (+15.0% overall / +17.5% code, 4.172 tok/step, 0 leaks)";
+                    e.reason            = p_name + " lossless block verification";
                     e.changed_from_base = true;
                 } else if (master_disabled && !mode_blocks_block_verify && !muse_user_blocks) {
                     e.value             = "token";

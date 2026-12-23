@@ -2025,7 +2025,7 @@ TEST(declare_matrix_mistrallarge5_blackwell) {
         REQUIRE(ap != nullptr && ap->arch_declare != nullptr);
 
         std::string why;
-        CompiledRecipe chonk_native, chonk_iq8r_head;
+        CompiledRecipe chonk_native, chonk_iq8r_head, chonk_iq8r_df2_u2, chonk_iq8r_df2_shared;
         REQUIRE(chonk_native.load_text(kNemochonkNativeRecipe, "inline:chonk-native", env.reg, &why));
         REQUIRE(chonk_native.load_text(
             "mtp.blk.*.ffn_gate_up_exps.*.weight rtn codes=fp4_e2m1 group=32 scale=e8m0\n"
@@ -2039,14 +2039,51 @@ TEST(declare_matrix_mistrallarge5_blackwell) {
             "mtp.blk.*.ffn_gate_up_exps.*.weight rtn codes=fp4_e2m1 group=32 scale=e8m0\n"
             "mtp.blk.*.ffn_down_exps.*.weight    rtn codes=fp4_e2m1 group=32 scale=e8m0\n",
             "inline:chonk-head-mxfp4", env.reg, &why));
+        REQUIRE(chonk_iq8r_df2_u2.load_file("nemochonk-nano-iq8r-dflash2.recipe", env.reg, &why));
+        REQUIRE(chonk_iq8r_df2_u2.load_text(
+            "blk.*.ffn_gate_up_exps.*.weight     rtn codes=fp4_e2m1 group=32 scale=e8m0\n"
+            "blk.*.ffn_down_exps.*.weight        rtn codes=fp4_e2m1 group=32 scale=e8m0\n",
+            "inline:chonk-df2-mxfp4", env.reg, &why));
+        REQUIRE(chonk_iq8r_df2_shared.load_file("nemochonk-nano-iq8r-dflash2.recipe", env.reg, &why));
+        REQUIRE(chonk_iq8r_df2_shared.load_text(
+            "blk.*.ffn_gate_up_exps.*.weight     rtn codes=fp4_e2m1 group=32 scale=e8m0\n"
+            "blk.*.ffn_down_exps.*.weight        rtn codes=fp4_e2m1 group=32 scale=e8m0\n",
+            "inline:chonk-df2-shared-mxfp4", env.reg, &why));
 
         auto run_ml5 = [&](const char* label, const CompiledRecipe& cr, bool iq8r_meta,
                            int tp, uint32_t kv_dtype, bool with_vision, int max_spec,
-                           const RadControlVector* cvec) {
+                           const RadControlVector* cvec, bool with_df2 = false,
+                           bool df2_shared_head = false) {
             MetaKV mk = nemochonk_meta(with_vision);
             if (iq8r_meta) {
                 mk.set("quantization_config.quant_method", "w8a8")
                   .set("quantization_config.fmt", "fwht128");
+            }
+            if (with_df2) {
+                mk.set("mtp.n_layers", "0")
+                  .set("mtp.depth", "0")
+                  .set("draft.architectures", "DFlash2DraftModel")
+                  .set("draft.num_hidden_layers", "5")
+                  .set("draft.hidden_size", "3072")
+                  .set("draft.intermediate_size", "6144")
+                  .set("draft.num_attention_heads", "16")
+                  .set("draft.num_key_value_heads", "2")
+                  .set("draft.head_dim", "128")
+                  .set("draft.sliding_window", "2048")
+                  .set("draft.use_sliding_window", "1")
+                  .set("draft.layer_types",
+                       "sliding_attention,sliding_attention,sliding_attention,sliding_attention,sliding_attention")
+                  .set("draft.is_causal", "1")
+                  .set("draft.rms_norm_eps", "1e-6")
+                  .set("draft.rope_theta", "10000.0")
+                  .set("draft.dflash_config.block_size", "16")
+                  .set("draft.dflash_config.mask_token_id", "999")
+                  .set("draft.dflash_config.conv_kernel_size", "2")
+                  .set("draft.dflash_config.conv_group_size", "16")
+                  .set("draft.dflash_config.selector_rank", "256")
+                  .set("draft.dflash_config.selector_top_k", "32")
+                  .set("draft.dflash_config.tap_mode", "readout")
+                  .set("draft.dflash_config.target_layer_ids", "3,5,9");
             }
             const RadModelMeta* meta = mk.meta();
             RadBuildCtx c2{};
@@ -2062,6 +2099,7 @@ TEST(declare_matrix_mistrallarge5_blackwell) {
             b2.set_allow_unsized_sources(true);
             b2.set_sources([&](const std::string& name, const Program&, WeightSource* out) -> int {
                 if (name.rfind("output.k", 0) == 0) return RAD_E_NOTFOUND;
+                if (df2_shared_head && name == "dflash.draft_head.weight") return RAD_E_NOTFOUND;
                 if (!cr.recipe.match(name)) return RAD_E_NOTFOUND;
                 const int64_t dummy_shape[RAD_MAX_RANK] = { 2048, 2048, 0, 0 };
                 cr.encoding_for(name, RAD_BF16, 2, dummy_shape, &out->enc);
@@ -2093,6 +2131,7 @@ TEST(declare_matrix_mistrallarge5_blackwell) {
             }
             bool saw_gdp = false, saw_sdsa = false, saw_wres = false;
             bool saw_pixtral = false, saw_embed_attn = false, saw_cr = false, saw_ca = false;
+            bool saw_df_conv = false, saw_df_sel = false;
             for (const auto& op : b2.program().ops) {
                 if (op.op == "gdp_chunk") saw_gdp = true;
                 if (op.op == "mqa_attn_sparse") saw_sdsa = true;
@@ -2102,12 +2141,29 @@ TEST(declare_matrix_mistrallarge5_blackwell) {
                 if (op.op == "embed_attn") saw_embed_attn = true;
                 if (op.op == "hc_cast_route") saw_cr = true;
                 if (op.op == "hc_cast_add") saw_ca = true;
+                if (op.op == "dflash_conv") saw_df_conv = true;
+                if (op.op == "dflash_select") saw_df_sel = true;
             }
             CHECK(saw_gdp);
             CHECK(saw_sdsa);
             CHECK(saw_wres);
             if (with_vision) { CHECK(saw_pixtral); CHECK(saw_embed_attn); }
             if (cvec) { CHECK(saw_cr); CHECK(saw_ca); }
+            if (with_df2 && max_spec > 0) {
+                CHECK(saw_df_conv);
+                CHECK(saw_df_sel);
+                /* Verify GDP linear group got per-group anchor_rec_per_slot=14, max_factor=2. */
+                bool saw_gdp_group = false;
+                for (size_t gi = 1; gi < b2.program().kv_groups.size(); ++gi) {
+                    const auto& kgi = b2.program().kv_groups[gi];
+                    if (kgi.decl.kind == RAD_KV_LINEAR) {
+                        saw_gdp_group = true;
+                        CHECK_EQ(kgi.anchor_rec_per_slot, 14ll);
+                        CHECK_EQ(kgi.anchor_max_factor_copies, 2ll);
+                    }
+                }
+                CHECK(saw_gdp_group);
+            }
         };
 
         for (int tp : { 1, 2 }) {
@@ -2117,6 +2173,9 @@ TEST(declare_matrix_mistrallarge5_blackwell) {
             }
             run_ml5("ml5-bf16-hats-cast",        chonk_native,    false, tp, RAD_F8E4M3, true,  3, &cv);
             run_ml5("ml5-iq8r-hats-cast",        chonk_iq8r_head, true,  tp, RAD_F8E4M3, true,  3, &cv);
+            run_ml5("ml5-iq8r-df2-u2-d15",       chonk_iq8r_df2_u2,     true, tp, RAD_F8E4M3, true, 15, nullptr, true, false);
+            run_ml5("ml5-iq8r-df2-u2-d7",        chonk_iq8r_df2_u2,     true, tp, RAD_F8E4M3, true,  7, nullptr, true, false);
+            run_ml5("ml5-iq8r-df2-shared-d15",   chonk_iq8r_df2_shared, true, tp, RAD_F8E4M3, true, 15, nullptr, true, true);
         }
     }
     if (tested == 0) SKIP("no libr4d or libbw kernel library found in %s", kdir.c_str());

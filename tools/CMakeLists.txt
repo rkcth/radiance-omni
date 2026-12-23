@@ -82,10 +82,12 @@ target_link_libraries(rad-schemas PRIVATE rad_abi ${CMAKE_DL_LIBS})
 set_target_properties(rad-schemas PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 rad_add_tool(rad-convert  rad_convert.cpp)
 target_sources(rad-convert PRIVATE rad_add_vision.cpp rad_decision_meta.cpp)
+rad_add_tool(rad-graft-dflash2 rad_graft_dflash2.cpp)
 # Optional OpenMP across weights and within a large one.
 find_package(OpenMP QUIET)
 if(OpenMP_CXX_FOUND)
   target_link_libraries(rad-convert PRIVATE OpenMP::OpenMP_CXX)
+  target_link_libraries(rad-graft-dflash2 PRIVATE OpenMP::OpenMP_CXX)
 else()
   message(STATUS "rad-convert: no OpenMP -- conversion will run single-threaded")
 endif()
@@ -132,7 +134,7 @@ endif()
 
 # rad-schemas matters most in an installed prefix: it needs only the four exports every kernel
 # plugin has, so it can debug an out-of-tree plugin the engine cannot load.
-install(TARGETS rad-info rad-convert rad-sidecar rad-kbench rad-tune rad-schemas rad-tokcheck rad-yaml omni-pack omni-cvec
+install(TARGETS rad-info rad-convert rad-graft-dflash2 rad-sidecar rad-kbench rad-tune rad-schemas rad-tokcheck rad-yaml omni-pack omni-cvec
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # rad-chatparse: the reply parser's acceptance run against a checkpoint's real tokenizer and chat

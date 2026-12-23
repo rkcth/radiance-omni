@@ -315,8 +315,8 @@ const std::vector<ModelDefaultProfile>& model_default_profiles() {
             "18/18 (100%) synthetic RULER (32K/64K/128K) vs 17/18 bf16, 20/20 (100%) Disjoint Dev, 100% Top-1 @ 1K, matches checkpoint native dsa.fp8_kv_cache=1",
             ModelSamplingDefaults{ 1.0f, 1.0f, std::nullopt, 0.005f, std::nullopt },
             "NemoChonk official sampling default (T=1.0, top_p=1.0, min_p=0.005)",
-            ModelDraftPolicy::None,
-            "",
+            ModelDraftPolicy::MuseBlockVerify,
+            "DFlash2 -> lossless draft-coupling=on + draft-verify=block (MTP-3 containers stay unchanged)",
         },
     };
     return kProfiles;
