@@ -207,10 +207,12 @@ int moe_shape_impl(int op, const RadParam* p, int n_p, int operand, RadOpdDesc* 
         const int64_t s[1] = { T };
         desc_fill(out, RAD_I32, 1, s, RAD_FILL_INDEX);
         out->idx_max = T;
+        out->flags = RAD_OPD_F_IDX_UNIQUE;
     } else if (operand == at->offset) {
         const int64_t s[1] = { g.n_expert + 1 };
         desc_fill(out, RAD_I32, 1, s, RAD_FILL_INDEX);
         out->idx_max = T + 1;
+        out->flags = RAD_OPD_F_IDX_PREFIX;
     } else if (op == KTQI_MOE_DOWN_GATHER && operand == KTQI_DNG_EW) {
         const int64_t s[2] = { g.M, g.top_k };
         desc_fill(out, RAD_F32, 2, s, RAD_FILL_NORMAL);
@@ -231,7 +233,19 @@ int moe_shape_impl(int op, const RadParam* p, int n_p, int operand, RadOpdDesc* 
         desc_fill(out, RAD_BF16, 2, s, RAD_FILL_NORMAL);
         if (g.hc <= 0) out->flags = RAD_OPD_F_ABSENT;
     } else if (pl >= 0) {
+        if (cls >= g.n_class) {
+            std::memset(out, 0, sizeof(*out));
+            out->idx_const = -1;
+            out->flags = RAD_OPD_F_ABSENT;
+            return RAD_OK;
+        }
         const int64_t ent = ktqi_moe_class_entries(g.n_expert, g.n_class, cls);
+        if (ent <= 0) {
+            std::memset(out, 0, sizeof(*out));
+            out->idx_const = -1;
+            out->flags = RAD_OPD_F_ABSENT;
+            return RAD_OK;
+        }
         const int64_t Nc  = g.N_q[cls], Kc = g.K_q[cls], yc = gate_up ? Nc / 2 : Nc;
         if (pl == KTQI_MP_RECORD) {
             const int64_t s[3] = { ent, Nc / 16, ktqi_row_words(Kc, g.m) };
@@ -313,7 +327,8 @@ int moe_launch_impl(const RadArgs* a, int op) {
     if (rc != RAD_OK) return rc;
     rc = check_row2d_tensor(x, 2, &xrows, &xcols, &xp);
     if (rc != RAD_OK) return rc;
-    if (ycols != g.y_cols || xcols < g.K || xp < g.K || yp < g.y_cols) return RAD_E_SHAPE;
+    if (T < 1 || xrows < 1 || ycols != g.y_cols || xcols < g.K || xp < g.K || yp < g.y_cols)
+        return RAD_E_SHAPE;
     if (!rad_ptr_aligned(x->data, 2) || !rad_ptr_aligned(y->data, 2) ||
         !rad_ptr_aligned(ts->data, 4) || !rad_ptr_aligned(to->data, 4))
         return RAD_E_ALIGN;
@@ -900,6 +915,8 @@ int ref_embed_ktqi(const RadArgs* a, RadStream) {
     int64_t ne = 0, nv = 0;
     int m = 0, cb = 0, r16 = 0;
     if (parse_embed_ktqi_geom(a->p, a->n_p, &ne, &nv, &m, &cb, &r16) != RAD_OK) return RAD_E_SHAPE;
+    if (rad_param_find(a->p, a->n_p, "M") && rad_param_getdim(a->p, a->n_p, "M", 0) <= 0)
+        return RAD_E_SHAPE;
 
     const RadTensor* tk = rad_arg_in(a, 0);
     const RadTensor* r  = rad_arg_in(a, 1);
@@ -915,6 +932,7 @@ int ref_embed_ktqi(const RadArgs* a, RadStream) {
     int64_t M = 0, r_numel = 0, su_numel = 0, sv_numel = 0;
     int ck = check_contig_numel(tk, &M);
     if (ck != RAD_OK) return ck;
+    if (M <= 0) return RAD_E_SHAPE;
     ck = check_contig_numel(r, &r_numel);
     if (ck != RAD_OK) return ck;
     ck = check_contig_numel(su, &su_numel);
@@ -1042,6 +1060,8 @@ int ref_embed_tq(const RadArgs* a, RadStream) {
     int64_t ne = 0, nv = 0;
     int bits = 0;
     if (parse_embed_tq_geom(a->p, a->n_p, &ne, &nv, &bits) != RAD_OK) return RAD_E_SHAPE;
+    if (rad_param_find(a->p, a->n_p, "M") && rad_param_getdim(a->p, a->n_p, "M", 0) <= 0)
+        return RAD_E_SHAPE;
 
     const RadTensor* tk = rad_arg_in(a, 0);
     const RadTensor* c  = rad_arg_in(a, 1);
@@ -1057,6 +1077,7 @@ int ref_embed_tq(const RadArgs* a, RadStream) {
     int64_t M = 0, c_numel = 0, s_numel = 0, t_numel = 0;
     int ck = check_contig_numel(tk, &M);
     if (ck != RAD_OK) return ck;
+    if (M <= 0) return RAD_E_SHAPE;
     ck = check_contig_numel(c, &c_numel);
     if (ck != RAD_OK) return ck;
     ck = check_contig_numel(s, &s_numel);
@@ -1209,6 +1230,8 @@ int ref_embed_lookup_packed(const RadArgs* a, RadStream) {
     uint32_t out_dt = RAD_BF16;
     const int grc = parse_packed_geom(a->p, a->n_p, &ne, &nv, &grp, &voff, &mult, &out_dt);
     if (grc != RAD_OK) return grc;
+    if (rad_param_find(a->p, a->n_p, "M") && rad_param_getdim(a->p, a->n_p, "M", 0) <= 0)
+        return RAD_E_SHAPE;
 
     const RadTensor* tk  = rad_arg_in(a, 0);
     const RadTensor* hdr = rad_arg_in(a, 1);

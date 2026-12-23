@@ -1773,6 +1773,7 @@ SHAPE_FN(kv_store_streamed) {
 
     return Opd().bf16({ M, kvh, hd }).bf16({ M, kvh, hd })
         .idx_u({ M }, bs).t(KV, { 1, kvh, bs, rowe }).idx({ 1 }, 1).u8({ 1, row })
+        .skip()   /* optional slot_block (ABI 52); host oracle leaves it absent */
         .finish("kv_store_streamed", operand, out);
 }
 

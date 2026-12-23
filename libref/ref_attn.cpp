@@ -1195,6 +1195,7 @@ int ref_rmsnorm_kv_store(const RadArgs* a, RadStream) {
  * [-1, slots) for a touched block, or a slot past the id space, is refused before any write. */
 int ref_kv_store_streamed(const RadArgs* a, RadStream) {
     if (!have(a, 6)) return RAD_E_INVAL;
+    if (a->n_t > 6 && a->t[6].data) return RAD_E_UNSUPPORTED;  /* optional slot_block claim not implemented on host */
     const RadTensor *k = &a->t[0], *v = &a->t[1], *sm = &a->t[2], *kv = &a->t[3];
     const RadTensor *res = &a->t[4], *host = &a->t[5];
 

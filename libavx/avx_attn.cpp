@@ -1506,6 +1506,7 @@ AVX_KERNEL(rmsnorm_kv_store) {
  * scales, E4M3 as kv_store_fp8, or bf16 the value itself. `res` is read, never written. */
 AVX_KERNEL(kv_store_streamed) {
     if (!rad_args_have(a, 6)) return RAD_E_INVAL;
+    if (a->n_t > 6 && a->t[6].data) return RAD_E_UNSUPPORTED;  /* optional slot_block claim not implemented on host */
     const RadTensor *k = &a->t[0], *v = &a->t[1], *sm = &a->t[2], *kv = &a->t[3];
     const RadTensor *res = &a->t[4], *host = &a->t[5];
 

@@ -2807,6 +2807,18 @@ TEST(op_vocabulary) {
         "attn_paged_lse", "dfly2_init_block", "dfly2_intra_merge", "dfly2_block_gated_attn",
         /* Hy4Flash ops. */
         "attn_kv_sink", "dfly_sel", "dsa_query_i8", "engram_gate", "engram_gate_ihc_attn", "engram_ids", "engram_ids_multi", "engram_norm", "gate_mul", "grid_embed_sf", "had_quant_act_fp8", "idx_pool_gated", "idx_pool_gated_fp8", "idx_pool_gated_i8", "idx_score", "ihc_post", "ihc_pre", "mla_attn_paged_sink", "mla_attn_sel_sink", "mla_expand_gate", "mla_expand_gate_had_quant_i8g", "mla_kv_split", "mla_project_kv", "rmsnorm_ihc_junction", "swiglu_clamped_had_quant_i8g",
+        /* NemoChonk (mistrallarge5) ops. */
+        "gdp_update", "gdp_chunk", "wres_read", "wres_write",
+        "dsa_quant", "kv_store_fp8ds", "mqa_attn_sparse",
+        "relu2_clamped", "relu2_clamped_quant_fp8", "relu2_clamped_had_quant_i8g",
+        "wres_read_had_quant_i8g", "gdp_gate_norm_had_quant_i8g",
+        "gemm_nt_q_quant_fp8", "gemm_nt_q_relu2_had_i8g",
+        "router_sigmoid_gemm_topk_scatter", "moe_gemm_q_relu2_fp8",
+        /* KTQ / EXL3 CPU reference ops (Phase 1 dense + Phase 2 MoE & quantized embeddings). */
+        "ktqi_dense", "ktqi_actq", "ktqi_nt_prep", "ktqi_rerank",
+        "moe_ktq_gate_up", "moe_ktq_down", "moe_ktq_up",
+        "moe_ktq_gate_up_mod4", "moe_ktq_down_mod4", "moe_ktq_down_gather",
+        "embed_ktqi", "embed_tq", "embed_lookup_packed",
     };
     for (const char* op : kOps) {
         if (!kern(op)) fprintf(stderr, "    missing op '%s'\n", op);
@@ -14544,6 +14556,74 @@ std::vector<Geo> geometries() {
                                               .d("post_mag", 2.0).s("dtype", "f32")),
         G("swiglu_clamped_had_quant_i8g", "M", 3, a.i("M", R).i("n", 32).d("limit", 0.5).i("group", 16)
                                                    .s("dtype", "f32")),
+        /* NemoChonk (mistrallarge5) ops. */
+        G("gdp_update", "M", 3, a.i("M", R).i("heads", 2).i("head_k", 8).i("head_v", 8)
+                                 .i("householder", 2).d("scale", 0.35).d("l2_eps", 1e-6)
+                                 .s("mode", "prefill").s("dtype", "bf16")),
+        G("gdp_chunk", "M", 4, a.i("M", R).i("heads", 2).i("head_k", 8).i("head_v", 8)
+                                .i("householder", 2).i("chunk", 4).d("scale", 0.35)
+                                .d("l2_eps", 1e-6).s("dtype", "bf16")),
+        G("wres_read", "M", 3, a.i("M", R).i("n", 8).i("streams", 3).s("dtype", "bf16")),
+        G("wres_write", "M", 3, a.i("M", R).i("n", 8).i("streams", 3).d("max_forget", 0.9)
+                                 .s("dtype", "bf16")),
+        G("dsa_quant", "M", 3, a.i("M", R).i("n", 128).s("dtype", "bf16")),
+        G("kv_store_fp8ds", "M", 3, a.i("M", R).i("head_dim", 128).i("block_size", 4)),
+        G("mqa_attn_sparse", "M", 3, a.i("M", R).i("heads", 2).i("head_dim", 16).i("block_size", 4)
+                                      .d("scale", 0.25).s("dtype", "bf16")),
+        G("relu2_clamped", "M", 3, a.i("M", R).i("n", 8).d("limit", 7.0).s("dtype", "bf16")),
+        G("relu2_clamped_quant_fp8", "M", 3, a.i("M", R).i("n", 32).d("limit", 7.0)
+                                              .i("group", 32).s("dtype", "bf16")),
+        G("relu2_clamped_had_quant_i8g", "M", 3, a.i("M", R).i("n", 128).d("limit", 7.0)
+                                                  .i("group", 128).s("dtype", "bf16")),
+        G("wres_read_had_quant_i8g", "M", 3, a.i("M", R).i("n", 128).i("streams", 3)
+                                              .d("eps", 1e-6).i("group", 128).s("dtype", "bf16")),
+        G("gdp_gate_norm_had_quant_i8g", "M", 3, a.i("M", R).i("n", 128).i("head_dim", 64)
+                                                  .d("eps", 1e-6).i("group", 128)
+                                                  .s("dtype", "bf16")),
+        G("gemm_nt_q_quant_fp8", "M", 3, a.i("M", R).i("N", 64).i("K", 128).i("group", 128)
+                                          .i("out_group", 32).s("dtype", "fp8a8")),
+        G("gemm_nt_q_relu2_had_i8g", "M", 3, a.i("M", R).i("N", 128).i("K", 128).i("group", 128)
+                                              .d("limit", 7.0).s("dtype", "i8a8")),
+        G("router_sigmoid_gemm_topk_scatter", "M", 3,
+          a.i("M", R).i("K", 32).i("n_expert", 6).i("n_local", 6).i("top_k", 2)
+           .i("norm", 1).d("route_scale", 1.0).s("dtype", "bf16")),
+        G("moe_gemm_q_relu2_fp8", "M", 3,
+          a.i("M", R).i("N", 64).i("K", 128).i("n_expert", 4).i("top_k", 2).i("group", 128)
+           .s("a_order", "token").s("dtype", "fp8a8").d("limit", 7.0).i("out_group", 32)),
+        /* KTQ / EXL3 CPU reference ops. */
+        G("ktqi_dense", "M", 2, a.i("M", R).i("N", 128).i("K", 128).s("rate", "4")
+                                 .s("codebook", "mad")),
+        G("ktqi_actq", "M", 2, a.i("M", R).i("K", 128).i("planes", 1)),
+        G("ktqi_nt_prep", "M", 2, a.i("M", R).i("K", 128).i("planes", 1)),
+        G("ktqi_rerank", "M", 2, a.i("M", R).i("N", 128).i("K", 128).i("R", 4)
+                                  .s("rate", "4").s("codebook", "mad")),
+        G("moe_ktq_gate_up", "M", 2, a.i("M", R).i("N", 256).i("K", 128).i("n_expert", 4)
+                                      .i("top_k", 2).s("dtype", "4").s("codebook", "mad")
+                                      .i("h_rot", 0).i("a_rot", 0)),
+        G("moe_ktq_down", "M", 2, a.i("M", R).i("N", 128).i("K", 128).i("n_expert", 4)
+                                   .i("top_k", 2).s("dtype", "4").s("codebook", "mad")
+                                   .i("h_rot", 0)),
+        G("moe_ktq_up", "M", 2, a.i("M", R).i("N", 128).i("K", 128).i("n_expert", 4)
+                                 .i("top_k", 2).s("dtype", "4").s("codebook", "mad")
+                                 .i("h_rot", 0).s("act", "relu2")),
+        G("moe_ktq_gate_up_mod4", "M", 2,
+          a.i("M", R).i("N", 256).i("K", 128).i("n_expert", 4).i("top_k", 2)
+           .s("dtype", "4").s("codebook", "mad")
+           .i("N_1", 256).i("K_1", 128).i("N_2", 256).i("K_2", 128).i("N_3", 256).i("K_3", 128)
+           .i("h_rot", 0).i("a_rot", 0)),
+        G("moe_ktq_down_mod4", "M", 2,
+          a.i("M", R).i("N", 128).i("K", 128).i("n_expert", 4).i("top_k", 2)
+           .s("dtype", "4").s("codebook", "mad")
+           .i("N_1", 128).i("K_1", 128).i("N_2", 128).i("K_2", 128).i("N_3", 128).i("K_3", 128)
+           .i("h_rot", 0)),
+        G("moe_ktq_down_gather", "M", 2, a.i("M", R).i("N", 128).i("K", 128).i("n_expert", 4)
+                                          .i("top_k", 2).s("dtype", "4").s("codebook", "mad")
+                                          .i("h_rot", 0)),
+        G("embed_ktqi", "M", 2, a.i("M", R).i("n_embd", 128).i("n_vocab", 128).i("m", 32)
+                                 .s("codebook", "mad").i("r16", 0)),
+        G("embed_tq", "M", 2, a.i("M", R).i("n_embd", 128).i("n_vocab", 16).i("bits", 4)),
+        G("embed_lookup_packed", "M", 2, a.i("M", R).i("n_embd", 64).i("n_vocab", 16)
+                                          .i("group", 32).s("dtype", "bf16")),
     };
 }
 #undef G
@@ -14569,7 +14649,10 @@ bool undrawable(const char* op) {
            !std::strcmp(op, "sample_mguard_gate") || !std::strcmp(op, "sample_mguard_apply") ||
            /* npack v1 Ring Bus POD descriptors & hash tables tested in npack_kernel_cpu_test. */
            !std::strcmp(op, "hc_npack_socket_q") || !std::strcmp(op, "hc_npack_bus_eval") ||
-           !std::strcmp(op, "hc_npack_socket_inject") || !std::strcmp(op, "hc_npack_cast_gate");
+           !std::strcmp(op, "hc_npack_socket_inject") || !std::strcmp(op, "hc_npack_cast_gate") ||
+           /* ktq_hpack requires a valid CRC32 canonical Huffman header + offset table, tested in
+            * embed_packed_test. */
+           !std::strcmp(op, "embed_lookup_packed");
 }
 
 uint32_t lcg(uint32_t* s) { *s = *s * 1664525u + 1013904223u; return *s >> 8; }
@@ -14587,6 +14670,11 @@ void fill_operand(const RadOpdDesc& d, int64_t rows, int64_t prev_lead, uint32_t
     int64_t n = 1;
     for (uint32_t i = 0; i < d.rank; ++i) n *= d.shape[i];
     uint32_t s = seed;
+    const int bits = rad_dtype_bits(t.dtype);
+    if (bits > 0 && bits < 8) {                  /* packed codes: any bit pattern is a value */
+        for (size_t i = 0; i < m.size(); ++i) m[i] = (uint8_t)lcg(&s);
+        return;
+    }
     if (d.fill == RAD_FILL_INDEX) {
         if (d.flags & RAD_OPD_F_IDX_CU) {
             const int64_t S = n > 1 ? n - 1 : 1;
@@ -14605,19 +14693,14 @@ void fill_operand(const RadOpdDesc& d, int64_t rows, int64_t prev_lead, uint32_t
             for (int64_t i = 0; i < n; ++i) {
                 if (d.flags & RAD_OPD_F_IDX_UNIQUE) {
                     if (i >= range) { st_int(t.dtype, t.data, i, -1); continue; }
-                    const int64_t j = i + (int64_t)(lcg(&s) % (uint32_t)(range - i));
+                    const int64_t j = i + (int64_t)((uint64_t)lcg(&s) % (uint64_t)(range - i));
                     std::swap(pool[(size_t)i], pool[(size_t)j]);
                     st_int(t.dtype, t.data, i, pool[(size_t)i]);
                 } else {
-                    st_int(t.dtype, t.data, i, (int64_t)(lcg(&s) % (uint32_t)range));
+                    st_int(t.dtype, t.data, i, (int64_t)((uint64_t)lcg(&s) % (uint64_t)range));
                 }
             }
         }
-        return;
-    }
-    const int bits = rad_dtype_bits(t.dtype);
-    if (bits > 0 && bits < 8) {                  /* packed codes: any bit pattern is a value */
-        for (size_t i = 0; i < m.size(); ++i) m[i] = (uint8_t)lcg(&s);
         return;
     }
     if (t.dtype == RAD_E8M0) {
