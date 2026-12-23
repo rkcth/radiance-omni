@@ -16,6 +16,7 @@ import argparse
 import dataclasses
 import grp
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -421,6 +422,67 @@ class SystemProbe:
         with opener.open(req, timeout=timeout) as resp:
             _check_url_allowed(resp.geturl())
             return resp.read(2 * 1024 * 1024)
+
+    def check_ghcr_tag(self, repo: str, tag: str, timeout: float = 3.0) -> str:
+        """Anonymous zero-telemetry OCI manifest HEAD check against ghcr.io.
+
+        Returns one of: 'available', 'not_found', 'auth_error', 'offline'.
+        """
+        try:
+            quoted_repo = urllib.parse.quote(repo, safe="/")
+            tok_url = f"https://ghcr.io/token?scope=repository:{quoted_repo}:pull"
+            tok_data = json.loads(self.fetch_url(tok_url, timeout=timeout).decode("utf-8"))
+            token = tok_data.get("token") if isinstance(tok_data, dict) else None
+            if not isinstance(token, str) or not token:
+                return "auth_error"
+            manifest_url = f"https://ghcr.io/v2/{quoted_repo}/manifests/{urllib.parse.quote(tag, safe='')}"
+
+            class _GhcrHttpsOnlyRedirect(urllib.request.HTTPRedirectHandler):
+                def redirect_request(self, r: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+                    new_p = urllib.parse.urlparse(newurl)
+                    if new_p.scheme != "https" or not new_p.hostname:
+                        raise ValueError("Insecure redirect rejected")
+                    new_req = super().redirect_request(r, fp, code, msg, headers, newurl)
+                    if new_req is not None and new_p.netloc != urllib.parse.urlparse(r.full_url).netloc:
+                        # Never leak Authorization cross-origin on CDN redirects
+                        new_req.remove_header("Authorization")
+                        new_req.unredirected_hdrs.pop("Authorization", None)
+                    return new_req
+
+            req = urllib.request.Request(
+                manifest_url,
+                method="HEAD",
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Accept": (
+                        "application/vnd.oci.image.index.v1+json, "
+                        "application/vnd.oci.image.manifest.v1+json, "
+                        "application/vnd.docker.distribution.manifest.list.v2+json, "
+                        "application/vnd.docker.distribution.manifest.v2+json"
+                    ),
+                    "User-Agent": f"radiance-omni-cli/{CLI_VERSION}",
+                },
+            )
+            opener = urllib.request.build_opener(_GhcrHttpsOnlyRedirect())
+            with opener.open(req, timeout=timeout) as resp:
+                if urllib.parse.urlparse(resp.geturl()).scheme != "https":
+                    return "offline"
+                return "available" if 200 <= resp.status < 300 else "not_found"
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return "not_found"
+            if exc.code in (401, 403):
+                return "auth_error"
+            return "offline"
+        except (
+            urllib.error.URLError,
+            http.client.HTTPException,
+            TimeoutError,
+            OSError,
+            ValueError,
+            json.JSONDecodeError,
+        ):
+            return "offline"
 
 
 # ---------------------------------------------------------------------------
@@ -898,12 +960,12 @@ def _nvidia_ctk_fix(family: str, os_info: Dict[str, str]) -> str:
             if ucode:
                 mint_note = (
                     f"# Linux Mint sets VERSION_CODENAME={vcode} (Mint repos) and UBUNTU_CODENAME={ucode} "
-                    f"(Ubuntu-base repos); NVIDIA's unified stable/deb repo works without a distro codename:\n  "
+                    f"(Ubuntu-base repos); use NVIDIA's generic stable/deb/$(ARCH) repo (no distro codename):\n  "
                 )
             elif dcode:
                 mint_note = (
                     f"# LMDE sets VERSION_CODENAME={vcode} and DEBIAN_CODENAME={dcode}; "
-                    f"NVIDIA's unified stable/deb repo works without a distro codename:\n  "
+                    f"use NVIDIA's generic stable/deb/$(ARCH) repo (no distro codename):\n  "
                 )
         return (
             f"{mint_note}"
@@ -930,7 +992,7 @@ def _nvidia_ctk_fix(family: str, os_info: Dict[str, str]) -> str:
     return "Install nvidia-container-toolkit and run: sudo nvidia-ctk runtime configure --runtime=docker && sudo systemctl restart docker"
 
 
-def run_doctor_probe(probe: SystemProbe, models_dir: Path) -> Dict[str, Any]:
+def run_doctor_probe(probe: SystemProbe, models_dir: Path, *, check_registry: bool = False) -> Dict[str, Any]:
     checks: List[Dict[str, Any]] = []
 
     def add_check(name: str, status: str, message: str, fix: Optional[str] = None) -> None:
@@ -1051,6 +1113,46 @@ def run_doctor_probe(probe: SystemProbe, models_dir: Path) -> Dict[str, Any]:
 
         # NVIDIA Container Toolkit check only required when running Blackwell GPU backend
         if has_blackwell:
+            # Detect broken Linux Mint apt list referencing Mint's VERSION_CODENAME (e.g. wilma/xia/virginia)
+            if family == "mint":
+                mint_codenames = {
+                    (os_info.get("VERSION_CODENAME") or "").lower(),
+                    "wilma",
+                    "xia",
+                    "virginia",
+                    "vera",
+                    "vanessa",
+                    "victoria",
+                    "zara",
+                }
+                mint_codenames.discard("")
+                for apt_list in (
+                    "/etc/apt/sources.list.d/nvidia-container-toolkit.list",
+                    "/etc/apt/sources.list.d/libnvidia-container.list",
+                ):
+                    apt_txt = probe.read_text(apt_list)
+                    if not apt_txt:
+                        continue
+                    bad_code = None
+                    for raw_line in apt_txt.splitlines():
+                        active = raw_line.split("#", 1)[0].strip().lower()
+                        if not active or not active.startswith("deb") or "stable/deb" in active:
+                            continue
+                        for c in sorted(mint_codenames):
+                            if re.search(rf"(?:/|\s){re.escape(c)}(?:/|\s|$)", active):
+                                bad_code = c
+                                break
+                        if bad_code:
+                            break
+                    if bad_code:
+                        add_check(
+                            "nvidia_apt_source",
+                            "FIX",
+                            f"{apt_list} references Linux Mint codename '{bad_code}' (causes apt 404 errors)",
+                            f"sudo rm -f {apt_list} && {_nvidia_ctk_fix('debian', os_info)}",
+                        )
+                        break
+
             ctk_bin = probe.which("nvidia-ctk")
             daemon_json = probe.read_text("/etc/docker/daemon.json") or ""
             ctk_configured = "nvidia" in daemon_json.lower()
@@ -1155,14 +1257,14 @@ def run_doctor_probe(probe: SystemProbe, models_dir: Path) -> Dict[str, Any]:
             "docker",
             "FIX",
             "Docker is installed, but user is not in the 'docker' group",
-            "sudo usermod -aG docker \"$USER\" && sg docker -c 'radiance-omni doctor'",
+            "sudo usermod -aG docker \"$USER\" && newgrp docker  # (or run: sg docker -c 'radiance-omni doctor')",
         )
     elif not is_root and "docker" not in sess_groups:
         add_check(
             "docker",
             "FIX",
             "User is in 'docker' group, but current shell session needs refresh",
-            "sg docker -c 'radiance-omni doctor'  # (or log out and back in)",
+            "newgrp docker  # (or: sg docker -c 'radiance-omni doctor', or log out and back in)",
         )
     else:
         add_check(
@@ -1172,7 +1274,47 @@ def run_doctor_probe(probe: SystemProbe, models_dir: Path) -> Dict[str, Any]:
             "sudo systemctl enable --now docker",
         )
 
-    # 5. Free disk space in models dir
+    # 5. Pinned GHCR container image pull readiness (only when explicitly requested by `doctor`, never in `list`/`dry-run`)
+    if check_registry:
+        pinned_img = (
+            DEFAULT_IMAGE_NVIDIA
+            if backend == "nvidia"
+            else (DEFAULT_IMAGE_CPU if backend == "cpu" else DEFAULT_IMAGE_AMD)
+        )
+        img_cached = False
+        if docker_reachable:
+            insp = probe.run_cmd(["docker", "image", "inspect", pinned_img], timeout=5.0)
+            img_cached = insp.returncode == 0
+        if img_cached:
+            add_check("container_image", "PASS", f"{pinned_img} is already cached locally")
+        else:
+            img_tag = pinned_img.rsplit(":", 1)[-1] if ":" in pinned_img else PINNED_ENGINE_TAG
+            tag_state = probe.check_ghcr_tag("rkcth/radiance-omni", img_tag, timeout=3.0)
+            if tag_state == "available":
+                add_check("container_image", "PASS", f"{pinned_img} is available on GHCR")
+            elif tag_state == "not_found":
+                add_check(
+                    "container_image",
+                    "WARN",
+                    f"{pinned_img} is not published on GHCR yet (release CI build may still be running)",
+                    "Check https://github.com/rkcth/radiance-omni/actions for build progress, "
+                    "or wait a few minutes and retry `docker pull " + pinned_img + "`.",
+                )
+            elif tag_state == "auth_error":
+                add_check(
+                    "container_image",
+                    "WARN",
+                    f"Anonymous GHCR check returned auth error for {pinned_img} (package may be private/not yet public or behind a proxy)",
+                    "Check https://github.com/rkcth/radiance-omni/actions (and if `docker pull` fails with `denied`, run `docker logout ghcr.io`).",
+                )
+            else:
+                add_check(
+                    "container_image",
+                    "WARN",
+                    f"Could not check {pinned_img} on GHCR (offline/timeout); will verify during `docker pull`",
+                )
+
+    # 6. Free disk space in models dir
     free_bytes = probe.disk_free_bytes(models_dir)
     if free_bytes is None:
         add_check("disk", "WARN", f"Could not inspect free disk space at {models_dir}")
@@ -1225,7 +1367,7 @@ def run_doctor_probe(probe: SystemProbe, models_dir: Path) -> Dict[str, Any]:
 
 def cmd_doctor(args: argparse.Namespace, probe: SystemProbe) -> int:
     mdir = default_models_dir(getattr(args, "models_dir", None))
-    report = run_doctor_probe(probe, mdir)
+    report = run_doctor_probe(probe, mdir, check_registry=True)
 
     if args.json:
         print(json.dumps(report, indent=2))
@@ -2359,6 +2501,20 @@ def _check_preflight_readiness(hw: Dict[str, Any], backend: str) -> Optional[str
     return "\n".join(lines)
 
 
+def _print_docker_pull_failure_hint(image: str, pull_rc: int) -> None:
+    print(f"radiance-omni run: error: `docker pull {image}` failed (exit {pull_rc}).", file=sys.stderr)
+    if image.startswith(("ghcr.io/rkcth/radiance-omni:", "ghcr.io/rkcth/radiance-omni@")):
+        print(
+            "  Troubleshooting:\n"
+            "    - If Docker reported `manifest unknown`, this release tag's GitHub Actions build may still be finishing:\n"
+            "      check https://github.com/rkcth/radiance-omni/actions and retry once the build turns green.\n"
+            "    - If Docker reported `denied` / `unauthorized`, clear any expired local GHCR credentials:\n"
+            "      docker logout ghcr.io\n"
+            "    - To test an alternate tag, pass `--image ghcr.io/rkcth/radiance-omni:<tag>`.",
+            file=sys.stderr,
+        )
+
+
 def cmd_run(args: argparse.Namespace, probe: SystemProbe) -> int:
     mdir = default_models_dir(getattr(args, "models_dir", None))
 
@@ -2491,7 +2647,7 @@ def cmd_run(args: argparse.Namespace, probe: SystemProbe) -> int:
             print(f"Pulling pinned container image {image} ...", flush=True)
             pull_rc = subprocess.call(["docker", "pull", image])
             if pull_rc != 0:
-                print(f"radiance-omni run: error: `docker pull {image}` failed (exit {pull_rc}).", file=sys.stderr)
+                _print_docker_pull_failure_hint(image, pull_rc)
                 return pull_rc
             pulled_already = True
         else:
@@ -2562,7 +2718,7 @@ def cmd_run(args: argparse.Namespace, probe: SystemProbe) -> int:
         print(f"Pulling pinned container image {image} ...", flush=True)
         pull_rc = subprocess.call(["docker", "pull", image])
         if pull_rc != 0:
-            print(f"radiance-omni run: error: `docker pull {image}` failed (exit {pull_rc}).", file=sys.stderr)
+            _print_docker_pull_failure_hint(image, pull_rc)
             return pull_rc
 
     print(f"Starting Radiance Omni on http://{host}:{port} ...", flush=True)

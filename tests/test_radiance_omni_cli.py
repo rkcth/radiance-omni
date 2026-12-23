@@ -63,6 +63,7 @@ class MockProbe(cli.SystemProbe):
         configured_groups: Optional[List[str]] = None,
         euid: int = 1000,
         disk_free_bytes: int = 200 * 1024 ** 3,
+        ghcr_tag_state: str = "available",
     ) -> None:
         self._files = files or {}
         self._dirs = dirs or {}
@@ -75,6 +76,7 @@ class MockProbe(cli.SystemProbe):
         self._conf_groups = configured_groups if configured_groups is not None else list(self._sess_groups)
         self._euid = euid
         self._disk_free = disk_free_bytes
+        self._ghcr_tag_state = ghcr_tag_state
 
     def read_text(self, path: str) -> Optional[str]:
         return self._files.get(path)
@@ -113,6 +115,9 @@ class MockProbe(cli.SystemProbe):
 
     def disk_free_bytes(self, path: Path) -> Optional[int]:
         return self._disk_free
+
+    def check_ghcr_tag(self, repo: str, tag: str, timeout: float = 3.0) -> str:
+        return self._ghcr_tag_state
 
 
 def make_synthetic_omni(
@@ -535,6 +540,87 @@ class TestDoctorProbes(unittest.TestCase):
         self.assertIn("UBUNTU_CODENAME=noble", out)
         self.assertIn("nvidia-container-toolkit", out)
         self.assertIn("gpg --dearmor --yes", out)
+
+    def test_linux_mint_broken_apt_source_and_ghcr_building_tag_warning(self) -> None:
+        probe = self._mint_rtx5070ti_probe(with_ctk=True)
+        # Commented line should be ignored; active Mint-codename line must still trigger even if stable/deb exists on another line!
+        probe._files["/etc/apt/sources.list.d/nvidia-container-toolkit.list"] = (
+            "# deb https://nvidia.github.io/libnvidia-container/stable/deb/$(ARCH) /\n"
+            "deb https://nvidia.github.io/libnvidia-container/ubuntu24.04/xia / \n"
+        )
+        probe._ghcr_tag_state = "not_found"
+        rc, out, _ = _run_cli(["doctor", "--json"], probe)
+        self.assertEqual(rc, 1)
+        data = json.loads(out)
+        apt_chk = next(c for c in data["checks"] if c["name"] == "nvidia_apt_source")
+        self.assertIn("Linux Mint codename 'xia'", apt_chk["message"])
+        # Verify generated fix command is valid single-line shell (no `&& # comment` bug!)
+        self.assertNotIn("&& #", apt_chk["fix"])
+        sh_chk = subprocess.run(["sh", "-n", "-c", apt_chk["fix"]], capture_output=True, text=True, check=False)
+        self.assertEqual(sh_chk.returncode, 0, msg=sh_chk.stderr)
+        img_chk = next(c for c in data["checks"] if c["name"] == "container_image")
+        self.assertEqual(img_chk["status"], "WARN")
+        self.assertIn("not published on GHCR yet", img_chk["message"])
+
+        # Confirm `list` and `run --dry-run` NEVER invoke check_ghcr_tag()!
+        with mock.patch.object(probe, "check_ghcr_tag", side_effect=AssertionError("must not hit GHCR")) as m_ghcr:
+            rc_l, _, _ = _run_cli(["list", "--json"], probe)
+            rc_r, _, _ = _run_cli(["run", "qwen3.8-27b", "--dry-run"], probe)
+            self.assertEqual(rc_l, 0)
+            self.assertEqual(rc_r, 0)
+            m_ghcr.assert_not_called()
+
+    def test_real_check_ghcr_tag_status_mapping_and_http_exception(self) -> None:
+        import http.client
+        import urllib.error
+        import urllib.request
+
+        real_probe = cli.SystemProbe()
+        with mock.patch.object(real_probe, "fetch_url", return_value=b'{"token":"anon_tok"}'):
+            # 200 -> available
+            fake_resp = mock.MagicMock()
+            fake_resp.__enter__.return_value = fake_resp
+            fake_resp.status = 200
+            fake_resp.geturl.return_value = "https://ghcr.io/v2/rkcth/radiance-omni/manifests/v3.1.0"
+            fake_opener = mock.MagicMock()
+            fake_opener.open.return_value = fake_resp
+            with mock.patch.object(urllib.request, "build_opener", return_value=fake_opener):
+                self.assertEqual(real_probe.check_ghcr_tag("rkcth/radiance-omni", "v3.1.0"), "available")
+
+            # 404 -> not_found
+            fake_opener.open.side_effect = urllib.error.HTTPError("https://ghcr.io", 404, "Not Found", {}, None)
+            with mock.patch.object(urllib.request, "build_opener", return_value=fake_opener):
+                self.assertEqual(real_probe.check_ghcr_tag("rkcth/radiance-omni", "v3.1.0"), "not_found")
+
+            # 401 -> auth_error
+            fake_opener.open.side_effect = urllib.error.HTTPError("https://ghcr.io", 401, "Unauthorized", {}, None)
+            with mock.patch.object(urllib.request, "build_opener", return_value=fake_opener):
+                self.assertEqual(real_probe.check_ghcr_tag("rkcth/radiance-omni", "v3.1.0"), "auth_error")
+
+            # http.client.BadStatusLine -> offline (no crash!)
+            fake_opener.open.side_effect = http.client.BadStatusLine("truncated")
+            with mock.patch.object(urllib.request, "build_opener", return_value=fake_opener):
+                self.assertEqual(real_probe.check_ghcr_tag("rkcth/radiance-omni", "v3.1.0"), "offline")
+
+    def test_docker_pull_failure_prints_actionable_ghcr_hint(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            probe = self._mint_rtx5070ti_probe(with_ctk=True)
+            model_file = Path(td) / "qwen3.8-27b-exl3-3.50bpw-16gb-v1.omni"
+            model_file.write_bytes(b"ok")
+            sha = hashlib.sha256(b"ok").hexdigest()
+            fake_manifest = json.loads(json.dumps(cli.EMBEDDED_MANIFEST))
+            q27 = next(m for m in fake_manifest["models"] if m["id"] == "qwen3.8-27b")
+            q27["variants"]["16gb"]["size_bytes"] = 2
+            q27["variants"]["16gb"]["sha256"] = sha
+            with mock.patch.object(cli, "load_local_manifest", return_value=fake_manifest):
+                with mock.patch.object(subprocess, "call", return_value=1):
+                    rc, _, err = _run_cli(
+                        ["run", "qwen3.8-27b", "--models-dir", td, "--no-update-check"],
+                        probe,
+                    )
+                    self.assertEqual(rc, 1)
+                    self.assertIn("manifest unknown", err)
+                    self.assertIn("docker logout ghcr.io", err)
 
     def test_nvidia_old_driver_and_non_blackwell_checks(self) -> None:
         probe_old = self._mint_rtx5070ti_probe(driver="560.35.03", cc="12.0")
