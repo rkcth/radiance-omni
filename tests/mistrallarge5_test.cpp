@@ -1110,11 +1110,11 @@ TEST(dflash2_tlwu_probe_taps_head_modes_and_causal_depth) {
         CHECK(!m.have_df && !m.have_mtp);
     }
 
-    /* 3. Mode A (U2 + rerank) and Mode B (shared w_thead, F32 dlog) at d=15 and causal d=7,
-     *    TP1 and TP2, with fp8 trunk KV verifying draft KV is strictly RAD_KV_WINDOW + RAD_BF16,
-     *    and verifying b_dfsrc per-tap declaration order (no arena aliasing). */
+    /* 3. Mode A (U2 + rerank) and Mode B (shared w_thead, F32 dlog) at d=15, causal d=7, and
+     *    causal d=3, TP1 and TP2, with fp8 trunk KV verifying draft KV is strictly RAD_KV_WINDOW +
+     *    RAD_BF16, and verifying b_dfsrc per-tap declaration order (no arena aliasing). */
     for (bool u2_mode : { true, false }) {
-        for (int max_spec : { 15, 7 }) {
+        for (int max_spec : { 15, 7, 3 }) {
             for (int world : { 1, 2 }) {
                 Chonk f = make_df2(true);
                 RadBuilder b;

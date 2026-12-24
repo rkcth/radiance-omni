@@ -146,6 +146,7 @@ struct AutoPolicyContext {
     bool         is_omni_container     = false;
     bool         omni_has_default_hats = false;
     bool         has_dflash2           = false;
+    bool         dflash2_is_causal     = false; /* DFlash2 drafter attention is causal (is_causal=1) */
     bool         has_dflash2_act_i8    = false; /* rotated-int8 DFlash2 + gated_had_quant_i8g kernel available */
     int          dflash2_kv_heads      = 0;
     bool         has_hc                = false; /* model uses multi-stream HyperConn (n_hc > 1) */

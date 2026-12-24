@@ -1520,7 +1520,7 @@ void test_dflash2_tlwu_probe_and_declare() {
     rad_enc_add_plane(&i8_lm, "scale", RAD_BF16, 1, 128);
 
     for (bool u2_mode : { true, false }) {
-        for (int max_spec : { 0, 7, 15 }) {
+        for (int max_spec : { 0, 3, 7, 15 }) {
             for (bool repl : { false, true }) {
                 if (repl && max_spec == 0) continue;
                 if (repl) setenv("RADIANCE_DFLASH2_REPL_LAYERS", "1", 1);

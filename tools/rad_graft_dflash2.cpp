@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -111,7 +112,7 @@ int copy_vocab(RadWriter& writer, const RadFile& base, bool aux) {
         rad_stroff intern(std::string_view s) override { return writer.intern_string(s); }
     } sink(writer);
     std::vector<uint8_t> blob;
-    RAD_TRY(vocab_serialize(vocab, sink, section.h->flags, blob));
+    RAD_TRY(vocab_serialize(vocab, sink, 0, blob));
     return aux ? writer.set_aux_vocab_section(blob.data(), blob.size())
                : writer.set_vocab_section(blob.data(), blob.size());
 }
@@ -186,11 +187,10 @@ int run_graft(const GraftArgs& a) {
         return RAD_E_UNSUPPORTED;
     }
 
-    /* 3. Load plugins + quantizers and parse optional recipe. */
+    /* 3. Load plugins (includes quantizers from $HOME/quantizers) and parse optional recipe. */
     LoadedPlugins plugins;
     RAD_TRY(rad_tools_load_plugins(a.home, a.hierarchy, arch, quant, &plugins));
     Registry& reg = plugins.registry ? *plugins.registry : rad_tools_registry();
-    RAD_TRY(rad_load_quantizers(reg, a.home));
 
     Recipe recipe;
     if (!a.recipe_path.empty()) {
@@ -648,12 +648,27 @@ int run_graft(const GraftArgs& a) {
     }
     ContainerMeta res_cm(result);
     const auto res_sources = rad_container_sources(result);
-    std::vector<int> lint_specs = { 0, probe.draft_depth };
-    if (probe.draft_depth >= 15) lint_specs.push_back(7);
+    auto meta_is_causal = [](const RadModelMeta& m) -> bool {
+        const long long nc = rad_meta_geti(&m, "draft.sliding_window_non_causal", -1);
+        if (nc >= 0) return nc == 0;
+        const long long top = rad_meta_geti(&m, "draft.is_causal", LLONG_MIN);
+        if (top != LLONG_MIN) return top != 0;
+        return rad_meta_geti(&m, "draft.dflash_config.is_causal", 0) != 0;
+    };
+    std::vector<int> lint_specs = { 0 };
+    if (meta_is_causal(res_cm.meta)) {
+        for (int sub : { 3, 7 }) {
+            if (sub < probe.draft_depth) lint_specs.push_back(sub);
+        }
+    }
+    lint_specs.push_back(probe.draft_depth);
+    const bool has_couple_ops =
+        reg.schema("dflash_couple_propose") != nullptr &&
+        reg.schema("mtp_couple_verify") != nullptr;
     for (int ms : lint_specs) {
         RadBuildCtx lctx = ctx;
         lctx.max_spec = ms;
-        lctx.draft_coupling = (ms > 0) ? 1 : 0;
+        lctx.draft_coupling = (ms > 0 && has_couple_ops) ? 1 : 0;
         Program lprog;
         const int rc = rad_tools_declare(plugins, res_cm.meta, lctx, &lprog, {}, nullptr,
                                          res_sources, false);
@@ -680,8 +695,13 @@ int run_graft(const GraftArgs& a) {
                 std::strerror(errno));
         return RAD_E_IO;
     }
-    RAD_INFO("rad-graft-dflash2: verified (max_spec=0/7/%d, output.weight intact) and wrote %s",
-             probe.draft_depth, a.out_path.c_str());
+    std::string lint_summary;
+    for (size_t i = 0; i < lint_specs.size(); ++i) {
+        if (i) lint_summary += '/';
+        lint_summary += std::to_string(lint_specs[i]);
+    }
+    RAD_INFO("rad-graft-dflash2: verified (max_spec=%s, output.weight intact) and wrote %s",
+             lint_summary.c_str(), a.out_path.c_str());
     return RAD_OK;
 }
 

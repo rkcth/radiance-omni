@@ -304,7 +304,12 @@ const std::vector<ModelDefaultProfile>& model_default_profiles() {
          *    - Empirically verified native E4M3 fp8 KV cache: 18/18 (100%) synthetic RULER
          *      (32K/64K/128K) vs 17/18 bf16, 20/20 (100%) Disjoint Dev, 100% Top-1 @ 1K,
          *      matches checkpoint native dsa.fp8_kv_cache=1.
-         *    - Official sampling default: T=1.0, top_p=1.0, min_p=0.005. */
+         *    - Official sampling default: T=1.0, top_p=1.0, min_p=0.005.
+         *    - Causal DFlash2 (`is_causal=1`, e.g. tlwu): d=3 (block=4) + lossless
+         *      draft-coupling=on + draft-verify=block is an undefeated strict win across all
+         *      4 hardware tiers (2x32GB c=1 +7.0..+14.6%, c=8 +3.7..+13.0%, 1x32GB +5.8%,
+         *      1x16GB +6.9%, -1.01 GiB .omni, -1.12 GiB TP=2 VRAM); --num-speculative-tokens
+         *      7|15 remains user-overridable. MTP-3 containers stay 100% unchanged. */
         ModelDefaultProfile{
             "nemochonk",
             "NemoChonk (Mistral Large 5)",
@@ -316,7 +321,11 @@ const std::vector<ModelDefaultProfile>& model_default_profiles() {
             ModelSamplingDefaults{ 1.0f, 1.0f, std::nullopt, 0.005f, std::nullopt },
             "NemoChonk official sampling default (T=1.0, top_p=1.0, min_p=0.005)",
             ModelDraftPolicy::MuseBlockVerify,
-            "DFlash2 -> lossless draft-coupling=on + draft-verify=block (MTP-3 containers stay unchanged)",
+            "Causal DFlash2 -> d=3 (block=4) + lossless draft-coupling=on + draft-verify=block (--num-speculative-tokens 7|15 overrides; MTP-3 unchanged)",
+            {},
+            /*allow_tight_vram_i4r=*/false,
+            /*kv_i6r_requires_h256_gqa6_12=*/false,
+            /*dflash2_causal_default_depth=*/3,
         },
     };
     return kProfiles;

@@ -49,6 +49,7 @@
 #include <sys/statvfs.h>
 #include <unistd.h>
 
+#include <climits>
 #include <cstring>
 #include <fstream>
 #include <numeric>
@@ -2459,6 +2460,14 @@ int Engine::declare() {
             }
         }
 
+        auto meta_dflash2_is_causal = [&]() -> bool {
+            const long long nc = rad_meta_geti(&meta_, "draft.sliding_window_non_causal", -1);
+            if (nc >= 0) return nc == 0;
+            const long long top = rad_meta_geti(&meta_, "draft.is_causal", LLONG_MIN);
+            if (top != LLONG_MIN) return top != 0;
+            return rad_meta_geti(&meta_, "draft.dflash_config.is_causal", 0) != 0;
+        };
+
         /* Estimate per-card paged KV bytes/tok (at bf16, scaled by resolved kv-cache-dtype inside
          * resolve_auto_defaults) and fixed recurrent/conv/window state bytes per sequence so unset
          * max-model-len can step down cleanly before declare() without starving experts. */
@@ -2598,7 +2607,25 @@ int Engine::declare() {
             __int128 fixed_seq = 0;
             if (n_linear > 0) {
                 const int64_t state_elt = (cfg_.state_cache_dtype == "f32" || cfg_.state_cache_dtype.empty()) ? 4 : 2;
-                const int64_t eff_spec = cfg_.n_spec >= 0 ? cfg_.n_spec : arch_probe_.draft_depth;
+                int64_t eff_spec = cfg_.n_spec >= 0 ? cfg_.n_spec : arch_probe_.draft_depth;
+                if (cfg_.n_spec < 0 && cfg_.omni_defaults &&
+                    !cfg_.deterministic && !cfg_.kld() && !cfg_.calib() &&
+                    cfg_.spec_ngram <= 0 && !cfg_.draft_depth_adaptive &&
+                    cfg_.draft_window == DraftWindow::Fixed && arch_probe_.tree_pays == 0) {
+                    const char* da_est = rad_meta_gets(&meta_, "draft.architectures", "");
+                    const bool has_df2_est = (da_est && std::strstr(da_est, "DFlash2") != nullptr);
+                    const char* cap_est = std::getenv("RADIANCE_CVEC_CAPTURE_FILE");
+                    const bool cvec_est = (cap_est && cap_est[0] != '\0');
+                    const rad::omni::ModelDefaultProfile* prof_est =
+                        (!cvec_est && has_df2_est && meta_dflash2_is_causal())
+                            ? rad::omni::match_model_profile(arch_s, meta_.name ? meta_.name : "",
+                                                             actx.model_gqa)
+                            : nullptr;
+                    if (prof_est && prof_est->dflash2_causal_default_depth > 0 &&
+                        eff_spec > prof_est->dflash2_causal_default_depth) {
+                        eff_spec = prof_est->dflash2_causal_default_depth;
+                    }
+                }
                 const int64_t state_copies = (eff_spec > 0) ? 2 : 1;
                 if (arch_s == "mistrallarge5" || arch_s == "nemochonk_ktq") {
                     const int64_t gdp_h = rad_meta_geti(&meta_, "gdp.n_qk_heads",
@@ -2694,6 +2721,7 @@ int Engine::declare() {
 
         const char* da = rad_meta_gets(&meta_, "draft.architectures", "");
         actx.has_dflash2 = (da && std::strstr(da, "DFlash2") != nullptr);
+        actx.dflash2_is_causal = actx.has_dflash2 && meta_dflash2_is_causal();
         if (actx.has_dflash2) {
             int64_t dkvh = rad_meta_geti(&meta_, "draft.num_key_value_heads", 0);
             if (dkvh <= 0)
