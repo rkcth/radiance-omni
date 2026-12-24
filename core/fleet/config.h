@@ -246,6 +246,8 @@ struct CliRequest {
     int64_t     max_num_seqs       = 0;
     bool        has_gpu_memory_mib = false;
     int64_t     gpu_memory_mib     = 0;
+    /* OMNI-ONLY: forwarded --omni-* flags for direct .omni CLI launch (validated by config_parse). */
+    std::vector<std::string> omni_cli_args;
 };
 
 /* Case-insensitive check for a non-bare .omni filename extension (e.g. "foo.omni" is true;

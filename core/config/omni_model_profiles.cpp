@@ -151,6 +151,10 @@ const std::vector<ModelDefaultProfile>& model_default_profiles() {
             "Qwen4-35B-A3B official coding default (T=0.6, top_p=0.95, top_k=20, presence_penalty=0.0)",
             ModelDraftPolicy::Qwen4Auto,
             "DFlash2 -> d=7 adaptive (draft-depth-load=off); Serial MTP -> d=2 + suffix:6",
+            {},
+            false,
+            false,
+            "omni_5",
         },
 
         /* 2. Inkling 2 (`inkling2`):

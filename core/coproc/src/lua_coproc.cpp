@@ -1,6 +1,7 @@
 // OMNI-ONLY — DO NOT UPSTREAM
 // coproc_proto — Co-Processor #7: <lua> air-gapped pure sandboxed Lua 5.4.7 VM.
 // SPDX-License-Identifier: Apache-2.0
+#include <coproc/cos_bus_abi_v1.hpp>
 #include <coproc/lua_coproc.hpp>
 
 extern "C" {
@@ -24,6 +25,102 @@ namespace {
 
 constexpr int kHookStride = 1000;
 constexpr char kCtxRegKey = 0;
+
+/* OMNI-ONLY: Isolated hermetic Lua 5.4 prelude chunk for `--sandbox-worker` / `omni_lua`.
+ * Returns an internal table `{flush, pp, get_bin_hex}` held privately on the C++ stack/registry
+ * so untrusted user code can NEVER clobber postlude intrinsics, break out of `pcall()`, or spoof
+ * binary-sanitization metadata. */
+constexpr std::string_view kOmniSandboxPreludeChunk =
+    "local __orig_print = print\n"
+    "local __io_buf, __bin_hex = {}, nil\n"
+    "local __tostring, __type, __getmetatable, __pairs, __select = tostring, type, getmetatable, pairs, select\n"
+    "local __tconcat, __tsort, __tunpack = table.concat, table.sort, table.unpack\n"
+    "local __sformat, __sbyte, __ssub = string.format, string.byte, string.sub\n"
+    "local function __u8ok(s, i, n)\n"
+    "  local b = __sbyte(s, i)\n"
+    "  if b < 0x80 then return (b >= 0x20 and b ~= 0x7F) or b == 9 or b == 10 or b == 13, 1 end\n"
+    "  if b >= 0xC2 and b <= 0xDF and i + 1 <= n then\n"
+    "    local c1 = __sbyte(s, i + 1); if (c1 & 0xC0) == 0x80 then return true, 2 end\n"
+    "  elseif b >= 0xE0 and b <= 0xEF and i + 2 <= n then\n"
+    "    local c1, c2 = __sbyte(s, i + 1), __sbyte(s, i + 2)\n"
+    "    if (c2 & 0xC0) == 0x80 and ((b == 0xE0 and c1 >= 0xA0 and c1 <= 0xBF) or (b == 0xED and c1 >= 0x80 and c1 <= 0x9F) or (b ~= 0xE0 and b ~= 0xED and (c1 & 0xC0) == 0x80)) then return true, 3 end\n"
+    "  elseif b >= 0xF0 and b <= 0xF4 and i + 3 <= n then\n"
+    "    local c1, c2, c3 = __sbyte(s, i + 1), __sbyte(s, i + 2), __sbyte(s, i + 3)\n"
+    "    if (c2 & 0xC0) == 0x80 and (c3 & 0xC0) == 0x80 and ((b == 0xF0 and c1 >= 0x90 and c1 <= 0xBF) or (b == 0xF4 and c1 >= 0x80 and c1 <= 0x8F) or (b > 0xF0 and b < 0xF4 and (c1 & 0xC0) == 0x80)) then return true, 4 end\n"
+    "  end\n"
+    "  return false, 1\n"
+    "end\n"
+    "local function __safe_s(s)\n"
+    "  local n, i, bad, out = #s, 1, false, {}\n"
+    "  while i <= n do\n"
+    "    local ok, step = __u8ok(s, i, n)\n"
+    "    if ok then out[#out + 1] = __ssub(s, i, i + step - 1); i = i + step\n"
+    "    else bad = true; out[#out + 1] = __sformat(\"\\\\x%02x\", __sbyte(s, i)); i = i + 1 end\n"
+    "  end\n"
+    "  if bad and not __bin_hex then\n"
+    "    local h, lim = {}, n < 64 and n or 64\n"
+    "    for j = 1, lim do h[j] = __sformat(\"%02x\", __sbyte(s, j)) end\n"
+    "    __bin_hex = __tconcat(h)\n"
+    "  end\n"
+    "  return bad and __tconcat(out) or s\n"
+    "end\n"
+    "local function __pp(v, d, seen)\n"
+    "  d = d or 0; local ty = __type(v)\n"
+    "  if ty == \"string\" then return __safe_s(v) end\n"
+    "  if ty ~= \"table\" then return __tostring(v) end\n"
+    "  local mt = __getmetatable(v); if mt and mt.__tostring then return __safe_s(__tostring(v)) end\n"
+    "  if d >= 4 then return \"{...}\" end\n"
+    "  seen = seen or {}; if seen[v] then return \"{<cycle>}\" end; seen[v] = true\n"
+    "  local n, cnt, seq = #v, 0, true\n"
+    "  for k in __pairs(v) do cnt = cnt + 1; if __type(k) ~= \"number\" or k % 1 ~= 0 or k < 1 or k > n then seq = false end; if cnt > 64 then break end end\n"
+    "  local p = {}\n"
+    "  if seq and n > 0 and cnt == n then\n"
+    "    for i = 1, (n < 64 and n or 64) do p[i] = __pp(v[i], d + 1, seen) end\n"
+    "    if n > 64 then p[#p + 1] = \"...\" end\n"
+    "  else\n"
+    "    local ks = {}; for k in __pairs(v) do ks[#ks + 1] = k end\n"
+    "    __tsort(ks, function(a, b) return __tostring(a) < __tostring(b) end)\n"
+    "    for i = 1, (#ks < 32 and #ks or 32) do p[i] = __safe_s(__tostring(ks[i])) .. \"=\" .. __pp(v[ks[i]], d + 1, seen) end\n"
+    "    if #ks > 32 then p[#p + 1] = \"...\" end\n"
+    "  end\n"
+    "  seen[v] = nil; return \"{\" .. __tconcat(p, \", \") .. \"}\"\n"
+    "end\n"
+    "local function __flush_io()\n"
+    "  if #__io_buf > 0 then local s = __tconcat(__io_buf); __io_buf = {}; if __ssub(s, -1) == \"\\n\" then s = __ssub(s, 1, -2) end; __orig_print(s) end\n"
+    "end\n"
+    "print = function(...)\n"
+    "  __flush_io(); local a = {}\n"
+    "  local argc = __select(\"#\", ...)\n"
+    "  for i = 1, argc do a[i] = __pp(__select(i, ...)) end\n"
+    "  __orig_print(__tunpack(a, 1, argc))\n"
+    "end\n"
+    "io = { write = function(...) for i = 1, __select(\"#\", ...) do __io_buf[#__io_buf + 1] = __pp(__select(i, ...)) end; return io end, flush = function() __flush_io(); return true end }\n"
+    "unpack = table.unpack\n"
+    "local function __u32(x) return (math.tointeger(x) or math.floor(x)) & 0xFFFFFFFF end\n"
+    "bit32 = {\n"
+    "  band = function(...) local r = 0xFFFFFFFF; for i = 1, __select(\"#\", ...) do r = r & __u32(__select(i, ...)) end; return r end,\n"
+    "  bor = function(...) local r = 0; for i = 1, __select(\"#\", ...) do r = r | __u32(__select(i, ...)) end; return r end,\n"
+    "  bxor = function(...) local r = 0; for i = 1, __select(\"#\", ...) do r = r ~ __u32(__select(i, ...)) end; return r end,\n"
+    "  bnot = function(x) return (~__u32(x)) & 0xFFFFFFFF end,\n"
+    "  btest = function(...) return bit32.band(...) ~= 0 end,\n"
+    "  lshift = function(x, d) return d >= 32 and 0 or (d <= -32 and 0 or (d >= 0 and ((__u32(x) << d) & 0xFFFFFFFF) or (__u32(x) >> (-d)))) end,\n"
+    "  rshift = function(x, d) return d >= 32 and 0 or (d <= -32 and 0 or (d >= 0 and (__u32(x) >> d) or ((__u32(x) << (-d)) & 0xFFFFFFFF))) end,\n"
+    "  arshift = function(x, d) local u = __u32(x); if d < 0 then return bit32.lshift(u, -d) end; if d >= 32 then return (u & 0x80000000) ~= 0 and 0xFFFFFFFF or 0 end; local r = u >> d; if (u & 0x80000000) ~= 0 then r = r | ((0xFFFFFFFF << (32 - d)) & 0xFFFFFFFF) end; return r end,\n"
+    "  lrotate = function(x, d) d = d % 32; local u = __u32(x); return d == 0 and u or (((u << d) | (u >> (32 - d))) & 0xFFFFFFFF) end,\n"
+    "  rrotate = function(x, d) return bit32.lrotate(x, -d) end,\n"
+    "  extract = function(n, f, w) w = w or 1; return (__u32(n) >> f) & ((1 << w) - 1) end,\n"
+    "  replace = function(n, v, f, w) w = w or 1; local m = ((1 << w) - 1) << f; return ((__u32(n) & (~m)) | ((__u32(v) << f) & m)) & 0xFFFFFFFF end,\n"
+    "}\n"
+    "function tohex(v)\n"
+    "  if type(v) == \"number\" then return string.format(\"%x\", v) end\n"
+    "  local s = tostring(v); local o = {}; for i = 1, #s do o[i] = string.format(\"%02x\", s:byte(i)) end; return table.concat(o)\n"
+    "end\n"
+    "function fromhex(s)\n"
+    "  local c = tostring(s):gsub(\"^0[xX]\", \"\"):gsub(\"%s+\", \"\")\n"
+    "  assert(#c % 2 == 0, \"fromhex: odd hex length\")\n"
+    "  return (c:gsub(\"..\", function(cc) local b = tonumber(cc, 16); assert(b, \"fromhex: invalid hex\"); return string.char(b) end))\n"
+    "end\n"
+    "return { flush = __flush_io, pp = __pp, get_bin_hex = function() return __bin_hex end }\n";
 
 struct SandboxCtx {
   size_t mem_used = 0;
@@ -1001,6 +1098,67 @@ void open_safe_libraries(lua_State* L) {
   load_zero_footgun_prelude(L);
 }
 
+/* Sanitize C0/DEL control bytes and invalid UTF-8 sequences in C++ error strings identically
+ * to `__safe_s` in `kOmniSandboxPreludeChunk`, returning optional hex preview of raw bytes. */
+std::string sanitize_omni_lua_bytes(std::string_view s, std::string* out_bin_hex) {
+  if (out_bin_hex) out_bin_hex->clear();
+  std::string out;
+  out.reserve(s.size() + 16);
+  bool bad = false;
+  size_t i = 0;
+  const size_t n = s.size();
+  while (i < n) {
+    const unsigned char b = static_cast<unsigned char>(s[i]);
+    size_t step = 0;
+    if (b < 0x80) {
+      if ((b >= 0x20 && b != 0x7F) || b == '\t' || b == '\n' || b == '\r') step = 1;
+    } else if (b >= 0xC2 && b <= 0xDF && i + 1 < n) {
+      const unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+      if ((c1 & 0xC0) == 0x80) step = 2;
+    } else if (b >= 0xE0 && b <= 0xEF && i + 2 < n) {
+      const unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+      const unsigned char c2 = static_cast<unsigned char>(s[i + 2]);
+      if ((c2 & 0xC0) == 0x80 &&
+          ((b == 0xE0 && c1 >= 0xA0 && c1 <= 0xBF) ||
+           (b == 0xED && c1 >= 0x80 && c1 <= 0x9F) ||
+           (b != 0xE0 && b != 0xED && (c1 & 0xC0) == 0x80))) {
+        step = 3;
+      }
+    } else if (b >= 0xF0 && b <= 0xF4 && i + 3 < n) {
+      const unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+      const unsigned char c2 = static_cast<unsigned char>(s[i + 2]);
+      const unsigned char c3 = static_cast<unsigned char>(s[i + 3]);
+      if ((c2 & 0xC0) == 0x80 && (c3 & 0xC0) == 0x80 &&
+          ((b == 0xF0 && c1 >= 0x90 && c1 <= 0xBF) ||
+           (b == 0xF4 && c1 >= 0x80 && c1 <= 0x8F) ||
+           (b > 0xF0 && b < 0xF4 && (c1 & 0xC0) == 0x80))) {
+        step = 4;
+      }
+    }
+    if (step > 0) {
+      out.append(s.data() + i, step);
+      i += step;
+    } else {
+      bad = true;
+      char esc[8];
+      std::snprintf(esc, sizeof(esc), "\\x%02x", static_cast<unsigned>(b));
+      out.append(esc);
+      ++i;
+    }
+  }
+  if (bad && out_bin_hex) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    const size_t lim = std::min<size_t>(n, 64);
+    out_bin_hex->reserve(lim * 2);
+    for (size_t j = 0; j < lim; ++j) {
+      const unsigned char b = static_cast<unsigned char>(s[j]);
+      out_bin_hex->push_back(kHex[(b >> 4) & 0xF]);
+      out_bin_hex->push_back(kHex[b & 0xF]);
+    }
+  }
+  return out;
+}
+
 } // namespace
 
 LuaCoprocessor::LuaCoprocessor(LuaConfig cfg) : cfg_(std::move(cfg)) {}
@@ -1041,6 +1199,153 @@ CoResult LuaCoprocessor::execute(const CoRequest& req, CancelFlag& cancel_flag) 
 
   open_safe_libraries(L);
   if (ctx.mem_exceeded) return CoResult::fail(ErrorCode::LimitExceeded);
+
+  if (cfg_.omni_sandbox_mode) {
+    /* Execute isolated omni prelude chunk; hold private helpers table on stack (unreachable by user). */
+    if (luaL_loadbufferx(L, kOmniSandboxPreludeChunk.data(), kOmniSandboxPreludeChunk.size(),
+                         "=omni_prelude", "t") != LUA_OK ||
+        lua_pcall(L, 0, 1, 0) != LUA_OK || !lua_istable(L, -1)) {
+      return CoResult::fail(ErrorCode::Internal);
+    }
+    const int helpers_idx = lua_gettop(L);
+
+    /* Statement-first compilation as an isolated chunk (exact 1-based line numbers; cannot escape
+     * pcall or tamper with postlude intrinsics). Fallback to REPL expression `return (<code>)`. */
+    int load_rc = luaL_loadbufferx(L, code.data(), code.size(), "=lua", "t");
+    if (load_rc != LUA_OK) {
+      if (ctx.mem_exceeded) return CoResult::fail(ErrorCode::LimitExceeded);
+      size_t slen = 0;
+      const char* stmt_msg = lua_tolstring(L, -1, &slen);
+      std::string saved_stmt_err = stmt_msg ? std::string(stmt_msg, slen) : std::string("syntax error");
+      lua_pop(L, 1);
+
+      /* Keep `(` on line 1 so runtime error line numbers on expression fallback stay exact 1-based. */
+      std::string expr_code = "return (" + std::string(code) + "\n)";
+      load_rc = luaL_loadbufferx(L, expr_code.data(), expr_code.size(), "=lua", "t");
+      if (load_rc != LUA_OK) {
+        if (ctx.mem_exceeded) return CoResult::fail(ErrorCode::LimitExceeded);
+        lua_pop(L, 1);
+        std::string err_hex;
+        std::string err_out = "ERR lua: " + sanitize_omni_lua_bytes(saved_stmt_err, &err_hex);
+        if (!err_hex.empty()) err_out += "\n[hex_preview=" + err_hex + "]";
+        if (err_out.size() > cfg_.max_output_bytes) err_out.resize(cfg_.max_output_bytes);
+        CoResult res = CoResult::ok(std::move(err_out));
+        res.has_cos_meta = true;
+        res.cos_status = COS_STATUS_ERR;
+        res.cos_code = COS_CODE_SYNTAX_DIAG;
+        res.cos_severity = COS_SEVERITY_ERROR;
+        if (!err_hex.empty()) res.cos_pack = "binhex:" + err_hex;
+        return res;
+      }
+    }
+
+    lua_sethook(L, sandbox_hook, LUA_MASKCOUNT, kHookStride);
+    const int base_top = lua_gettop(L) - 1;
+    const int call_rc = lua_pcall(L, 0, LUA_MULTRET, 0);
+
+    if (ctx.abort_code != ErrorCode::Ok) return CoResult::fail(ctx.abort_code);
+    if (ctx.mem_exceeded || ctx.out_exceeded) return CoResult::fail(ErrorCode::LimitExceeded);
+    /* Lua 5.4 leaves 0 guaranteed extra C-stack slots after LUA_MULTRET when nret >= LUA_MINSTACK. */
+    if (!lua_checkstack(L, 20)) return CoResult::fail(ErrorCode::LimitExceeded);
+
+    /* Flush buffered io.write output via private helper (ignoring secondary errors on abort). */
+    lua_getfield(L, helpers_idx, "flush");
+    if (lua_isfunction(L, -1)) {
+      (void)lua_pcall(L, 0, 0, 0);
+    } else {
+      lua_pop(L, 1);
+    }
+    if (ctx.abort_code != ErrorCode::Ok) return CoResult::fail(ctx.abort_code);
+    if (ctx.mem_exceeded || ctx.out_exceeded) return CoResult::fail(ErrorCode::LimitExceeded);
+
+    auto query_bin_hex = [&]() -> std::string {
+      std::string bin_hex;
+      lua_getfield(L, helpers_idx, "get_bin_hex");
+      if (lua_isfunction(L, -1) && lua_pcall(L, 0, 1, 0) == LUA_OK) {
+        if (lua_isstring(L, -1)) {
+          size_t hlen = 0;
+          const char* hs = lua_tolstring(L, -1, &hlen);
+          if (hs && hlen > 0) bin_hex.assign(hs, hlen);
+        }
+        lua_pop(L, 1);
+      } else {
+        lua_pop(L, 1);
+      }
+      return bin_hex;
+    };
+
+    if (call_rc != LUA_OK) {
+      if (call_rc == LUA_ERRMEM) return CoResult::fail(ErrorCode::LimitExceeded);
+      size_t mlen = 0;
+      const char* msg = lua_tolstring(L, base_top + 1, &mlen);
+      std::string raw_msg = msg ? std::string(msg, mlen) : std::string("runtime error");
+      std::string err_hex;
+      std::string err_out = "ERR lua: " + sanitize_omni_lua_bytes(raw_msg, &err_hex);
+      if (err_hex.empty()) err_hex = query_bin_hex();
+      if (!err_hex.empty()) err_out += "\n[hex_preview=" + err_hex + "]";
+      if (err_out.size() > cfg_.max_output_bytes) err_out.resize(cfg_.max_output_bytes);
+      CoResult res = CoResult::ok(std::move(err_out));
+      res.has_cos_meta = true;
+      res.cos_status = COS_STATUS_ERR;
+      res.cos_code = COS_CODE_INVALID_QUERY;
+      res.cos_severity = COS_SEVERITY_ERROR;
+      if (!err_hex.empty()) res.cos_pack = "binhex:" + err_hex;
+      return res;
+    }
+
+    std::string out = std::move(ctx.print_buf);
+    const int nret = lua_gettop(L) - base_top;
+    if (nret > 0) {
+      std::string ret_str;
+      for (int i = 1; i <= nret; ++i) {
+        if (i > 1) ret_str.push_back('\t');
+        lua_getfield(L, helpers_idx, "pp");
+        if (lua_isfunction(L, -1)) {
+          lua_pushvalue(L, base_top + i);
+          if (lua_pcall(L, 1, 1, 0) == LUA_OK) {
+            size_t slen = 0;
+            const char* s = lua_tolstring(L, -1, &slen);
+            if (s) ret_str.append(s, slen);
+            lua_pop(L, 1);
+          } else {
+            lua_pop(L, 1);
+            std::unordered_set<const void*> seen;
+            format_lua_val(L, base_top + i, ret_str, cfg_.max_output_bytes + 1, 0, seen);
+          }
+        } else {
+          lua_pop(L, 1);
+          std::unordered_set<const void*> seen;
+          format_lua_val(L, base_top + i, ret_str, cfg_.max_output_bytes + 1, 0, seen);
+        }
+        if (ctx.abort_code != ErrorCode::Ok) return CoResult::fail(ctx.abort_code);
+        if (ctx.mem_exceeded || ctx.out_exceeded ||
+            out.size() + ret_str.size() > cfg_.max_output_bytes) {
+          return CoResult::fail(ErrorCode::LimitExceeded);
+        }
+      }
+      out.append(ret_str);
+    }
+
+    /* Query private __bin_hex metadata (immune to user stdout spoofing). */
+    const std::string bin_hex = query_bin_hex();
+
+    while (!out.empty() && out.back() == '\n') out.pop_back();
+    if (!bin_hex.empty()) {
+      if (!out.empty()) out.push_back('\n');
+      out += "[hex_preview=" + bin_hex + "]";
+    }
+    if (out.empty()) out = "nil";
+    if (out.size() > cfg_.max_output_bytes) return CoResult::fail(ErrorCode::LimitExceeded);
+    CoResult res = CoResult::ok(std::move(out));
+    if (!bin_hex.empty()) {
+      res.has_cos_meta = true;
+      res.cos_status = COS_STATUS_OK;
+      res.cos_code = COS_CODE_EXACT;
+      res.cos_severity = COS_SEVERITY_INFO;
+      res.cos_pack = "binhex:" + bin_hex;
+    }
+    return res;
+  }
 
   // Try bare expression first (`return <code>`), falling back to full chunk (text-only mode "t")
   std::string expr_code = "return " + std::string(code);

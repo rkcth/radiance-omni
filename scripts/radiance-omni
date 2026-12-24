@@ -2326,8 +2326,8 @@ def build_docker_run_command(
     validate_safe_tag(container_name, "container_name")
     if not (1 <= port <= 65535):
         raise ValueError(f"--port must be in [1, 65535], got {port}")
-    if with_tools and (not (1 <= tools_port <= 65535) or tools_port == port):
-        raise ValueError(f"--tools-port must be in [1, 65535] and different from --port ({port})")
+    # --tools-port is deprecated in v3.2.0 (native C++ omni_5 runs directly on --port)
+    _ = tools_port
     if not (1 <= tp <= 16):
         raise ValueError(f"--tp must be in [1, 16], got {tp}")
     if not host or not SAFE_HOST_RE.fullmatch(host) or host.startswith("-"):
@@ -2383,51 +2383,18 @@ def build_docker_run_command(
 
     cmd.extend(["-v", f"{host_dir}:/models:ro"])
 
-    # DirectOmni CLI arguments (loopback-bound by default; hats-tools-neutral defaults strictly OFF in v3.1.0!)
+    # DirectOmni CLI arguments (loopback-bound by default; hats-tools-neutral defaults strictly OFF!)
+    # In v3.2.0, --with-tools enables native C++ in-runtime `--omni-tools omni_5` directly inside
+    # `radiance` on the SINGLE `--port` (zero Python proxy, works identically on FROM scratch AMD
+    # ROCm slim AND NVIDIA Blackwell containers!).
     rad_args = ["radiance", container_model, "--host", host, "--port", str(port)]
     if tp > 1:
         rad_args.extend(["--tp", str(tp)])
-
     if with_tools:
-        # Start radiance and bundled omni_5 proxy in the SAME container without a separate docker exec.
-        # Keeps --hats-tools-neutral off (v3.1.0 engine default) and omni_* tools active alongside caller tools.
-        bare_host = host[1:-1] if (host.startswith("[") and host.endswith("]")) else host
-        upstream_host = "127.0.0.1" if bare_host in ("0.0.0.0", "::", "") else (f"[{bare_host}]" if ":" in bare_host else bare_host)
-        rad_cmd_str = " ".join(shlex.quote(a) for a in rad_args)
-        proxy_args = [
-            "radiance-omni-proxy",
-            "--host",
-            host,
-            "--port",
-            str(tools_port),
-            "--upstream",
-            f"http://{upstream_host}:{port}",
-            "--mode",
-            "omni_5",
-        ]
-        proxy_cmd_str = " ".join(shlex.quote(a) for a in proxy_args)
-        missing_tools_msg = (
-            "radiance-omni: error: --with-tools requires python3 and radiance-omni-proxy inside the container "
-            f"(included in :blackwell-v3.1.1; slim AMD :v3.1.1 omits python3 — from a built source checkout "
-            f"with cos_exec_cli and unpacked coproc_kb, run: python3 tools/radiance-omni-proxy "
-            f"--upstream http://{upstream_host}:{port} --port {tools_port} --mode omni_5)."
-        )
-        wrapper = (
-            "if ! command -v python3 >/dev/null 2>&1 || ! command -v radiance-omni-proxy >/dev/null 2>&1; then "
-            f"echo {shlex.quote(missing_tools_msg)} >&2; exit 1; fi; "
-            f"{rad_cmd_str} & R_PID=$!; "
-            f"{proxy_cmd_str} & P_PID=$!; "
-            "trap 'kill $P_PID $R_PID 2>/dev/null || true; wait $R_PID 2>/dev/null || true' INT TERM; "
-            "sleep 1; "
-            "if ! kill -0 $P_PID 2>/dev/null; then "
-            "echo 'radiance-omni: error: radiance-omni-proxy exited unexpectedly.' >&2; "
-            "kill $R_PID 2>/dev/null || true; wait $R_PID 2>/dev/null || true; exit 1; fi; "
-            "wait $R_PID; RC=$?; kill $P_PID 2>/dev/null || true; exit $RC"
-        )
-        cmd.extend(["--entrypoint", "/bin/sh", image, "-c", wrapper])
-    else:
-        cmd.append(image)
-        cmd.extend(rad_args[1:])  # ENTRYPOINT is already ["radiance"]
+        rad_args.extend(["--omni-tools", "omni_5"])
+
+    cmd.append(image)
+    cmd.extend(rad_args[1:])  # ENTRYPOINT is already ["radiance"]
 
     return cmd
 
@@ -2573,7 +2540,14 @@ def cmd_run(args: argparse.Namespace, probe: SystemProbe) -> int:
     backend, image = _resolve_backend_and_image(args.backend, args.image, hw, manifest)
     tp = _resolve_tp(args.tp, resolved, hw, backend)
     port = int(args.port)
-    tools_port = int(args.tools_port) if args.tools_port is not None else (port + 1)
+    if args.tools_port is not None:
+        print(
+            "radiance-omni: notice: --tools-port is deprecated and ignored in v3.2.0 — "
+            f"native C++ omni_5 tools now run directly inside `radiance` on --port {port} "
+            f"(http://{getattr(args, 'host', '127.0.0.1')}:{port}/v1) with zero Python proxy.",
+            file=sys.stderr,
+        )
+    tools_port = port
     container_name = args.name or f"radiance-omni-{port}"
     host = str(getattr(args, "host", "127.0.0.1"))
 
@@ -2615,7 +2589,7 @@ def cmd_run(args: argparse.Namespace, probe: SystemProbe) -> int:
         print(f"  Image:        {image} (pinned release tag)")
         print(f"  Engine URL:   http://{host}:{port}/v1  (WebUI: http://{host}:{port})")
         if args.with_tools:
-            print(f"  Tools Proxy:  http://{host}:{tools_port}/v1  (mode=omni_5, hats-tools-neutral=off)")
+            print(f"  Native Tools: omni_5 active directly on http://{host}:{port}/v1  (0 Python proxy, hats-tools-neutral=off)")
         fit_err = _check_hardware_fit(resolved, hw, backend, tp=tp)
         if fit_err:
             print(f"  Warning:      {fit_err}")
@@ -2662,52 +2636,7 @@ def cmd_run(args: argparse.Namespace, probe: SystemProbe) -> int:
         print("radiance-omni run: error: docker not found. Run `radiance-omni doctor` for install steps.", file=sys.stderr)
         return 1
 
-    # When --with-tools is requested, pull (unless --no-pull) and verify container python3+proxy support
-    # BEFORE downloading a multi-GiB .omni file so unsupported images fail in seconds!
     pulled_already = False
-    if args.with_tools:
-        if not args.no_pull:
-            print(f"Pulling pinned container image {image} ...", flush=True)
-            pull_rc = subprocess.call(["docker", "pull", image])
-            if pull_rc != 0:
-                _print_docker_pull_failure_hint(image, pull_rc)
-                return pull_rc
-            pulled_already = True
-        else:
-            insp = probe.run_cmd(["docker", "image", "inspect", image], timeout=5.0)
-            if insp.returncode != 0:
-                print(
-                    f"radiance-omni run: error: local image '{image}' not found (remove `--no-pull` or run `docker pull {image}`).",
-                    file=sys.stderr,
-                )
-                return 1
-        tprobe = probe.run_cmd(
-            [
-                "docker",
-                "run",
-                "--rm",
-                "--ulimit",
-                "core=0:0",
-                "-e",
-                "HSA_ENABLE_COREDUMP=0",
-                "--entrypoint",
-                "/bin/sh",
-                image,
-                "-c",
-                "command -v python3 >/dev/null 2>&1 && command -v radiance-omni-proxy >/dev/null 2>&1",
-            ],
-            timeout=15.0,
-        )
-        if tprobe.returncode != 0:
-            upstream_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else (f"[{host}]" if ":" in host else host)
-            print(
-                f"radiance-omni run: error: container image '{image}' does not bundle python3 + radiance-omni-proxy "
-                f"(the FROM scratch slim AMD image omits python3). Run without `--with-tools`, or from a built source "
-                f"checkout (with cos_exec_cli and unpacked coproc_kb) run "
-                f"`python3 tools/radiance-omni-proxy --upstream http://{upstream_host}:{port} --port {tools_port} --mode omni_5`.",
-                file=sys.stderr,
-            )
-            return 1
 
     try:
         ready_path = ensure_model_downloaded(
@@ -2747,7 +2676,7 @@ def cmd_run(args: argparse.Namespace, probe: SystemProbe) -> int:
 
     print(f"Starting Radiance Omni on http://{host}:{port} ...", flush=True)
     if args.with_tools:
-        print(f"Bundled omni_5 tools/KB proxy starting on http://{host}:{tools_port}/v1 ...", flush=True)
+        print(f"Native C++ omni_5 offline KB & tools active directly on http://{host}:{port}/v1 (single port, zero Python proxy).", flush=True)
     return int(subprocess.call(docker_cmd))
 
 
@@ -2778,12 +2707,12 @@ def build_parser() -> argparse.ArgumentParser:
     # run
     p_run = sub.add_parser("run", help="Download (with SHA-256 verification) and run a .omni model.")
     p_run.add_argument("model", help="Short alias (e.g. muse, nemochonk, qwen3.8-27b, qwen4), org/repo:file.omni, or local .omni path.")
-    p_run.add_argument("--host", default="127.0.0.1", help="Bind address for engine & proxy (default: 127.0.0.1).")
+    p_run.add_argument("--host", default="127.0.0.1", help="Bind address for engine (default: 127.0.0.1).")
     p_run.add_argument("--port", type=int, default=8000, help="Radiance server port (default: 8000).")
-    p_run.add_argument("--tools-port", type=int, default=None, help="Port for --with-tools omni_5 proxy (default: port + 1).")
+    p_run.add_argument("--tools-port", type=int, default=None, help="[Deprecated no-op in v3.2.0] Native omni_5 tools now run directly on --port.")
     p_run.add_argument("--variant", default=None, help="Explicit model variant (e.g. 16gb, 32gb, bf16ple, fp8ple).")
     p_run.add_argument("--tp", type=int, default=None, help="Tensor parallelism degree (1..16).")
-    p_run.add_argument("--with-tools", action="store_true", help="Also start bundled omni_5 offline KB/tool proxy in the same command.")
+    p_run.add_argument("--with-tools", action="store_true", help="Enable native C++ in-runtime omni_5 offline KB/tools directly on --port (zero Python proxy).")
     p_run.add_argument("--dry-run", action="store_true", help="Print resolved model, image, and docker command without running.")
     p_run.add_argument("--no-pull", action="store_true", help="Skip `docker pull` before launching.")
     p_run.add_argument("--models-dir", default=None, help="Directory for cached .omni models (default: ~/.cache/radiance-omni/models).")

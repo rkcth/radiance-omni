@@ -97,6 +97,10 @@ struct ModelDefaultProfile {
     std::vector<int64_t>       match_gqa;                      /* non-empty => match only when effective per-rank GQA is listed (e.g. {6, 12} for Flash-Next) */
     bool                       allow_tight_vram_i4r = false;   /* true => promote VerifiedI6r -> i4r on <=18 GiB cards or 32 GB tp=1 cards with <6 GiB post-weight KV headroom */
     bool                       kv_i6r_requires_h256_gqa6_12 = false; /* true => i6r/i4r gated on exact head_dim==256 && (gqa==6 || gqa==12), falling back to i8 -> bf16 */
+
+    /* OMNI-ONLY v3.2.0: Default native `--omni-tools` policy when `--omni-tools auto` is active
+     * (bare `radiance <model>` always defaults to `off`). `"omni_5"` for Qwen4-35B-A3B, `"off"` elsewhere. */
+    std::string                omni_tools_default = "off";
 };
 
 /* Static read-only registry of all known Wave-2 per-model profiles. */

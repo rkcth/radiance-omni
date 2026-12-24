@@ -188,9 +188,16 @@ struct MguardFenceVocab {
         if (s.find('<') != std::string_view::npos) return true;
         const unsigned char c0 = (unsigned char) s[0];
         if (c0 != '/' && c0 != 't' && c0 != 'o' && c0 != 'l' &&
-            c0 != '_' && c0 != 'c' && c0 != 'a' && c0 != '>')
+            c0 != '_' && c0 != 'c' && c0 != 'a' && c0 != '>' &&
+            c0 != 'e' && c0 != 'm' && c0 != ':' && c0 != 'f' &&
+            c0 != 'u' && c0 != 'n' && c0 != 'i' && c0 != 's' &&
+            c0 != 'v' && c0 != 'k')
             return false;
-        static constexpr std::string_view kTails[2] = { "tool_call>", "/tool_call>" };
+        static constexpr std::string_view kTails[6] = {
+            "tool_call>", "/tool_call>",
+            "atem:function_calls>", "/atem:function_calls>",
+            "atem:invoke", "/atem:invoke>"
+        };
         for (std::string_view tail : kTails) {
             for (size_t off = 0; off < tail.size(); ++off) {
                 const std::string_view suf = tail.substr(off);
@@ -276,8 +283,11 @@ struct MguardFenceState {
     int     inline_bt_run        = 0;     /* contiguous '`' run inside prose/inline code */
     bool    prev_was_cr          = false; /* coalesces '\r\n' into one line ending */
     bool    in_tool_xml          = false;
+    uint8_t tool_xml_kind        = 0;     /* 0=</tool_call>, 1=</atem:function_calls>, 2=</atem:invoke> */
     uint8_t tool_open_pos        = 0;     /* byte progress in "<tool_call>" */
-    uint8_t tool_close_pos       = 0;     /* byte progress in "</tool_call>" */
+    uint8_t atem_fc_open_pos     = 0;     /* byte progress in "<atem:function_calls>" */
+    uint8_t atem_inv_open_pos    = 0;     /* byte progress in "<atem:invoke" */
+    uint8_t tool_close_pos       = 0;     /* byte progress in active closing tag */
 
     bool suspended() const { return in_code_fence || in_tool_xml; }
 
@@ -339,11 +349,16 @@ struct MguardFenceState {
         closing_ws = false;
         inline_bt_run = 0;
         tool_open_pos = 0;
+        atem_fc_open_pos = 0;
+        atem_inv_open_pos = 0;
     }
 
     void reset_after_tool_close() {
         in_tool_xml = false;
+        tool_xml_kind = 0;
         tool_open_pos = 0;
+        atem_fc_open_pos = 0;
+        atem_inv_open_pos = 0;
         tool_close_pos = 0;
         at_line_start = false;
         line_has_content = true;
@@ -363,6 +378,8 @@ struct MguardFenceState {
     void settle_non_special_token() {
         prev_was_cr = false;
         tool_open_pos = 0;
+        atem_fc_open_pos = 0;
+        atem_inv_open_pos = 0;
         if (in_code_fence && opening_line) {
             opening_info_started = true;
             line_has_content = true;
@@ -386,12 +403,17 @@ struct MguardFenceState {
 
     void feed_char(unsigned char ch, bool match_open_text = false, bool match_close_text = true) {
         if (in_tool_xml) {
-            /* Strictly isolated from markdown fence state while inside <tool_call>...</tool_call>. */
+            /* Strictly isolated from markdown fence state while inside tool XML blocks. */
             if (match_close_text) {
-                static constexpr std::string_view kCloseTag = "</tool_call>";
-                if (ch == (unsigned char) kCloseTag[tool_close_pos]) {
+                static constexpr std::string_view kCloseTags[3] = {
+                    "</tool_call>",
+                    "</atem:function_calls>",
+                    "</atem:invoke>",
+                };
+                const std::string_view close_tag = kCloseTags[tool_xml_kind < 3 ? tool_xml_kind : 0];
+                if (ch == (unsigned char) close_tag[tool_close_pos]) {
                     ++tool_close_pos;
-                    if (tool_close_pos == kCloseTag.size()) reset_after_tool_close();
+                    if (tool_close_pos == close_tag.size()) reset_after_tool_close();
                 } else {
                     tool_close_pos = (ch == '<') ? 1 : 0;
                 }
@@ -527,10 +549,13 @@ struct MguardFenceState {
                 }
             }
             if (ch != ' ' && ch != '\t') line_has_content = true;
-            /* Mid-line prose: track inline backtick spans & optional text <tool_call>. */
+            /* Mid-line prose: track inline backtick spans & text tool-block openers
+             * (<tool_call>, Muse <atem:function_calls>, <atem:invoke). */
             if (ch == '`') {
                 ++inline_bt_run;
                 tool_open_pos = 0;
+                atem_fc_open_pos = 0;
+                atem_inv_open_pos = 0;
                 return;
             }
             if (inline_bt_run > 0) {
@@ -538,17 +563,58 @@ struct MguardFenceState {
                 else if (inline_bt_run == inline_bt_len) inline_bt_len = 0;
                 inline_bt_run = 0;
             }
-            if (match_open_text && inline_bt_len == 0) {
-                static constexpr std::string_view kOpenTag = "<tool_call>";
-                if (ch == (unsigned char) kOpenTag[tool_open_pos]) {
-                    ++tool_open_pos;
-                    if (tool_open_pos == kOpenTag.size()) {
+            if (inline_bt_len == 0) {
+                if (match_open_text) {
+                    static constexpr std::string_view kOpenTag = "<tool_call>";
+                    if (ch == (unsigned char) kOpenTag[tool_open_pos]) {
+                        ++tool_open_pos;
+                        if (tool_open_pos == kOpenTag.size()) {
+                            in_tool_xml = true;
+                            tool_xml_kind = 0;
+                            tool_open_pos = 0;
+                            atem_fc_open_pos = 0;
+                            atem_inv_open_pos = 0;
+                            tool_close_pos = 0;
+                            return;
+                        }
+                    } else {
+                        tool_open_pos = (ch == '<') ? 1 : 0;
+                    }
+                }
+                /* Muse 1.5 multi-token ATEM tool blocks: always match in decoded text. */
+                static constexpr std::string_view kAtemFc  = "<atem:function_calls>";
+                static constexpr std::string_view kAtemInv = "<atem:invoke";
+                if (ch == (unsigned char) kAtemFc[atem_fc_open_pos]) {
+                    ++atem_fc_open_pos;
+                    if (atem_fc_open_pos == kAtemFc.size()) {
                         in_tool_xml = true;
+                        tool_xml_kind = 1;
                         tool_open_pos = 0;
+                        atem_fc_open_pos = 0;
+                        atem_inv_open_pos = 0;
                         tool_close_pos = 0;
+                        return;
                     }
                 } else {
-                    tool_open_pos = (ch == '<') ? 1 : 0;
+                    atem_fc_open_pos = (ch == '<') ? 1 : 0;
+                }
+                if (atem_inv_open_pos == kAtemInv.size()) {
+                    /* Require '>' or ASCII whitespace right after "<atem:invoke" so identifiers
+                     * like "<atem:invoker>" or "<atem:invocation>" cannot falsely latch Guard 2. */
+                    if (ch == '>' || ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+                        in_tool_xml = true;
+                        tool_xml_kind = 2;
+                        tool_open_pos = 0;
+                        atem_fc_open_pos = 0;
+                        atem_inv_open_pos = 0;
+                        tool_close_pos = 0;
+                        return;
+                    }
+                    atem_inv_open_pos = (ch == '<') ? 1 : 0;
+                } else if (ch == (unsigned char) kAtemInv[atem_inv_open_pos]) {
+                    ++atem_inv_open_pos;
+                } else {
+                    atem_inv_open_pos = (ch == '<') ? 1 : 0;
                 }
             }
             return;

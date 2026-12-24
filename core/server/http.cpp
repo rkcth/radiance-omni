@@ -7,12 +7,14 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <pthread.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <chrono>
 #include <condition_variable>
+#include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <list>
@@ -557,33 +559,54 @@ public:
     /* Runs what is queued, then joins every worker. Idempotent: httplib calls it, then the
      * destructor calls it again. */
     void shutdown() override {
-        std::list<std::thread> live;
+        std::list<pthread_t> live;
         {
             std::lock_guard<std::mutex> lk(m_);
             stop_ = true;
             live.swap(threads_);
         }
         cv_.notify_all();
-        for (auto& t : live) t.join();
+        for (pthread_t t : live) ::pthread_join(t, nullptr);
         std::lock_guard<std::mutex> lk(m_);
         reap();
     }
 
 private:
     static constexpr std::chrono::seconds kIdleExit{5};
+    static constexpr size_t kMinWorkerStackBytes = 8ull << 20; /* >= 8 MiB for deep AST/JSON work */
+
+    static void* thread_entry(void* arg) {
+        static_cast<ConnectionPool*>(arg)->work();
+        return nullptr;
+    }
 
     /* With m_ held. False when no thread can be created; the job then waits. */
     bool start() {
         reap();
-        try {
-            threads_.emplace_back([this] { work(); });
-        } catch (const std::system_error& e) {
-            /* An OS message carries no socket bytes, but it is still text this log must not
-             * pass through unsanitized -- every other catch here reads it through log_sanitize. */
+        pthread_attr_t attr;
+        if (::pthread_attr_init(&attr) != 0) return false;
+        size_t cur_stack = 0;
+        if (::pthread_attr_getstacksize(&attr, &cur_stack) != 0 || cur_stack < kMinWorkerStackBytes) {
+            const int ssrc = ::pthread_attr_setstacksize(&attr, kMinWorkerStackBytes);
+            if (ssrc != 0) {
+                RAD_WARN("server: pthread_attr_setstacksize(%zu) failed (%d)",
+                         kMinWorkerStackBytes, ssrc);
+            }
+        }
+        /* Pre-allocate the list node BEFORE pthread_create so a post-spawn allocation failure
+         * can never leave an untracked/unjoinable worker thread. */
+        threads_.emplace_back();
+        auto slot_it = std::prev(threads_.end());
+        pthread_t tid{};
+        const int rc = ::pthread_create(&tid, &attr, &ConnectionPool::thread_entry, this);
+        (void)::pthread_attr_destroy(&attr);
+        if (rc != 0) {
+            threads_.erase(slot_it);
             RAD_WARN("server: cannot start an HTTP worker (%s); the connection waits",
-                     log_sanitize(e.what()).c_str());
+                     log_sanitize(std::system_category().message(rc)).c_str());
             return false;
         }
+        *slot_it = tid;
         ++free_;
         return true;
     }
@@ -591,7 +614,7 @@ private:
     /* With m_ held: join the workers that exited idle. They released m_ before exiting, so the
      * join is short. */
     void reap() {
-        for (auto& t : finished_) t.join();
+        for (pthread_t t : finished_) ::pthread_join(t, nullptr);
         finished_.clear();
     }
 
@@ -603,9 +626,10 @@ private:
                 if (cv_.wait_for(lk, kIdleExit) == std::cv_status::timeout && jobs_.empty() &&
                     !stop_ && threads_.size() > keep_) {
                     /* Hand this thread's handle to finished_, for the next start() to join. */
+                    const pthread_t self = ::pthread_self();
                     for (auto it = threads_.begin(); it != threads_.end(); ++it) {
-                        if (it->get_id() != std::this_thread::get_id()) continue;
-                        finished_.push_back(std::move(*it));
+                        if (!::pthread_equal(*it, self)) continue;
+                        finished_.push_back(*it);
                         threads_.erase(it);
                         break;
                     }
@@ -628,8 +652,8 @@ private:
     std::mutex m_;
     std::condition_variable cv_;
     std::list<std::function<void()>> jobs_;
-    std::list<std::thread> threads_;       /* every worker not yet exited */
-    std::vector<std::thread> finished_;    /* exited idle, not yet joined */
+    std::list<pthread_t> threads_;         /* every worker not yet exited */
+    std::vector<pthread_t> finished_;      /* exited idle, not yet joined */
     size_t free_ = 0;                      /* workers not running a job */
     bool stop_ = false;
 };
@@ -844,6 +868,7 @@ static bool is_socket_upgrade(const httplib::Request& q) {
 }
 
 int HttpTransport::serve(const Router& router, const TransportOptions& o) {
+    std::signal(SIGPIPE, SIG_IGN);
     auto& svr = impl_->svr;
 
     /* A request line longer than CPPHTTPLIB_MAX_LINE_LENGTH is closed with no status: httplib's
@@ -924,6 +949,7 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
      * anthropic-version and anthropic-beta headers of Anthropic's clients, which nothing reads. */
     static const char* const kCorsHeaders =
         "Content-Type, Authorization, X-Api-Key, X-Control-Vector, "
+        "X-Omni-Tools, X-Radiance-Project, "
         "X-TTC-N, X-TTC-Mode, X-TTC-Elastic, X-TTC-Early-Cancel, "
         "anthropic-version, anthropic-beta";
     static const char* const kCorsMethods = "GET, POST, DELETE, OPTIONS";
@@ -1021,8 +1047,17 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
 
         HttpResponse res = router.dispatch(std::move(req));
         apply(res, hres);
-        if (cors && hres.has_header("X-Radiance-Ignored-Fields"))
-            hres.set_header("Access-Control-Expose-Headers", "X-Radiance-Ignored-Fields");
+        if (cors) {
+            std::string expose;
+            for (const char* eh : {"X-Radiance-Ignored-Fields", "X-Omni-Tools-Mode",
+                                   "X-Omni-Tool-Rounds", "X-Omni-Cum-Prompt-Tokens"}) {
+                if (hres.has_header(eh)) {
+                    if (!expose.empty()) expose += ", ";
+                    expose += eh;
+                }
+            }
+            if (!expose.empty()) hres.set_header("Access-Control-Expose-Headers", expose);
+        }
 
         if (!res.streaming()) {
             hres.set_content(std::move(res.body), res.content_type);

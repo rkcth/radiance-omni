@@ -505,6 +505,19 @@ json Server::capabilities() const {
         e.insert(e.end(), lim_.reasoning_efforts.begin(), lim_.reasoning_efforts.end());
         caps["reasoning_efforts"] = e;
     }
+#ifdef RAD_OMNI_ONLY
+    if (deps_.omni_tools) {
+        caps["omni_tools"] = deps_.omni_tools->server_info_json();
+    } else {
+        caps["omni_tools"] = json{
+            { "mode", "off" },
+            { "active_tools", json::array() },
+            { "kb_docs", 0 },
+            { "lua_workers", 0 },
+            { "drop_prior_think", "auto" }
+        };
+    }
+#endif
     return caps;
 }
 
@@ -591,6 +604,19 @@ HttpResponse Server::handle_server_info(const HttpRequest& req) {
     o["server"]           = std::move(srv);
     o["request_defaults"] = std::move(defs);
     o["capabilities"]     = std::move(caps);
+#ifdef RAD_OMNI_ONLY
+    if (deps_.omni_tools) {
+        o["omni_tools"] = deps_.omni_tools->server_info_json();
+    } else {
+        o["omni_tools"] = json{
+            { "mode", "off" },
+            { "active_tools", json::array() },
+            { "kb_docs", 0 },
+            { "lua_workers", 0 },
+            { "drop_prior_think", "auto" }
+        };
+    }
+#endif
     o["endpoints"]    = router_.routes();
 
     /* Spliced in whole; the engine owns its contents. A blob that is not a JSON object is dropped

@@ -2280,6 +2280,24 @@ struct Config {
      *       client tool-history requests without an explicit named `control_vector` while
      *       strictly preserving `auto_refusal` safety gating. */
     std::string hats_tools_neutral  = "off";
+
+    /* OMNI-ONLY — DO NOT UPSTREAM (Omni-Only: true (do not upstream)):
+     * Native C++ in-runtime `omni_5` tool loop settings (core/server/omni_tools.h).
+     * Bare `radiance <model>` defaults strictly to `off`; `--omni-tools auto` resolves per-model
+     * via `ModelDefaultProfile::omni_tools_default` (`qwen4-35b-a3b -> omni_5`);
+     * `radiance-omni run --with-tools` passes `--omni-tools omni_5` directly on single `--port`. */
+    std::string omni_tools_mode       = "off";
+    std::string omni_kb_path;
+    std::string omni_skillpacks_dir;
+    bool        omni_no_kb            = false;
+    std::string omni_enable_packs;
+    std::string omni_disable_packs;
+    std::string omni_disable_tools;
+    std::string omni_drop_prior_think = "auto";
+    int         omni_max_tool_rounds  = 8;
+    int         omni_lua_timeout_ms   = 10000;
+    int         omni_lua_workers      = 0; /* 0 = auto: clamp(max_seqs/2, 2, 4) */
+    std::string omni_cos_cli;
 #endif
     /* plugin-options: from the YAML file (docs/GUIDE.md): the server-wide level with this model's
      * laid over it, unchecked until the plugins are known (plugin/options.h). Empty from the

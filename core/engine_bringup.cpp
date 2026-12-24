@@ -5,6 +5,9 @@
  * Separate from engine.cpp (the hot step loop), with which it shares only the Engine's fields.
  */
 #include "engine_priv.h"
+#ifdef RAD_OMNI_ONLY
+#include "server/omni_tools.h"
+#endif
 #include <dlfcn.h>
 #include "rad_internal.h"
 #include "engine_hostmem.h"
@@ -5686,6 +5689,43 @@ int Engine::start() {
     RAD_TRY(check_configuration(devs));
 
     RAD_TRY(read_metadata());
+#ifdef RAD_OMNI_ONLY
+    /* Overlap ~220 ms offline KB snapshot indexing with vocab/plugin/GPU weight loading for BOTH
+     * explicit (`omni_5`, `omni_4_nolua`) and `--omni-tools auto` when the model profile defaults
+     * to an active mode (e.g. Qwen4-35B-A3B -> `omni_5`). */
+    if (!cfg_.omni_no_kb && !omni_kb_load_fut_.valid()) {
+        std::string preload_mode = cfg_.omni_tools_mode;
+        if (preload_mode == "auto") {
+            if (const rad::omni::ModelDefaultProfile* prof = rad::omni::match_model_profile(
+                    meta_.arch_id ? meta_.arch_id : "", meta_.name ? meta_.name : "",
+                    rad::omni::effective_model_gqa(meta_.n_head, meta_.n_head_kv, cfg_.tp))) {
+                preload_mode = prof->omni_tools_default;
+            }
+        }
+        if (preload_mode == "omni_5" || preload_mode == "omni_4_nolua") {
+            server::OmniToolsConfig otc;
+            (void)server::parse_omni_tools_mode(preload_mode, &otc.mode);
+            otc.kb_path = cfg_.omni_kb_path;
+            otc.skillpacks_dir = cfg_.omni_skillpacks_dir;
+            otc.no_kb = cfg_.omni_no_kb;
+            auto split_csv_eng = [](const std::string& s) {
+                std::vector<std::string> out;
+                size_t p = 0;
+                while (p < s.size()) {
+                    const size_t c = s.find(',', p);
+                    std::string tok = (c == std::string::npos) ? s.substr(p) : s.substr(p, c - p);
+                    if (!tok.empty()) out.push_back(std::move(tok));
+                    if (c == std::string::npos) break;
+                    p = c + 1;
+                }
+                return out;
+            };
+            otc.enable_packs = split_csv_eng(cfg_.omni_enable_packs);
+            otc.disable_packs = split_csv_eng(cfg_.omni_disable_packs);
+            omni_kb_load_fut_ = server::start_async_kb_load(otc);
+        }
+    }
+#endif
     if (cfg_.max_ctx == 0)
         decide("--max-model-len", std::to_string(meta_.n_ctx_train),
                "the model's training context (--max-model-len 0)");

@@ -466,8 +466,23 @@ int decode_base64_or_data_url(const std::string& s, const std::string& field,
                               bool require_data_url = false);
 bool member_str(const json& o, const char* k, const char* param, std::string* out, ApiError* err);
 
+#ifdef RAD_OMNI_ONLY
+/* OMNI-ONLY — DO NOT UPSTREAM: Round-0 media decode capture & Round-1+ zero-redecode reuse
+ * for native C++ `omni_5` tool loops (preserves exact RAD_MEDIA_MARKER slot count invariant). */
+struct OmniParseMediaBridge {
+    bool                                                                           capture = false;
+    bool                                                                           reuse   = false;
+    json                                                                           lowered_messages;
+    std::shared_ptr<const std::vector<std::pair<MediaKind, std::vector<uint8_t>>>> media_cache;
+};
+#endif
+
 int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
-                       OaiRequest* out, ApiError* err);
+                       OaiRequest* out, ApiError* err
+#ifdef RAD_OMNI_ONLY
+                       , OmniParseMediaBridge* media_bridge = nullptr
+#endif
+);
 /* Where a chat prompt's history ends in its tokens: the length of the rendered prompt less its
  * generation prompt (ChatRender::generation_prompt), tokenised alone, when those tokens are exactly
  * the prompt's first ones. `tokens` is `rendered` tokenised as the server sends it; `lead` the
@@ -761,7 +776,8 @@ std::string anthropic_error_body(const ApiError& e);
  * `*ns` (when given) maps each flattened name back for the reply's function_call items. */
 int responses_to_chat(const std::string& body, const OaiLimits& lim, std::string* chat,
                       std::string* echo, ApiError* err,
-                      std::map<std::string, std::pair<std::string, std::string>>* ns = nullptr);
+                      std::map<std::string, std::pair<std::string, std::string>>* ns = nullptr,
+                      bool* has_non_function_tools = nullptr);
 std::string responses_body(const OaiRequest& r, const ChoiceOut& c, const UsageOut& u);
 
 /* Anthropic's stop_reason for a finish and the stop string that caused it. */

@@ -1606,6 +1606,10 @@ CliRequest parse_cli(int argc, const char* const* argv) {
     bool has_max_model_len = false, dup_max_model_len = false;
     bool has_max_num_seqs = false, dup_max_num_seqs = false;
     bool has_gpu_memory_mib = false, dup_gpu_memory_mib = false;
+    bool has_omni_flags = false;
+    std::vector<std::string> omni_cli_args;
+    std::set<std::string> seen_omni_flags;
+    std::string dup_omni_flag;
     bool has_unknown = false;
     bool check = false;
     std::string config_path, model_path, port_raw, host_raw, tp_raw;
@@ -1678,6 +1682,25 @@ CliRequest parse_cli(int argc, const char* const* argv) {
             gpu_memory_mib_raw = argv[++i];
             continue;
         }
+        /* OMNI-ONLY: native C++ --omni-* tool flags on direct .omni launch. */
+        if (a == "--omni-no-kb") {
+            has_omni_flags = true;
+            if (!seen_omni_flags.insert(a).second && dup_omni_flag.empty()) dup_omni_flag = a;
+            omni_cli_args.push_back(a);
+            continue;
+        }
+        if (a == "--omni-tools" || a == "--omni-kb-path" || a == "--omni-skillpacks-dir" ||
+            a == "--omni-enable-packs" || a == "--omni-disable-packs" ||
+            a == "--omni-disable-tools" || a == "--omni-drop-prior-think" ||
+            a == "--omni-max-tool-rounds" || a == "--omni-lua-timeout-ms" ||
+            a == "--omni-lua-workers" || a == "--omni-cos-cli") {
+            if (i + 1 >= argc || !argv[i + 1]) { missing_val = a; break; }
+            has_omni_flags = true;
+            if (!seen_omni_flags.insert(a).second && dup_omni_flag.empty()) dup_omni_flag = a;
+            omni_cli_args.push_back(a);
+            omni_cli_args.push_back(argv[++i]);
+            continue;
+        }
         if (a.empty() || a[0] == '-') {
             has_unknown = true;
             continue;
@@ -1712,7 +1735,7 @@ CliRequest parse_cli(int argc, const char* const* argv) {
             return req;
         }
         if (has_model || has_port || has_host || has_tp ||
-            has_max_model_len || has_max_num_seqs || has_gpu_memory_mib) {
+            has_max_model_len || has_max_num_seqs || has_gpu_memory_mib || has_omni_flags) {
             if (has_model && has_omni_extension(model_path)) {
                 RAD_ERR("--config cannot be combined with direct .omni launch (%s); use either "
                         "--config FILE or a .omni model path",
@@ -1821,8 +1844,14 @@ CliRequest parse_cli(int argc, const char* const* argv) {
         req.action = CliAction::InvalidDirect;
         return req;
     }
+    if (!dup_omni_flag.empty()) {
+        RAD_ERR("%s may only be given once", dup_omni_flag.c_str());
+        req.action = CliAction::InvalidDirect;
+        return req;
+    }
 
     req.action             = CliAction::DirectOmni;
+    req.omni_cli_args      = std::move(omni_cli_args);
     req.model_path         = std::move(model_path);
     req.check              = check;
     req.has_port           = has_port;
@@ -1915,6 +1944,9 @@ int load_direct_omni(const CliRequest& req, FleetConfig* out) {
     if (req.has_max_num_seqs) {
         args.push_back("--max-num-seqs");
         args.push_back(std::to_string(req.max_num_seqs));
+    }
+    for (const std::string& oa : req.omni_cli_args) {
+        args.push_back(oa);
     }
 
     std::vector<std::string> argv_store{ "radiance" };
