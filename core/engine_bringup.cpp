@@ -2300,10 +2300,16 @@ int Engine::declare() {
             const bool ckpt_has_vis =
                 rad_meta_geti(&meta_, "vision_config.patch_size", 0) > 0 ||
                 rad_meta_geti(&meta_, "vision_config.image_size", 0) > 0;
+            const auto mm_git = cfg_.given.find("--mm-max-patches");
+            const bool mm_was_omni_auto =
+                (mm_git != cfg_.given.end() && mm_git->second.rfind("omni-auto", 0) == 0);
+            const bool enc_has_vision =
+                enc_meta && *enc_meta && std::strcmp(enc_meta, "audio") != 0;
             const bool media_enabled_vision =
-                (cfg_.mm_max_patches > 0) ||
-                (cfg_.mm_max_patches < 0 && mm::decoder_available() &&
-                 ((enc_meta && *enc_meta) || (!file_ && ckpt_has_vis)));
+                (cfg_.mm_max_patches > 0 && !mm_was_omni_auto) ||
+                ((cfg_.mm_max_patches < 0 || mm_was_omni_auto) && mm::decoder_available() &&
+                 (enc_has_vision || (!file_ && ckpt_has_vis)));
+            actx.vision_tower_present = media_enabled_vision ? 1 : 0;
             const bool media_enabled_audio =
                 (cfg_.mm_max_patches != 0) &&
                 ((cfg_.mm_audio_frames > 0) ||
@@ -2992,6 +2998,21 @@ int Engine::declare() {
      * when the tower's weights went in); a checkpoint served directly has one if it has a
      * vision_config. 16384 patches is a 2048 x 2048 image; the reference processor allows 16x that
      * area, which would need 16x the activation memory on every card. */
+    if (cfg_.mm_max_patches > 0 && !mm::decoder_available()) {
+        const auto git = cfg_.given.find("--mm-max-patches");
+        if (git != cfg_.given.end() && git->second.rfind("omni-auto", 0) == 0) {
+            cfg_.mm_max_patches = -1;
+            cfg_.given.erase(git);
+#ifdef RAD_OMNI_ONLY
+            auto& entries = resolved_defaults_.entries;
+            entries.erase(std::remove_if(entries.begin(), entries.end(),
+                                         [](const rad::omni::ResolvedDefault& e) {
+                                             return e.key == "mm-max-patches";
+                                         }),
+                          entries.end());
+#endif
+        }
+    }
     if (cfg_.mm_max_patches < 0) {
         const char* enc = rad_meta_gets(&meta_, "radiance.encoder", "");
         /* A checkpoint's vision_config states a tower as a flat patch_size, or (Unlimited-OCR's

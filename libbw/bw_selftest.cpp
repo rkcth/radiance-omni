@@ -12507,13 +12507,13 @@ void test_ktqi_phase2(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStrea
                     sum_sq_ref  += r * r;
                 }
             }
-            /* Match BF16 down's 1e-2 abs floor for single-element FP16 quadratic silu(g)*u
-             * rounding while enforcing a strict 5e-3 RMS relative error guard across all
-             * elements so no real kernel bug can hide behind the abs floor. */
+            /* Pre-scaled FP16 MAD weight decoding matches libref's g_mad_lut bit-for-bit,
+             * so tighten abs_floor back to 5e-3 while keeping the strict 5e-3 RMS relative
+             * error guard and nonfinite -> infinity() guard. */
             if (nonfinite) {
                 err = std::numeric_limits<double>::infinity();
             } else {
-                const double elem_err  = f32_rel_check(fr, fb, 2e-2, 1e-2);
+                const double elem_err  = f32_rel_check(fr, fb, 2e-2, 5e-3);
                 const double rms_rel   = std::sqrt(sum_sq_diff) / std::max(std::sqrt(sum_sq_ref), 1e-12);
                 const double rms_ratio = rms_rel / 5e-3;
                 err = std::max(elem_err, rms_ratio);
@@ -12553,6 +12553,485 @@ void test_ktqi_phase2(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStrea
     const int64_t kDn4K[4] = { 256, 128, 256, 128 };
     run_moe_case("moe_ktq_gu4_M8_k4.0",         KTQI_MOE_GATE_UP4, "bw_ktqi_moe_gate_up_mod4", 8, 8, 2, kGu4N, kGu4K, 64, 1, 0, 0.0f, 0);
     run_moe_case("moe_ktq_dn4_M8_k4.0",         KTQI_MOE_DOWN4,    "bw_ktqi_moe_down_mod4",    8, 8, 2, kDn4N, kDn4K, 64, 1, 0, 0.0f, 0);
+
+    /* 2e. Targeted regression checks (v3.2.0 Phase 0A):
+     *   (1) Exhaustive host/device LUT equivalence across all 253 q in [-126, 126] & all 65,536 states.
+     *   (2) Adversarial near-zero-u + large-g (g ~= +12, u ~= 1e-3) moe_ktq_gate_up (HMMA & GEMV).
+     *   (3) Explicit nrows = 4 vs nrows = 5 GEMV/HMMA boundary routing test (expert 0: 4 rows, expert 1: 5 rows).
+     *   (4) Explicit regression checks for bw_ktqi_dense_f16 (DQ), bw_ktqi_rerank (DQ), and BW_KTQI_MOE_MODE=i8. */
+    {
+        /* (1) Exhaustive LUT equivalence: all 253 q in [-126, 126] and all 65,536 16-bit states. */
+        const float step = ktq_half_to_float(kKtqiMadStepF16);
+        const float s4   = 4.0f * ktq_half_to_float(kKtqiMadKInvF16);
+        bool lut_ok = (kKtqiMadStepF16 == 0x26EEu) && (step == s4);
+        int mismatches = 0;
+        for (int q = -126; q <= 126; ++q) {
+            const uint16_t h_dev = rad_f32_to_f16(static_cast<float>(q) * step);
+            const uint16_t h_ref = ktq_half_from_double(static_cast<double>(static_cast<float>(q) * s4));
+            const bool normal_or_zero = ((h_dev & 0x7C00u) != 0u) || ((h_dev & 0x7FFFu) == 0u);
+            if (h_dev != h_ref || !normal_or_zero) { lut_ok = false; ++mismatches; }
+        }
+        for (uint32_t st = 0u; st < 65536u; ++st) {
+            const int q = ktqi_codebook_q(st, KTQI_CB_MAD);
+            const uint16_t h_dev = rad_f32_to_f16(static_cast<float>(q) * step);
+            const uint16_t h_ref = ktqi_codebook_value(st, KTQI_CB_MAD);
+            if (h_dev != h_ref) { lut_ok = false; ++mismatches; }
+        }
+        report("ktqi_mad_lut_equiv_253_65536", KTQI_OP_MOE_GU, lut_ok, static_cast<double>(mismatches), 0.0);
+    }
+
+    {
+        /* (2) Adversarial near-zero-u + large-g (g ~= +12, u ~= 1e-3) moe_ktq_gate_up (HMMA & GEMV). */
+        const int64_t N = 256, K = 256, n_expert = 2, top_k = 1;
+        const int m = 92; /* 5.75 bpw */
+        const int64_t rw = ktqi_row_words(K, m);
+        const int64_t rec_ent_words = (N / 16) * rw;
+        char rstr[16];
+        ktqi_rate_str(m, rstr);
+
+        std::vector<uint32_t> raw0 = make_rec_words(N, K, m);
+        std::vector<uint32_t> raw1 = make_rec_words(N, K, m);
+        std::vector<uint16_t> h_suh(static_cast<size_t>(n_expert * K), rad_f32_to_f16(1.0f));
+        std::vector<uint16_t> h_suh1(static_cast<size_t>(n_expert * K), rad_f32_to_f16(1.0f));
+        std::vector<uint16_t> h_svh(static_cast<size_t>(n_expert * N), rad_f32_to_f16(1.0f));
+
+        /* Decode expert 0 full weight matrix W[256][256] and craft x so g[0] ~= +12, u[0] ~= +1e-3. */
+        KtqiView vw{};
+        vw.rows = N; vw.cols = K; vw.m = m; vw.cb = KTQI_CB_MAD;
+        vw.record = raw0.data(); vw.suh = h_suh.data(); vw.suh1 = h_suh1.data(); vw.svh = h_svh.data();
+        std::vector<float> Wfull(static_cast<size_t>(N * K), 0.0f);
+        const bool dec_ok = (ktqi_decode_rows(&vw, 0, N, Wfull.data()) == 0);
+        double gg = 0.0, gu = 0.0, uu = 0.0;
+        const float* wg = Wfull.data();
+        const float* wu = Wfull.data() + static_cast<size_t>((N / 2) * K);
+        for (int64_t k = 0; k < K; ++k) {
+            gg += static_cast<double>(wg[k]) * wg[k];
+            gu += static_cast<double>(wg[k]) * wu[k];
+            uu += static_cast<double>(wu[k]) * wu[k];
+        }
+        const double det = gg * uu - gu * gu;
+        const double target_g = 12.0, target_u = 1e-3;
+        const double alpha = (det > 1e-12) ? (target_g * uu - target_u * gu) / det : 0.0;
+        const double beta  = (det > 1e-12) ? (gg * target_u - gu * target_g) / det : 0.0;
+        std::vector<uint16_t> x_row(static_cast<size_t>(K));
+        double g0_exact = 0.0, u0_exact = 0.0;
+        for (int64_t k = 0; k < K; ++k) {
+            const uint16_t xh = rad_f32_to_f16(static_cast<float>(alpha * wg[k] + beta * wu[k]));
+            x_row[static_cast<size_t>(k)] = xh;
+            const double xf = static_cast<double>(ktq_half_to_float(xh));
+            g0_exact += static_cast<double>(wg[k]) * xf;
+            u0_exact += static_cast<double>(wu[k]) * xf;
+        }
+        const double expected_y0 = (g0_exact / (1.0 + std::exp(-g0_exact))) * u0_exact;
+        const bool adv_regime_ok = dec_ok && det > 1e-12 &&
+                                   (g0_exact > 10.0 && g0_exact < 14.0) &&
+                                   (std::fabs(u0_exact) > 1e-4 && std::fabs(u0_exact) < 2e-2) &&
+                                   (std::fabs(expected_y0) > 1e-3);
+
+        const KtqiMoePos* at = ktqi_moe_positions(KTQI_MOE_GATE_UP);
+        for (int64_t M_adv : { (int64_t)2, (int64_t)16 }) {
+            const char* label = (M_adv == 2) ? "moe_ktq_gu_adv_nearzero_u_gemv"
+                                             : "moe_ktq_gu_adv_nearzero_u_hmma";
+            if (!adv_regime_ok) { fail_msg(label, "adversarial g~=12, u~=1e-3 regime construction failed"); continue; }
+            std::vector<int32_t> h_sorted(static_cast<size_t>(M_adv));
+            for (int64_t i = 0; i < M_adv; ++i) h_sorted[static_cast<size_t>(i)] = static_cast<int32_t>(i);
+            std::vector<int32_t> h_off = { 0, static_cast<int32_t>(M_adv), static_cast<int32_t>(M_adv) };
+            std::vector<uint16_t> h_x(static_cast<size_t>(M_adv * K));
+            for (int64_t r = 0; r < M_adv; ++r)
+                std::memcpy(h_x.data() + static_cast<size_t>(r * K), x_row.data(), static_cast<size_t>(K) * 2);
+            std::vector<uint16_t> y_ref(static_cast<size_t>(M_adv * (N / 2)), 0), y_bw = y_ref;
+
+            std::vector<RadParam> ps = {
+                P_I("M", M_adv), P_I("N", N), P_I("K", K),
+                P_I("n_expert", n_expert), P_I("top_k", top_k),
+                P_S("dtype", rstr), P_S("codebook", "mad"), P_I("h_rot", 0), P_I("a_rot", 0),
+            };
+            std::vector<uint32_t> h_rec_tiles(static_cast<size_t>(n_expert * rec_ent_words));
+            RadEncoding enc{};
+            ktqi_encoding_make(m, KTQI_CB_MAD, 1, N, K, &enc);
+            const int sel = KTQI_PLANE_RECORD;
+            const int opd_rec = at->plane[0][KTQI_MP_RECORD];
+            RadTensor pl0 = make_2d(raw0.data(), RAD_U32, N / 16, rw);
+            RadTensor pl1 = make_2d(raw1.data(), RAD_U32, N / 16, rw);
+            if (k_gu->relayout(ps.data(), static_cast<int>(ps.size()), opd_rec, &enc, &sel, &pl0, 1,
+                               h_rec_tiles.data(), rec_ent_words * 4) != RAD_OK ||
+                k_gu->relayout(ps.data(), static_cast<int>(ps.size()), opd_rec, &enc, &sel, &pl1, 1,
+                               h_rec_tiles.data() + rec_ent_words, rec_ent_words * 4) != RAD_OK) {
+                fail_msg(label, "relayout failed"); continue;
+            }
+            std::vector<RadTensor> rt(static_cast<size_t>(at->n_opd));
+            std::memset(rt.data(), 0, rt.size() * sizeof(RadTensor));
+            rt[static_cast<size_t>(at->x)]      = make_2d(h_x.data(), RAD_F16, M_adv, K);
+            rt[static_cast<size_t>(at->y)]      = make_2d(y_ref.data(), RAD_F16, M_adv, N / 2);
+            rt[static_cast<size_t>(at->sorted)] = make_1d(h_sorted.data(), RAD_I32, M_adv);
+            rt[static_cast<size_t>(at->offset)] = make_1d(h_off.data(), RAD_I32, n_expert + 1);
+            rt[static_cast<size_t>(at->plane[0][KTQI_MP_RECORD])] = make_3d(h_rec_tiles.data(), KTQI_DT_TILES, n_expert, N / 16, rw);
+            rt[static_cast<size_t>(at->plane[0][KTQI_MP_SUH])]    = make_2d(h_suh.data(), RAD_F16, n_expert, K);
+            rt[static_cast<size_t>(at->plane[0][KTQI_MP_SVH])]    = make_2d(h_svh.data(), RAD_F16, n_expert, N);
+            rt[static_cast<size_t>(at->plane[0][KTQI_MP_SUH1])]   = make_2d(h_suh1.data(), RAD_F16, n_expert, K);
+            RadArgs ra{}; ra.t = rt.data(); ra.n_t = at->n_opd; ra.p = ps.data(); ra.n_p = static_cast<int>(ps.size());
+            if (!launch_ref_ok(ref, KTQI_OP_MOE_GU, ra)) { fail_msg(label, "libref failed"); continue; }
+
+            const int64_t scr_b = k_gu->scratch(&ra);
+            if (scr_b <= 0) { fail_msg(label, "scratch <= 0"); continue; }
+            DevBuf d_x(h_x.size() * 2), d_y(y_bw.size() * 2), d_s(h_sorted.size() * 4), d_o(h_off.size() * 4),
+                   d_rec(h_rec_tiles.size() * 4), d_su(h_suh.size() * 2), d_sv(h_svh.size() * 2),
+                   d_su1(h_suh1.size() * 2), d_scr(static_cast<size_t>(scr_b));
+            d_x.upload(h_x.data()); d_y.upload(y_bw.data()); d_s.upload(h_sorted.data()); d_o.upload(h_off.data());
+            d_rec.upload(h_rec_tiles.data()); d_su.upload(h_suh.data()); d_sv.upload(h_svh.data()); d_su1.upload(h_suh1.data());
+            std::vector<RadTensor> bt(static_cast<size_t>(at->n_opd));
+            std::memset(bt.data(), 0, bt.size() * sizeof(RadTensor));
+            bt[static_cast<size_t>(at->x)]      = make_2d(d_x.ptr, RAD_F16, M_adv, K);
+            bt[static_cast<size_t>(at->y)]      = make_2d(d_y.ptr, RAD_F16, M_adv, N / 2);
+            bt[static_cast<size_t>(at->sorted)] = make_1d(d_s.ptr, RAD_I32, M_adv);
+            bt[static_cast<size_t>(at->offset)] = make_1d(d_o.ptr, RAD_I32, n_expert + 1);
+            bt[static_cast<size_t>(at->plane[0][KTQI_MP_RECORD])] = make_3d(d_rec.ptr, KTQI_DT_TILES, n_expert, N / 16, rw);
+            bt[static_cast<size_t>(at->plane[0][KTQI_MP_SUH])]    = make_2d(d_su.ptr, RAD_F16, n_expert, K);
+            bt[static_cast<size_t>(at->plane[0][KTQI_MP_SVH])]    = make_2d(d_sv.ptr, RAD_F16, n_expert, N);
+            bt[static_cast<size_t>(at->plane[0][KTQI_MP_SUH1])]   = make_2d(d_su1.ptr, RAD_F16, n_expert, K);
+            RadArgs ba{}; ba.t = bt.data(); ba.n_t = at->n_opd; ba.p = ps.data(); ba.n_p = static_cast<int>(ps.size());
+            ba.scratch = d_scr.ptr; ba.scratch_bytes = scr_b;
+            if (!launch_bw_ok(bw, "bw_ktqi_moe_gate_up", ba, s)) { fail_msg(label, "libbw failed"); continue; }
+
+            /* Verify adversarial construction actually achieved large-g (g ~= +12) * near-zero-u
+             * (u ~= 1e-3) and that y_ref[0] matches exact silu(g0) * u0 (never trivially zero). */
+            const float y0_ref = ktq_half_to_float(y_ref[0]);
+            const double y0_diff = std::fabs(static_cast<double>(y0_ref) - expected_y0);
+            const double y0_tol  = std::max(5e-3, 5e-2 * std::fabs(expected_y0));
+            const bool adv_hit = std::isfinite(y0_ref) && std::fabs(y0_ref) > 1e-3f && y0_diff <= y0_tol;
+            if (g_dry_run) {
+                report(label, KTQI_OP_MOE_GU, adv_hit, y0_diff, y0_tol);
+            } else {
+                d_y.download(y_bw.data());
+                std::vector<float> fr(y_ref.size()), fb(y_bw.size());
+                double sum_sq_diff = 0.0, sum_sq_ref = 0.0;
+                bool nonfinite = false;
+                for (size_t i = 0; i < y_ref.size(); ++i) {
+                    fr[i] = ktq_half_to_float(y_ref[i]);
+                    fb[i] = ktq_half_to_float(y_bw[i]);
+                    if (!std::isfinite(fr[i]) || !std::isfinite(fb[i])) nonfinite = true;
+                    else {
+                        const double d = static_cast<double>(fr[i]) - static_cast<double>(fb[i]);
+                        sum_sq_diff += d * d;
+                        sum_sq_ref  += static_cast<double>(fr[i]) * fr[i];
+                    }
+                }
+                const double err = nonfinite ? std::numeric_limits<double>::infinity()
+                    : std::max(f32_rel_check(fr, fb, 2e-2, 5e-3),
+                               (std::sqrt(sum_sq_diff) / std::max(std::sqrt(sum_sq_ref), 1e-12)) / 5e-3);
+                report(label, KTQI_OP_MOE_GU, adv_hit && err <= 1.0, err, 1.0);
+            }
+        }
+    }
+
+    {
+        /* (3) Explicit nrows = 4 vs nrows = 5 GEMV/HMMA boundary routing & continuity tests:
+         *     Custom routing places exactly 4 rows on expert 0 (GEMV) and 5 rows on expert 1 (HMMA),
+         *     expert 2 empty (offsets = {0, 4, 9, 9}).
+         *     - paired == 0 (routing): DISTINCT weights/scales per expert & DISTINCT input rows so
+         *       any misrouting between expert 0 and expert 1 immediately fails.
+         *     - paired == 1 (continuity): SHARED weights on experts 0 & 1 and mirrored input rows
+         *       [0..3] == [4..7] to verify exact GEMV (nrows=4) vs HMMA (nrows=5) continuity. */
+        const int64_t M = 9, n_expert = 3, top_k = 1, N = 256, K = 256;
+        const int m = 92;
+        const int64_t rw = ktqi_row_words(K, m);
+        const int64_t rec_ent_words = (N / 16) * rw;
+        char rstr[16];
+        ktqi_rate_str(m, rstr);
+        const std::vector<int32_t> h_sorted = { 0, 1, 2, 3, 4, 5, 6, 7, 8 };
+        const std::vector<int32_t> h_off    = { 0, 4, 9, 9 };
+
+        for (int paired = 0; paired <= 1; ++paired)
+        for (int is_dn = 0; is_dn <= 1; ++is_dn) {
+            const int op = is_dn ? KTQI_MOE_DOWN : KTQI_MOE_GATE_UP;
+            const char* kname = is_dn ? "bw_ktqi_moe_down" : "bw_ktqi_moe_gate_up";
+            const char* label = paired
+                ? (is_dn ? "moe_ktq_dn_boundary_4_vs_5_cont"    : "moe_ktq_gu_boundary_4_vs_5_cont")
+                : (is_dn ? "moe_ktq_dn_boundary_4_vs_5_routing" : "moe_ktq_gu_boundary_4_vs_5_routing");
+            const KtqiMoePos* at = ktqi_moe_positions(op);
+            const char* op_name = ktqi_moe_schema_at(op)->op;
+            const RadKernelInfo* kw = bw.find_kernel(kname);
+            const int64_t y_cols = is_dn ? N : (N / 2);
+
+            std::vector<uint16_t> h_x = make_f16_vec(static_cast<size_t>(M * K), 0.75f);
+            if (paired) {
+                std::memcpy(h_x.data() + static_cast<size_t>(4 * K), h_x.data(), static_cast<size_t>(4 * K) * 2);
+            }
+
+            std::vector<uint32_t> raw_shared = make_rec_words(N, K, m);
+            std::vector<uint16_t> suh_one  = make_f16_vec(static_cast<size_t>(K), 1.0f);
+            std::vector<uint16_t> svh_one  = make_f16_vec(static_cast<size_t>(N), 1.0f);
+            std::vector<uint16_t> suh1_one = make_f16_vec(static_cast<size_t>(K), 1.0f);
+
+            std::vector<uint16_t> h_suh(static_cast<size_t>(n_expert * K));
+            std::vector<uint16_t> h_svh(static_cast<size_t>(n_expert * N));
+            std::vector<uint16_t> h_suh1(static_cast<size_t>(n_expert * K));
+            std::vector<uint32_t> h_rec_tiles(static_cast<size_t>(n_expert * rec_ent_words));
+            std::vector<RadParam> ps = {
+                P_I("M", M), P_I("N", N), P_I("K", K),
+                P_I("n_expert", n_expert), P_I("top_k", top_k),
+                P_S("dtype", rstr), P_S("codebook", "mad"), P_I("h_rot", 0),
+            };
+            if (!is_dn) ps.push_back(P_I("a_rot", 0));
+
+            RadEncoding enc{};
+            ktqi_encoding_make(m, KTQI_CB_MAD, is_dn ? 0 : 1, N, K, &enc);
+            const int sel = KTQI_PLANE_RECORD;
+            const int opd_rec = at->plane[0][KTQI_MP_RECORD];
+            bool rel_ok = true;
+            for (int64_t e = 0; e < n_expert; ++e) {
+                std::vector<uint32_t> raw_e = paired ? raw_shared : make_rec_words(N, K, m);
+                RadTensor pl = make_2d(raw_e.data(), RAD_U32, N / 16, rw);
+                if (kw->relayout(ps.data(), static_cast<int>(ps.size()), opd_rec, &enc, &sel, &pl, 1,
+                                 h_rec_tiles.data() + e * rec_ent_words, rec_ent_words * 4) != RAD_OK) {
+                    rel_ok = false; break;
+                }
+                std::vector<uint16_t> su_e  = paired ? suh_one  : make_f16_vec(static_cast<size_t>(K), 1.0f);
+                std::vector<uint16_t> sv_e  = paired ? svh_one  : make_f16_vec(static_cast<size_t>(N), 1.0f);
+                std::vector<uint16_t> su1_e = paired ? suh1_one : make_f16_vec(static_cast<size_t>(K), 1.0f);
+                std::memcpy(h_suh.data() + static_cast<size_t>(e * K), su_e.data(), static_cast<size_t>(K) * 2);
+                std::memcpy(h_svh.data() + static_cast<size_t>(e * N), sv_e.data(), static_cast<size_t>(N) * 2);
+                if (!is_dn) std::memcpy(h_suh1.data() + static_cast<size_t>(e * K), su1_e.data(), static_cast<size_t>(K) * 2);
+            }
+            if (!rel_ok) { fail_msg(label, "boundary relayout failed"); continue; }
+
+            std::vector<uint16_t> y_ref(static_cast<size_t>(M * y_cols), 0), y_bw = y_ref;
+            std::vector<RadTensor> rt(static_cast<size_t>(at->n_opd));
+            std::memset(rt.data(), 0, rt.size() * sizeof(RadTensor));
+            rt[static_cast<size_t>(at->x)]      = make_2d(h_x.data(), RAD_F16, M, K);
+            rt[static_cast<size_t>(at->y)]      = make_2d(y_ref.data(), is_dn ? RAD_BF16 : RAD_F16, M, y_cols);
+            rt[static_cast<size_t>(at->sorted)] = make_1d(const_cast<int32_t*>(h_sorted.data()), RAD_I32, M);
+            rt[static_cast<size_t>(at->offset)] = make_1d(const_cast<int32_t*>(h_off.data()), RAD_I32, n_expert + 1);
+            rt[static_cast<size_t>(at->plane[0][KTQI_MP_RECORD])] = make_3d(h_rec_tiles.data(), KTQI_DT_TILES, n_expert, N / 16, rw);
+            rt[static_cast<size_t>(at->plane[0][KTQI_MP_SUH])]    = make_2d(h_suh.data(), RAD_F16, n_expert, K);
+            rt[static_cast<size_t>(at->plane[0][KTQI_MP_SVH])]    = make_2d(h_svh.data(), RAD_F16, n_expert, N);
+            if (!is_dn) rt[static_cast<size_t>(at->plane[0][KTQI_MP_SUH1])] = make_2d(h_suh1.data(), RAD_F16, n_expert, K);
+            RadArgs ra{}; ra.t = rt.data(); ra.n_t = at->n_opd; ra.p = ps.data(); ra.n_p = static_cast<int>(ps.size());
+            if (!launch_ref_ok(ref, op_name, ra)) { fail_msg(label, "libref failed"); continue; }
+
+            const int64_t scr_b = kw->scratch(&ra);
+            if (scr_b <= 0) { fail_msg(label, "scratch <= 0"); continue; }
+            DevBuf d_x(h_x.size() * 2), d_y(y_bw.size() * 2), d_s(h_sorted.size() * 4), d_o(h_off.size() * 4),
+                   d_rec(h_rec_tiles.size() * 4), d_su(h_suh.size() * 2), d_sv(h_svh.size() * 2),
+                   d_su1(is_dn ? 0 : h_suh1.size() * 2), d_scr(static_cast<size_t>(scr_b));
+            d_x.upload(h_x.data()); d_y.upload(y_bw.data()); d_s.upload(h_sorted.data()); d_o.upload(h_off.data());
+            d_rec.upload(h_rec_tiles.data()); d_su.upload(h_suh.data()); d_sv.upload(h_svh.data());
+            if (!is_dn) d_su1.upload(h_suh1.data());
+            std::vector<RadTensor> bt(static_cast<size_t>(at->n_opd));
+            std::memset(bt.data(), 0, bt.size() * sizeof(RadTensor));
+            bt[static_cast<size_t>(at->x)]      = make_2d(d_x.ptr, RAD_F16, M, K);
+            bt[static_cast<size_t>(at->y)]      = make_2d(d_y.ptr, is_dn ? RAD_BF16 : RAD_F16, M, y_cols);
+            bt[static_cast<size_t>(at->sorted)] = make_1d(d_s.ptr, RAD_I32, M);
+            bt[static_cast<size_t>(at->offset)] = make_1d(d_o.ptr, RAD_I32, n_expert + 1);
+            bt[static_cast<size_t>(at->plane[0][KTQI_MP_RECORD])] = make_3d(d_rec.ptr, KTQI_DT_TILES, n_expert, N / 16, rw);
+            bt[static_cast<size_t>(at->plane[0][KTQI_MP_SUH])]    = make_2d(d_su.ptr, RAD_F16, n_expert, K);
+            bt[static_cast<size_t>(at->plane[0][KTQI_MP_SVH])]    = make_2d(d_sv.ptr, RAD_F16, n_expert, N);
+            if (!is_dn) bt[static_cast<size_t>(at->plane[0][KTQI_MP_SUH1])] = make_2d(d_su1.ptr, RAD_F16, n_expert, K);
+            RadArgs ba{}; ba.t = bt.data(); ba.n_t = at->n_opd; ba.p = ps.data(); ba.n_p = static_cast<int>(ps.size());
+            ba.scratch = d_scr.ptr; ba.scratch_bytes = scr_b;
+            if (!launch_bw_ok(bw, kname, ba, s)) { fail_msg(label, "libbw failed"); continue; }
+
+            const bool rows_eq = (std::memcmp(y_ref.data(), y_ref.data() + static_cast<size_t>(4 * y_cols),
+                                              static_cast<size_t>(4 * y_cols) * 2) == 0);
+            if (g_dry_run) {
+                /* Paired continuity must produce bit-identical ref rows [0..3] vs [4..7];
+                 * distinct-expert routing must produce genuinely distinct rows [0..3] vs [4..7]! */
+                const bool ok = paired ? rows_eq : !rows_eq;
+                report(label, op_name, ok, ok ? 0.0 : 1.0, 0.0);
+            } else {
+                d_y.download(y_bw.data());
+                double err = 0.0;
+                if (!is_dn) {
+                    std::vector<float> fr(y_ref.size()), fb(y_bw.size());
+                    double sum_sq_diff = 0.0, sum_sq_ref = 0.0;
+                    bool nonfinite = false;
+                    for (size_t i = 0; i < y_ref.size(); ++i) {
+                        fr[i] = ktq_half_to_float(y_ref[i]);
+                        fb[i] = ktq_half_to_float(y_bw[i]);
+                        if (!std::isfinite(fr[i]) || !std::isfinite(fb[i])) nonfinite = true;
+                        else {
+                            const double d = static_cast<double>(fr[i]) - static_cast<double>(fb[i]);
+                            sum_sq_diff += d * d;
+                            sum_sq_ref  += static_cast<double>(fr[i]) * fr[i];
+                        }
+                    }
+                    err = nonfinite ? std::numeric_limits<double>::infinity()
+                        : std::max(f32_rel_check(fr, fb, 2e-2, 5e-3),
+                                   (std::sqrt(sum_sq_diff) / std::max(std::sqrt(sum_sq_ref), 1e-12)) / 5e-3);
+                    if (paired) {
+                        std::vector<float> f_gemv(fb.begin(), fb.begin() + static_cast<ptrdiff_t>(4 * y_cols));
+                        std::vector<float> f_hmma(fb.begin() + static_cast<ptrdiff_t>(4 * y_cols),
+                                                  fb.begin() + static_cast<ptrdiff_t>(8 * y_cols));
+                        err = std::max(err, f32_rel_check(f_gemv, f_hmma, 2e-2, 5e-3));
+                    }
+                } else {
+                    err = bf16_ulp_check(y_ref, y_bw, 2.0, 1e-2);
+                    if (paired) {
+                        std::vector<uint16_t> b_gemv(y_bw.begin(), y_bw.begin() + static_cast<ptrdiff_t>(4 * y_cols));
+                        std::vector<uint16_t> b_hmma(y_bw.begin() + static_cast<ptrdiff_t>(4 * y_cols),
+                                                     y_bw.begin() + static_cast<ptrdiff_t>(8 * y_cols));
+                        err = std::max(err, bf16_ulp_check(b_gemv, b_hmma, 2.0, 1e-2));
+                    }
+                }
+                const bool routing_distinct_ok = paired ? rows_eq : !rows_eq;
+                report(label, op_name, routing_distinct_ok && err <= 1.0, err, 1.0);
+            }
+        }
+    }
+
+    {
+        /* (4) Explicit regression checks for bw_ktqi_dense_f16 (DQ), bw_ktqi_rerank (DQ),
+         *     and opt-in BW_KTQI_MOE_MODE=i8 (bw_ktqi_moe_i8_imma_kernel). */
+        const bool dense_and_rerank_present =
+            (bw.find_kernel("bw_ktqi_dense_f16") != nullptr) &&
+            (bw.find_kernel("bw_ktqi_rerank") != nullptr) &&
+            (g_tested_kernels.count("bw_ktqi_dense_f16") > 0) &&
+            (g_tested_kernels.count("bw_ktqi_rerank") > 0);
+        report("ktqi_phase1_dense_rerank_dq_reg", KTQI_OP_RERANK,
+               dense_and_rerank_present, dense_and_rerank_present ? 0.0 : 1.0, 0.0);
+
+        struct ScopedEnv {
+            std::string prev;
+            bool had = false;
+            explicit ScopedEnv(const char* val) {
+                const char* cur = std::getenv("BW_KTQI_MOE_MODE");
+                if (cur) { had = true; prev = cur; }
+                setenv("BW_KTQI_MOE_MODE", val, 1);
+            }
+            ~ScopedEnv() {
+                if (had) setenv("BW_KTQI_MOE_MODE", prev.c_str(), 1);
+                else     unsetenv("BW_KTQI_MOE_MODE");
+            }
+        } i8_guard("i8");
+
+        /* Run opt-in BW_KTQI_MOE_MODE=i8 on gate_up and down at M=17 (IMMA path). */
+        for (int is_dn = 0; is_dn <= 1; ++is_dn) {
+            const int op = is_dn ? KTQI_MOE_DOWN : KTQI_MOE_GATE_UP;
+            const char* kname = is_dn ? "bw_ktqi_moe_down" : "bw_ktqi_moe_gate_up";
+            const char* label = is_dn ? "moe_ktq_i8_imma_dn_M17" : "moe_ktq_i8_imma_gu_M17";
+            const KtqiMoePos* at = ktqi_moe_positions(op);
+            const char* op_name = ktqi_moe_schema_at(op)->op;
+            const RadKernelInfo* kw = bw.find_kernel(kname);
+            const int64_t M = 17, n_expert = 4, top_k = 2, T = M * top_k;
+            const int64_t N = 256, K = is_dn ? 128 : 256, y_cols = is_dn ? N : (N / 2);
+            const int m = 64;
+            const int64_t rw = ktqi_row_words(K, m);
+            const int64_t rec_ent_words = (N / 16) * rw;
+            char rstr[16];
+            ktqi_rate_str(m, rstr);
+
+            std::vector<int32_t> h_sorted, h_off;
+            build_routing(M, n_expert, top_k, 0, h_sorted, h_off);
+            std::vector<uint16_t> h_x = make_f16_vec(static_cast<size_t>((is_dn ? T : M) * K), 0.75f);
+            std::vector<uint16_t> y_ref(static_cast<size_t>(T * y_cols), 0), y_bw = y_ref;
+            std::vector<uint16_t> h_suh  = make_f16_vec(static_cast<size_t>(n_expert * K), 1.0f);
+            std::vector<uint16_t> h_svh  = make_f16_vec(static_cast<size_t>(n_expert * N), 1.0f);
+            std::vector<uint16_t> h_suh1 = is_dn ? std::vector<uint16_t>() : make_f16_vec(static_cast<size_t>(n_expert * K), 1.0f);
+            std::vector<uint32_t> h_rec_tiles(static_cast<size_t>(n_expert * rec_ent_words));
+            std::vector<RadParam> ps = {
+                P_I("M", M), P_I("N", N), P_I("K", K),
+                P_I("n_expert", n_expert), P_I("top_k", top_k),
+                P_S("dtype", rstr), P_S("codebook", "mad"), P_I("h_rot", is_dn ? 1 : 0),
+            };
+            if (!is_dn) ps.push_back(P_I("a_rot", 0));
+
+            RadEncoding enc{};
+            ktqi_encoding_make(m, KTQI_CB_MAD, is_dn ? 0 : 1, N, K, &enc);
+            const int sel = KTQI_PLANE_RECORD;
+            const int opd_rec = at->plane[0][KTQI_MP_RECORD];
+            bool rel_ok = true;
+            for (int64_t e = 0; e < n_expert; ++e) {
+                std::vector<uint32_t> raw = make_rec_words(N, K, m);
+                RadTensor pl = make_2d(raw.data(), RAD_U32, N / 16, rw);
+                if (kw->relayout(ps.data(), static_cast<int>(ps.size()), opd_rec, &enc, &sel, &pl, 1,
+                                 h_rec_tiles.data() + e * rec_ent_words, rec_ent_words * 4) != RAD_OK) {
+                    rel_ok = false; break;
+                }
+            }
+            if (!rel_ok) { fail_msg(label, "i8 imma relayout failed"); continue; }
+
+            std::vector<RadTensor> rt(static_cast<size_t>(at->n_opd));
+            std::memset(rt.data(), 0, rt.size() * sizeof(RadTensor));
+            rt[static_cast<size_t>(at->x)]      = make_2d(h_x.data(), RAD_F16, is_dn ? T : M, K);
+            rt[static_cast<size_t>(at->y)]      = make_2d(y_ref.data(), is_dn ? RAD_BF16 : RAD_F16, T, y_cols);
+            rt[static_cast<size_t>(at->sorted)] = make_1d(h_sorted.data(), RAD_I32, T);
+            rt[static_cast<size_t>(at->offset)] = make_1d(h_off.data(), RAD_I32, n_expert + 1);
+            rt[static_cast<size_t>(at->plane[0][KTQI_MP_RECORD])] = make_3d(h_rec_tiles.data(), KTQI_DT_TILES, n_expert, N / 16, rw);
+            rt[static_cast<size_t>(at->plane[0][KTQI_MP_SUH])]    = make_2d(h_suh.data(), RAD_F16, n_expert, K);
+            rt[static_cast<size_t>(at->plane[0][KTQI_MP_SVH])]    = make_2d(h_svh.data(), RAD_F16, n_expert, N);
+            if (!is_dn) rt[static_cast<size_t>(at->plane[0][KTQI_MP_SUH1])] = make_2d(h_suh1.data(), RAD_F16, n_expert, K);
+            RadArgs ra{}; ra.t = rt.data(); ra.n_t = at->n_opd; ra.p = ps.data(); ra.n_p = static_cast<int>(ps.size());
+            if (!launch_ref_ok(ref, op_name, ra)) { fail_msg(label, "libref failed"); continue; }
+
+            const int64_t scr_b = kw->scratch(&ra);
+            if (scr_b <= 0) { fail_msg(label, "scratch <= 0"); continue; }
+            DevBuf d_x(h_x.size() * 2), d_y(y_bw.size() * 2), d_s(h_sorted.size() * 4), d_o(h_off.size() * 4),
+                   d_rec(h_rec_tiles.size() * 4), d_su(h_suh.size() * 2), d_sv(h_svh.size() * 2),
+                   d_su1(is_dn ? 0 : h_suh1.size() * 2), d_scr(static_cast<size_t>(scr_b));
+            d_x.upload(h_x.data()); d_y.upload(y_bw.data()); d_s.upload(h_sorted.data()); d_o.upload(h_off.data());
+            d_rec.upload(h_rec_tiles.data()); d_su.upload(h_suh.data()); d_sv.upload(h_svh.data());
+            if (!is_dn) d_su1.upload(h_suh1.data());
+            std::vector<RadTensor> bt(static_cast<size_t>(at->n_opd));
+            std::memset(bt.data(), 0, bt.size() * sizeof(RadTensor));
+            bt[static_cast<size_t>(at->x)]      = make_2d(d_x.ptr, RAD_F16, is_dn ? T : M, K);
+            bt[static_cast<size_t>(at->y)]      = make_2d(d_y.ptr, is_dn ? RAD_BF16 : RAD_F16, T, y_cols);
+            bt[static_cast<size_t>(at->sorted)] = make_1d(d_s.ptr, RAD_I32, T);
+            bt[static_cast<size_t>(at->offset)] = make_1d(d_o.ptr, RAD_I32, n_expert + 1);
+            bt[static_cast<size_t>(at->plane[0][KTQI_MP_RECORD])] = make_3d(d_rec.ptr, KTQI_DT_TILES, n_expert, N / 16, rw);
+            bt[static_cast<size_t>(at->plane[0][KTQI_MP_SUH])]    = make_2d(d_su.ptr, RAD_F16, n_expert, K);
+            bt[static_cast<size_t>(at->plane[0][KTQI_MP_SVH])]    = make_2d(d_sv.ptr, RAD_F16, n_expert, N);
+            if (!is_dn) bt[static_cast<size_t>(at->plane[0][KTQI_MP_SUH1])] = make_2d(d_su1.ptr, RAD_F16, n_expert, K);
+            RadArgs ba{}; ba.t = bt.data(); ba.n_t = at->n_opd; ba.p = ps.data(); ba.n_p = static_cast<int>(ps.size());
+            ba.scratch = d_scr.ptr; ba.scratch_bytes = scr_b;
+
+            /* Prove the IMMA dispatch path (use_i8 == true) actually executed:
+             * for moe_ktq_down with h_rot=1, FP16 needs only ub bytes (rot==false => reg_b==0),
+             * whereas i8 IMMA requires ub + a8_scratch > ub and MUST reject scratch_bytes == ub
+             * with RAD_E_SCRATCH on live GPU! */
+            const int64_t ub_only = bw_ktqi_moe_unit_bytes(T, n_expert, BW_KTQI_MOE_RW);
+            bool imma_dispatch_proved = (scr_b > ub_only);
+            if (!g_dry_run && is_dn) {
+                RadArgs ba_probe = ba;
+                ba_probe.scratch_bytes = ub_only;
+                const int rc_probe = kw->launch(&ba_probe, s);
+                imma_dispatch_proved = imma_dispatch_proved && (rc_probe == RAD_E_SCRATCH);
+            }
+            if (!launch_bw_ok(bw, kname, ba, s)) { fail_msg(label, "libbw i8 failed"); continue; }
+
+            if (g_dry_run) {
+                /* Verify non-trivial finite reference output and valid IMMA scratch sizing. */
+                bool ref_ok = imma_dispatch_proved;
+                double ref_norm = 0.0;
+                for (uint16_t h : y_ref) {
+                    const float v = is_dn ? rad_bf16_to_f32(h) : ktq_half_to_float(h);
+                    if (!std::isfinite(v)) ref_ok = false;
+                    ref_norm += static_cast<double>(v) * v;
+                }
+                ref_ok = ref_ok && (ref_norm > 0.0);
+                report(label, op_name, ref_ok, ref_ok ? 0.0 : 1.0, 0.0);
+            } else {
+                d_y.download(y_bw.data());
+                std::vector<float> fr(y_ref.size()), fb(y_bw.size());
+                double sum_sq_diff = 0.0, sum_sq_ref = 0.0;
+                bool nonfinite = false;
+                for (size_t i = 0; i < y_ref.size(); ++i) {
+                    fr[i] = is_dn ? rad_bf16_to_f32(y_ref[i]) : ktq_half_to_float(y_ref[i]);
+                    fb[i] = is_dn ? rad_bf16_to_f32(y_bw[i])  : ktq_half_to_float(y_bw[i]);
+                    if (!std::isfinite(fr[i]) || !std::isfinite(fb[i])) nonfinite = true;
+                    else {
+                        const double d = static_cast<double>(fr[i]) - static_cast<double>(fb[i]);
+                        sum_sq_diff += d * d;
+                        sum_sq_ref  += static_cast<double>(fr[i]) * fr[i];
+                    }
+                }
+                /* Opt-in a8g128 INT8 activation quantization adds ~1% RMS noise vs lossless FP16 ref. */
+                const double rms_rel = nonfinite ? std::numeric_limits<double>::infinity()
+                    : (std::sqrt(sum_sq_diff) / std::max(std::sqrt(sum_sq_ref), 1e-12));
+                const double err = rms_rel / 3e-2;
+                report(label, op_name, imma_dispatch_proved && err <= 1.0, err, 1.0);
+            }
+        }
+    }
 
     /* 3. moe_ktq_down_gather: y-only (f32 ew), sh+sg(sigmoid) + bf16 ew, and hc=4 + inj + hc_h (y=null). */
     for (int sub = 0; sub < 3; ++sub) {
@@ -13878,6 +14357,9 @@ void test_nemochonk_ml5_sdsa_vision(const LoadedPlugin& bw, const LoadedPlugin& 
 }  /* namespace */
 
 int main(int argc, char** argv) {
+    /* Allow bw_selftest's BW_KTQI_MOE_MODE=i8 regression check to toggle mode in-process
+     * while production runs keep bw_ktqi_moe_want_i8() cached once with zero hot-path getenv. */
+    setenv("BW_SELFTEST_DYNAMIC_ENV", "1", 1);
     bool catalogue_only = false;
     bool require_gpu    = false;
     const char* bw_path  = nullptr;

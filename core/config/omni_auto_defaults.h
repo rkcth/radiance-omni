@@ -44,7 +44,11 @@ constexpr int64_t kVram32GbTierMinBytes     = 28ll << 30;  /* >= 28 GiB/card => 
 constexpr int64_t kVram32GbTierMaxBytes     = 36ll << 30;  /* <= 36 GiB/card => 24-32 GB VRAM tier */
 constexpr int64_t kVram80GbTierMinBytes     = 80ll << 30;  /* >= 80 GiB/card => 96 GB+ VRAM tier (RTX PRO 6000 / H100) */
 constexpr int64_t kTightKvHeadroomBytes     =  6ll << 30;  /* < 6 GiB remaining after static weights on 32 GB tp=1 / 16 GB vision offload */
+constexpr int64_t kTightStatic16GbBytes     = 10ll << 30;  /* >= 10 GiB static weights/card on <= 18 GiB tier => tight-static 16 GB profile */
 constexpr int64_t kMaxTok16GbCap            = 512;         /* shrinks activation arena ~7.5x (~4.35 GiB -> ~536 MiB) on 16 GB cards */
+constexpr int64_t kMaxTok16GbTightStaticCap = 256;         /* tight-static 16 GB (>= 10 GiB static): halves logits+GDN arena (~0.85 -> ~0.42 GiB) */
+constexpr int64_t kBaseMmMaxPatches         = 16384;       /* stock default --mm-max-patches when a vision tower is present */
+constexpr int64_t kMmMaxPatches16GbTightCap = 2048;        /* tight-static 16 GB (>= 10 GiB static): cuts ViT activation+staging (~1.40 -> ~0.18 GiB) */
 
 constexpr int64_t kBaseMaxNumSeqs           = 256;         /* stock base --max-num-seqs */
 constexpr int64_t kMaxSeqs16Gb              = 2;           /* <= 18 GiB/card */
@@ -132,6 +136,7 @@ struct AutoPolicyContext {
     int64_t      static_weight_bytes_per_card = -1; /* estimated resident non-expert GPU weight bytes per card (< 0 => unknown; excludes vision tower when tower_placement == Ram) */
     int64_t      expert_weight_bytes_per_card = 0;  /* estimated routed MoE expert bytes per card (0 => dense) */
     int64_t      vision_tower_bytes_per_card  = 0;  /* active unsharded encoder tower bytes per card whenever media is enabled (0 => no tower / media off) */
+    int          vision_tower_present         = -1; /* -1 => infer from vision_tower_bytes_per_card > 0; 0 => no active vision encoder (text-only/audio-only/no decoder); 1 => active vision encoder */
     bool         static_weights_include_vision = true; /* true when static_weight_bytes_per_card includes vision_tower_bytes_per_card */
     int64_t      embed_bytes_per_card         = 0;  /* estimated RAM-placed token embedding bytes per card (0 => VRAM / tied / none) */
     int64_t      kv_bytes_per_tok_bf16        = 0;  /* estimated per-card paged KV bytes/tok at bf16 (scaled by resolved kv_cache_dtype; 0 => unknown) */

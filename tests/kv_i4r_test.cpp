@@ -95,13 +95,13 @@ TEST(row_is_head_dim_plus_four_bytes_and_the_dtype_is_a_byte_row) {
      * (0.81 KiB a token, unchanged) the whole token is 7.36 -> 4.11 KiB, 1.79x. */
     const double i8_tok = 13.0 * 516, i4r_tok = 13.0 * 260, idx = 0.8125 * 1024;
     CHECK_NEAR((i8_tok + idx) / (i4r_tok + idx), 1.79, 0.01);
-    CHECK(rad_kv_i4r_hd_ok(256) && rad_kv_i4r_hd_ok(64) && rad_kv_i4r_hd_ok(32));
-    CHECK(!rad_kv_i4r_hd_ok(96) && !rad_kv_i4r_hd_ok(512) && !rad_kv_i4r_hd_ok(16));
+    CHECK(rad_kv_i4r_hd_ok(512) && rad_kv_i4r_hd_ok(256) && rad_kv_i4r_hd_ok(64) && rad_kv_i4r_hd_ok(32));
+    CHECK(!rad_kv_i4r_hd_ok(96) && !rad_kv_i4r_hd_ok(1024) && !rad_kv_i4r_hd_ok(16));
 }
 
 TEST(the_rotation_is_orthogonal_and_inverts) {
     std::mt19937 g(1);
-    for (int n : { 32, 64, 128, 256 }) {
+    for (int n : { 32, 64, 128, 256, 512 }) {
         std::vector<float> x = head(g, n, 3, 20.0f, 5.0f), y = x;
         rad_kv_i4r_fwd(y.data(), n);
         /* |R x| = |x| */
@@ -542,6 +542,221 @@ TEST(i6r_error_bounds_random_and_outlier_heads) {
         CHECK(worst < 2.0e-3);
         CHECK(r6 < 0.1 * r4);
     }
+}
+
+/* ---- Phase 1 (v3.2.0): WHT-512 normative ABI compatibility & golden regression checks ---- */
+
+TEST(wht512_frozen_signs_and_hd_le_256_zero_drift) {
+    /* 1. Words 0..7 are frozen forever for HD <= 256; words 0..15 match exact splitmix64
+     *    starting from seed 0x4934524b56313234ULL ("I4RKV124"), emitting lo32 then hi32 per step. */
+    static const uint32_t kFrozen0to7[8] = {
+        0xa80e5d37u, 0xa09eeca0u, 0x74da0220u, 0x1e739660u,
+        0x63a4ec35u, 0x42061f18u, 0x392919a2u, 0xb850ed2eu,
+    };
+    for (int i = 0; i < 8; ++i) CHECK_EQ(RAD_KV_I4R_SIGNS[i], kFrozen0to7[i]);
+
+    uint64_t s = 0x4934524b56313234ULL;
+    for (int step = 0; step < 8; ++step) {
+        s += 0x9e3779b97f4a7c15ULL;
+        uint64_t z = s;
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        z ^= (z >> 31);
+        CHECK_EQ(RAD_KV_I4R_SIGNS[2 * step + 0], (uint32_t)(z & 0xffffffffu));
+        CHECK_EQ(RAD_KV_I4R_SIGNS[2 * step + 1], (uint32_t)((z >> 32) & 0xffffffffu));
+    }
+
+    /* 2. Frozen FNV-1a byte hashes of rad_kvr_put_rot outputs at HD in {32, 64, 128, 256}
+     *    captured directly from pre-WHT-512 origin/main (bit-exact zero drift). */
+    auto sm64 = [](uint64_t* st) -> uint64_t {
+        uint64_t z = (*st += 0x9e3779b97f4a7c15ULL);
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        return z ^ (z >> 31);
+    };
+    auto fnv1a = [](const uint8_t* p, size_t n) -> uint64_t {
+        uint64_t h = 14695981039346656037ULL;
+        for (size_t i = 0; i < n; ++i) {
+            h ^= p[i];
+            h *= 1099511628211ULL;
+        }
+        return h;
+    };
+
+    struct GoldenHash { int bits; int hd; int64_t bytes; uint64_t fnv; };
+    const GoldenHash goldens[] = {
+        { 4,  32,  36, 0xc5fc8aef46073760ULL },
+        { 4,  64,  68, 0xc47cc11974ebd0fbULL },
+        { 4, 128, 132, 0x302b0a123ce790d7ULL },
+        { 4, 256, 260, 0x15cc045fca577697ULL },
+        { 6,  32,  52, 0x4764b3f1f54fa72bULL },
+        { 6,  64, 100, 0xea899ac723c83f84ULL },
+        { 6, 128, 196, 0x3a6eb1c8618b3304ULL },
+        { 6, 256, 388, 0x703e11a3f6a587e2ULL },
+    };
+    for (const GoldenHash& g : goldens) {
+        CHECK_EQ(rad_kvr_row_bytes(g.hd, g.bits), g.bytes);
+        uint64_t st = 0x123456789abcdef0ULL ^ ((uint64_t)g.bits << 16) ^ (uint64_t)g.hd;
+        std::vector<float> k((size_t)g.hd), v((size_t)g.hd);
+        for (int i = 0; i < g.hd; ++i) {
+            const int ik = (int)(sm64(&st) & 0x1FFu) - 256;
+            const int iv = (int)(sm64(&st) & 0x1FFu) - 256;
+            k[(size_t)i] = (float)ik * 0.015625f + (i == 3 ? 18.5f : 0.0f);
+            v[(size_t)i] = (float)iv * 0.015625f + (i == 7 ? -11.25f : 0.0f);
+        }
+        std::vector<uint8_t> row((size_t)g.bytes, 0);
+        rad_kvr_put_rot(row.data(), g.hd, g.bits, 0, k.data(), 1);
+        rad_kvr_put_rot(row.data(), g.hd, g.bits, 1, v.data(), 1);
+        CHECK_EQ(fnv1a(row.data(), row.size()), g.fnv);
+    }
+}
+
+TEST(wht512_orthogonality_determinism_isotropy_odd_slot_and_old_reader) {
+    /* 1. Row byte geometry & invariant row_bytes % 8 == 4 for ALL HD >= 32, bits in {4, 6}. */
+    CHECK_EQ(RAD_KV_I4R_MAX_HD, 512);
+    CHECK_EQ(rad_kvr_row_bytes(512, 4), (int64_t)516);
+    CHECK_EQ(rad_kvr_row_bytes(512, 6), (int64_t)772);
+    CHECK_EQ(rad_kv_row_elems(RAD_I4R, 512), (int64_t)516);
+    CHECK_EQ(rad_kv_row_elems(RAD_I6R, 512), (int64_t)772);
+    CHECK_EQ(rad_kvr_lo_off(512, 1), (int64_t)256);
+    CHECK_EQ(rad_kvr_hi_off(512, 0), (int64_t)512);
+    CHECK_EQ(rad_kvr_hi_off(512, 1), (int64_t)640);
+    CHECK_EQ(rad_kvr_scale_off(512, 4, 0), (int64_t)512);
+    CHECK_EQ(rad_kvr_scale_off(512, 4, 1), (int64_t)514);
+    CHECK_EQ(rad_kvr_scale_off(512, 6, 0), (int64_t)768);
+    CHECK_EQ(rad_kvr_scale_off(512, 6, 1), (int64_t)770);
+    for (int bits : { 4, 6 })
+        for (int hd : { 32, 64, 128, 256, 512 })
+            CHECK_EQ(rad_kvr_row_bytes(hd, bits) % 8, (int64_t)4);
+
+    /* 2. Direct upper-half sign-table verification (i = 0..511), exact orthogonality (R^T R = I
+     *    with normative inv order: FWHT -> * norm -> sign flip), and constant-head sign spreading
+     *    at HD = 512. Also proves RAD_KV_I4R_SIGNS[8..15] are genuinely consumed for i in [256, 512). */
+    for (int i = 0; i < 512; ++i) {
+        CHECK_EQ(rad_kv_i4r_flip(i), (int)((RAD_KV_I4R_SIGNS[i >> 5] >> (i & 31)) & 1u));
+    }
+    {
+        /* Impulse vector supported solely on [256..511]: compare rad_kv_i4r_fwd against a broken
+         * version that erroneously wraps i to (i & 255) (reusing SIGNS[0..7]). Must differ! */
+        std::vector<float> upper_ok(512, 0.0f), upper_wrapped(512, 0.0f);
+        for (int i = 256; i < 512; ++i) upper_ok[(size_t)i] = upper_wrapped[(size_t)i] = 1.0f;
+        rad_kv_i4r_fwd(upper_ok.data(), 512);
+        for (int i = 256; i < 512; ++i)
+            if (rad_kv_i4r_flip(i & 255)) upper_wrapped[(size_t)i] = -upper_wrapped[(size_t)i];
+        rad_kv_i4r_wht(upper_wrapped.data(), 512);
+        const float nrm512 = rad_kv_i4r_norm(512);
+        for (int i = 0; i < 512; ++i) upper_wrapped[(size_t)i] *= nrm512;
+        CHECK(sqerr(upper_ok, upper_wrapped) > 10.0);
+    }
+    std::mt19937 g(512);
+    {
+        std::vector<float> x = head(g, 512, 4, 20.0f, 5.0f), y = x;
+        rad_kv_i4r_fwd(y.data(), 512);
+        CHECK_NEAR(sq(y) / sq(x), 1.0, 1e-5);
+        /* Explicit normative inverse check: FWHT -> * rad_kv_i4r_norm(512) -> sign flip. */
+        std::vector<float> manual_inv = y;
+        rad_kv_i4r_wht(manual_inv.data(), 512);
+        const float nrm = rad_kv_i4r_norm(512);
+        for (int i = 0; i < 512; ++i) {
+            manual_inv[(size_t)i] *= nrm;
+            if (rad_kv_i4r_flip(i)) manual_inv[(size_t)i] = -manual_inv[(size_t)i];
+        }
+        rad_kv_i4r_inv(y.data(), 512);
+        CHECK(y == manual_inv);
+        CHECK(sqerr(x, y) / sq(x) < 1e-11);
+
+        std::vector<float> c(512, 1.0f);
+        rad_kv_i4r_fwd(c.data(), 512);
+        float am = 0.0f;
+        for (float v : c) am = std::fmax(am, std::fabs(v));
+        CHECK(am < 5.0f); /* sqrt(512) ~= 22.6 without the sign flips */
+    }
+
+    /* 3. Determinism & odd-slot addr % 8 == 4 alignment safety at HD = 512 (i4r & i6r). */
+    for (int bits : { 4, 6 }) {
+        const int64_t rb = rad_kvr_row_bytes(512, bits);
+        const std::vector<float> k = head(g, 512, 4, 20.0f, 4.0f);
+        const std::vector<float> v = head(g, 512, 2, 10.0f, -2.0f);
+        std::vector<uint8_t> a((size_t)rb, 0x00), b((size_t)rb, 0xFF);
+        rad_kvr_put_rot(a.data(), 512, bits, 0, k.data(), 1);
+        rad_kvr_put_rot(a.data(), 512, bits, 1, v.data(), 1);
+        rad_kvr_put_rot(b.data(), 512, bits, 0, k.data(), 1);
+        rad_kvr_put_rot(b.data(), 512, bits, 1, v.data(), 1);
+        CHECK(a == b);
+
+        /* Allocate 4 contiguous slots aligned to 16 B -> slots 1 & 3 sit at addr % 8 == 4! */
+        alignas(16) uint8_t slab[4 * 772];
+        std::memset(slab, 0xA5, sizeof slab);
+        CHECK_EQ(reinterpret_cast<uintptr_t>(slab) % 16, (uintptr_t)0);
+        for (int slot = 0; slot < 4; ++slot) {
+            uint8_t* rp = slab + (size_t)slot * (size_t)rb;
+            CHECK_EQ(reinterpret_cast<uintptr_t>(rp) % 8, (uintptr_t)((slot & 1) ? 4 : 0));
+            rad_kvr_put_rot(rp, 512, bits, 0, k.data(), 1);
+            rad_kvr_put_rot(rp, 512, bits, 1, v.data(), 1);
+            CHECK(std::memcmp(rp, a.data(), (size_t)rb) == 0);
+            std::vector<float> k_out(512), v_out(512);
+            rad_kvr_get_mode(rp, 512, bits, 0, k_out.data(), 1);
+            rad_kvr_get_mode(rp, 512, bits, 1, v_out.data(), 1);
+            const double bound = (bits == 6) ? 1.5e-3 : 2.5e-2;
+            CHECK(sqerr(k, k_out) / sq(k) < bound);
+            CHECK(sqerr(v, v_out) / sq(v) < bound);
+        }
+    }
+
+    /* 4. Outlier isotropy at HD = 512 for BOTH i4r and i6r, with outliers in BOTH lower (<256)
+     *    and upper (>=256, directly exercising RAD_KV_I4R_SIGNS[8..15]) halves! */
+    {
+        double e4_out = 0.0, e4_in = 0.0;
+        double e6_out = 0.0, e6_in = 0.0;
+        double e4r = 0.0, e4 = 0.0, e6r = 0.0, en = 0.0;
+        for (int t = 0; t < 200; ++t) {
+            std::vector<float> k = head(g, 512, 0, 1.0f, 0.0f);
+            for (int c : { 3, 131, 259, 387 }) k[(size_t)c] = k[(size_t)c] * 12.0f + 6.0f;
+            const std::vector<float> k4 = roundtrip(k, 0, 4);
+            const std::vector<float> k6 = roundtrip(k, 0, 6);
+            e4r += sqerr(k, k4);
+            e6r += sqerr(k, k6);
+            e4  += sqerr(k, plain4_roundtrip(k));
+            en  += sq(k);
+
+            /* Probe an upper-half outlier channel (259 >= 256) vs a random unit direction. */
+            std::vector<float> qo(512, 0.0f);
+            qo[259] = 1.0f;
+            const std::vector<float> qr = head(g, 512);
+            const double nr = std::sqrt(sq(qr));
+            double s4o = 0.0, s4r = 0.0, s6o = 0.0, s6r = 0.0;
+            for (int i = 0; i < 512; ++i) {
+                const double d4 = (double)k4[(size_t)i] - k[(size_t)i];
+                const double d6 = (double)k6[(size_t)i] - k[(size_t)i];
+                s4o += (double)qo[(size_t)i] * d4;
+                s4r += (double)qr[(size_t)i] / nr * d4;
+                s6o += (double)qo[(size_t)i] * d6;
+                s6r += (double)qr[(size_t)i] / nr * d6;
+            }
+            e4_out += s4o * s4o;
+            e4_in  += s4r * s4r;
+            e6_out += s6o * s6o;
+            e6_in  += s6r * s6r;
+        }
+        const double r4 = std::sqrt(e4_out / e4_in);
+        const double r6 = std::sqrt(e6_out / e6_in);
+        CHECK(r4 > 0.6 && r4 < 1.6);
+        CHECK(r6 > 0.6 && r6 < 1.6);
+        CHECK(e4r / en < 0.013);
+        CHECK(e6r / en < 1.0e-3);
+        CHECK(e4 > 4.0 * e4r);
+    }
+
+    /* 5. Old-reader backward-safety check: a reader compiled with max HD = 256 cleanly rejects
+     *    HD = 512 via the exact power-of-two range predicate (no OOB RAD_KV_I4R_SIGNS read). */
+    auto old_reader_hd_ok = [](int64_t hd) -> int {
+        constexpr int64_t kOldMaxHd = 256;
+        return hd >= 32 && hd <= kOldMaxHd && (hd & (hd - 1)) == 0;
+    };
+    CHECK_EQ(old_reader_hd_ok(256), 1);
+    CHECK_EQ(old_reader_hd_ok(512), 0);
+    CHECK_EQ(rad_kv_i4r_hd_ok(512), 1);
+    CHECK_EQ(rad_kv_i4r_hd_ok(1024), 0);
 }
 
 RAD_TEST_MAIN()

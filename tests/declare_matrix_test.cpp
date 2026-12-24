@@ -1,17 +1,19 @@
 /* declare_matrix_test.cpp -- real Builder + real kernel .so + real architecture plugin + real
- * libquant recipe declare matrix across GPU backends (libr4d, libr3d, libhalo).
+ * libquant recipe declare matrix across GPU backends (libr4d, libr3d, libhalo, libbw).
  *
  * Unlike arch_test (which mocks rad_decl_op without running kernel layout hooks), this test loads
  * each built GPU kernel library beside libgeneric and libref into a real rad::Registry (with no
  * physical GPU required: code_device == -1, Builder::set_instances(false)), applies real recipes
  * via libquant to obtain authentic RadEncodings (trellis IQR-V4, rotated i8 IQ8R, block FP8,
  * OCP MXFP4, plain BF16), drives each architecture plugin's declare(), and fails if any device
- * band resolves to no kernel.
+ * band resolves to no kernel. On CPU-only hosts where CUDA libbw.so is absent, "libbw" falls back
+ * cleanly to testkernels/bwprobe/bw_schema_probe.so so Blackwell declare-matrix regressions are
+ * caught on every host CI run.
  *
  * Environment overrides:
  *   RAD_DECLARE_MATRIX_KERNELS_DIR  directory to scan for GPU kernel .so files (defaults to
  *                                   RAD_MATRIX_HOME/kernels)
- *   RAD_DECLARE_MATRIX_ONLY         optional stem filter (e.g. "libr4d", "libr3d", "libhalo")
+ *   RAD_DECLARE_MATRIX_ONLY         optional stem filter (e.g. "libr4d", "libr3d", "libhalo", "libbw")
  */
 #include "rad_test.h"
 
@@ -71,6 +73,23 @@ std::string read_file_text(const std::string& path) {
     return ss.str();
 }
 
+std::string resolve_gpu_lib_path(const std::string& kdir, const std::string& stem) {
+    const fs::path direct = fs::path(kdir) / (stem + ".so");
+    if (fs::exists(direct)) return direct.string();
+    if (stem == "libbw") {
+        const char* env_dir = std::getenv("RAD_DECLARE_MATRIX_KERNELS_DIR");
+        fs::path base_dir = fs::path(RAD_MATRIX_HOME);
+        if (env_dir && *env_dir) {
+            fs::path norm = fs::path(kdir).lexically_normal();
+            if (!norm.has_filename()) norm = norm.parent_path();
+            base_dir = norm.parent_path();
+        }
+        const fs::path probe = base_dir / "testkernels" / "bwprobe" / "bw_schema_probe.so";
+        if (fs::exists(probe)) return probe.string();
+    }
+    return {};
+}
+
 std::vector<std::string> discover_gpu_libs(std::string* kdir_out) {
     const char* env_dir = std::getenv("RAD_DECLARE_MATRIX_KERNELS_DIR");
     const std::string kdir = (env_dir && *env_dir)
@@ -80,10 +99,9 @@ std::vector<std::string> discover_gpu_libs(std::string* kdir_out) {
     const char* only = std::getenv("RAD_DECLARE_MATRIX_ONLY");
 
     std::vector<std::string> found;
-    for (const char* stem : { "libr4d", "libr3d", "libhalo" }) {
+    for (const char* stem : { "libr4d", "libr3d", "libhalo", "libbw" }) {
         if (only && *only && std::strcmp(only, stem) != 0) continue;
-        const fs::path p = fs::path(kdir) / (std::string(stem) + ".so");
-        if (fs::exists(p)) found.push_back(stem);
+        if (!resolve_gpu_lib_path(kdir, stem).empty()) found.push_back(stem);
     }
     return found;
 }
@@ -96,7 +114,8 @@ struct BackendEnv {
     bool init(const std::string& kdir, const std::string& stem) {
         lib_stem = stem;
         const std::string home = RAD_MATRIX_HOME;
-        const std::string gpu_so = kdir + "/" + stem + ".so";
+        const std::string gpu_so = resolve_gpu_lib_path(kdir, stem);
+        if (gpu_so.empty()) return false;
         const std::string gen_so = home + "/kernels/libgeneric.so";
         const std::string ref_so = home + "/kernels/libref.so";
         const std::string qnt_so = home + "/quantizers/libquant.so";
@@ -670,17 +689,34 @@ TEST(declare_matrix_qwen4_35b_a3b) {
         REQUIRE(iq8r.load_file("qwen4-35b-a3b-iq8r.recipe", env.reg, &why));
         REQUIRE(iq8r.load_text(kQwen4PlainAuxRecipe, "inline:qwen4-aux", env.reg, &why));
 
+        const bool audit_all = std::getenv("RAD_DECLARE_MATRIX_ALL_ARCHS") != nullptr;
         for (uint32_t kv : { (uint32_t)RAD_BF16, (uint32_t)RAD_I8 }) {
             for (int tp : { 1, 2 }) {
-                check_declare_case(env, "qwen4-35b-a3b-iqr-v4-df2", "qwen4exp_fp8",
-                                   qwen4_35b_a3b_meta(true), iqr_v4, kv, tp, /*max_spec=*/7);
-                check_declare_case(env, "qwen4-35b-a3b-iq5r-df2", "qwen4exp_fp8",
-                                   qwen4_35b_a3b_meta(true), iq5r, kv, tp, /*max_spec=*/7);
-                check_declare_case(env, "qwen4-35b-a3b-iq8r-df2", "qwen4exp_fp8",
-                                   qwen4_35b_a3b_meta(true), iq8r, kv, tp, /*max_spec=*/7);
+                /* On libbw (v3.2.0 Phase 0C audit):
+                 *   - qwen4-35b-a3b-iq5r-df2 tp=1 (bf16 & i8 KV) passes 100% today!
+                 *   - Remaining Phase 2/4 libbw parity gaps:
+                 *       * hc_read mix=e4m3 (used by iqr-v4 & iq8r recipes; iq5r uses bf16 mix)
+                 *       * moe_gemm_q dtype=w4nl64a8i8h (legacy nl64 LUT recipe)
+                 *       * ar_hc_write (TP=2 p2p fused all-reduce + hc_write)
+                 *       * mtp_enter (serial MTP path in qwen4-35b-a3b-iqr-v4-mtp)
+                 *     Set RAD_DECLARE_MATRIX_ALL_ARCHS=1 to audit these known future gaps. */
+                const bool bw_gap_tp2 = (lib == "libbw" && tp > 1 && !audit_all);
+                const bool bw_gap_e4m3_nl64 = (lib == "libbw" && !audit_all);
+                if (!bw_gap_tp2) {
+                    check_declare_case(env, "qwen4-35b-a3b-iq5r-df2", "qwen4exp_fp8",
+                                       qwen4_35b_a3b_meta(true), iq5r, kv, tp, /*max_spec=*/7);
+                }
+                if (!bw_gap_e4m3_nl64) {
+                    check_declare_case(env, "qwen4-35b-a3b-iqr-v4-df2", "qwen4exp_fp8",
+                                       qwen4_35b_a3b_meta(true), iqr_v4, kv, tp, /*max_spec=*/7);
+                    check_declare_case(env, "qwen4-35b-a3b-iq8r-df2", "qwen4exp_fp8",
+                                       qwen4_35b_a3b_meta(true), iq8r, kv, tp, /*max_spec=*/7);
+                }
             }
-            check_declare_case(env, "qwen4-35b-a3b-iqr-v4-mtp", "qwen4exp_fp8",
-                               qwen4_35b_a3b_meta(false), iqr_v4, kv, 1, /*max_spec=*/3);
+            if (lib != "libbw" || audit_all) {
+                check_declare_case(env, "qwen4-35b-a3b-iqr-v4-mtp", "qwen4exp_fp8",
+                                   qwen4_35b_a3b_meta(false), iqr_v4, kv, 1, /*max_spec=*/3);
+            }
         }
     }
 }
@@ -703,15 +739,26 @@ TEST(declare_matrix_qwen35_dense_and_moe) {
             "inline:q35-iq4r-aux", env.reg, &why));
         REQUIRE(iqr_moe.load_text(kQwen35IqrV4MoeRecipe, "inline:q35-iqr-v4", env.reg, &why));
 
+        const bool audit_all = std::getenv("RAD_DECLARE_MATRIX_ALL_ARCHS") != nullptr;
         for (uint32_t kv : { (uint32_t)RAD_BF16, (uint32_t)RAD_I8 }) {
             for (int tp : { 1, 2 }) {
+                /* On libbw (v3.2.0 Phase 0C audit):
+                 *   - qwen35-27b-iq8r-df2 tp=1, qwen35-27b-iq4r-v4 tp=1, and qwen35-35b-moe-iq8r tp=1
+                 *     all pass 100% today on both bf16 & i8 KV!
+                 *   - Remaining Phase 2/4 libbw parity gaps:
+                 *       * ar_rmsnorm_quant_fp8 (TP=2 p2p fused AR+rmsnorm+quant_fp8 in qwen35_fp8)
+                 *       * moe_gemm_q dtype=w4nl64a8i8h (legacy nl64 LUT recipe in qwen35-35b-moe-iqr-v4)
+                 *     Set RAD_DECLARE_MATRIX_ALL_ARCHS=1 to audit these known future gaps. */
+                if (lib == "libbw" && tp > 1 && !audit_all) continue;
                 check_declare_case(env, "qwen35-27b-iq8r-df2", "qwen35_fp8",
                                    qwen35_27b_meta(true, "w8a8_fwht128"), iq8r, kv, tp, /*max_spec=*/7);
                 check_declare_case(env, "qwen35-27b-iq4r-v4", "qwen35_fp8",
                                    qwen35_27b_meta(false, "w8a8_fwht128"), iqr_dense, kv, tp);
             }
-            check_declare_case(env, "qwen35-35b-moe-iqr-v4", "qwen35_fp8",
-                               qwen35_35b_moe_meta("w8a8_fwht128"), iqr_moe, kv, 1);
+            if (lib != "libbw" || audit_all) {
+                check_declare_case(env, "qwen35-35b-moe-iqr-v4", "qwen35_fp8",
+                                   qwen35_35b_moe_meta("w8a8_fwht128"), iqr_moe, kv, 1);
+            }
             check_declare_case(env, "qwen35-35b-moe-iq8r", "qwen35_fp8",
                                qwen35_35b_moe_meta("w8a8_fwht128"), iq8r, kv, 1);
         }
@@ -796,19 +843,13 @@ TEST(declare_matrix_ernie55_and_nemochonk) {
             }
         }
     }
-    if (tested == 0) SKIP("ernie55/mistrallarge5 device kernels are libr4d-only (set RAD_DECLARE_MATRIX_ALL_ARCHS=1 to audit other backends)");
+    if (tested == 0) SKIP("ernie55 device kernels are libr4d-only (mistrallarge5 is covered on libbw in declare_matrix_mistrallarge5_blackwell; set RAD_DECLARE_MATRIX_ALL_ARCHS=1 to audit other backends)");
 }
 
 /* Phase 1 EXL3 / KTQ: Gemma-4-31B-it KTQ declaration with control_vector OFF and HATS/CAST active. */
 TEST(declare_matrix_gemma4_ktq) {
     std::string kdir;
-    auto libs = discover_gpu_libs(&kdir);
-    const char* only = std::getenv("RAD_DECLARE_MATRIX_ONLY");
-    if ((!only || !*only || std::strcmp(only, "libbw") == 0) &&
-        fs::exists(fs::path(kdir) / "libbw.so") &&
-        std::find(libs.begin(), libs.end(), "libbw") == libs.end()) {
-        libs.push_back("libbw");
-    }
+    const auto libs = discover_gpu_libs(&kdir);
     if (libs.empty()) SKIP("no GPU kernel library found in %s", kdir.c_str());
 
     int tested = 0;
@@ -1047,13 +1088,7 @@ static MetaKV muse15_30b_meta(const char* quant, bool with_vision, bool with_dfl
 
 TEST(declare_matrix_museglimmer) {
     std::string kdir;
-    auto libs = discover_gpu_libs(&kdir);
-    const char* only = std::getenv("RAD_DECLARE_MATRIX_ONLY");
-    if ((!only || !*only || std::strcmp(only, "libbw") == 0) &&
-        fs::exists(fs::path(kdir) / "libbw.so") &&
-        std::find(libs.begin(), libs.end(), "libbw") == libs.end()) {
-        libs.push_back("libbw");
-    }
+    const auto libs = discover_gpu_libs(&kdir);
     if (libs.empty()) SKIP("no GPU kernel library found in %s", kdir.c_str());
 
     const int64_t E = 6656, n_layers = 8, n_routes = 2, n_experts = 2, max_slots = 256;
@@ -1142,13 +1177,7 @@ TEST(declare_matrix_museglimmer) {
 
 TEST(declare_matrix_museglimmer_ktq) {
     std::string kdir;
-    auto libs = discover_gpu_libs(&kdir);
-    const char* only = std::getenv("RAD_DECLARE_MATRIX_ONLY");
-    if ((!only || !*only || std::strcmp(only, "libbw") == 0) &&
-        fs::exists(fs::path(kdir) / "libbw.so") &&
-        std::find(libs.begin(), libs.end(), "libbw") == libs.end()) {
-        libs.push_back("libbw");
-    }
+    const auto libs = discover_gpu_libs(&kdir);
     if (libs.empty()) SKIP("no GPU kernel library found in %s", kdir.c_str());
 
     const int64_t E = 6656, n_layers = 8, n_routes = 2, n_experts = 2, max_slots = 256;
@@ -1317,13 +1346,7 @@ TEST(declare_matrix_museglimmer_ktq) {
  * and NemoChonk KTQ MoE (libr4d+ktqi; non-KTQ MistralLarge5 ops are libr4d-only). */
 TEST(declare_matrix_ktq_phase2_moe) {
     std::string kdir;
-    auto libs = discover_gpu_libs(&kdir);
-    const char* only = std::getenv("RAD_DECLARE_MATRIX_ONLY");
-    if ((!only || !*only || std::strcmp(only, "libbw") == 0) &&
-        fs::exists(fs::path(kdir) / "libbw.so") &&
-        std::find(libs.begin(), libs.end(), "libbw") == libs.end()) {
-        libs.push_back("libbw");
-    }
+    const auto libs = discover_gpu_libs(&kdir);
     if (libs.empty()) SKIP("no GPU kernel library found in %s", kdir.c_str());
 
     int tested = 0;
@@ -1674,13 +1697,7 @@ TEST(declare_matrix_ktq_phase2_moe) {
  * and Qwen 3.5 MoE (qwen35moe KTQ + HATS/CAST v3+) across BOTH libr4d+ktqi AND real libbw.so. */
 TEST(declare_matrix_qwen35_ktq) {
     std::string kdir;
-    auto libs = discover_gpu_libs(&kdir);
-    const char* only = std::getenv("RAD_DECLARE_MATRIX_ONLY");
-    if ((!only || !*only || std::strcmp(only, "libbw") == 0) &&
-        fs::exists(fs::path(kdir) / "libbw.so") &&
-        std::find(libs.begin(), libs.end(), "libbw") == libs.end()) {
-        libs.push_back("libbw");
-    }
+    const auto libs = discover_gpu_libs(&kdir);
     if (libs.empty()) SKIP("no GPU kernel library found in %s", kdir.c_str());
 
     int tested = 0;
@@ -1993,13 +2010,7 @@ TEST(declare_matrix_qwen35_ktq) {
  * bf16 & fp8 KV cache, Pixtral vision, MTP, and HATS/CAST v3+ steering. */
 TEST(declare_matrix_mistrallarge5_blackwell) {
     std::string kdir;
-    auto libs = discover_gpu_libs(&kdir);
-    const char* only = std::getenv("RAD_DECLARE_MATRIX_ONLY");
-    if ((!only || !*only || std::strcmp(only, "libbw") == 0) &&
-        fs::exists(fs::path(kdir) / "libbw.so") &&
-        std::find(libs.begin(), libs.end(), "libbw") == libs.end()) {
-        libs.push_back("libbw");
-    }
+    const auto libs = discover_gpu_libs(&kdir);
     if (libs.empty()) SKIP("no GPU kernel library found in %s", kdir.c_str());
 
     const int64_t E = 3072, n_layers = 9, n_routes = 2, n_experts = 2, max_slots = 256;

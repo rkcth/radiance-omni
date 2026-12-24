@@ -537,21 +537,39 @@ void resolve_kv_cache_policy(const ModelDefaultProfile* profile,
     out->entries.push_back(std::move(e));
 }
 
-/* ---- v3.1.0 Rule: 16 GB VRAM-Tier Activation-Arena Guard (OMNI-ONLY — DO NOT UPSTREAM) ----
+/* Helper: true when <= 18 GiB/card AND effective on-card static weights >= 10 GiB (tight-static
+ * 16 GB profiles such as Qwen3.8-27B 3.50 bpw at 12.12 GiB). Uses vision_static_delta so the
+ * check is invariant to whether static_weight_bytes_per_card already excluded an offloaded tower. */
+bool is_tight_static_16g_profile(const AutoPolicyContext& ctx,
+                                 int64_t eff_vram,
+                                 int64_t vision_static_delta) {
+    if (eff_vram <= 0 || eff_vram > kVram16GbTierBytes) return false;
+    if (ctx.static_weight_bytes_per_card < 0) return false;
+    const __int128 eff_static =
+        (__int128)ctx.static_weight_bytes_per_card + (__int128)vision_static_delta;
+    return eff_static >= (__int128)kTightStatic16GbBytes;
+}
+
+/* ---- v3.1.0 / v3.2.0 Rule: 16 GB VRAM-Tier Activation-Arena Guard (OMNI-ONLY — DO NOT UPSTREAM) ----
  * On <= 18 GiB/card GPUs (e.g. 16 GB desktop cards or --gpu-memory-mib 15360), the stock
  * max_num_batched_tokens = 2048 allocates a ~4.35 GiB activation arena that OOMs dense 27B
- * models, whereas 512 shrinks the arena ~7.5x to ~536 MiB and unlocks 47K-168K context.
- * Strictly skipped for media generators (probe.gen_rows > 0), embedding/reranker/classifier
- * models (is_embedding_model == true, where max_tok is the hard per-input token limit),
- * deterministic/KLD/calib/capture modes, --no-omni-defaults, and explicit user overrides. */
+ * models, whereas 512 shrinks the arena ~7.5x to ~536 MiB. On tight-static 16 GB profiles
+ * (effective static weights >= 10 GiB/card, e.g. Qwen3.8-27B 3.50 bpw at 12.12 GiB), tightening
+ * the unset cap to 256 halves the [max_tok, 248320] logits + GDN chunk arena (~0.85 -> ~0.42 GiB,
+ * freeing ~0.43 GiB). Strictly skipped for media generators (probe.gen_rows > 0), embedding /
+ * reranker / classifier models (is_embedding_model == true), deterministic/KLD/calib/capture
+ * modes, --no-omni-defaults, and explicit user overrides. */
 void resolve_max_num_batched_tokens_guard(const AutoPolicyContext& ctx,
                                           bool master_disabled,
                                           bool cvec_capture,
+                                          int64_t vision_static_delta,
                                           Config* cfg,
                                           ResolvedDefaults* out) {
     const int64_t base_max_tok = (ctx.probe.gen_rows > 0) ? (int64_t)ctx.probe.gen_rows : 2048;
     const int64_t eff_vram     = effective_card_vram_bytes(ctx);
     const bool is_16g_tier     = (eff_vram > 0 && eff_vram <= kVram16GbTierBytes);
+    const bool is_tight_static = is_tight_static_16g_profile(ctx, eff_vram, vision_static_delta);
+    const int64_t target_cap   = is_tight_static ? kMaxTok16GbTightStaticCap : kMaxTok16GbCap;
     const bool eligible        = is_16g_tier && (ctx.probe.gen_rows <= 0) && !ctx.is_embedding_model;
     const bool user_set        = has_user_flag(*cfg, "--max-num-batched-tokens");
     const auto git             = cfg->given.find("--max-num-batched-tokens");
@@ -575,9 +593,11 @@ void resolve_max_num_batched_tokens_guard(const AutoPolicyContext& ctx,
 
     if (user_set) {
         e.value = std::to_string(cfg->max_tok);
-        if (policy_active && cfg->max_tok == kMaxTok16GbCap) {
+        if (policy_active && cfg->max_tok == target_cap) {
             e.source = DefaultSource::LegacyOptinIgnored;
-            e.reason = "matches 16 GB VRAM-tier activation-arena cap (512)";
+            e.reason = is_tight_static
+                ? "matches tight-static 16 GB VRAM-tier activation-arena cap (256)"
+                : "matches 16 GB VRAM-tier activation-arena cap (512)";
         } else if (policy_active && cfg->max_tok == base_max_tok) {
             e.source = DefaultSource::OptOut;
             e.reason = "explicitly kept " + std::to_string(base_max_tok) +
@@ -588,19 +608,26 @@ void resolve_max_num_batched_tokens_guard(const AutoPolicyContext& ctx,
             e.reason = "explicit user --max-num-batched-tokens";
         }
         e.changed_from_base = (cfg->max_tok != base_max_tok);
-    } else if (policy_active && cfg->max_tok > kMaxTok16GbCap) {
-        cfg->max_tok = kMaxTok16GbCap;
-        cfg->given["--max-num-batched-tokens"] = "omni-auto (hw-16gb-arena)";
-        e.value             = std::to_string(kMaxTok16GbCap);
+    } else if (policy_active && (cfg->max_tok > target_cap || was_omni_auto)) {
+        cfg->max_tok = target_cap;
+        cfg->given["--max-num-batched-tokens"] = is_tight_static
+            ? "omni-auto (hw-16gb-tight-arena)"
+            : "omni-auto (hw-16gb-arena)";
+        e.value             = std::to_string(target_cap);
         e.source            = DefaultSource::AutoHw;
-        e.reason            = "16 GB VRAM tier (<= 18 GiB/card): caps activation arena ~7.5x (~4.35 GiB -> ~536 MiB) to prevent OOM and unlock long context";
-        e.changed_from_base = true;
+        e.reason            = is_tight_static
+            ? "tight-static 16 GB VRAM tier (<= 18 GiB/card, >= 10 GiB static weights): caps activation/logits/GDN arena at 256 (~0.85 -> ~0.42 GiB) to prevent OOM and preserve KV headroom"
+            : "16 GB VRAM tier (<= 18 GiB/card): caps activation arena ~7.5x (~4.35 GiB -> ~536 MiB) to prevent OOM and unlock long context";
+        e.changed_from_base = (target_cap != base_max_tok);
     } else if (policy_active) {
-        /* Idempotent re-resolve when cfg->max_tok is already <= 512 (e.g. second call). */
-        cfg->given["--max-num-batched-tokens"] = "omni-auto (hw-16gb-arena)";
+        /* Caller pre-lowered max_tok <= target_cap without omni-auto tag. */
+        cfg->given["--max-num-batched-tokens"] = is_tight_static
+            ? "omni-auto (hw-16gb-tight-arena)"
+            : "omni-auto (hw-16gb-arena)";
         e.value             = std::to_string(cfg->max_tok);
         e.source            = DefaultSource::AutoHw;
-        e.reason            = "16 GB VRAM tier (<= 18 GiB/card): already at or below activation-arena cap (512)";
+        e.reason            = "16 GB VRAM tier (<= 18 GiB/card): already at or below activation-arena cap (" +
+                              std::to_string(target_cap) + ")";
         e.changed_from_base = (cfg->max_tok != base_max_tok);
     } else if (eligible && master_disabled && !mode_blocks) {
         if (was_omni_auto) {
@@ -621,6 +648,111 @@ void resolve_max_num_batched_tokens_guard(const AutoPolicyContext& ctx,
         e.reason            = "kept stock " + std::to_string(base_max_tok) +
                               " for deterministic/KLD/calib/capture mode";
         e.changed_from_base = (cfg->max_tok != base_max_tok);
+    }
+    out->entries.push_back(std::move(e));
+}
+
+/* ---- v3.2.0 Rule: 16 GB Tight-Static Vision Activation-Pass Guard (OMNI-ONLY — DO NOT UPSTREAM) ----
+ * On <= 18 GiB/card GPUs with >= 10 GiB static weights/card (e.g. Qwen3.8-27B 3.50 bpw at
+ * 12.12 GiB), the stock --mm-max-patches 16384 [auto] still declares ~1.40 GiB of device ViT
+ * activation + enc_pix_dev_ staging buffers even when --vision-tower-placement ram is active,
+ * causing OOM on 16 GB Blackwell cards. Auto-capping unset --mm-max-patches to 2048 (aligned to
+ * probe.enc_merge) still fits 1024x1024 images while cutting ViT device activation + staging from
+ * ~1.40 GiB -> ~0.18 GiB (freeing ~1.22 GiB). Strictly skipped when --mm-max-patches is explicitly
+ * set by the user, on roomy 16 GB (< 10 GiB static) or > 18 GiB cards, on text-only models, media
+ * generators, embedding models, deterministic/KLD/calib/capture modes, or --no-omni-defaults. */
+void resolve_mm_max_patches_guard(const AutoPolicyContext& ctx,
+                                  bool master_disabled,
+                                  bool cvec_capture,
+                                  int64_t vision_static_delta,
+                                  Config* cfg,
+                                  ResolvedDefaults* out) {
+    const int64_t eff_vram     = effective_card_vram_bytes(ctx);
+    const bool is_tight_static = is_tight_static_16g_profile(ctx, eff_vram, vision_static_delta);
+    const bool has_vision      = (ctx.vision_tower_present >= 0)
+                                     ? (ctx.vision_tower_present > 0)
+                                     : (ctx.vision_tower_bytes_per_card > 0);
+    const auto git             = cfg->given.find("--mm-max-patches");
+    const bool was_omni_auto   = (git != cfg->given.end() && git->second.rfind("omni-auto", 0) == 0);
+    /* Only treat explicit CLI/YAML/env numeric --mm-max-patches (including 0) as user-set;
+     * "--mm-max-patches auto" leaves cfg->mm_max_patches == -1 so auto policy may apply.
+     * Internal Engine::declare() pre-sets (KLD, calib, media generators) set mm_max_patches >= 0
+     * without inserting "--mm-max-patches" into cfg->given -- leave them untouched and silent. */
+    const bool user_set        = has_user_flag(*cfg, "--mm-max-patches") && cfg->mm_max_patches >= 0;
+    if (!user_set && !was_omni_auto && cfg->mm_max_patches >= 0) return;
+
+    const int64_t merge        = (ctx.probe.enc_merge > 1) ? (int64_t)ctx.probe.enc_merge : 1;
+    int64_t aligned_base       = kBaseMmMaxPatches;
+    if (merge > 1) aligned_base -= aligned_base % merge;
+    int64_t target_cap         = kMmMaxPatches16GbTightCap;
+    if (merge > 1) {
+        target_cap -= target_cap % merge;
+        if (target_cap < merge) target_cap = merge;
+    }
+
+    const bool eligible =
+        is_tight_static && has_vision && (ctx.probe.gen_rows <= 0) && !ctx.is_embedding_model;
+    if (!eligible && !user_set) {
+        if (was_omni_auto) {
+            cfg->mm_max_patches = -1;
+            cfg->given.erase("--mm-max-patches");
+        }
+        return;
+    }
+
+    const bool mode_blocks   = cfg->deterministic || cfg->kld() || cfg->calib() || cvec_capture;
+    const bool policy_active = eligible && !master_disabled && !mode_blocks;
+
+    ResolvedDefault e;
+    e.key          = "mm-max-patches";
+    e.base_value   = std::to_string(kBaseMmMaxPatches);
+    e.opt_out_hint = "--mm-max-patches " + std::to_string(kBaseMmMaxPatches);
+
+    if (user_set) {
+        e.value = std::to_string(cfg->mm_max_patches);
+        if (policy_active && cfg->mm_max_patches == target_cap) {
+            e.source = DefaultSource::LegacyOptinIgnored;
+            e.reason = "matches tight-static 16 GB ViT activation-pass cap (" +
+                       std::to_string(target_cap) + ")";
+        } else if (policy_active &&
+                   (cfg->mm_max_patches == kBaseMmMaxPatches || cfg->mm_max_patches == aligned_base)) {
+            e.source = DefaultSource::OptOut;
+            e.reason = "explicitly kept " + std::to_string(cfg->mm_max_patches) +
+                       " patches on tight-static 16 GB tier (--mm-max-patches " +
+                       std::to_string(cfg->mm_max_patches) + ")";
+        } else {
+            e.source = DefaultSource::UserOverride;
+            e.reason = "explicit user --mm-max-patches";
+        }
+        e.changed_from_base = (cfg->mm_max_patches != kBaseMmMaxPatches);
+    } else if (policy_active) {
+        cfg->mm_max_patches = target_cap;
+        cfg->given["--mm-max-patches"] = "omni-auto (hw-16gb-vit-patches)";
+        e.value             = std::to_string(target_cap);
+        e.source            = DefaultSource::AutoHw;
+        e.reason            = "tight-static 16 GB VRAM tier (<= 18 GiB/card, >= 10 GiB static weights): caps ViT encoder pass at " +
+                              std::to_string(target_cap) +
+                              " patches (~1.40 GiB -> ~0.18 GiB activation/staging) to prevent 16 GB OOM";
+        e.changed_from_base = (target_cap != kBaseMmMaxPatches);
+    } else if (eligible && master_disabled && !mode_blocks) {
+        if (was_omni_auto) {
+            cfg->mm_max_patches = -1;
+            cfg->given.erase("--mm-max-patches");
+        }
+        e.value             = std::to_string(kBaseMmMaxPatches);
+        e.source            = DefaultSource::OptOut;
+        e.reason            = "reverted to stock " + std::to_string(kBaseMmMaxPatches) + " via --no-omni-defaults";
+        e.changed_from_base = false;
+    } else {
+        if (was_omni_auto) {
+            cfg->mm_max_patches = -1;
+            cfg->given.erase("--mm-max-patches");
+        }
+        e.value             = std::to_string(kBaseMmMaxPatches);
+        e.source            = DefaultSource::BaseDefault;
+        e.reason            = "kept stock " + std::to_string(kBaseMmMaxPatches) +
+                              " for deterministic/KLD/calib/capture mode";
+        e.changed_from_base = false;
     }
     out->entries.push_back(std::move(e));
 }
@@ -3265,10 +3397,13 @@ void resolve_auto_defaults(const AutoPolicyContext& ctx,
      *      checkpoint-draft-window, bw-kv-raw8, and spechub-chain see final effective state.) */
     resolve_defer_think_grammar(out->master_disabled, cfg, out);
     resolve_kv_cache_policy(profile, out->ctx, out->master_disabled, cvec_capture, cfg, out);
-    resolve_max_num_batched_tokens_guard(out->ctx, out->master_disabled, cvec_capture, cfg, out);
     int64_t vision_static_delta = 0;
     resolve_vision_tower_placement(out->ctx, out->master_disabled, cvec_capture, cfg, out,
                                    &vision_static_delta);
+    resolve_max_num_batched_tokens_guard(out->ctx, out->master_disabled, cvec_capture,
+                                         vision_static_delta, cfg, out);
+    resolve_mm_max_patches_guard(out->ctx, out->master_disabled, cvec_capture,
+                                 vision_static_delta, cfg, out);
     resolve_max_num_seqs(out->ctx, out->master_disabled, cvec_capture, cfg, out);
     resolve_host_pool_mib(out->ctx, out->master_disabled, cvec_capture, vision_static_delta,
                           cfg, out);

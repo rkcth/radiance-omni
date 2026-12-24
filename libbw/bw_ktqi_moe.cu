@@ -47,8 +47,15 @@ inline bool mul_ok(int64_t a, int64_t b, int64_t* out) {
 }
 
 /* Optional opt-in IMMA mode (No-Lossy-Defaults: default is lossless FP16 GEMV + FP16 HMMA;
- * set BW_KTQI_MOE_MODE=i8 to opt into a8g128 IMMA prefill). */
+ * set BW_KTQI_MOE_MODE=i8 to opt into a8g128 IMMA prefill).
+ * Cached once in production (zero hot-path getenv overhead); dynamic re-read is enabled only
+ * when BW_SELFTEST_DYNAMIC_ENV is set at process startup by bw_selftest. */
 inline bool bw_ktqi_moe_want_i8() {
+    static const bool s_dyn = (std::getenv("BW_SELFTEST_DYNAMIC_ENV") != nullptr);
+    if (s_dyn) {
+        const char* v = std::getenv("BW_KTQI_MOE_MODE");
+        return v && std::strcmp(v, "i8") == 0;
+    }
     static const int s_i8 = []() -> int {
         const char* v = std::getenv("BW_KTQI_MOE_MODE");
         return (v && std::strcmp(v, "i8") == 0) ? 1 : 0;
@@ -174,6 +181,7 @@ __device__ __forceinline__ void bw_ktqi_decode_strip_f16(
     const int col_lo = lane >> 2;
     const int r_grp  = lane & 3;
     const int r_off[4] = { 2 * r_grp, 2 * r_grp + 1, 2 * r_grp + 8, 2 * r_grp + 9 };
+    const float step = bw::f16_to_f32(kKtqiMadStepF16);
     for (int u = 0; u < 8; ++u) {
         const int64_t tk = kb * 8 + u;
         const uint32_t* tptr = tiles + (tk * nt_stride + tn) * nw;
@@ -184,8 +192,8 @@ __device__ __forceinline__ void bw_ktqi_decode_strip_f16(
         for (int e = 0; e < 4; ++e) {
             const uint32_t h0 = bw_ktqi_decode_pos_hash(w_smem, m, lane * 8 + e);
             const uint32_t h1 = bw_ktqi_decode_pos_hash(w_smem, m, lane * 8 + 4 + e);
-            dst_f16[col_lo][k0 + r_off[e]]     = bw::f32_to_f16(static_cast<float>(bw_ktqi_hash_to_q(h0)));
-            dst_f16[col_lo + 8][k0 + r_off[e]] = bw::f32_to_f16(static_cast<float>(bw_ktqi_hash_to_q(h1)));
+            dst_f16[col_lo][k0 + r_off[e]]     = bw::f32_to_f16(__fmul_rn(static_cast<float>(bw_ktqi_hash_to_q(h0)), step));
+            dst_f16[col_lo + 8][k0 + r_off[e]] = bw::f32_to_f16(__fmul_rn(static_cast<float>(bw_ktqi_hash_to_q(h1)), step));
         }
         __syncwarp();
     }
@@ -746,6 +754,7 @@ void bw_ktqi_moe_f16_gemv_kernel(BwKtqiMoeArgs a) {
 
     const uint8_t* const xr_base = static_cast<const uint8_t*>(a.xr);
     const int64_t mat_off_bytes  = static_cast<int64_t>(mat) * static_cast<int64_t>(a.K_max) * 2;
+    const float step             = bw::f16_to_f32(kKtqiMadStepF16);
 
     for (int64_t tk = 0; tk < nkt; ++tk) {
         const int64_t k_base = tk * 16;
@@ -766,8 +775,10 @@ void bw_ktqi_moe_f16_gemv_kernel(BwKtqiMoeArgs a) {
             float w0[4], w1[4];
 #pragma unroll
             for (int f = 0; f < 4; ++f) {
-                w0[f] = static_cast<float>(bw_ktqi_hash_to_q(bw_ktqi_decode_pos_hash(s_words[wid], a.m, lane * 8 + f)));
-                w1[f] = static_cast<float>(bw_ktqi_hash_to_q(bw_ktqi_decode_pos_hash(s_words[wid], a.m, lane * 8 + 4 + f)));
+                const int32_t q0 = bw_ktqi_hash_to_q(bw_ktqi_decode_pos_hash(s_words[wid], a.m, lane * 8 + f));
+                const int32_t q1 = bw_ktqi_hash_to_q(bw_ktqi_decode_pos_hash(s_words[wid], a.m, lane * 8 + 4 + f));
+                w0[f] = bw::f16_to_f32(bw::f32_to_f16(__fmul_rn(static_cast<float>(q0), step)));
+                w1[f] = bw::f16_to_f32(bw::f32_to_f16(__fmul_rn(static_cast<float>(q1), step)));
             }
             __syncwarp();
 #pragma unroll
@@ -782,7 +793,6 @@ void bw_ktqi_moe_f16_gemv_kernel(BwKtqiMoeArgs a) {
         }
     }
 
-    const float step = bw::f16_to_f32(0x26EEu);
 #pragma unroll
     for (int tw = 0; tw < 2; ++tw) {
 #pragma unroll
@@ -794,7 +804,7 @@ void bw_ktqi_moe_f16_gemv_kernel(BwKtqiMoeArgs a) {
                 float d = acc[tw][ch][t];
                 d += __shfl_xor_sync(0xffffffffu, d, 1);
                 d += __shfl_xor_sync(0xffffffffu, d, 2);
-                if (r_grp == 0) s_out[mat][t][local_n] = d * step;
+                if (r_grp == 0) s_out[mat][t][local_n] = d;
             }
         }
     }
@@ -866,7 +876,6 @@ void bw_ktqi_moe_f16_hmma_kernel(BwKtqiMoeArgs a) {
     const int64_t nt_stride = w.N >> 4;
     const int64_t nkb       = w.K >> 7;
     const uint8_t* const xr_base = static_cast<const uint8_t*>(a.xr);
-    const float step = bw::f16_to_f32(0x26EEu);
 
     for (int mat = 0; mat < MATS; ++mat) {
         const int64_t tn = mat * (W >> 4) + cb * 8 + wid;
@@ -909,10 +918,10 @@ void bw_ktqi_moe_f16_hmma_kernel(BwKtqiMoeArgs a) {
 #pragma unroll
                 for (int nt = 0; nt < 2; ++nt) {
                     const int ln0 = wid * 16 + nt * 8 + tid4 * 2;
-                    s_gate[groupID][ln0 + 0]     = acc[nt][0] * step;
-                    s_gate[groupID][ln0 + 1]     = acc[nt][1] * step;
-                    s_gate[groupID + 8][ln0 + 0] = acc[nt][2] * step;
-                    s_gate[groupID + 8][ln0 + 1] = acc[nt][3] * step;
+                    s_gate[groupID][ln0 + 0]     = acc[nt][0];
+                    s_gate[groupID][ln0 + 1]     = acc[nt][1];
+                    s_gate[groupID + 8][ln0 + 0] = acc[nt][2];
+                    s_gate[groupID + 8][ln0 + 1] = acc[nt][3];
                 }
                 __syncthreads();
                 continue;
@@ -922,10 +931,10 @@ void bw_ktqi_moe_f16_hmma_kernel(BwKtqiMoeArgs a) {
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
             const int ln0 = wid * 16 + nt * 8 + tid4 * 2;
-            sm.out[groupID][ln0 + 0]     = acc[nt][0] * step;
-            sm.out[groupID][ln0 + 1]     = acc[nt][1] * step;
-            sm.out[groupID + 8][ln0 + 0] = acc[nt][2] * step;
-            sm.out[groupID + 8][ln0 + 1] = acc[nt][3] * step;
+            sm.out[groupID][ln0 + 0]     = acc[nt][0];
+            sm.out[groupID][ln0 + 1]     = acc[nt][1];
+            sm.out[groupID + 8][ln0 + 0] = acc[nt][2];
+            sm.out[groupID + 8][ln0 + 1] = acc[nt][3];
         }
         __syncthreads();
 
@@ -1001,7 +1010,7 @@ void bw_ktqi_moe_i8_imma_kernel(BwKtqiMoeArgs a) {
     const int64_t nkb       = w.K >> 7;
     const int64_t plane_b   = (MATS == 2) ? (a.xr_stride >> 1) : a.xr_stride;
     const uint8_t* const xr_base = static_cast<const uint8_t*>(a.xr);
-    const float step = bw::f16_to_f32(0x26EEu);
+    const float step = bw::f16_to_f32(kKtqiMadStepF16);
 
     for (int mat = 0; mat < MATS; ++mat) {
         const int64_t tn = mat * (W >> 4) + cb * 8 + wid;
@@ -1234,7 +1243,7 @@ __device__ __forceinline__ int64_t bw_embed_ktqi_row(int64_t v, int64_t n_vocab,
 
 __device__ __forceinline__ void bw_embed_ktqi_fill_lut(BwEmbedKtqiSmem& L, int t) {
     if (t <= 252) {
-        const float s4 = 4.0f * bw::f16_to_f32(0x1EEEu);
+        const float s4 = bw::f16_to_f32(kKtqiMadStepF16);
         L.lut[t] = bw::f16_to_f32(bw::f32_to_f16(__fmul_rn(static_cast<float>(t - 126), s4)));
     }
 }

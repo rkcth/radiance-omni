@@ -21,7 +21,7 @@
  *
  * What is stored is not the head's K (or V) but its rotation y = R x, R = H D / sqrt(HD): D flips
  * the sign of element i where bit i of RAD_KV_I4R_SIGNS is set, H is the Sylvester Hadamard matrix
- * of order HD (a power of two, at most 256). R is orthogonal, so a reader needs no per-token
+ * of order HD (a power of two, 32 to 512). R is orthogonal, so a reader needs no per-token
  * inverse: q . k = (R q) . (R k) and sum_i a_i v_i = R^T sum_i a_i (R v_i). An attention over an
  * i4r or i6r group rotates its query once and un-rotates its output once a (token, head) row; its operands
  * and its output stay in the model's basis, as at every other cache dtype.
@@ -70,20 +70,23 @@
 extern "C" {
 #endif
 
-#define RAD_KV_I4R_MAX_HD 256
+#define RAD_KV_I4R_MAX_HD 512
 #define RAD_KV_I4R_LANES  32
 #define RAD_KV_I4R_CANDS  16
 
 /* D: bit i set flips element i. Fixed forever: a cache written under one table is read under it
- * (splitmix64 from 0x4934524b56313234, "I4RKV124"). */
-static const uint32_t RAD_KV_I4R_SIGNS[8] = {
+ * (splitmix64 from 0x4934524b56313234, "I4RKV124"; words 0..7 frozen for HD <= 256, words 8..15
+ * continue the exact splitmix64 recurrence for WHT-512). */
+static const uint32_t RAD_KV_I4R_SIGNS[16] = {
     0xa80e5d37u, 0xa09eeca0u, 0x74da0220u, 0x1e739660u,
-    0x63a4ec35u, 0x42061f18u, 0x392919a2u, 0xb850ed2eu
+    0x63a4ec35u, 0x42061f18u, 0x392919a2u, 0xb850ed2eu,
+    0xe092ee23u, 0xb5dffac3u, 0x9c27b8fbu, 0xe2aba263u,
+    0x6623ebc2u, 0x97c09972u, 0x4c5032b8u, 0x830307c7u
 };
 
 /* A token's row in a head, bytes. */
 static inline int64_t rad_kv_i4r_row_bytes(int64_t head_dim) { return head_dim + 4; }   /* i4r */
-/* The head widths the format is defined at: a power of two, 32 to 256. */
+/* The head widths the format is defined at: a power of two, 32 to 512. */
 static inline int rad_kv_i4r_hd_ok(int64_t head_dim) {
     return head_dim >= 32 && head_dim <= RAD_KV_I4R_MAX_HD && (head_dim & (head_dim - 1)) == 0;
 }

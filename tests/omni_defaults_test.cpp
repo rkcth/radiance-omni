@@ -2936,8 +2936,8 @@ TEST(v310_vram_tiered_i6r_i4r_and_16gb_arena_guard) {
         CHECK(!omni::evaluate_kv_vram_advisory(c, 8192, 131072, &rd));
     }
 
-    /* 2. Qwen3.8-27B on 16 GB card (e.g. --gpu-memory-mib 15360 -> 15 GiB <= 18 GiB):
-     *    promotes tight-VRAM VerifiedI4rTight ("i4r") AND Fix 4 caps max_tok = 512! */
+    /* 2. Qwen3.8-27B on 16 GB card (e.g. --gpu-memory-mib 15360 -> 15 GiB <= 18 GiB, static=12 GiB >= 10 GiB):
+     *    promotes tight-VRAM VerifiedI4rTight ("i4r") AND tight-static 16 GB guard caps max_tok = 256! */
     {
         const auto ctx = make_qwen38_27b_ctx(16LL << 30, 15LL << 30, 1, 12LL << 30, true, true, true);
         Config c;
@@ -2945,18 +2945,18 @@ TEST(v310_vram_tiered_i6r_i4r_and_16gb_arena_guard) {
         omni::ResolvedDefaults rd;
         omni::resolve_auto_defaults(ctx, &c, &rd, empty_env);
         CHECK_EQ(c.kv_cache_dtype, std::string("i4r"));
-        CHECK_EQ(c.max_tok, 512);
+        CHECK_EQ(c.max_tok, 256);
         CHECK_EQ(rd.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI4rTight);
         REQUIRE(rd.find("kv-cache-dtype") != nullptr);
         CHECK_EQ(rd.find("kv-cache-dtype")->value, std::string("i4r"));
         CHECK_EQ(rd.find("kv-cache-dtype")->source, omni::DefaultSource::AutoHw);
         REQUIRE(rd.find("max-num-batched-tokens") != nullptr);
-        CHECK_EQ(rd.find("max-num-batched-tokens")->value, std::string("512"));
+        CHECK_EQ(rd.find("max-num-batched-tokens")->value, std::string("256"));
         CHECK_EQ(rd.find("max-num-batched-tokens")->source, omni::DefaultSource::AutoHw);
         CHECK_EQ(rd.find("max-num-batched-tokens")->opt_out_hint, std::string("--max-num-batched-tokens 2048"));
         const std::string blk = rd.format_startup_block();
         CHECK(blk.find("profile  : qwen35 (kv=i4r [verified-i4r-tight]") != std::string::npos);
-        CHECK(blk.find("max-num-batched-tokens=512 [auto-hw] (--max-num-batched-tokens 2048)") != std::string::npos);
+        CHECK(blk.find("max-num-batched-tokens=256 [auto-hw] (--max-num-batched-tokens 2048)") != std::string::npos);
     }
 
     /* 3. Qwen3.8-27B on 32 GB tp=1 with heavy weights leaving < 6 GiB headroom (30 - 25 = 5 GiB):
@@ -2995,7 +2995,7 @@ TEST(v310_vram_tiered_i6r_i4r_and_16gb_arena_guard) {
         omni::resolve_auto_defaults(ctx_noi4r, &c_noi4r, &rd_noi4r, empty_env);
         CHECK_EQ(c_noi4r.kv_cache_dtype, std::string("i6r"));
         CHECK_EQ(rd_noi4r.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI6r);
-        CHECK_EQ(c_noi4r.max_tok, 512);
+        CHECK_EQ(c_noi4r.max_tok, 256);
 
         const auto ctx_bw32 = make_qwen38_27b_ctx(32LL << 30, 30LL << 30, 1, 13LL << 30, false, false, true);
         Config c_bw32;
@@ -3012,7 +3012,7 @@ TEST(v310_vram_tiered_i6r_i4r_and_16gb_arena_guard) {
         omni::ResolvedDefaults rd_bw16;
         omni::resolve_auto_defaults(ctx_bw16, &c_bw16, &rd_bw16, empty_env);
         CHECK_EQ(c_bw16.kv_cache_dtype, std::string("i8"));
-        CHECK_EQ(c_bw16.max_tok, 512);
+        CHECK_EQ(c_bw16.max_tok, 256);
 
         const auto ctx_none = make_qwen38_27b_ctx(32LL << 30, 30LL << 30, 1, 13LL << 30, false, false, false);
         Config c_none;
@@ -3157,7 +3157,7 @@ TEST(v310_vram_tiered_i6r_i4r_and_16gb_arena_guard) {
         CHECK_EQ(rd_ov2.find("max-num-batched-tokens")->source, omni::DefaultSource::UserOverride);
 
         Config c_leg;
-        REQUIRE_EQ(parse_cli({ "--kv-cache-dtype", "i4r", "--max-num-batched-tokens", "512" }, &c_leg), RAD_OK);
+        REQUIRE_EQ(parse_cli({ "--kv-cache-dtype", "i4r", "--max-num-batched-tokens", "256" }, &c_leg), RAD_OK);
         omni::ResolvedDefaults rd_leg;
         omni::resolve_auto_defaults(ctx16, &c_leg, &rd_leg, empty_env);
         CHECK_EQ(rd_leg.find("kv-cache-dtype")->source, omni::DefaultSource::LegacyOptinIgnored);
@@ -3231,9 +3231,9 @@ TEST(v310_vram_tiered_i6r_i4r_and_16gb_arena_guard) {
         REQUIRE_EQ(parse_cli({}, &c_idem), RAD_OK);
         omni::ResolvedDefaults rd_idem1, rd_idem2, rd_idem3;
         omni::resolve_auto_defaults(ctx16, &c_idem, &rd_idem1, empty_env);
-        CHECK_EQ(c_idem.max_tok, 512);
+        CHECK_EQ(c_idem.max_tok, 256);
         omni::resolve_auto_defaults(ctx16, &c_idem, &rd_idem2, empty_env);
-        CHECK_EQ(c_idem.max_tok, 512);
+        CHECK_EQ(c_idem.max_tok, 256);
         REQUIRE(rd_idem2.find("max-num-batched-tokens") != nullptr);
         CHECK_EQ(rd_idem2.find("max-num-batched-tokens")->source, omni::DefaultSource::AutoHw);
         c_idem.omni_defaults = false;
@@ -3246,7 +3246,7 @@ TEST(v310_vram_tiered_i6r_i4r_and_16gb_arena_guard) {
         REQUIRE_EQ(parse_cli({}, &c_idem32), RAD_OK);
         omni::ResolvedDefaults rd_i16, rd_i32;
         omni::resolve_auto_defaults(ctx16, &c_idem32, &rd_i16, empty_env);
-        CHECK_EQ(c_idem32.max_tok, 512);
+        CHECK_EQ(c_idem32.max_tok, 256);
         const auto ctx32 = make_qwen38_27b_ctx(32LL << 30, 30LL << 30, 1, 13LL << 30, true, true, true);
         omni::resolve_auto_defaults(ctx32, &c_idem32, &rd_i32, empty_env);
         CHECK_EQ(c_idem32.max_tok, 2048);
@@ -3390,13 +3390,15 @@ TEST(v310_zeroyaml_vram_aware_ctx_seqs_and_vision_offload) {
         q38.has_kv_i4r_ops               = true;
         q38.container_kind               = "omni";
 
-        /* 16 GB emulation: vision=ram frees 879 MiB, i4r + max_tok=512 + seqs=2 + ctx=32768! */
+        /* 16 GB emulation (tight-static 12.07 GiB >= 10 GiB): vision=ram frees 879 MiB,
+         * i4r + max_tok=256 + mm_max_patches=2048 + seqs=2 + ctx=32768! */
         Config c16;
         REQUIRE_EQ(parse_cli({}, &c16), RAD_OK);
         omni::ResolvedDefaults rd16;
         omni::resolve_auto_defaults(q38, &c16, &rd16, empty_env);
         CHECK_EQ(c16.kv_cache_dtype, std::string("i4r"));
-        CHECK_EQ(c16.max_tok, 512);
+        CHECK_EQ(c16.max_tok, 256);
+        CHECK_EQ(c16.mm_max_patches, 2048);
         CHECK_EQ(c16.embedding_placement, TablePlacement::Ram);
         CHECK_EQ(c16.tower_placement, TablePlacement::Ram);
         CHECK_EQ(c16.max_seqs, 2);
@@ -3914,7 +3916,8 @@ TEST(v310_blackwell_16gb_i8_kv_plan_restep_without_vision_fallback) {
     omni::ResolvedDefaults rd;
     omni::resolve_auto_defaults(bw16, &cfg, &rd, empty_env);
     CHECK_EQ(cfg.kv_cache_dtype, std::string("i8"));
-    CHECK_EQ(cfg.max_tok, 512);
+    CHECK_EQ(cfg.max_tok, 256);
+    CHECK_EQ(cfg.mm_max_patches, 2048);
     CHECK_EQ(cfg.max_ctx, 32768);
 
     /* Helper: synthetic KV bytes for Blackwell i8 KV + DFlash2 kv_draft + GDN fixed state.
@@ -4162,6 +4165,260 @@ TEST(v310_blackwell_16gb_i8_kv_plan_restep_without_vision_fallback) {
     }
 }
 
+TEST(v320_tight_static_16gb_mm_max_patches_and_max_tok_guard) {
+    /* Phase 0B: On <= 18 GiB/card with >= 10 GiB effective static weights (e.g. Qwen3.8-27B
+     * 3.50 bpw at 12.12 GiB), auto-cap unset --mm-max-patches -> 2048 (aligned to enc_merge)
+     * and tighten unset --max-num-batched-tokens 512 -> 256, transparently reported in
+     * /server_info["resolved_defaults"] and strictly user-overridable. */
+    constexpr int64_t kMiB = 1ll << 20;
+    constexpr int64_t kGiB = 1ll << 30;
+    const auto empty_env = map_env({});
+
+    auto make_ctx = [&](int64_t free_vram, int64_t static_w, int64_t vis_w,
+                        bool has_vis, bool include_vis, int enc_merge = 4) {
+        omni::AutoPolicyContext ctx{};
+        ctx.gpu_arch                      = "sm_120";
+        ctx.device_backend                = "cuda";
+        ctx.n_cards                       = 1;
+        ctx.tp                            = 1;
+        ctx.min_card_vram_bytes           = std::max<int64_t>(free_vram, 16 * kGiB);
+        ctx.min_card_free_vram_bytes      = free_vram;
+        ctx.host_mem_avail_bytes          = 64LL * kGiB;
+        ctx.host_mem_usable_bytes         = 56LL * kGiB;
+        ctx.model_arch                    = "qwen35";
+        ctx.model_head_dim                = 256;
+        ctx.model_gqa                     = 6;
+        ctx.model_n_ctx_train             = 262144;
+        ctx.static_weight_bytes_per_card  = static_w;
+        ctx.vision_tower_bytes_per_card   = vis_w;
+        ctx.vision_tower_present          = has_vis ? 1 : 0;
+        ctx.static_weights_include_vision = include_vis;
+        ctx.has_kv_i8_ops                 = true;
+        ctx.container_kind                = "omni";
+        ctx.probe.enc_merge               = enc_merge;
+        return ctx;
+    };
+
+    /* 1. Tight-static 16 GB (12.12 GiB static + vision tower): mm_max_patches=2048, max_tok=256,
+     *    and both entries appear transparently in /server_info["resolved_defaults"] JSON. */
+    {
+        const auto ctx = make_ctx(15360LL * kMiB, (int64_t)(12.12 * kGiB), 879LL * kMiB, true, false);
+        Config c;
+        REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(ctx, &c, &rd, empty_env);
+        CHECK_EQ(c.mm_max_patches, 2048);
+        CHECK_EQ(c.max_tok, 256);
+        REQUIRE(rd.find("mm-max-patches") != nullptr);
+        CHECK_EQ(rd.find("mm-max-patches")->value, std::string("2048"));
+        CHECK_EQ(rd.find("mm-max-patches")->base_value, std::string("16384"));
+        CHECK_EQ(rd.find("mm-max-patches")->source, omni::DefaultSource::AutoHw);
+        CHECK_EQ(rd.find("mm-max-patches")->opt_out_hint, std::string("--mm-max-patches 16384"));
+        REQUIRE(rd.find("max-num-batched-tokens") != nullptr);
+        CHECK_EQ(rd.find("max-num-batched-tokens")->value, std::string("256"));
+        CHECK_EQ(rd.find("max-num-batched-tokens")->source, omni::DefaultSource::AutoHw);
+
+        /* Verify JSON serialization for /server_info["resolved_defaults"]. */
+        const json j = json::parse(rd.to_json());
+        const json& settings = j.at("settings");
+        REQUIRE(settings.contains("mm-max-patches"));
+        CHECK_EQ(settings.at("mm-max-patches").at("value").get<std::string>(), std::string("2048"));
+        CHECK_EQ(settings.at("mm-max-patches").at("source").get<std::string>(), std::string("auto-hw"));
+        REQUIRE(settings.contains("max-num-batched-tokens"));
+        CHECK_EQ(settings.at("max-num-batched-tokens").at("value").get<std::string>(), std::string("256"));
+        CHECK_EQ(settings.at("max-num-batched-tokens").at("source").get<std::string>(), std::string("auto-hw"));
+    }
+
+    /* 2. enc_merge alignment (e.g. enc_merge = 9 -> 2048 aligns down to 2043) while keeping
+     *    stock base_value/opt_out_hint = 16384 and classifying explicit 16384 as OptOut! */
+    {
+        const auto ctx = make_ctx(15360LL * kMiB, (int64_t)(12.12 * kGiB), 879LL * kMiB, true, false, 9);
+        Config c;
+        REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(ctx, &c, &rd, empty_env);
+        CHECK_EQ(c.mm_max_patches, 2043);
+        CHECK_EQ(c.mm_max_patches % 9, 0);
+        CHECK_EQ(c.max_tok, 256);
+        REQUIRE(rd.find("mm-max-patches") != nullptr);
+        CHECK_EQ(rd.find("mm-max-patches")->base_value, std::string("16384"));
+        CHECK_EQ(rd.find("mm-max-patches")->opt_out_hint, std::string("--mm-max-patches 16384"));
+
+        Config c_opt;
+        REQUIRE_EQ(parse_cli({ "--mm-max-patches", "16384" }, &c_opt), RAD_OK);
+        omni::ResolvedDefaults rd_opt;
+        omni::resolve_auto_defaults(ctx, &c_opt, &rd_opt, empty_env);
+        CHECK_EQ(c_opt.mm_max_patches, 16384);
+        REQUIRE(rd_opt.find("mm-max-patches") != nullptr);
+        CHECK_EQ(rd_opt.find("mm-max-patches")->source, omni::DefaultSource::OptOut);
+    }
+
+    /* 3. Tight-static 16 GB text-only & audio-only / no-decoder (vision_tower_present == 0 even
+     *    if audio encoder tower bytes > 0): max_tok=256, mm_max_patches stays -1! */
+    {
+        const auto ctx = make_ctx(15360LL * kMiB, (int64_t)(12.12 * kGiB), 0, false, false);
+        Config c;
+        REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(ctx, &c, &rd, empty_env);
+        CHECK_EQ(c.max_tok, 256);
+        CHECK_EQ(c.mm_max_patches, -1);
+        CHECK(rd.find("mm-max-patches") == nullptr);
+
+        /* Audio-only or !mm::decoder_available(): vision_tower_present == 0 overrides vis_w > 0. */
+        const auto ctx_audio_only = make_ctx(15360LL * kMiB, (int64_t)(12.12 * kGiB), 879LL * kMiB, false, false);
+        Config ca;
+        REQUIRE_EQ(parse_cli({}, &ca), RAD_OK);
+        omni::ResolvedDefaults rda;
+        omni::resolve_auto_defaults(ctx_audio_only, &ca, &rda, empty_env);
+        CHECK_EQ(ca.max_tok, 256);
+        CHECK_EQ(ca.mm_max_patches, -1);
+        CHECK(rda.find("mm-max-patches") == nullptr);
+    }
+
+    /* 4. Roomy 16 GB (< 10 GiB static weights, e.g. 6 GiB): keeps max_tok=512 & mm_max_patches=-1. */
+    {
+        const auto ctx = make_ctx(15360LL * kMiB, 6LL * kGiB, 879LL * kMiB, true, false);
+        Config c;
+        REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(ctx, &c, &rd, empty_env);
+        CHECK_EQ(c.max_tok, 512);
+        CHECK_EQ(c.mm_max_patches, -1);
+        CHECK(rd.find("mm-max-patches") == nullptr);
+        REQUIRE(rd.find("max-num-batched-tokens") != nullptr);
+        CHECK_EQ(rd.find("max-num-batched-tokens")->value, std::string("512"));
+    }
+
+    /* 5. 32 GB card (even with 13 GiB static + vision tower): keeps max_tok=2048 & mm_max_patches=-1. */
+    {
+        const auto ctx = make_ctx(31LL * kGiB, 13LL * kGiB, 879LL * kMiB, true, false);
+        Config c;
+        REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(ctx, &c, &rd, empty_env);
+        CHECK_EQ(c.max_tok, 2048);
+        CHECK_EQ(c.mm_max_patches, -1);
+        CHECK(rd.find("mm-max-patches") == nullptr);
+        CHECK(rd.find("max-num-batched-tokens") == nullptr);
+    }
+
+    /* 6. Explicit user overrides (--mm-max-patches 16384 / 4096 / 2048 / 0 & --max-num-batched-tokens 512)
+     *    are strictly preserved with accurate DefaultSource provenance. */
+    {
+        const auto ctx = make_ctx(15360LL * kMiB, (int64_t)(12.12 * kGiB), 879LL * kMiB, true, false);
+
+        Config c_optout;
+        REQUIRE_EQ(parse_cli({ "--mm-max-patches", "16384", "--max-num-batched-tokens", "2048" }, &c_optout), RAD_OK);
+        omni::ResolvedDefaults rd_optout;
+        omni::resolve_auto_defaults(ctx, &c_optout, &rd_optout, empty_env);
+        CHECK_EQ(c_optout.mm_max_patches, 16384);
+        CHECK_EQ(c_optout.max_tok, 2048);
+        CHECK_EQ(rd_optout.find("mm-max-patches")->source, omni::DefaultSource::OptOut);
+        CHECK_EQ(rd_optout.find("max-num-batched-tokens")->source, omni::DefaultSource::OptOut);
+
+        Config c_custom;
+        REQUIRE_EQ(parse_cli({ "--mm-max-patches", "4096", "--max-num-batched-tokens", "512" }, &c_custom), RAD_OK);
+        omni::ResolvedDefaults rd_custom;
+        omni::resolve_auto_defaults(ctx, &c_custom, &rd_custom, empty_env);
+        CHECK_EQ(c_custom.mm_max_patches, 4096);
+        CHECK_EQ(c_custom.max_tok, 512);
+        CHECK_EQ(rd_custom.find("mm-max-patches")->source, omni::DefaultSource::UserOverride);
+        CHECK_EQ(rd_custom.find("max-num-batched-tokens")->source, omni::DefaultSource::UserOverride);
+
+        Config c_leg;
+        REQUIRE_EQ(parse_cli({ "--mm-max-patches", "2048", "--max-num-batched-tokens", "256" }, &c_leg), RAD_OK);
+        omni::ResolvedDefaults rd_leg;
+        omni::resolve_auto_defaults(ctx, &c_leg, &rd_leg, empty_env);
+        CHECK_EQ(rd_leg.find("mm-max-patches")->source, omni::DefaultSource::LegacyOptinIgnored);
+        CHECK_EQ(rd_leg.find("max-num-batched-tokens")->source, omni::DefaultSource::LegacyOptinIgnored);
+
+        /* Explicit --mm-max-patches 0 mirrors real Engine::declare() where vision_tower_present==0
+         * and vision_tower_bytes_per_card==0, yet provenance MUST still appear in resolved_defaults! */
+        const auto ctx_no_vis = make_ctx(15360LL * kMiB, (int64_t)(12.12 * kGiB), 0, false, false);
+        Config c_text;
+        REQUIRE_EQ(parse_cli({ "--mm-max-patches", "0" }, &c_text), RAD_OK);
+        omni::ResolvedDefaults rd_text;
+        omni::resolve_auto_defaults(ctx_no_vis, &c_text, &rd_text, empty_env);
+        CHECK_EQ(c_text.mm_max_patches, 0);
+        REQUIRE(rd_text.find("mm-max-patches") != nullptr);
+        CHECK_EQ(rd_text.find("mm-max-patches")->value, std::string("0"));
+        CHECK_EQ(rd_text.find("mm-max-patches")->source, omni::DefaultSource::UserOverride);
+
+        /* "--mm-max-patches auto" keeps mm_max_patches = -1 so auto-policy applies 2048. */
+        Config c_auto;
+        REQUIRE_EQ(parse_cli({ "--mm-max-patches", "auto" }, &c_auto), RAD_OK);
+        omni::ResolvedDefaults rd_auto;
+        omni::resolve_auto_defaults(ctx, &c_auto, &rd_auto, empty_env);
+        CHECK_EQ(c_auto.mm_max_patches, 2048);
+        CHECK_EQ(rd_auto.find("mm-max-patches")->source, omni::DefaultSource::AutoHw);
+    }
+
+    /* 7. --no-omni-defaults, --deterministic, and tier-switch idempotency (tight -> roomy -> 32 GB). */
+    {
+        const auto tight = make_ctx(15360LL * kMiB, (int64_t)(12.12 * kGiB), 879LL * kMiB, true, false);
+        const auto roomy = make_ctx(15360LL * kMiB, 6LL * kGiB, 879LL * kMiB, true, false);
+        const auto card32 = make_ctx(31LL * kGiB, 13LL * kGiB, 879LL * kMiB, true, false);
+
+        Config c;
+        REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
+        omni::ResolvedDefaults r1, r2, r3, r4;
+        omni::resolve_auto_defaults(tight, &c, &r1, empty_env);
+        CHECK_EQ(c.mm_max_patches, 2048);
+        CHECK_EQ(c.max_tok, 256);
+        omni::resolve_auto_defaults(roomy, &c, &r2, empty_env);
+        CHECK_EQ(c.mm_max_patches, -1);
+        CHECK_EQ(c.max_tok, 512);
+        omni::resolve_auto_defaults(card32, &c, &r3, empty_env);
+        CHECK_EQ(c.mm_max_patches, -1);
+        CHECK_EQ(c.max_tok, 2048);
+
+        Config c_off;
+        REQUIRE_EQ(parse_cli({ "--no-omni-defaults" }, &c_off), RAD_OK);
+        omni::resolve_auto_defaults(tight, &c_off, &r4, empty_env);
+        CHECK_EQ(c_off.mm_max_patches, -1);
+        CHECK_EQ(c_off.max_tok, 2048);
+        CHECK_EQ(r4.find("mm-max-patches")->source, omni::DefaultSource::OptOut);
+        CHECK_EQ(r4.find("max-num-batched-tokens")->source, omni::DefaultSource::OptOut);
+
+        Config c_det;
+        REQUIRE_EQ(parse_cli({ "--deterministic" }, &c_det), RAD_OK);
+        omni::ResolvedDefaults r_det;
+        omni::resolve_auto_defaults(tight, &c_det, &r_det, empty_env);
+        CHECK_EQ(c_det.mm_max_patches, -1);
+        CHECK_EQ(c_det.max_tok, 2048);
+        CHECK_EQ(r_det.find("mm-max-patches")->source, omni::DefaultSource::BaseDefault);
+
+        /* Internal Engine::declare() pre-sets (KLD, calib, media generators) set mm_max_patches >= 0
+         * without inserting "--mm-max-patches" into given -- must NOT be overwritten or falsely
+         * reported as UserOverride! */
+        for (int64_t internal_val : { (int64_t)0, (int64_t)4096 }) {
+            Config c_int;
+            REQUIRE_EQ(parse_cli({}, &c_int), RAD_OK);
+            c_int.mm_max_patches = internal_val;
+            omni::ResolvedDefaults r_int;
+            omni::resolve_auto_defaults(tight, &c_int, &r_int, empty_env);
+            CHECK_EQ(c_int.mm_max_patches, internal_val);
+            CHECK(r_int.find("mm-max-patches") == nullptr);
+        }
+
+        /* Multi-pass no-decoder transition: auto 2048 -> vision_tower_present=0 reverts to -1
+         * cleanly and never turns into a synthetic UserOverride on a third resolve! */
+        const auto no_dec = make_ctx(15360LL * kMiB, (int64_t)(12.12 * kGiB), 879LL * kMiB, false, false);
+        Config c_mp;
+        REQUIRE_EQ(parse_cli({}, &c_mp), RAD_OK);
+        omni::ResolvedDefaults rm1, rm2, rm3;
+        omni::resolve_auto_defaults(tight, &c_mp, &rm1, empty_env);
+        CHECK_EQ(c_mp.mm_max_patches, 2048);
+        omni::resolve_auto_defaults(no_dec, &c_mp, &rm2, empty_env);
+        CHECK_EQ(c_mp.mm_max_patches, -1);
+        CHECK(rm2.find("mm-max-patches") == nullptr);
+        omni::resolve_auto_defaults(no_dec, &c_mp, &rm3, empty_env);
+        CHECK_EQ(c_mp.mm_max_patches, -1);
+        CHECK(rm3.find("mm-max-patches") == nullptr);
+    }
+}
+
 #else  /* !RAD_OMNI_ONLY: verify 100% stock upstream build cleanliness */
 
 TEST(stock_build_without_rad_omni_only_keeps_upstream_defaults) {
@@ -4170,6 +4427,8 @@ TEST(stock_build_without_rad_omni_only_keeps_upstream_defaults) {
     CHECK_EQ(c.n_spec, -1);
     CHECK(!c.draft_suffix);
     CHECK_EQ(c.draft_suffix_max, 7);
+    CHECK_EQ(c.mm_max_patches, -1);
+    CHECK_EQ(c.max_tok, 2048);
     CHECK_EQ(c.kv_cache_dtype, std::string("bf16"));
     CHECK_EQ(c.state_cache_dtype, std::string("f32"));
 

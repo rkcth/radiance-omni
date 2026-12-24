@@ -1038,29 +1038,35 @@ void format_cases(std::vector<Hand>& hs) {
     /* i6r (the same with 6-bit codes): 1.5 head_dim code bytes (the nibbles, then the high pairs)
      * before the scales. */
     for (int six = 0; six < 2; ++six)
+    for (int64_t HD : { (int64_t)64, (int64_t)512 })
     for (int64_t ql : { 1, 5 }) {
-        const int64_t S = 2, KVH = 2, G = 2, HD = 64, BS = 16, NB = 4;
+        const int64_t S = 2, KVH = 2, G = 2, BS = 16, NB = 4;
         const int64_t CB = six ? HD * 3 / 2 : HD, ROW = CB + 4;
-        add(hs, six ? (ql == 1 ? "rotated int6 cache, a scale of K and of V per key, decode"
-                              : "rotated int6 cache, a scale of K and of V per key, verify of 5")
-                   : (ql == 1 ? "rotated int4 cache, a scale of K and of V per key, decode"
-                              : "rotated int4 cache, a scale of K and of V per key, verify of 5"),
-               "attn_paged", 2e-2).df(RAD_BF16, { S * ql, KVH * G, HD }, 81)
+        const char* tag = six
+            ? (HD == 512 ? (ql == 1 ? "rotated int6 cache HD=512, decode" : "rotated int6 cache HD=512, verify of 5")
+                         : (ql == 1 ? "rotated int6 cache, a scale of K and of V per key, decode"
+                                    : "rotated int6 cache, a scale of K and of V per key, verify of 5"))
+            : (HD == 512 ? (ql == 1 ? "rotated int4 cache HD=512, decode" : "rotated int4 cache HD=512, verify of 5")
+                         : (ql == 1 ? "rotated int4 cache, a scale of K and of V per key, decode"
+                                    : "rotated int4 cache, a scale of K and of V per key, verify of 5"));
+        add(hs, tag, "attn_paged", 2e-2).df(RAD_BF16, { S * ql, KVH * G, HD }, 81)
             .dense(six ? RAD_I6R : RAD_I4R, { NB, KVH, BS, ROW }, [=](int64_t i) { const int64_t r = i / ROW, c = i % ROW; if (c < CB) return (float)((i * 37 + r * 11) % 256);  static const int hi4[3] = { 0x2C, 0x2E, 0x2D }, hi6[3] = { 0x24, 0x26, 0x25 }; const int half = (int)((c - CB) / 2); return (c & 1) ? (float)(six ? hi6 : hi4)[(r + half) % 3] : 0.0f; })
             .dense(RAD_I32, { S, 2 }, [](int64_t i) { return (float)((i * 3 + 2) % 4); })
             .idx({ 20, 9 }).none(3).z(RAD_BF16, { S * ql, KVH * G, HD }).pi("q_len", ql)
             .pi("head_dim", HD).pi("gqa", G).pi("block_size", BS).pi("causal", 1).pi("window", 0)
-            .ps("q_dtype", "bf16").ps("kv_dtype", six ? "i6r" : "i4r").pf("scale", 0.125);
+            .ps("q_dtype", "bf16").ps("kv_dtype", six ? "i6r" : "i4r").pf("scale", HD == 512 ? 0.04419417f : 0.125f);
     }
     /* The store: both libraries call the one quantiser (abi/rad_kv_i4r.h), so the bytes agree
      * exactly; k carries a few large channels, the case the rotation is for. */
     for (int six = 0; six < 2; ++six)
-    for (int64_t hd : { 64, 256 }) {
+    for (int64_t hd : { 64, 256, 512 }) {
         const int64_t M = 5, KVH = 2, BS = 4, NB = 3, ROW = (six ? hd * 3 / 2 : hd) + 4;
         add(hs, six ? (hd == 64 ? "rotated int6 cache store, head_dim 64, outlier channels"
-                               : "rotated int6 cache store, head_dim 256, outlier channels")
+                                : hd == 256 ? "rotated int6 cache store, head_dim 256, outlier channels"
+                                            : "rotated int6 cache store, head_dim 512, outlier channels")
                    : (hd == 64 ? "rotated int4 cache store, head_dim 64, outlier channels"
-                               : "rotated int4 cache store, head_dim 256, outlier channels"),
+                               : hd == 256 ? "rotated int4 cache store, head_dim 256, outlier channels"
+                                           : "rotated int4 cache store, head_dim 512, outlier channels"),
                "kv_store", 0.0)
             .dense(RAD_BF16, { M, KVH, hd }, [=](int64_t i) { const int64_t d = i % hd; const float base = (float)((int)((i * 29 + 7) % 23) - 11) * 0.125f; return (d == 3 || d == hd / 2 + 1) ? base * 24.0f + 9.0f : base; })
             .df(RAD_BF16, { M, KVH, hd }, 82).idx({ 0, 5, 6, 11, -1 })
@@ -3468,6 +3474,16 @@ void kvstream_cases(std::vector<Hand>& hs) {
     }
     {
         Hand h = store("rotated int6: the mirror always, the resident slot too", 4, 2, 2, 2, 64,
+                       { 1, 3, 6, 2 }, { -1, 0, -1, 1 }, RAD_I6R);
+        hs.push_back(std::move(h));
+    }
+    {
+        Hand h = store("rotated int4 HD=512: the mirror always, the resident slot too", 4, 2, 2, 2, 512,
+                       { 1, 3, 6, 2 }, { -1, 0, -1, 1 }, RAD_I4R);
+        hs.push_back(std::move(h));
+    }
+    {
+        Hand h = store("rotated int6 HD=512: the mirror always, the resident slot too", 4, 2, 2, 2, 512,
                        { 1, 3, 6, 2 }, { -1, 0, -1, 1 }, RAD_I6R);
         hs.push_back(std::move(h));
     }

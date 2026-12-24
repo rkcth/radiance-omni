@@ -535,7 +535,7 @@ TEST(rotated_kv_codec_handles_zero_subnormal_and_nonfinite_heads_safely) {
     const float pinf = std::numeric_limits<float>::infinity();
     const float fmax = std::numeric_limits<float>::max();
 
-    for (int n : { 32, 64, 128, 256 }) {
+    for (int n : { 32, 64, 128, 256, 512 }) {
         for (int bits : { 4, 6 }) {
             const size_t rb = (size_t)rad_kvr_row_bytes(n, bits);
             auto check_row = [&](const std::vector<float>& in, bool require_finite, bool require_zero) {
