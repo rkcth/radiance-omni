@@ -2133,4 +2133,123 @@ TEST(declare_matrix_mistrallarge5_blackwell) {
     if (tested == 0) SKIP("no libr4d or libbw kernel library found in %s", kdir.c_str());
 }
 
+/* Live Host-RAM Sparse-KV Streaming (--kv-resident): verify kv_store_streamed,
+ * qk_norm_rope_gate_kv_store_streamed, and kv_resolve declare & resolve with zero device holes
+ * on BOTH libr4d and libbw across bf16, i8, i6r, and i4r KV caches. */
+TEST(declare_matrix_kvstream_sparse) {
+    std::string kdir;
+    const auto libs = discover_gpu_libs(&kdir);
+    if (libs.empty()) SKIP("no GPU kernel library found in %s", kdir.c_str());
+
+    int tested = 0;
+    for (const std::string& lib : libs) {
+        if (lib != "libr4d" && lib != "libbw") continue;
+        ++tested;
+        BackendEnv env;
+        REQUIRE(env.init(kdir, lib));
+        const Plugin* ap = env.arch_plugin("qwen4exp_fp8");
+        REQUIRE(ap != nullptr && ap->arch_declare != nullptr);
+
+        std::string why;
+        CompiledRecipe iq5r;
+        REQUIRE(iq5r.load_file("qwen4-35b-a3b-iq5r-df2.recipe", env.reg, &why));
+        REQUIRE(iq5r.load_text(kQwen4PlainAuxRecipe, "inline:qwen4-aux", env.reg, &why));
+
+        for (uint32_t kv_dt : { (uint32_t)RAD_BF16, (uint32_t)RAD_I8,
+                                (uint32_t)RAD_I6R,  (uint32_t)RAD_I4R }) {
+            MetaKV mk = qwen4_35b_a3b_meta(/*with_df2=*/true);
+            const RadModelMeta* meta = mk.meta();
+            RadBuildCtx c2{};
+            c2.rank = 0;
+            c2.world_size = 1;
+            c2.max_tok = 2048;
+            c2.max_seqs = 4;
+            c2.max_ctx = 65536;
+            c2.max_spec = 7;
+            c2.kv_dtype = kv_dt;
+            c2.kv_stream_ok = 1;
+            c2.kv_resident_blocks = 16384;
+
+            Builder b2(env.reg, *meta, c2);
+            b2.set_instances(false);
+            b2.set_allow_unsized_sources(true);
+            b2.set_sources([&](const std::string& name, const Program&, WeightSource* out) -> int {
+                if (name.rfind("output.k", 0) == 0) return RAD_E_NOTFOUND;
+                if (!iq5r.recipe.match(name)) return RAD_E_NOTFOUND;
+                const int64_t dummy_shape[RAD_MAX_RANK] = { 2048, 2048, 0, 0 };
+                iq5r.encoding_for(name, RAD_BF16, 2, dummy_shape, &out->enc);
+                out->rank = 0;
+                return RAD_OK;
+            });
+
+            const int rc = ap->arch_declare(&b2, meta, &c2);
+            const int frc = rc == RAD_OK ? b2.finish() : rc;
+            const auto misses = b2.program().device_holes(/*host_backend=*/false);
+            if (rc != RAD_OK || frc != RAD_OK || !b2.errors().empty() || !misses.empty()) {
+                std::ostringstream os;
+                os << "[" << env.lib_stem << "] qwen4-35b-kvstream kv=" << rad_dtype_name(kv_dt)
+                   << ": rc=" << rc << " frc=" << frc
+                   << " errs=" << b2.errors().size() << " misses=" << misses.size();
+                if (!b2.errors().empty()) os << " err='" << b2.errors().front() << "'";
+                for (size_t i = 0; i < std::min<size_t>(misses.size(), 8); ++i)
+                    os << "\n    " << misses[i]->line();
+                ::radtest::fail(__FILE__, __LINE__, os.str());
+                continue;
+            }
+            bool saw_resolve = false, saw_store = false, saw_folded = false;
+            for (const auto& op : b2.program().ops) {
+                if (op.op == "kv_resolve") saw_resolve = true;
+                if (op.op == "kv_store_streamed") saw_store = true;
+                if (op.op == "qk_norm_rope_gate_kv_store_streamed") saw_folded = true;
+            }
+            CHECK(saw_resolve);
+            CHECK(saw_store);
+            CHECK(saw_folded);
+        }
+
+        /* Also verify libbw directly resolves fp8_e4m3 (GLM-5.3 MLA), i8+rope_dim (HyV4-Flash MLA),
+         * fused fp8_e4m3 + f16/f32 q_dtype, and kv_resolve for MLA block sizes via Registry::select. */
+        if (lib == "libbw") {
+            auto check_sel = [&](const char* op, const Geometry& g, const char* expect_row) {
+                const KernelRow* k = env.reg.select(op, g, RAD_DOMAIN_DEVICE);
+                CHECK(k != nullptr && k->info != nullptr);
+                if (k && k->info && expect_row) CHECK(std::string(k->info->name) == expect_row);
+            };
+            {
+                Geometry g;
+                g.set_i("M", 64); g.set_i("head_dim", 288); g.set_i("n_head_kv", 1);
+                g.set_i("block_size", 16); g.set_s("kv_dtype", "fp8_e4m3");
+                check_sel("kv_store_streamed", g, "bw_kv_store_streamed");
+            }
+            {
+                Geometry g;
+                g.set_i("M", 64); g.set_i("head_dim", 288); g.set_i("n_head_kv", 1);
+                g.set_i("block_size", 16); g.set_s("kv_dtype", "i8"); g.set_i("rope_dim", 64);
+                check_sel("kv_store_streamed", g, "bw_kv_store_streamed");
+            }
+            {
+                Geometry g;
+                g.set_i("M", 64); g.set_i("head_dim", 256); g.set_i("n_head", 16);
+                g.set_i("n_head_kv", 2); g.set_i("rot", 64); g.set_s("q_dtype", "bf16");
+                g.set_i("block_size", 16); g.set_s("kv_dtype", "fp8_e4m3");
+                check_sel("qk_norm_rope_gate_kv_store_streamed", g, "bw_qk_norm_rope_gate_kv_store_streamed");
+            }
+            {
+                Geometry g;
+                g.set_i("M", 64); g.set_i("head_dim", 128); g.set_i("n_head", 16);
+                g.set_i("n_head_kv", 2); g.set_i("rot", 64); g.set_s("q_dtype", "f16");
+                g.set_i("block_size", 16); g.set_s("kv_dtype", "i8");
+                check_sel("qk_norm_rope_gate_kv_store_streamed", g, "bw_qk_norm_rope_gate_kv_store_streamed");
+            }
+            {
+                Geometry g;
+                g.set_i("M", 1); g.set_i("blocks", 65536); g.set_i("slots", 8192);
+                g.set_i("sel_pitch", 2049); g.set_i("block_bytes", 10496);
+                check_sel("kv_resolve", g, "bw_kv_resolve");
+            }
+        }
+    }
+    if (tested == 0) SKIP("no libr4d or libbw kernel library found in %s", kdir.c_str());
+}
+
 RAD_TEST_MAIN()

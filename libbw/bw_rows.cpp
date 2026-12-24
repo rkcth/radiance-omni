@@ -99,6 +99,18 @@ static const RadParamSpec pKvStore[] = {
 static const RadOperandSpec oKvStore[] = {
     OPD("k"), OPD("v"), OPD("slot_mapping"), INOUT("kv_cache")
 };
+static const RadOperandSpec oKvStoreStreamed[] = {
+    OPD("k"), OPD("v"), OPD("slot_mapping"), INOUT("kv_cache"),
+    INOUT("res"), INOUT("host"), INOUT_O("slot_block")
+};
+
+static const RadParamSpec pKvResolve[] = {
+    P_INT("M"), P_INT("blocks"), P_INT("slots"), P_INT("sel_pitch"), P_INT("block_bytes")
+};
+static const RadOperandSpec oKvResolve[] = {
+    INOUT("sel"), OPD("nsel"), INOUT("res"), INOUT("slot_block"),
+    INOUT("slot_state"), INOUT("ctl"), OPD("host"), INOUT("kv_cache")
+};
 
 static const RadParamSpec pAttnPaged[] = {
     P_INT("q_len"), P_INT("head_dim"), P_INT("gqa"), P_INTD("block_size"), P_INT("causal"),
@@ -197,6 +209,12 @@ static const RadOperandSpec oQkNormRopeGateKv[] = {
     OPD_O("q_gate"), OPD("k"), OPD("cos_sin"), OPD("positions"),
     WGT_O("q_w"), WGT("k_w"), OUT_O("q_out"), OUT("k_out"), OUT_O("gate_out"),
     OPD("v"), OPD("slot_mapping"), INOUT("kv_cache")
+};
+static const RadOperandSpec oQkNormRopeGateKvStreamed[] = {
+    OPD_O("q_gate"), OPD("k"), OPD("cos_sin"), OPD("positions"),
+    WGT_O("q_w"), WGT("k_w"), OUT_O("q_out"), OUT("k_out"), OUT_O("gate_out"),
+    OPD("v"), OPD("slot_mapping"), INOUT("kv_cache"),
+    INOUT("res"), INOUT("host"), INOUT_O("slot_block")
 };
 
 /* DFlash2 & selection ops */
@@ -749,11 +767,14 @@ static const RadOpSchema kBwSchemas[] = {
     { "gather_rows",            ARR(pMnD),             ARR(oGather),          "Row gather on Blackwell sm_120." },
     { "cast",                   ARR(pCast),            ARR(oUnary),           "Exact RTNE dtype cast on Blackwell sm_120." },
     { "rope",                   ARR(pRope),            ARR(oRope),            "Rotary position embedding on Blackwell sm_120." },
-    { "kv_store",               ARR(pKvStore),         ARR(oKvStore),         "Paged KV cache store on Blackwell sm_120." },
+    { "kv_store",                   ARR(pKvStore),          ARR(oKvStore),          "Paged KV cache store on Ada sm_89 & Blackwell sm_120." },
+    { "kv_store_streamed",          ARR(pKvStore),          ARR(oKvStoreStreamed),  "Streamed paged KV cache store (pinned host mirror always + resident VRAM ring slot) on Ada sm_89 & Blackwell sm_120." },
+    { "kv_resolve",                 ARR(pKvResolve),        ARR(oKvResolve),        "Device-resident sparse-KV residency map, CLOCK eviction, and PCIe host->VRAM miss copy on Ada sm_89 & Blackwell sm_120." },
     { "qkv_norm_rope",              ARR(pQkvNormRope),      ARR(oQkvNormRope),      "Fused per-head QK RMSNorm + NeoX RoPE on separate Q/K/V on Blackwell sm_120." },
     { "qkv_norm_rope_kv_store",     ARR(pQkvNormRopeKv),    ARR(oQkvNormRopeKv),    "Fused per-head QK RMSNorm + NeoX RoPE + paged KV store on Blackwell sm_120." },
     { "qk_norm_rope_gate",          ARR(pQkNormRopeGate),   ARR(oQkNormRopeGate),   "Fused [q|gate] split + QK RMSNorm + table NeoX RoPE on Blackwell sm_120." },
-    { "qk_norm_rope_gate_kv_store", ARR(pQkNormRopeGateKv), ARR(oQkNormRopeGateKv), "Fused [q|gate] split + QK RMSNorm + table NeoX RoPE + paged KV store on Blackwell sm_120." },
+    { "qk_norm_rope_gate_kv_store",          ARR(pQkNormRopeGateKv), ARR(oQkNormRopeGateKv),         "Fused [q|gate] split + QK RMSNorm + table NeoX RoPE + paged KV store on Ada sm_89 & Blackwell sm_120." },
+    { "qk_norm_rope_gate_kv_store_streamed", ARR(pQkNormRopeGateKv), ARR(oQkNormRopeGateKvStreamed), "Fused [q|gate] split + QK RMSNorm + table NeoX RoPE + streamed KV store (host mirror + resident ring) on Ada sm_89 & Blackwell sm_120." },
     { "attn_paged",             ARR(pAttnPaged),       ARR(oAttnPaged),       "Paged FlashAttention-style warp-cooperative attention on Blackwell sm_120." },
     { "attn_paged_lse",         ARR(pAttnPaged),       ARR(oAttnPagedLse),    "Paged FlashAttention + Split-KV also emitting per-(row, head) natural-log softmax LSE on Blackwell sm_120." },
     { "attn_paged_qrow",        ARR(pAttnPaged),       ARR(oAttnPaged),       "Paged FlashAttention reading q at its own row pitch on Blackwell sm_120." },
@@ -1045,6 +1066,20 @@ static const RadConstraint cQkNormRopeGateKvRot[] = {
     { "block_size", RAD_C_GE,  1,   nullptr },
     { "kv_dtype",   RAD_C_IN,  0,   "i4r,i6r" },
 };
+static const RadConstraint cQkNormRopeGateKvStreamed[] = {
+    { "head_dim",   RAD_C_GE,  2,   nullptr },
+    { "head_dim",   RAD_C_LE,  512, nullptr },
+    { "head_dim",   RAD_C_DIV, 2,   nullptr },
+    { "q_dtype",    RAD_C_IN,  0,   "bf16,f16,f32" },
+    { "block_size", RAD_C_GE,  1,   nullptr },
+    { "kv_dtype",   RAD_C_IN,  0,   "bf16,fp8_e4m3,i8" },
+};
+static const RadConstraint cQkNormRopeGateKvStreamedRot[] = {
+    { "head_dim",   RAD_C_IN,  0,   "32,64,128,256,512" },
+    { "q_dtype",    RAD_C_IN,  0,   "bf16,f16,f32" },
+    { "block_size", RAD_C_GE,  1,   nullptr },
+    { "kv_dtype",   RAD_C_IN,  0,   "i4r,i6r" },
+};
 static const RadConstraint cQuantI8[] = {
     { "dtype", RAD_C_IN,  0,  "bf16,f16,f32" },
     { "n",     RAD_C_DIV, 16, nullptr },
@@ -1137,6 +1172,21 @@ static const RadConstraint cKvStoreRot[] = {
     { "block_size", RAD_C_GE, 1,   nullptr },
     { "head_dim",   RAD_C_IN,  0, "32,64,128,256,512" },
     { "kv_dtype",   RAD_C_IN,  0, "i4r,i6r" },
+};
+static const RadConstraint cKvStoreStreamed[] = {
+    { "block_size", RAD_C_GE, 1,   nullptr },
+    { "kv_dtype",   RAD_C_IN,  0, "bf16,fp8_e4m3,i8" },
+};
+static const RadConstraint cKvStoreStreamedRot[] = {
+    { "block_size", RAD_C_GE, 1,   nullptr },
+    { "head_dim",   RAD_C_IN,  0, "32,64,128,256,512" },
+    { "kv_dtype",   RAD_C_IN,  0, "i4r,i6r" },
+};
+static const RadConstraint cKvResolve[] = {
+    { "blocks",      RAD_C_GE, 1, nullptr },
+    { "slots",       RAD_C_GE, 1, nullptr },
+    { "sel_pitch",   RAD_C_GE, 1, nullptr },
+    { "block_bytes", RAD_C_GE, 1, nullptr },
 };
 static const RadConstraint cAttnPagedClean[] = {
     { "block_size", RAD_C_GE, 1,   nullptr },
@@ -1762,14 +1812,19 @@ static const RadKernelInfo kBwKernels[] = {
 
     /* Attention & RoPE & KV */
     BW_ROW("bw_rope",                   "rope",                   "attn",   "sm_120 RoPE (neox/gptj/mrope)",      BW_PRIO_ONLY,       cRope,           bw_rad_rope,                   bw_shape_rope,                   0),
-    BW_ROW("bw_kv_store",               "kv_store",               "attn",   "sm_120 paged KV store",              BW_PRIO_ONLY,       cKvStore,        bw_rad_kv_store,               bw_shape_kv_store,               0),
-    BW_ROW("bw_kv_store_rot",           "kv_store",               "attn",   "sm_120 Hadamard-rotated i4r/i6r KV store", BW_PRIO_ONLY, cKvStoreRot,     bw_rad_kv_store,               bw_shape_kv_store,               0),
+    BW_ROW("bw_kv_store",               "kv_store",               "attn",   "sm_89/120 paged KV store",              BW_PRIO_ONLY,       cKvStore,        bw_rad_kv_store,               bw_shape_kv_store,               0),
+    BW_ROW("bw_kv_store_rot",           "kv_store",               "attn",   "sm_89/120 Hadamard-rotated i4r/i6r KV store", BW_PRIO_ONLY, cKvStoreRot,     bw_rad_kv_store,               bw_shape_kv_store,               0),
+    BW_ROW("bw_kv_store_streamed",      "kv_store_streamed",      "attn",   "sm_89/120 streamed paged KV store",     BW_PRIO_ONLY,       cKvStoreStreamed, bw_rad_kv_store_streamed,     bw_shape_kv_store_streamed,      0),
+    BW_ROW("bw_kv_store_streamed_rot",  "kv_store_streamed",      "attn",   "sm_89/120 streamed i4r/i6r KV store",   BW_PRIO_ONLY,       cKvStoreStreamedRot, bw_rad_kv_store_streamed,  bw_shape_kv_store_streamed,      0),
+    BW_ROW_EX("bw_kv_resolve",          "kv_resolve",             "attn",   "sm_89/120 sparse-KV residency & PCIe miss copy", BW_PRIO_ONLY, cKvResolve, nullptr, bw_rad_kv_resolve, bw_rad_kv_resolve_scratch, bw_shape_kv_resolve, 0),
     BW_ROW("bw_qkv_norm_rope",              "qkv_norm_rope",              "attn", "sm_120 fused QK norm+RoPE (sep Q/K/V)", BW_PRIO_ONLY, cQkvNormRope,      bw_rad_qkv_norm_rope,              bw_shape_qkv_norm_rope,              0),
     BW_ROW("bw_qkv_norm_rope_kv_store",     "qkv_norm_rope_kv_store",     "attn", "sm_120 fused QK norm+RoPE+KV store",    BW_PRIO_ONLY, cQkvNormRopeKv,    bw_rad_qkv_norm_rope_kv_store,     bw_shape_qkv_norm_rope_kv_store,     0),
     BW_ROW("bw_qkv_norm_rope_kv_store_rot", "qkv_norm_rope_kv_store",     "attn", "sm_120 fused QK norm+RoPE+i4r/i6r KV",  BW_PRIO_ONLY, cQkvNormRopeKvRot, bw_rad_qkv_norm_rope_kv_store,     bw_shape_qkv_norm_rope_kv_store,     0),
     BW_ROW("bw_qk_norm_rope_gate",          "qk_norm_rope_gate",          "attn", "sm_120 fused [q|gate] norm+table RoPE", BW_PRIO_ONLY, cQkNormRopeGate,   bw_rad_qk_norm_rope_gate,          bw_shape_qk_norm_rope_gate,          0),
     BW_ROW("bw_qk_norm_rope_gate_kv_store", "qk_norm_rope_gate_kv_store", "attn", "sm_120 fused [q|gate] norm+RoPE+KV",    BW_PRIO_ONLY, cQkNormRopeGateKv, bw_rad_qk_norm_rope_gate_kv_store, bw_shape_qk_norm_rope_gate_kv_store, 0),
     BW_ROW("bw_qk_norm_rope_gate_kv_store_rot", "qk_norm_rope_gate_kv_store", "attn", "sm_120 fused [q|gate] norm+RoPE+i4r/i6r KV", BW_PRIO_ONLY, cQkNormRopeGateKvRot, bw_rad_qk_norm_rope_gate_kv_store, bw_shape_qk_norm_rope_gate_kv_store, 0),
+    BW_ROW("bw_qk_norm_rope_gate_kv_store_streamed",     "qk_norm_rope_gate_kv_store_streamed", "attn", "sm_89/120 fused [q|gate] norm+RoPE+streamed KV",         BW_PRIO_ONLY, cQkNormRopeGateKvStreamed,    bw_rad_qk_norm_rope_gate_kv_store_streamed, bw_shape_qk_norm_rope_gate_kv_store_streamed, 0),
+    BW_ROW("bw_qk_norm_rope_gate_kv_store_streamed_rot", "qk_norm_rope_gate_kv_store_streamed", "attn", "sm_89/120 fused [q|gate] norm+RoPE+streamed i4r/i6r KV", BW_PRIO_ONLY, cQkNormRopeGateKvStreamedRot, bw_rad_qk_norm_rope_gate_kv_store_streamed, bw_shape_qk_norm_rope_gate_kv_store_streamed, 0),
     BW_ROW_EX("bw_attn_paged",          "attn_paged",             "attn",   "sm_120 paged FlashAttention + Split-KV", BW_PRIO_ATTN_PAGED, cAttnPagedClean, nullptr, bw_rad_attn_paged, bw_rad_attn_paged_scratch, bw_shape_attn_paged, 0),
     BW_ROW_EX("bw_attn_paged_rot",      "attn_paged",             "attn",   "sm_120 Hadamard-rotated i4r/i6r paged FA2 + Split-KV", BW_PRIO_ATTN_PAGED, cAttnPagedRot, nullptr, bw_rad_attn_paged, bw_rad_attn_paged_scratch, bw_shape_attn_paged, 0),
     BW_ROW_EX("bw_attn_paged_lse",      "attn_paged_lse",         "attn",   "sm_120 paged FlashAttention + LSE",      BW_PRIO_ATTN_PAGED, cAttnPagedClean, nullptr, bw_rad_attn_paged_lse, bw_rad_attn_paged_scratch, bw_shape_attn_paged_lse, 0),

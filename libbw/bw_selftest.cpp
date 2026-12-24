@@ -10179,6 +10179,130 @@ void test_cuda_graph_capture_live(const LoadedPlugin& bw, cudaStream_t s) {
         if (s_cap2) cudaStreamDestroy(s_cap2);
         report("cuda_graph_capture_v320_i6r_parity", nullptr, ok2, ok2 ? 0.0 : 1.0, 0.0);
     }
+
+    /* Live Host-RAM Sparse-KV Streaming CUDA-Graph capture & replay:
+     * bw_kv_store_streamed + bw_kv_store_streamed_rot + bw_qk_norm_rope_gate_kv_store_streamed_rot (HD=512 split) + bw_kv_resolve. */
+    {
+        const RadKernelInfo* kKs   = bw.find_kernel("bw_kv_store_streamed");
+        const RadKernelInfo* kKsr  = bw.find_kernel("bw_kv_store_streamed_rot");
+        const RadKernelInfo* kFused = bw.find_kernel("bw_qk_norm_rope_gate_kv_store_streamed_rot");
+        const RadKernelInfo* kRes  = bw.find_kernel("bw_kv_resolve");
+        bool ok3 = kKs && kKsr && kFused && kRes && kRes->scratch;
+
+        const int64_t gM = 2, gNH = 2, gNK = 1, gHD = 512, gROT = 128, gBS = 4, gBLKS = 4, gSLOTS = 2;
+        const int64_t gRowI8  = 2 * gHD + 4;
+        const int64_t gRowI6r = rad_kvr_row_bytes(gHD, 6);
+        const int64_t gBlkI8  = gNK * gBS * gRowI8;
+        const int64_t gBlkI6r = gNK * gBS * gRowI6r;
+
+        std::vector<uint16_t> hQg(gM * gNH * 2 * gHD, rad_f32_to_bf16(0.25f)),
+                              hK(gM * gNK * gHD, rad_f32_to_bf16(0.5f)),
+                              hV(gM * gNK * gHD, rad_f32_to_bf16(-0.5f));
+        std::vector<float>    hW(gHD, 1.0f), hCs(4 * gROT, 0.5f);
+        std::vector<int32_t>  hPos = { 0, 1 }, hSmap = { 0, 1 }, hRes(gBLKS, -1), hSblk(gSLOTS, -1),
+                              hSt(gSLOTS * 2, 0), hCtl(16, 0), hSel = { 0, 1, -1, 1, 2, -1 }, hNsel = { 2, 2 };
+        DevBuf dQg(hQg.size() * 2), dK(hK.size() * 2), dV(hV.size() * 2), dCs(hCs.size() * 4),
+               dPos(gM * 4), dW(gHD * 4), dQo(gM * gNH * gHD * 2), dKo(gM * gNK * gHD * 2),
+               dGo(gM * gNH * gHD * 2), dSmap(gM * 4),
+               dKv8(gSLOTS * gBlkI8), dHost8(gBLKS * gBlkI8),
+               dKv6(gSLOTS * gBlkI6r), dHost6(gBLKS * gBlkI6r),
+               dRes(gBLKS * 4), dSblk(gSLOTS * 4), dSt(gSLOTS * 2 * 4), dCtl(16 * 4),
+               dSel(hSel.size() * 4), dNsel(gM * 4);
+        ok3 = ok3 && dQg.upload(hQg.data()) && dK.upload(hK.data()) && dV.upload(hV.data()) &&
+              dCs.upload(hCs.data()) && dPos.upload(hPos.data()) && dW.upload(hW.data()) &&
+              dSmap.upload(hSmap.data()) && dRes.upload(hRes.data()) && dSblk.upload(hSblk.data()) &&
+              dSt.upload(hSt.data()) && dCtl.upload(hCtl.data()) &&
+              dSel.upload(hSel.data()) && dNsel.upload(hNsel.data()) &&
+              dKv8.ok && dHost8.ok && dKv6.ok && dHost6.ok;
+
+        RadParam pKs8[] = { P_I("M", gM), P_I("head_dim", gHD), P_I("n_head_kv", gNK),
+                            P_I("block_size", gBS), P_S("kv_dtype", "i8") };
+        RadTensor tKs8[] = { make_3d(dK.ptr, RAD_BF16, gM, gNK, gHD),
+                             make_3d(dV.ptr, RAD_BF16, gM, gNK, gHD),
+                             make_1d(dSmap.ptr, RAD_I32, gM),
+                             make_4d(dKv8.ptr, RAD_I8, gSLOTS, gNK, gBS, gRowI8),
+                             make_1d(dRes.ptr, RAD_I32, gBLKS),
+                             make_2d(dHost8.ptr, RAD_U8, gBLKS, gBlkI8),
+                             make_1d(dSblk.ptr, RAD_I32, gSLOTS) };
+        RadArgs aKs8 { tKs8, 7, pKs8, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
+
+        RadParam pKs6[] = { P_I("M", gM), P_I("head_dim", gHD), P_I("n_head_kv", gNK),
+                            P_I("block_size", gBS), P_S("kv_dtype", "i6r") };
+        RadTensor tKs6[] = { make_3d(dK.ptr, RAD_BF16, gM, gNK, gHD),
+                             make_3d(dV.ptr, RAD_BF16, gM, gNK, gHD),
+                             make_1d(dSmap.ptr, RAD_I32, gM),
+                             make_4d(dKv6.ptr, RAD_I6R, gSLOTS, gNK, gBS, gRowI6r),
+                             make_1d(dRes.ptr, RAD_I32, gBLKS),
+                             make_2d(dHost6.ptr, RAD_U8, gBLKS, gBlkI6r),
+                             make_1d(dSblk.ptr, RAD_I32, gSLOTS) };
+        RadArgs aKs6 { tKs6, 7, pKs6, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
+
+        RadParam pF6[] = { P_I("M", gM), P_I("head_dim", gHD), P_I("n_head", gNH), P_I("n_head_kv", gNK),
+                           P_I("rot", gROT), P_S("q_dtype", "bf16"), P_F("eps", 1e-6), P_F("wadd", 1.0),
+                           P_I("cs_f32", 1), P_I("pos_i64", 0), P_I("block_size", gBS), P_S("kv_dtype", "i6r") };
+        RadTensor tF6[] = { make_2d(dQg.ptr, RAD_BF16, gM, gNH * 2 * gHD),
+                            make_2d(dK.ptr, RAD_BF16, gM, gNK * gHD),
+                            make_2d(dCs.ptr, RAD_F32, 4, gROT),
+                            make_1d(dPos.ptr, RAD_I32, gM),
+                            make_1d(dW.ptr, RAD_F32, gHD),
+                            make_1d(dW.ptr, RAD_F32, gHD),
+                            make_2d(dQo.ptr, RAD_BF16, gM, gNH * gHD),
+                            make_2d(dKo.ptr, RAD_BF16, gM, gNK * gHD),
+                            make_2d(dGo.ptr, RAD_BF16, gM, gNH * gHD),
+                            make_3d(dV.ptr, RAD_BF16, gM, gNK, gHD),
+                            make_1d(dSmap.ptr, RAD_I32, gM),
+                            make_4d(dKv6.ptr, RAD_I6R, gSLOTS, gNK, gBS, gRowI6r),
+                            make_1d(dRes.ptr, RAD_I32, gBLKS),
+                            make_2d(dHost6.ptr, RAD_U8, gBLKS, gBlkI6r),
+                            make_1d(dSblk.ptr, RAD_I32, gSLOTS) };
+        RadArgs aF6 { tF6, 15, pF6, 12, nullptr, 0, nullptr, 0, 1, -1, 0 };
+
+        RadParam pRes[] = { P_I("M", gM), P_I("blocks", gBLKS), P_I("slots", gSLOTS),
+                            P_I("sel_pitch", 3), P_I("block_bytes", gBlkI6r) };
+        RadTensor tRes[] = { make_2d(dSel.ptr, RAD_I32, gM, 3),
+                             make_1d(dNsel.ptr, RAD_I32, gM),
+                             make_1d(dRes.ptr, RAD_I32, gBLKS),
+                             make_1d(dSblk.ptr, RAD_I32, gSLOTS),
+                             make_2d(dSt.ptr, RAD_I32, gSLOTS, 2),
+                             make_1d(dCtl.ptr, RAD_I32, 16),
+                             make_2d(dHost6.ptr, RAD_U8, gBLKS, gBlkI6r),
+                             make_2d(dKv6.ptr, RAD_U8, gSLOTS, gBlkI6r) };
+        RadArgs aRes { tRes, 8, pRes, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        const int64_t need_scr = kRes ? kRes->scratch(&aRes) : 0;
+        DevBuf dResScr(static_cast<size_t>(std::max<int64_t>(need_scr, 64)));
+        aRes.scratch = dResScr.ptr;
+        aRes.scratch_bytes = need_scr;
+        ok3 = ok3 && dResScr.ok;
+
+        cudaStream_t s_cap3 = nullptr;
+        cudaGraph_t graph3 = nullptr;
+        cudaGraphExec_t exec3 = nullptr;
+        if (ok3) ok3 = (cudaStreamCreateWithFlags(&s_cap3, cudaStreamNonBlocking) == cudaSuccess) && s_cap3;
+        if (ok3) {
+            RadStream rs3 = reinterpret_cast<RadStream>(s_cap3);
+            ok3 = (cudaStreamBeginCapture(s_cap3, cudaStreamCaptureModeThreadLocal) == cudaSuccess);
+            if (ok3) {
+                ok3 = (kKs->launch(&aKs8, rs3) == RAD_OK)
+                   && (kKsr->launch(&aKs6, rs3) == RAD_OK)
+                   && (kFused->launch(&aF6, rs3) == RAD_OK)
+                   && (kRes->launch(&aRes, rs3) == RAD_OK);
+            }
+            if (cudaStreamEndCapture(s_cap3, &graph3) != cudaSuccess || !graph3) ok3 = false;
+            if (ok3) ok3 = (cudaGraphInstantiate(&exec3, graph3, 0) == cudaSuccess) && exec3;
+            if (ok3) ok3 = (cudaGraphLaunch(exec3, s_cap3) == cudaSuccess) && (cudaStreamSynchronize(s_cap3) == cudaSuccess);
+            if (ok3) {
+                std::vector<int32_t> hCtlOut(16, 0), hResOut(gBLKS, -1), hSblkOut(gSLOTS, -1), hSelOut(hSel.size(), -1);
+                ok3 = dCtl.download(hCtlOut.data()) && dRes.download(hResOut.data()) &&
+                      dSblk.download(hSblkOut.data()) && dSel.download(hSelOut.data()) &&
+                      (hCtlOut[0] == 1) && (hResOut[0] == 0) && (hSblkOut[0] == 0) &&
+                      (hSelOut[0] == 0) && (hSelOut[1] == 1);
+            }
+        }
+        if (exec3)  cudaGraphExecDestroy(exec3);
+        if (graph3) cudaGraphDestroy(graph3);
+        if (s_cap3) cudaStreamDestroy(s_cap3);
+        report("cuda_graph_capture_v320_kv_streaming", nullptr, ok3, ok3 ? 0.0 : 1.0, 0.0);
+    }
 #else
     (void)bw; (void)s;
     report("cuda_graph_capture_replay_live", nullptr, false, 1.0, 0.0);
@@ -15454,6 +15578,796 @@ void test_v320_kv_rot_and_parity(const LoadedPlugin& bw, const LoadedPlugin& ref
     }
 }
 
+/* ================================================================== 26. v3.2.0 Live Host-RAM Sparse-KV Streaming */
+
+void test_v320_kv_streaming(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStream_t s) {
+    /* 26a. kv_store_streamed across ALL dtypes (bf16, fp8_e4m3, i8, i4r, i6r), HD in {128, 256, 512},
+     * resident (non-identity slot!) + non-resident + negative/padded slots + odd slots (addr%8==4). */
+    struct StreamCfg {
+        const char* kdt_s;
+        uint32_t    kdt;
+        const char* kname;
+        int         hd;
+        int         bs;
+        double      k_scale;
+        double      v_scale;
+    };
+    const StreamCfg kStreamCfgs[] = {
+        { "bf16",     RAD_BF16,   "bw_kv_store_streamed",     128, 4, 1.0, 1.0 },
+        { "bf16",     RAD_BF16,   "bw_kv_store_streamed",     256, 4, 1.0, 1.0 },
+        { "fp8_e4m3", RAD_F8E4M3, "bw_kv_store_streamed",     256, 4, 1.5, 0.75 },
+        { "i8",       RAD_I8,     "bw_kv_store_streamed",     128, 4, 1.0, 1.0 },
+        { "i8",       RAD_I8,     "bw_kv_store_streamed",     256, 4, 1.0, 1.0 },
+        { "i8",       RAD_I8,     "bw_kv_store_streamed",     512, 4, 1.0, 1.0 },
+        { "i4r",      RAD_I4R,    "bw_kv_store_streamed_rot", 32,  4, 1.0, 1.0 },
+        { "i4r",      RAD_I4R,    "bw_kv_store_streamed_rot", 128, 4, 1.0, 1.0 },
+        { "i4r",      RAD_I4R,    "bw_kv_store_streamed_rot", 256, 4, 1.0, 1.0 },
+        { "i4r",      RAD_I4R,    "bw_kv_store_streamed_rot", 512, 4, 1.0, 1.0 },
+        { "i6r",      RAD_I6R,    "bw_kv_store_streamed_rot", 32,  4, 1.0, 1.0 },
+        { "i6r",      RAD_I6R,    "bw_kv_store_streamed_rot", 128, 4, 1.0, 1.0 },
+        { "i6r",      RAD_I6R,    "bw_kv_store_streamed_rot", 256, 4, 1.0, 1.0 },
+        { "i6r",      RAD_I6R,    "bw_kv_store_streamed_rot", 512, 4, 1.0, 1.0 },
+    };
+    for (const auto& c : kStreamCfgs) {
+        const int64_t M = 4, NK = 2, HD = c.hd, BS = c.bs, BLOCKS = 4, SLOTS = 2;
+        const int rbits = rad_kvr_bits(c.kdt);
+        const int64_t row_el = (rbits != 0) ? rad_kvr_row_bytes(HD, rbits)
+                             : (c.kdt == RAD_I8 ? (2 * HD + 4) : (2 * HD));
+        const int64_t elem_b = (c.kdt == RAD_BF16) ? 2 : 1;
+        const int64_t row_bytes = NK * BS * row_el * elem_b;
+        std::vector<uint16_t> hk(static_cast<size_t>(M * NK * HD)), hv(static_cast<size_t>(M * NK * HD));
+        for (auto& v : hk) v = rad_f32_to_bf16(rand_f32(1.4f));
+        for (auto& v : hv) v = rad_f32_to_bf16(rand_f32(1.4f));
+        /* blk 0 resident at slot 1 (odd token slot 1 -> addr%8==4 for i4r/i6r!),
+         * blk 1 non-resident (-1), blk 2 resident at slot 0, token 3 padded (-1). */
+        std::vector<int32_t> hsmap = { 1, static_cast<int32_t>(BS + 1), static_cast<int32_t>(2 * BS + 3), -1 };
+        std::vector<int32_t> hres  = { 1, -1, 0, -1 };
+        const size_t kv_bytes   = static_cast<size_t>(SLOTS * row_bytes);
+        const size_t host_bytes = static_cast<size_t>(BLOCKS * row_bytes);
+        std::vector<uint8_t> hkv_ref(kv_bytes, 0xA5), hkv_bw(kv_bytes, 0xA5);
+        std::vector<uint8_t> hhost_ref(host_bytes, 0x5A), hhost_bw(host_bytes, 0x5A);
+
+        RadParam p[] = { P_I("M", M), P_I("head_dim", HD), P_I("n_head_kv", NK),
+                         P_I("block_size", BS), P_S("kv_dtype", c.kdt_s),
+                         P_F("k_scale", c.k_scale), P_F("v_scale", c.v_scale) };
+        RadTensor rt[] = { make_3d(hk.data(), RAD_BF16, M, NK, HD),
+                           make_3d(hv.data(), RAD_BF16, M, NK, HD),
+                           make_1d(hsmap.data(), RAD_I32, M),
+                           make_4d(hkv_ref.data(), c.kdt, SLOTS, NK, BS, row_el),
+                           make_1d(hres.data(), RAD_I32, BLOCKS),
+                           make_2d(hhost_ref.data(), RAD_U8, BLOCKS, row_bytes) };
+        RadArgs ra { rt, 6, p, 7, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        bool ok = launch_ref_ok(ref, "kv_store_streamed", ra);
+
+        DevBuf dk(hk.size() * 2), dv(hv.size() * 2), dsmap(M * 4),
+               dkv(kv_bytes), dres(BLOCKS * 4), dhost(host_bytes);
+        ok = ok && dk.upload(hk.data()) && dv.upload(hv.data()) && dsmap.upload(hsmap.data()) &&
+             dkv.upload(hkv_bw.data()) && dres.upload(hres.data()) && dhost.upload(hhost_bw.data());
+        RadTensor bt[] = { make_3d(dk.ptr, RAD_BF16, M, NK, HD),
+                           make_3d(dv.ptr, RAD_BF16, M, NK, HD),
+                           make_1d(dsmap.ptr, RAD_I32, M),
+                           make_4d(dkv.ptr, c.kdt, SLOTS, NK, BS, row_el),
+                           make_1d(dres.ptr, RAD_I32, BLOCKS),
+                           make_2d(dhost.ptr, RAD_U8, BLOCKS, row_bytes) };
+        RadArgs ba { bt, 6, p, 7, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        ok = ok && launch_bw_ok(bw, c.kname, ba, s) &&
+             dkv.download(hkv_bw.data()) && dhost.download(hhost_bw.data());
+
+        int mismatches = 0;
+        if (!g_dry_run) {
+            for (size_t i = 0; i < kv_bytes; ++i)   if (hkv_ref[i] != hkv_bw[i])     ++mismatches;
+            for (size_t i = 0; i < host_bytes; ++i) if (hhost_ref[i] != hhost_bw[i]) ++mismatches;
+            ok = ok && (mismatches == 0);
+        }
+        char lbl[64];
+        std::snprintf(lbl, sizeof(lbl), "kv_store_streamed_%s_hd%d", c.kdt_s, c.hd);
+        report(lbl, "kv_store_streamed", ok, static_cast<double>(mismatches), 0.0);
+    }
+
+    /* 26a2. HyV4-Flash X-07 rotated-INT8 latent row (`rope_dim=64, head_dim=288, n_head_kv=1`)
+     * for BOTH kv_store and kv_store_streamed (bit-exact vs libref). */
+    {
+        const int64_t M = 4, NK = 1, HD = 288, R = 64, L = 2 * HD - R, BS = 4, BLOCKS = 4, SLOTS = 2;
+        const int64_t row_el = L + 4 * (L / 128) + 2 * R;
+        const int64_t row_bytes = NK * BS * row_el;
+        std::vector<uint16_t> hk(static_cast<size_t>(M * NK * HD)), hv(static_cast<size_t>(M * NK * HD));
+        for (auto& v : hk) v = rad_f32_to_bf16(rand_f32(1.3f));
+        for (auto& v : hv) v = rad_f32_to_bf16(rand_f32(1.3f));
+        std::vector<int32_t> hsmap = { 1, static_cast<int32_t>(BS + 2), static_cast<int32_t>(2 * BS), -1 };
+        std::vector<int32_t> hres  = { 1, -1, 0, -1 };
+        const size_t kv_bytes = static_cast<size_t>(SLOTS * row_bytes);
+        const size_t host_bytes = static_cast<size_t>(BLOCKS * row_bytes);
+        std::vector<uint8_t> hkv_ref(kv_bytes, 0xA5), hkv_bw(kv_bytes, 0xA5);
+        std::vector<uint8_t> hhost_ref(host_bytes, 0x5A), hhost_bw(host_bytes, 0x5A);
+
+        RadParam p[] = { P_I("M", M), P_I("head_dim", HD), P_I("n_head_kv", NK),
+                         P_I("block_size", BS), P_S("kv_dtype", "i8"), P_I("rope_dim", R) };
+        RadTensor rt[] = { make_3d(hk.data(), RAD_BF16, M, NK, HD),
+                           make_3d(hv.data(), RAD_BF16, M, NK, HD),
+                           make_1d(hsmap.data(), RAD_I32, M),
+                           make_4d(hkv_ref.data(), RAD_I8, SLOTS, NK, BS, row_el),
+                           make_1d(hres.data(), RAD_I32, BLOCKS),
+                           make_2d(hhost_ref.data(), RAD_U8, BLOCKS, row_bytes) };
+        RadArgs ra { rt, 6, p, 6, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        bool ok = launch_ref_ok(ref, "kv_store_streamed", ra);
+
+        DevBuf dk(hk.size() * 2), dv(hv.size() * 2), dsmap(M * 4),
+               dkv(kv_bytes), dres(BLOCKS * 4), dhost(host_bytes);
+        ok = ok && dk.upload(hk.data()) && dv.upload(hv.data()) && dsmap.upload(hsmap.data()) &&
+             dkv.upload(hkv_bw.data()) && dres.upload(hres.data()) && dhost.upload(hhost_bw.data());
+        RadTensor bt[] = { make_3d(dk.ptr, RAD_BF16, M, NK, HD),
+                           make_3d(dv.ptr, RAD_BF16, M, NK, HD),
+                           make_1d(dsmap.ptr, RAD_I32, M),
+                           make_4d(dkv.ptr, RAD_I8, SLOTS, NK, BS, row_el),
+                           make_1d(dres.ptr, RAD_I32, BLOCKS),
+                           make_2d(dhost.ptr, RAD_U8, BLOCKS, row_bytes) };
+        RadArgs ba { bt, 6, p, 6, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        ok = ok && launch_bw_ok(bw, "bw_kv_store_streamed", ba, s) &&
+             dkv.download(hkv_bw.data()) && dhost.download(hhost_bw.data());
+
+        int mismatches = 0;
+        if (!g_dry_run) {
+            for (size_t i = 0; i < kv_bytes; ++i)   if (hkv_ref[i] != hkv_bw[i])     ++mismatches;
+            for (size_t i = 0; i < host_bytes; ++i) if (hhost_ref[i] != hhost_bw[i]) ++mismatches;
+            ok = ok && (mismatches == 0);
+        }
+        report("kv_store_streamed_i8_rope64_hyv4flash", "kv_store_streamed", ok, static_cast<double>(mismatches), 0.0);
+
+        /* Also verify non-streamed bw_kv_store with rope_dim=64 (exercises bw_kv_store_i8_row_kernel<false>). */
+        std::vector<uint8_t> hkv_plain_ref(host_bytes, 0xA5), hkv_plain_bw(host_bytes, 0xA5);
+        RadTensor rtp[] = { make_3d(hk.data(), RAD_BF16, M, NK, HD),
+                            make_3d(hv.data(), RAD_BF16, M, NK, HD),
+                            make_1d(hsmap.data(), RAD_I32, M),
+                            make_4d(hkv_plain_ref.data(), RAD_I8, BLOCKS, NK, BS, row_el) };
+        RadArgs rap { rtp, 4, p, 6, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        bool ok_p = launch_ref_ok(ref, "kv_store", rap);
+        DevBuf dkvp(host_bytes);
+        ok_p = ok_p && dkvp.upload(hkv_plain_bw.data());
+        RadTensor btp[] = { make_3d(dk.ptr, RAD_BF16, M, NK, HD),
+                            make_3d(dv.ptr, RAD_BF16, M, NK, HD),
+                            make_1d(dsmap.ptr, RAD_I32, M),
+                            make_4d(dkvp.ptr, RAD_I8, BLOCKS, NK, BS, row_el) };
+        RadArgs bap { btp, 4, p, 6, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        ok_p = ok_p && launch_bw_ok(bw, "bw_kv_store", bap, s) && dkvp.download(hkv_plain_bw.data());
+        int mm_p = 0;
+        if (!g_dry_run) {
+            for (size_t i = 0; i < host_bytes; ++i) if (hkv_plain_ref[i] != hkv_plain_bw[i]) ++mm_p;
+            ok_p = ok_p && (mm_p == 0);
+        }
+        report("kv_store_i8_rope64_hyv4flash", "kv_store", ok_p, static_cast<double>(mm_p), 0.0);
+    }
+
+    /* 26b. kv_store_streamed ABI-52 optional slot_block (t[6]) identity claim:
+     * Tests contiguous, non-contiguous/out-of-order/padded, negative-claim (off==0 absent),
+     * and rows=35 > 32 partial-tail warp-scan fallback (P0-1 regression) across i8 & i6r,
+     * followed by bw_kv_resolve parity check confirming every offset matches in kv_cache. */
+    struct SlotBlockCase {
+        const char*          tag;
+        bool                 is_rot;
+        std::vector<int32_t> smap;
+        std::vector<int32_t> exp_res;
+        std::vector<int32_t> exp_sblk;
+    };
+    std::vector<int32_t> smap_wide35(35, -1);
+    smap_wide35[0]  = 2; /* off=2 of blk 0 */
+    smap_wide35[1]  = 1; /* off=1 of blk 0 */
+    smap_wide35[33] = 3; /* off=3 of blk 0 */
+    smap_wide35[34] = 0; /* off=0 of blk 0 in partial tail (> 32)! */
+    const SlotBlockCase kSbCases[] = {
+        { "i8_contig",       false, { 0, 1, 4, 8, -1 },          { 0, 1, -1, -1 }, { 0, 1 } },
+        { "i6r_contig",      true,  { 0, 1, 4, 8, -1 },          { 0, 1, -1, -1 }, { 0, 1 } },
+        { "i8_reversed",     false, { 1, 0 },                    { 0, -1, -1, -1 }, { 0, -1 } },
+        { "i6r_permuted",    true,  { -1, 3, 1, 0, 2, 5, 4 },    { 0, 1, -1, -1 }, { 0, 1 } },
+        { "i8_neg_no_off0",  false, { 1, 5 },                    { -1, -1, -1, -1 }, { -1, -1 } },
+        { "i6r_wide35_tail", true,  smap_wide35,                 { 0, -1, -1, -1 }, { 0, -1 } },
+    };
+    for (const auto& sc : kSbCases) {
+        const uint32_t kdt = sc.is_rot ? RAD_I6R : RAD_I8;
+        const char* kdt_s  = sc.is_rot ? "i6r" : "i8";
+        const char* kname  = sc.is_rot ? "bw_kv_store_streamed_rot" : "bw_kv_store_streamed";
+        const int64_t M = static_cast<int64_t>(sc.smap.size());
+        const int64_t NK = 2, HD = 256, BS = 4, BLOCKS = 4, SLOTS = 2;
+        const int64_t row_el = sc.is_rot ? rad_kvr_row_bytes(HD, 6) : (2 * HD + 4);
+        const int64_t row_bytes = NK * BS * row_el;
+        std::vector<uint16_t> hk(static_cast<size_t>(M * NK * HD)), hv(static_cast<size_t>(M * NK * HD));
+        for (auto& v : hk) v = rad_f32_to_bf16(rand_f32(1.2f));
+        for (auto& v : hv) v = rad_f32_to_bf16(rand_f32(1.2f));
+        std::vector<int32_t> hres_ref = sc.exp_res;
+        std::vector<int32_t> hres_bw(BLOCKS, -1);
+        std::vector<int32_t> hsblk_bw(SLOTS, -1);
+        const size_t kv_bytes   = static_cast<size_t>(SLOTS * row_bytes);
+        const size_t host_bytes = static_cast<size_t>(BLOCKS * row_bytes);
+        std::vector<uint8_t> hkv_ref(kv_bytes, 0xCC), hkv_bw(kv_bytes, 0xCC);
+        std::vector<uint8_t> hhost_ref(host_bytes, 0x33), hhost_bw(host_bytes, 0x33);
+
+        RadParam p[] = { P_I("M", M), P_I("head_dim", HD), P_I("n_head_kv", NK),
+                         P_I("block_size", BS), P_S("kv_dtype", kdt_s) };
+        RadTensor rt[] = { make_3d(hk.data(), RAD_BF16, M, NK, HD),
+                           make_3d(hv.data(), RAD_BF16, M, NK, HD),
+                           make_1d(const_cast<int32_t*>(sc.smap.data()), RAD_I32, M),
+                           make_4d(hkv_ref.data(), kdt, SLOTS, NK, BS, row_el),
+                           make_1d(hres_ref.data(), RAD_I32, BLOCKS),
+                           make_2d(hhost_ref.data(), RAD_U8, BLOCKS, row_bytes) };
+        RadArgs ra { rt, 6, p, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        bool ok = launch_ref_ok(ref, "kv_store_streamed", ra);
+
+        DevBuf dk(hk.size() * 2), dv(hv.size() * 2), dsmap(M * 4),
+               dkv(kv_bytes), dres(BLOCKS * 4), dhost(host_bytes), dsblk(SLOTS * 4);
+        ok = ok && dk.upload(hk.data()) && dv.upload(hv.data()) && dsmap.upload(sc.smap.data()) &&
+             dkv.upload(hkv_bw.data()) && dres.upload(hres_bw.data()) &&
+             dhost.upload(hhost_bw.data()) && dsblk.upload(hsblk_bw.data());
+        RadTensor bt[] = { make_3d(dk.ptr, RAD_BF16, M, NK, HD),
+                           make_3d(dv.ptr, RAD_BF16, M, NK, HD),
+                           make_1d(dsmap.ptr, RAD_I32, M),
+                           make_4d(dkv.ptr, kdt, SLOTS, NK, BS, row_el),
+                           make_1d(dres.ptr, RAD_I32, BLOCKS),
+                           make_2d(dhost.ptr, RAD_U8, BLOCKS, row_bytes),
+                           make_1d(dsblk.ptr, RAD_I32, SLOTS) };
+        RadArgs ba { bt, 7, p, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        ok = ok && launch_bw_ok(bw, kname, ba, s) &&
+             dkv.download(hkv_bw.data()) && dhost.download(hhost_bw.data()) &&
+             dres.download(hres_bw.data()) && dsblk.download(hsblk_bw.data());
+
+        int mismatches = 0;
+        if (!g_dry_run) {
+            for (int64_t i = 0; i < BLOCKS; ++i) if (hres_bw[i] != sc.exp_res[i]) ++mismatches;
+            for (int64_t i = 0; i < SLOTS; ++i)  if (hsblk_bw[i] != sc.exp_sblk[i]) ++mismatches;
+            for (size_t i = 0; i < kv_bytes; ++i)   if (hkv_ref[i] != hkv_bw[i])     ++mismatches;
+            for (size_t i = 0; i < host_bytes; ++i) if (hhost_ref[i] != hhost_bw[i]) ++mismatches;
+            ok = ok && (mismatches == 0);
+        }
+        char lbl[80];
+        std::snprintf(lbl, sizeof(lbl), "kv_store_streamed_slot_block_%s", sc.tag);
+        report(lbl, "kv_store_streamed", ok, static_cast<double>(mismatches), 0.0);
+    }
+
+    /* 26b2. Qwen4/Flash-Next QsaIndexer::op_qprep regression (P0-2): wider rank-2 projection
+     * k = [T, (nk + 1) * hd] with n_head = 0 must be accepted and use stride[0] = (nk + 1) * hd! */
+    {
+        const int64_t M = 3, NK = 4, HD = 128, ROT = 64, WIDE_COLS = (NK + 1) * HD;
+        std::vector<uint16_t> hk(static_cast<size_t>(M * WIDE_COLS));
+        for (auto& v : hk) v = rad_f32_to_bf16(rand_f32(1.0f));
+        std::vector<float> hkw(HD, 1.0f), hcs(static_cast<size_t>(8 * ROT), 0.0f);
+        for (int p = 0; p < 8; ++p)
+            for (int j = 0; j < ROT / 2; ++j) {
+                const double ang = double(p) * std::pow(10000.0, -2.0 * double(j) / double(ROT));
+                hcs[static_cast<size_t>(p * ROT + j)]           = static_cast<float>(std::cos(ang));
+                hcs[static_cast<size_t>(p * ROT + ROT / 2 + j)] = static_cast<float>(std::sin(ang));
+            }
+        std::vector<int32_t> hpos = { 0, 2, 5 };
+        std::vector<uint16_t> hko_ref(static_cast<size_t>(M * NK * HD), 0), hko_bw(hko_ref.size(), 0);
+        for (int64_t r = 0; r < M; ++r) {
+            const int64_t p = hpos[r];
+            for (int64_t kh = 0; kh < NK; ++kh) {
+                float ss = 0.0f;
+                const int64_t kb = r * WIDE_COLS + kh * HD;
+                for (int64_t d = 0; d < HD; ++d) { const float x = rad_bf16_to_f32(hk[kb + d]); ss += x * x; }
+                const float inv = 1.0f / std::sqrt(ss / float(HD) + 1e-6f);
+                std::vector<float> tmp(HD);
+                for (int64_t d = 0; d < HD; ++d)
+                    tmp[d] = rad_bf16_to_f32(rad_f32_to_bf16(rad_bf16_to_f32(hk[kb + d]) * inv * (hkw[d] + 1.0f)));
+                for (int64_t j = 0; j < ROT / 2; ++j) {
+                    const float c = hcs[p * ROT + j], sn = hcs[p * ROT + ROT / 2 + j];
+                    const float x0 = tmp[j], x1 = tmp[j + ROT / 2];
+                    tmp[j] = x0 * c - x1 * sn;
+                    tmp[j + ROT / 2] = x0 * sn + x1 * c;
+                }
+                for (int64_t d = 0; d < HD; ++d) hko_ref[(r * NK + kh) * HD + d] = rad_f32_to_bf16(tmp[d]);
+            }
+        }
+        DevBuf dk(hk.size() * 2), dcs(hcs.size() * 4), dpos(M * 4), dkw(HD * 4), dko(hko_bw.size() * 2);
+        bool ok = dk.upload(hk.data()) && dcs.upload(hcs.data()) && dpos.upload(hpos.data()) && dkw.upload(hkw.data());
+        RadTensor empty {};
+        RadParam pq[] = { P_I("M", M), P_I("head_dim", HD), P_I("n_head", 0), P_I("n_head_kv", NK),
+                          P_I("rot", ROT), P_S("q_dtype", "bf16"), P_F("eps", 1e-6), P_F("wadd", 1.0),
+                          P_I("cs_f32", 1), P_I("pos_i64", 0) };
+        RadTensor bt[9] = { empty, make_2d(dk.ptr, RAD_BF16, M, WIDE_COLS),
+                            make_2d(dcs.ptr, RAD_F32, 8, ROT), make_1d(dpos.ptr, RAD_I32, M),
+                            empty, make_1d(dkw.ptr, RAD_F32, HD), empty,
+                            make_2d(dko.ptr, RAD_BF16, M, NK * HD), empty };
+        RadArgs ba { bt, 9, pq, 10, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        ok = ok && launch_bw_ok(bw, "bw_qk_norm_rope_gate", ba, s) && dko.download(hko_bw.data());
+        double worst = 0.0;
+        if (!g_dry_run) {
+            worst = bf16_ulp_check(hko_ref, hko_bw, 2.0, 2e-4);
+            ok = ok && (worst <= 1.0);
+        }
+        report("qk_norm_rope_gate_wider_rank2_qsa", "qk_norm_rope_gate", ok, worst, 1.0);
+    }
+
+    /* 26c. Fused qk_norm_rope_gate_kv_store_streamed (bf16/fp8/i8/i4r/i6r; q_dtype=bf16/f16/f32;
+     * HD=32/128/256/512; +4B misaligned base on HD=512 split launch; non-contiguous slot_block).
+     * Verifies BOTH hhost_bw (ALL valid rows, resident & non-resident) AND hkv_bw vs libref! */
+    struct FusedStreamCfg {
+        const char* kdt_s;
+        uint32_t    kdt;
+        const char* qdt_s;
+        uint32_t    qdt;
+        const char* kname;
+        int         hd;
+        int         rot;
+        bool        use_sblk;
+        bool        permuted_smap;
+        bool        misalign4;
+    };
+    const FusedStreamCfg kFusedCfgs[] = {
+        { "bf16",     RAD_BF16,   "bf16", RAD_BF16, "bw_qk_norm_rope_gate_kv_store_streamed",     256, 64,  false, false, false },
+        { "fp8_e4m3", RAD_F8E4M3, "bf16", RAD_BF16, "bw_qk_norm_rope_gate_kv_store_streamed",     256, 64,  false, false, false },
+        { "i8",       RAD_I8,     "bf16", RAD_BF16, "bw_qk_norm_rope_gate_kv_store_streamed",     256, 64,  false, false, false },
+        { "i8",       RAD_I8,     "f16",  RAD_F16,  "bw_qk_norm_rope_gate_kv_store_streamed",     128, 64,  true,  true,  false },
+        { "i8",       RAD_I8,     "f32",  RAD_F32,  "bw_qk_norm_rope_gate_kv_store_streamed",     128, 64,  false, false, false },
+        { "i4r",      RAD_I4R,    "bf16", RAD_BF16, "bw_qk_norm_rope_gate_kv_store_streamed_rot", 32,  16,  false, false, false },
+        { "i4r",      RAD_I4R,    "bf16", RAD_BF16, "bw_qk_norm_rope_gate_kv_store_streamed_rot", 256, 64,  false, false, false },
+        { "i6r",      RAD_I6R,    "bf16", RAD_BF16, "bw_qk_norm_rope_gate_kv_store_streamed_rot", 32,  16,  false, false, false },
+        { "i6r",      RAD_I6R,    "bf16", RAD_BF16, "bw_qk_norm_rope_gate_kv_store_streamed_rot", 256, 64,  true,  true,  false },
+        { "i6r",      RAD_I6R,    "bf16", RAD_BF16, "bw_qk_norm_rope_gate_kv_store_streamed_rot", 512, 128, false, false, true  },
+    };
+    auto f32_to_q = [](uint32_t qdt, float x, uint8_t* dst, size_t idx) {
+        if (qdt == RAD_BF16) {
+            const uint16_t u = rad_f32_to_bf16(x);
+            std::memcpy(dst + idx * 2, &u, 2);
+        } else if (qdt == RAD_F16) {
+            const uint16_t u = rad_f32_to_f16(x);
+            std::memcpy(dst + idx * 2, &u, 2);
+        } else {
+            std::memcpy(dst + idx * 4, &x, 4);
+        }
+    };
+    auto q_to_f32 = [](uint32_t qdt, const uint8_t* src, size_t idx) -> float {
+        if (qdt == RAD_BF16) {
+            uint16_t u = 0; std::memcpy(&u, src + idx * 2, 2);
+            return rad_bf16_to_f32(u);
+        } else if (qdt == RAD_F16) {
+            uint16_t u = 0; std::memcpy(&u, src + idx * 2, 2);
+            return rad_f16_to_f32(u);
+        } else {
+            float f = 0.0f; std::memcpy(&f, src + idx * 4, 4);
+            return f;
+        }
+    };
+    for (const auto& fc : kFusedCfgs) {
+        const int64_t M = fc.permuted_smap ? 4 : 3;
+        const int64_t NH = 4, NK = 2, HD = fc.hd, ROT = fc.rot, BS = 4, BLOCKS = 4, SLOTS = 2;
+        const int rbits = rad_kvr_bits(fc.kdt);
+        const int64_t row_el = (rbits != 0) ? rad_kvr_row_bytes(HD, rbits)
+                             : (fc.kdt == RAD_I8 ? (2 * HD + 4) : (2 * HD));
+        const int64_t elem_b = (fc.kdt == RAD_BF16) ? 2 : 1;
+        const int64_t row_bytes = NK * BS * row_el * elem_b;
+        const size_t q_eb = static_cast<size_t>(rad_dtype_bytes(fc.qdt, 1));
+
+        std::vector<uint8_t> hqg(static_cast<size_t>(M * NH * 2 * HD) * q_eb),
+                             hk(static_cast<size_t>(M * NK * HD) * q_eb),
+                             hv(static_cast<size_t>(M * NK * HD) * q_eb);
+        std::vector<uint16_t> hv_bf16(static_cast<size_t>(M * NK * HD));
+        std::vector<float> hqw(HD), hkw(HD), hcs(static_cast<size_t>(16 * ROT));
+        for (size_t i = 0; i < static_cast<size_t>(M * NH * 2 * HD); ++i)
+            f32_to_q(fc.qdt, rand_f32(1.1f), hqg.data(), i);
+        for (size_t i = 0; i < static_cast<size_t>(M * NK * HD); ++i)
+            f32_to_q(fc.qdt, rand_f32(1.1f), hk.data(), i);
+        for (size_t i = 0; i < static_cast<size_t>(M * NK * HD); ++i) {
+            const float vf = rand_f32(1.1f);
+            f32_to_q(fc.qdt, vf, hv.data(), i);
+            hv_bf16[i] = rad_f32_to_bf16(q_to_f32(fc.qdt, hv.data(), i));
+        }
+        for (auto& v : hqw) v = 0.8f + rand_f32(0.3f);
+        for (auto& v : hkw) v = 0.8f + rand_f32(0.3f);
+        for (int p = 0; p < 16; ++p) {
+            for (int j = 0; j < ROT / 2; ++j) {
+                const double ang = double(p) * std::pow(10000.0, -2.0 * double(j) / double(ROT));
+                hcs[static_cast<size_t>(p * ROT + j)]           = static_cast<float>(std::cos(ang));
+                hcs[static_cast<size_t>(p * ROT + ROT / 2 + j)] = static_cast<float>(std::sin(ang));
+            }
+        }
+        std::vector<int32_t> hpos  = fc.permuted_smap ? std::vector<int32_t>{ 2, 5, 0, 11 }
+                                                      : std::vector<int32_t>{ 0, 5, 11 };
+        std::vector<int32_t> hsmap    = fc.use_sblk
+            ? (fc.permuted_smap ? std::vector<int32_t>{ -1, 2, 0, 1 }
+                                : std::vector<int32_t>{ 0, 1, static_cast<int32_t>(2 * BS) })
+            : std::vector<int32_t>{ 1, static_cast<int32_t>(BS + 1), static_cast<int32_t>(2 * BS + 2) };
+        std::vector<int32_t> hres_ref = fc.use_sblk ? std::vector<int32_t>{ 0, -1, -1, -1 }
+                                                    : std::vector<int32_t>{ 1, -1, 0, -1 };
+        std::vector<int32_t> hres_bw  = fc.use_sblk ? std::vector<int32_t>{ -1, -1, -1, -1 }
+                                                    : hres_ref;
+        std::vector<int32_t> hsblk_bw = { -1, -1 };
+
+        std::vector<float> hqo_ref(static_cast<size_t>(M * NH * HD), 0.0f),
+                           hko_ref(static_cast<size_t>(M * NK * HD), 0.0f),
+                           hgo_ref(static_cast<size_t>(M * NH * HD), 0.0f);
+        std::vector<uint16_t> hko_ref_bf16(static_cast<size_t>(M * NK * HD), 0);
+        std::vector<uint8_t>  hqo_bw(static_cast<size_t>(M * NH * HD) * q_eb, 0),
+                              hko_bw(static_cast<size_t>(M * NK * HD) * q_eb, 0),
+                              hgo_bw(static_cast<size_t>(M * NH * HD) * q_eb, 0);
+        auto round_q = [&](float x) -> float {
+            if (fc.qdt == RAD_BF16) return rad_bf16_to_f32(rad_f32_to_bf16(x));
+            if (fc.qdt == RAD_F16)  return rad_f16_to_f32(rad_f32_to_f16(x));
+            return x;
+        };
+        for (int64_t r = 0; r < M; ++r) {
+            const int64_t p = hpos[r];
+            for (int64_t qh = 0; qh < NH; ++qh) {
+                float ss = 0.0f;
+                const int64_t qb = (r * NH + qh) * 2 * HD;
+                for (int64_t d = 0; d < HD; ++d) {
+                    const float x = q_to_f32(fc.qdt, hqg.data(), static_cast<size_t>(qb + d));
+                    ss += x * x;
+                }
+                const float inv = 1.0f / std::sqrt(ss / float(HD) + 1e-6f);
+                std::vector<float> tmp(HD);
+                for (int64_t d = 0; d < HD; ++d)
+                    tmp[d] = round_q(q_to_f32(fc.qdt, hqg.data(), static_cast<size_t>(qb + d)) * inv * (hqw[d] + 1.0f));
+                for (int64_t j = 0; j < ROT / 2; ++j) {
+                    const float c = hcs[p * ROT + j], sn = hcs[p * ROT + ROT / 2 + j];
+                    const float x0 = tmp[j], x1 = tmp[j + ROT / 2];
+                    tmp[j] = x0 * c - x1 * sn;
+                    tmp[j + ROT / 2] = x0 * sn + x1 * c;
+                }
+                for (int64_t d = 0; d < HD; ++d) {
+                    hqo_ref[(r * NH + qh) * HD + d] = round_q(tmp[d]);
+                    hgo_ref[(r * NH + qh) * HD + d] = q_to_f32(fc.qdt, hqg.data(), static_cast<size_t>(qb + HD + d));
+                }
+            }
+            for (int64_t kh = 0; kh < NK; ++kh) {
+                float ss = 0.0f;
+                const int64_t kb = (r * NK + kh) * HD;
+                for (int64_t d = 0; d < HD; ++d) {
+                    const float x = q_to_f32(fc.qdt, hk.data(), static_cast<size_t>(kb + d));
+                    ss += x * x;
+                }
+                const float inv = 1.0f / std::sqrt(ss / float(HD) + 1e-6f);
+                std::vector<float> tmp(HD);
+                for (int64_t d = 0; d < HD; ++d)
+                    tmp[d] = round_q(q_to_f32(fc.qdt, hk.data(), static_cast<size_t>(kb + d)) * inv * (hkw[d] + 1.0f));
+                for (int64_t j = 0; j < ROT / 2; ++j) {
+                    const float c = hcs[p * ROT + j], sn = hcs[p * ROT + ROT / 2 + j];
+                    const float x0 = tmp[j], x1 = tmp[j + ROT / 2];
+                    tmp[j] = x0 * c - x1 * sn;
+                    tmp[j + ROT / 2] = x0 * sn + x1 * c;
+                }
+                for (int64_t d = 0; d < HD; ++d) {
+                    const float kf = round_q(tmp[d]);
+                    hko_ref[kb + d] = kf;
+                    hko_ref_bf16[kb + d] = rad_f32_to_bf16(kf);
+                }
+            }
+        }
+
+        const size_t kv_bytes   = static_cast<size_t>(SLOTS * row_bytes);
+        const size_t host_bytes = static_cast<size_t>(BLOCKS * row_bytes);
+        const size_t pad4 = fc.misalign4 ? 4u : 0u;
+        std::vector<uint8_t> hkv_ref(kv_bytes, 0xA5), hkv_bw(kv_bytes + pad4, 0xA5);
+        std::vector<uint8_t> hhost_ref(host_bytes, 0x5A), hhost_bw(host_bytes + pad4, 0x5A);
+        RadParam pkv[] = { P_I("M", M), P_I("head_dim", HD), P_I("n_head_kv", NK),
+                           P_I("block_size", BS), P_S("kv_dtype", fc.kdt_s) };
+        RadTensor rtkv[] = { make_3d(hko_ref_bf16.data(), RAD_BF16, M, NK, HD),
+                             make_3d(hv_bf16.data(), RAD_BF16, M, NK, HD),
+                             make_1d(hsmap.data(), RAD_I32, M),
+                             make_4d(hkv_ref.data(), fc.kdt, SLOTS, NK, BS, row_el),
+                             make_1d(hres_ref.data(), RAD_I32, BLOCKS),
+                             make_2d(hhost_ref.data(), RAD_U8, BLOCKS, row_bytes) };
+        RadArgs rakv { rtkv, 6, pkv, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        bool ok = launch_ref_ok(ref, "kv_store_streamed", rakv);
+
+        DevBuf dqg(hqg.size()), dk(hk.size()), dcs(hcs.size() * 4), dpos(M * 4),
+               dqw(HD * 4), dkw(HD * 4), dqo(hqo_bw.size()), dko(hko_bw.size()),
+               dgo(hgo_bw.size()), dv(hv.size()), dsmap(M * 4),
+               dkv(kv_bytes + pad4), dres(BLOCKS * 4), dhost(host_bytes + pad4), dsblk(SLOTS * 4);
+        ok = ok && dqg.upload(hqg.data()) && dk.upload(hk.data()) && dcs.upload(hcs.data()) &&
+             dpos.upload(hpos.data()) && dqw.upload(hqw.data()) && dkw.upload(hkw.data()) &&
+             dv.upload(hv.data()) && dsmap.upload(hsmap.data()) &&
+             dkv.upload(hkv_bw.data()) && dres.upload(hres_bw.data()) &&
+             dhost.upload(hhost_bw.data()) && dsblk.upload(hsblk_bw.data());
+        void* const kv_ptr   = static_cast<uint8_t*>(dkv.ptr) + pad4;
+        void* const host_ptr = static_cast<uint8_t*>(dhost.ptr) + pad4;
+        RadParam pf[] = { P_I("M", M), P_I("head_dim", HD), P_I("n_head", NH), P_I("n_head_kv", NK),
+                          P_I("rot", ROT), P_S("q_dtype", fc.qdt_s), P_F("eps", 1e-6), P_F("wadd", 1.0),
+                          P_I("cs_f32", 1), P_I("pos_i64", 0), P_I("block_size", BS), P_S("kv_dtype", fc.kdt_s) };
+        RadTensor bt[15] = { make_2d(dqg.ptr, fc.qdt, M, NH * 2 * HD),
+                             make_2d(dk.ptr, fc.qdt, M, NK * HD),
+                             make_2d(dcs.ptr, RAD_F32, 16, ROT),
+                             make_1d(dpos.ptr, RAD_I32, M),
+                             make_1d(dqw.ptr, RAD_F32, HD),
+                             make_1d(dkw.ptr, RAD_F32, HD),
+                             make_2d(dqo.ptr, fc.qdt, M, NH * HD),
+                             make_2d(dko.ptr, fc.qdt, M, NK * HD),
+                             make_2d(dgo.ptr, fc.qdt, M, NH * HD),
+                             make_3d(dv.ptr, fc.qdt, M, NK, HD),
+                             make_1d(dsmap.ptr, RAD_I32, M),
+                             make_4d(kv_ptr, fc.kdt, SLOTS, NK, BS, row_el),
+                             make_1d(dres.ptr, RAD_I32, BLOCKS),
+                             make_2d(host_ptr, RAD_U8, BLOCKS, row_bytes),
+                             make_1d(dsblk.ptr, RAD_I32, SLOTS) };
+        RadArgs ba { bt, fc.use_sblk ? 15 : 14, pf, 12, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        ok = ok && launch_bw_ok(bw, fc.kname, ba, s) &&
+             dqo.download(hqo_bw.data()) && dko.download(hko_bw.data()) && dgo.download(hgo_bw.data()) &&
+             dkv.download(hkv_bw.data()) && dhost.download(hhost_bw.data()) &&
+             dres.download(hres_bw.data()) && dsblk.download(hsblk_bw.data());
+
+        double worst = 0.0;
+        if (!g_dry_run) {
+            std::vector<float> hqo_f(hqo_ref.size()), hko_f(hko_ref.size()), hgo_f(hgo_ref.size());
+            for (size_t i = 0; i < hqo_f.size(); ++i) hqo_f[i] = q_to_f32(fc.qdt, hqo_bw.data(), i);
+            for (size_t i = 0; i < hko_f.size(); ++i) hko_f[i] = q_to_f32(fc.qdt, hko_bw.data(), i);
+            for (size_t i = 0; i < hgo_f.size(); ++i) hgo_f[i] = q_to_f32(fc.qdt, hgo_bw.data(), i);
+            worst = std::max(worst, f32_rel_check(hqo_ref, hqo_f, 2e-2, 5e-3));
+            worst = std::max(worst, f32_rel_check(hko_ref, hko_f, 2e-2, 5e-3));
+            worst = std::max(worst, f32_rel_check(hgo_ref, hgo_f, 0.0, 0.0));
+            if (fc.use_sblk) {
+                if (hres_bw[0] != 0 || hres_bw[1] != -1 || hres_bw[2] != -1 || hsblk_bw[0] != 0 || hsblk_bw[1] != -1)
+                    worst = 99.0;
+            }
+            const uint8_t* const hb = hhost_bw.data() + pad4;
+            const uint8_t* const kb = hkv_bw.data() + pad4;
+            /* Compare ALL written host mirror rows (resident AND non-resident!) vs libref oracle
+             * across EVERY dtype (bf16, fp8_e4m3, i8, i4r, i6r), and verify resident kv_cache
+             * bytes match host mirror identically! */
+            for (int64_t r = 0; r < M; ++r) {
+                const int64_t sl = hsmap[r];
+                if (sl < 0) continue;
+                const int64_t blk = sl / BS, boff = sl % BS;
+                const int32_t rs = hres_ref[blk];
+                for (int64_t kh = 0; kh < NK; ++kh) {
+                    const size_t ho = static_cast<size_t>(blk * row_bytes + (kh * BS + boff) * row_el * elem_b);
+                    std::vector<float> dr(HD), db(HD);
+                    if (rbits != 0) {
+                        rad_kvr_get(hhost_ref.data() + ho, HD, rbits, 0, dr.data());
+                        rad_kvr_get(hb + ho, HD, rbits, 0, db.data());
+                        worst = std::max(worst, f32_rel_check(dr, db, 5e-2, 2e-2));
+                        rad_kvr_get(hhost_ref.data() + ho, HD, rbits, 1, dr.data());
+                        rad_kvr_get(hb + ho, HD, rbits, 1, db.data());
+                        worst = std::max(worst, f32_rel_check(dr, db, 1e-4, 1e-4));
+                    } else if (fc.kdt == RAD_I8) {
+                        uint16_t sk_r, sv_r, sk_b, sv_b;
+                        std::memcpy(&sk_r, hhost_ref.data() + ho + 2 * HD, 2);
+                        std::memcpy(&sv_r, hhost_ref.data() + ho + 2 * HD + 2, 2);
+                        std::memcpy(&sk_b, hb + ho + 2 * HD, 2);
+                        std::memcpy(&sv_b, hb + ho + 2 * HD + 2, 2);
+                        const float fsk_r = rad_f16_to_f32(sk_r), fsv_r = rad_f16_to_f32(sv_r);
+                        const float fsk_b = rad_f16_to_f32(sk_b), fsv_b = rad_f16_to_f32(sv_b);
+                        for (int64_t d = 0; d < HD; ++d) {
+                            dr[d] = static_cast<float>(static_cast<int8_t>(hhost_ref[ho + d])) * fsk_r;
+                            db[d] = static_cast<float>(static_cast<int8_t>(hb[ho + d])) * fsk_b;
+                        }
+                        worst = std::max(worst, f32_rel_check(dr, db, 5e-2, 2e-2));
+                        for (int64_t d = 0; d < HD; ++d) {
+                            dr[d] = static_cast<float>(static_cast<int8_t>(hhost_ref[ho + HD + d])) * fsv_r;
+                            db[d] = static_cast<float>(static_cast<int8_t>(hb[ho + HD + d])) * fsv_b;
+                        }
+                        worst = std::max(worst, f32_rel_check(dr, db, 2e-2, 1e-2));
+                    } else if (fc.kdt == RAD_BF16) {
+                        for (int64_t d = 0; d < HD; ++d) {
+                            uint16_t ur, ub;
+                            std::memcpy(&ur, hhost_ref.data() + ho + 2 * d, 2);
+                            std::memcpy(&ub, hb + ho + 2 * d, 2);
+                            dr[d] = rad_bf16_to_f32(ur);
+                            db[d] = rad_bf16_to_f32(ub);
+                        }
+                        worst = std::max(worst, f32_rel_check(dr, db, 2e-2, 5e-3));
+                        for (int64_t d = 0; d < HD; ++d) {
+                            uint16_t ur, ub;
+                            std::memcpy(&ur, hhost_ref.data() + ho + 2 * (HD + d), 2);
+                            std::memcpy(&ub, hb + ho + 2 * (HD + d), 2);
+                            dr[d] = rad_bf16_to_f32(ur);
+                            db[d] = rad_bf16_to_f32(ub);
+                        }
+                        worst = std::max(worst, f32_rel_check(dr, db, 1e-4, 1e-4));
+                    } else if (fc.kdt == RAD_F8E4M3) {
+                        for (int64_t d = 0; d < HD; ++d) {
+                            dr[d] = rad_fp8e4m3_to_f32(hhost_ref[ho + d]);
+                            db[d] = rad_fp8e4m3_to_f32(hb[ho + d]);
+                        }
+                        worst = std::max(worst, f32_rel_check(dr, db, 1.5e-1, 5e-2));
+                        for (int64_t d = 0; d < HD; ++d) {
+                            dr[d] = rad_fp8e4m3_to_f32(hhost_ref[ho + HD + d]);
+                            db[d] = rad_fp8e4m3_to_f32(hb[ho + HD + d]);
+                        }
+                        worst = std::max(worst, f32_rel_check(dr, db, 1e-4, 1e-4));
+                    }
+                    if (rs >= 0) {
+                        const size_t co = static_cast<size_t>(rs * row_bytes + (kh * BS + boff) * row_el * elem_b);
+                        if (std::memcmp(hb + ho, kb + co, static_cast<size_t>(row_el * elem_b)) != 0)
+                            worst = 99.0;
+                    }
+                }
+            }
+            if (fc.use_sblk) {
+                /* Slot 1 was never claimed or written -> must still be 0xA5 sentinel! */
+                for (int64_t b = 0; b < row_bytes; ++b)
+                    if (kb[static_cast<size_t>(row_bytes + b)] != 0xA5) worst = 99.0;
+            }
+            ok = ok && (worst <= 1.0);
+        }
+        char lbl[96];
+        std::snprintf(lbl, sizeof(lbl), "qk_norm_rope_gate_kv_store_streamed_%s_%s_hd%d%s%s",
+                      fc.qdt_s, fc.kdt_s, fc.hd, fc.use_sblk ? "_sb" : "", fc.misalign4 ? "_p4" : "");
+        report(lbl, "qk_norm_rope_gate_kv_store_streamed", ok, worst, 1.0);
+    }
+
+    /* 26d. kv_resolve vs libref oracle: cold misses, identity, duplicates, all-hit heat,
+     * CLOCK second-chance eviction, ring overflow relaxation, 16B/4B/1B copy tiers,
+     * ecache==0, Step-3 Branch-2 (claims > 8192 && claims <= slots), wrapping i32 epochs,
+     * and real pinned zero-copy PCIe cudaHostAllocMapped round-trip. */
+    struct ResolveStep {
+        const char*          name;
+        int64_t              M;
+        int64_t              pitch;
+        std::vector<int32_t> sel;
+        std::vector<int32_t> nsel;
+    };
+    auto run_resolve_seq = [&](const char* suite, int64_t blocks, int64_t slots, int64_t bbytes,
+                               const std::vector<ResolveStep>& steps,
+                               int32_t init_epoch = 0, bool use_mapped_host = false) {
+        std::vector<int32_t> res_r(blocks, -1), res_b(blocks, -1);
+        std::vector<int32_t> sb_r(slots, -1),   sb_b(slots, -1);
+        std::vector<int32_t> st_r(slots * 2, 0), st_b(slots * 2, 0);
+        alignas(8) int32_t ctl_r[16] = {0}, ctl_b[16] = {0};
+        ctl_r[0] = init_epoch;
+        ctl_b[0] = init_epoch;
+        std::vector<uint8_t> host(static_cast<size_t>(blocks * bbytes));
+        for (size_t i = 0; i < host.size(); ++i)
+            host[i] = static_cast<uint8_t>((i * 131u + 17u) ^ (i >> 8));
+        std::vector<uint8_t> pool_r(static_cast<size_t>(slots * bbytes), 0xE7),
+                             pool_b(static_cast<size_t>(slots * bbytes), 0xE7);
+
+        const RadKernelInfo* k_res = bw.find_kernel("bw_kv_resolve");
+        bool init_ok = (k_res != nullptr && k_res->scratch != nullptr);
+        DevBuf dres(blocks * 4), dsb(slots * 4), dst(slots * 2 * 4), dctl(16 * 4), dpool(pool_b.size());
+        DevBuf dhost_dev(use_mapped_host ? 64 : host.size());
+        void*  host_mapped_ptr = nullptr;
+        void*  host_dev_ptr    = dhost_dev.ptr;
+        (void)host_mapped_ptr;
+#if defined(RAD_HAVE_CUDA) && RAD_HAVE_CUDA
+        if (use_mapped_host && !g_dry_run) {
+            if (cudaHostAlloc(&host_mapped_ptr, host.size(), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+                cudaHostGetDevicePointer(&host_dev_ptr, host_mapped_ptr, 0) == cudaSuccess) {
+                std::memcpy(host_mapped_ptr, host.data(), host.size());
+            } else {
+                init_ok = false;
+            }
+        }
+#endif
+        init_ok = init_ok && dres.upload(res_b.data()) && dsb.upload(sb_b.data()) &&
+                  dst.upload(st_b.data()) && dctl.upload(ctl_b) && dpool.upload(pool_b.data());
+        if (!use_mapped_host) init_ok = init_ok && dhost_dev.upload(host.data());
+
+        for (const auto& step : steps) {
+            std::vector<int32_t> sel_r = step.sel, sel_b = step.sel;
+            RadParam pr[] = { P_I("M", step.M), P_I("blocks", blocks), P_I("slots", slots),
+                              P_I("sel_pitch", step.pitch), P_I("block_bytes", bbytes) };
+            RadTensor rt[] = { make_2d(sel_r.data(), RAD_I32, step.M, step.pitch),
+                               make_1d(const_cast<int32_t*>(step.nsel.data()), RAD_I32, step.M),
+                               make_1d(res_r.data(), RAD_I32, blocks),
+                               make_1d(sb_r.data(), RAD_I32, slots),
+                               make_2d(st_r.data(), RAD_I32, slots, 2),
+                               make_1d(ctl_r, RAD_I32, 16),
+                               make_2d(host.data(), RAD_U8, blocks, bbytes),
+                               make_2d(pool_r.data(), RAD_U8, slots, bbytes) };
+            RadArgs ra { rt, 8, pr, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            bool ok = init_ok && launch_ref_ok(ref, "kv_resolve", ra);
+
+            const int64_t scratch_need = k_res ? k_res->scratch(&ra) : 0;
+            if (!g_dry_run) ok = ok && (scratch_need >= slots * 8);
+            DevBuf dsel(sel_b.size() * 4), dnsel(step.nsel.size() * 4),
+                   dscratch(static_cast<size_t>(std::max<int64_t>(scratch_need, 64)));
+            ok = ok && dsel.upload(sel_b.data()) && dnsel.upload(step.nsel.data());
+            RadTensor bt[] = { make_2d(dsel.ptr, RAD_I32, step.M, step.pitch),
+                               make_1d(dnsel.ptr, RAD_I32, step.M),
+                               make_1d(dres.ptr, RAD_I32, blocks),
+                               make_1d(dsb.ptr, RAD_I32, slots),
+                               make_2d(dst.ptr, RAD_I32, slots, 2),
+                               make_1d(dctl.ptr, RAD_I32, 16),
+                               make_2d(host_dev_ptr, RAD_U8, blocks, bbytes),
+                               make_2d(dpool.ptr, RAD_U8, slots, bbytes) };
+            RadArgs ba { bt, 8, pr, 5, dscratch.ptr, scratch_need, nullptr, 0, 1, -1, 0 };
+            ok = ok && launch_bw_ok(bw, "bw_kv_resolve", ba, s) &&
+                 dsel.download(sel_b.data()) && dres.download(res_b.data()) &&
+                 dsb.download(sb_b.data()) && dst.download(st_b.data()) &&
+                 dctl.download(ctl_b) && dpool.download(pool_b.data());
+
+            int diffs = 0;
+            if (!g_dry_run) {
+                for (size_t i = 0; i < sel_r.size(); ++i)  if (sel_r[i] != sel_b[i])   ++diffs;
+                for (size_t i = 0; i < res_r.size(); ++i)  if (res_r[i] != res_b[i])   ++diffs;
+                for (size_t i = 0; i < res_b.size(); ++i)  if (res_b[i] == -2)         ++diffs;
+                for (size_t i = 0; i < sb_r.size(); ++i)   if (sb_r[i] != sb_b[i])     ++diffs;
+                for (size_t i = 0; i < st_r.size(); ++i)   if (st_r[i] != st_b[i])     ++diffs;
+                for (int i = 0; i < 16; ++i)               if (ctl_r[i] != ctl_b[i])   ++diffs;
+                for (size_t i = 0; i < pool_r.size(); ++i) if (pool_r[i] != pool_b[i]) ++diffs;
+                ok = ok && (diffs == 0);
+            }
+            char lbl[96];
+            std::snprintf(lbl, sizeof(lbl), "kv_resolve_%s_%s", suite, step.name);
+            report(lbl, "kv_resolve", ok, static_cast<double>(diffs), 0.0);
+        }
+#if defined(RAD_HAVE_CUDA) && RAD_HAVE_CUDA
+        if (host_mapped_ptr) cudaFreeHost(host_mapped_ptr);
+#endif
+    };
+
+    /* Suite 1 (16B-aligned 2048 B blocks): cold identity + duplicates -> all-hit heat -> CLOCK eviction -> overflow. */
+    run_resolve_seq("b2048", /*blocks=*/16, /*slots=*/4, /*bbytes=*/2048, {
+        { "cold_dup_ident", 2, 5, { 2, 0, 2, -1, -1,   0, 5, 2, -1, -1 }, { 3, 3 } },
+        { "all_hit_heat",   2, 5, { 0, 2, 5, 0, -1,    5, 2, -1, -1, -1 }, { 4, 2 } },
+        { "fill_last_free", 1, 5, { 7, 0, -1, -1, -1 }, { 2 } },
+        { "clock_evict",    2, 5, { 0, 2, 9, -1, -1,   10, 9, -1, -1, -1 }, { 3, 2 } },
+        { "overflow_latch", 2, 5, { 11, 12, 13, 14, 15,  11, 15, 0, -1, -1 }, { 5, 3 } },
+    });
+
+    /* Suite 2 (4B-aligned 132 B blocks, e.g. i4r HD=128 bs=1 nk=1): exercises tier-2 uint32 copy. */
+    run_resolve_seq("b132_align4", /*blocks=*/8, /*slots=*/3, /*bbytes=*/132, {
+        { "miss_and_evict", 2, 3, { 6, 1, 6,  3, 1, -1 }, { 3, 2 } },
+        { "second_chance",  1, 3, { 4, 5, -1 }, { 2 } },
+    });
+
+    /* Suite 3 (1B-aligned 70 B blocks): exercises tier-3 byte-copy fallback. */
+    run_resolve_seq("b70_align1", /*blocks=*/6, /*slots=*/2, /*bbytes=*/70, {
+        { "byte_copy",      1, 2, { 5, 2 }, { 2 } },
+    });
+
+    /* Suite 4: Wrapping int32_t epoch tests (INT32_MAX -> INT32_MIN, and -1 -> 0 colliding with
+     * zeroed slot_state[s, 0] == 0: direct P1-1 regression test for ctl[10] parity). */
+    run_resolve_seq("wrap_max", /*blocks=*/8, /*slots=*/4, /*bbytes=*/64, {
+        { "max_to_min", 2, 3, { 3, 0, 5,  5, 1, -1 }, { 3, 2 } },
+        { "next_epoch", 1, 3, { 0, 6, 7 }, { 3 } },
+    }, /*init_epoch=*/INT32_MAX);
+    run_resolve_seq("wrap_neg1", /*blocks=*/8, /*slots=*/4, /*bbytes=*/64, {
+        { "neg1_to_zero_collision", 2, 3, { 0, 2, -1,  2, 5, -1 }, { 2, 2 } },
+        { "zero_to_one",            1, 3, { 0, 5, 6 }, { 3 } },
+    }, /*init_epoch=*/-1);
+
+    /* Suite 5: Real zero-copy pinned host-mapped memory (`cudaHostAllocMapped`) PCIe copy test. */
+    run_resolve_seq("pcie_mapped", /*blocks=*/12, /*slots=*/4, /*bbytes=*/512, {
+        { "mapped_miss_copy", 2, 4, { 9, 1, 4, -1,  1, 7, 9, 11 }, { 3, 4 } },
+        { "mapped_evict",     1, 4, { 0, 2, 3, 8 }, { 4 } },
+    }, /*init_epoch=*/0, /*use_mapped_host=*/true);
+
+    /* Suite 6: `ecache == 0` (`M * pitch = 4160 > 12000 - 8192 = 3808`) parity vs libref. */
+    {
+        const int64_t M = 16, P = 260, SLOTS = 512, BLOCKS = 1024;
+        std::vector<int32_t> sel(static_cast<size_t>(M * P), -1), nsel(static_cast<size_t>(M), P);
+        for (int64_t q = 0; q < M; ++q) {
+            for (int64_t i = 0; i < P; ++i) {
+                sel[static_cast<size_t>(q * P + i)] = static_cast<int32_t>(((q * 29 + i * 7) % 400));
+            }
+        }
+        run_resolve_seq("ecache0", BLOCKS, SLOTS, /*bbytes=*/64, {
+            { "wide_ecache0", M, P, sel, nsel },
+        });
+    }
+
+    /* Suite 7: Step-3 Branch-2 (`cap = 8192 < claims = 9000 <= slots = 9500`) scratch gather + sort. */
+    {
+        const int64_t M = 18, P = 512, SLOTS = 9500, BLOCKS = 12000;
+        std::vector<int32_t> sel(static_cast<size_t>(M * P), -1), nsel(static_cast<size_t>(M), 500);
+        for (int64_t q = 0; q < M; ++q) {
+            for (int64_t i = 0; i < 500; ++i) {
+                /* Reverse order so bitonic sort in scratch must actually permute all 9000 IDs. */
+                sel[static_cast<size_t>(q * P + i)] = static_cast<int32_t>(9000 - 1 - (q * 500 + i));
+            }
+        }
+        run_resolve_seq("branch2_9000", BLOCKS, SLOTS, /*bbytes=*/32, {
+            { "scratch_gather_sort", M, P, sel, nsel },
+        });
+    }
+
+    /* Suite 8: Step-3 Branch-3 (`claims = 9000 > cap = 8192 && claims > slots = 4096`) parallel
+     * two-level warp prefix scan across BOTH vec4 (`blocks=12288 -> chunk=12, 12%4==0` on all
+     * 1024 threads) and scalar (`blocks=10003 -> chunk=10, 10%4!=0` + tail). */
+    for (int64_t blks : { int64_t(12288), int64_t(10003) }) {
+        const int64_t M = 18, P = 512, SLOTS = 4096;
+        std::vector<int32_t> sel(static_cast<size_t>(M * P), -1), nsel(static_cast<size_t>(M), 500);
+        for (int64_t q = 0; q < M; ++q) {
+            for (int64_t i = 0; i < 500; ++i) {
+                sel[static_cast<size_t>(q * P + i)] = static_cast<int32_t>(9000 - 1 - (q * 500 + i));
+            }
+        }
+        char tag[48];
+        std::snprintf(tag, sizeof(tag), "branch3_ovf_b%lld", static_cast<long long>(blks));
+        run_resolve_seq(tag, blks, SLOTS, /*bbytes=*/16, {
+            { "warp_prefix_scan", M, P, sel, nsel },
+        });
+    }
+}
+
 }  /* namespace */
 
 int main(int argc, char** argv) {
@@ -15575,6 +16489,7 @@ int main(int argc, char** argv) {
     test_spechub_ops(bw, s);
     test_nemochonk_ml5_sdsa_vision(bw, ref, s);
     test_v320_kv_rot_and_parity(bw, ref, s);
+    test_v320_kv_streaming(bw, ref, s);
     test_cuda_event_error_hygiene(bw, s);
     test_cuda_vmm_live(s);
     test_cuda_graph_capture_live(bw, s);

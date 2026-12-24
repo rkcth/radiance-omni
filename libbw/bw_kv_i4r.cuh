@@ -48,7 +48,7 @@ __device__ __forceinline__ uint32_t sign_bits(int e0, int n) {
 }
 
 template <int VPL>
-__device__ __forceinline__ void flip(float* v, uint32_t bits) {
+__device__ __forceinline__ void flip(float (&v)[VPL], uint32_t bits) {
 #pragma unroll
     for (int j = 0; j < VPL; ++j) {
         v[j] = __uint_as_float(__float_as_uint(v[j]) ^ (((bits >> j) & 1u) << 31));
@@ -59,28 +59,34 @@ __device__ __forceinline__ constexpr int hi_bit(int e) {
     return 8 * ((e & 7) >> 1) + 4 * ((e >> 3) & 1) + 2 * (e & 1);
 }
 
+template <int VPL, int H>
+__device__ __forceinline__ void fwht_stage(float (&v)[VPL]) {
+#pragma unroll
+    for (int i = 0; i < VPL; i += 2 * H) {
+#pragma unroll
+        for (int j = 0; j < H; ++j) {
+            const float a = v[i + j];
+            const float b = v[i + j + H];
+            v[i + j]     = __fadd_rn(a, b);
+            v[i + j + H] = __fsub_rn(a, b);
+        }
+    }
+}
+
 /* Unnormalized Sylvester Walsh-Hadamard transform over HD in {32, 64, 128, 256, 512},
  * lane l holding contiguous elements l*VPL .. l*VPL + VPL - 1 (VPL = HD / 32).
- * Stages execute strictly by ascending stride (matching rad_kv_i4r_wht). */
+ * Stages execute strictly by ascending stride (matching rad_kv_i4r_wht).
+ * Compile-time H stages ensure every v[idx] is a constant index (0 B stack frame on sm_89!). */
 template <int HD>
 __device__ __forceinline__ void fwht(float (&v)[HD / 32], int lane) {
     static_assert(HD == 32 || HD == 64 || HD == 128 || HD == 256 || HD == 512,
                   "HD must be a power of 2 in [32, 512]");
     constexpr int VPL = HD / 32;
 
-#pragma unroll
-    for (int h = 1; h < VPL; h <<= 1) {
-#pragma unroll
-        for (int i = 0; i < VPL; i += 2 * h) {
-#pragma unroll
-            for (int j = i; j < i + h; ++j) {
-                const float a = v[j];
-                const float b = v[j + h];
-                v[j]     = __fadd_rn(a, b);
-                v[j + h] = __fsub_rn(a, b);
-            }
-        }
-    }
+    if constexpr (VPL >= 2)  fwht_stage<VPL, 1>(v);
+    if constexpr (VPL >= 4)  fwht_stage<VPL, 2>(v);
+    if constexpr (VPL >= 8)  fwht_stage<VPL, 4>(v);
+    if constexpr (VPL >= 16) fwht_stage<VPL, 8>(v);
 
 #pragma unroll
     for (int mask = 1; mask < 32; mask <<= 1) {
@@ -204,14 +210,14 @@ __device__ __forceinline__ uint16_t quant(float (&v)[HD / 32], int lane, float w
     return best_h;
 }
 
-/* Store one head half (0 = K, 1 = V) into a token row `row_ptr` (4-byte aligned, NEVER uint2!). */
+/* Write pre-quantized packed nibbles, optional 6-bit high-pair words, and f16 scale into
+ * a single 4-byte-aligned token row `row_ptr` (NEVER uint2!). All warp shuffles are completed
+ * before calling this helper so dual-destination streamed stores stay 100% warp-uniform. */
 template <int HD, int BITS>
-__device__ __forceinline__ void store_head(float (&v)[HD / 32], int lane, int half,
-                                           float wht_norm, int rot, uint8_t* row_ptr) {
+__device__ __forceinline__ void write_packed_head(uint32_t lo0, uint32_t lo1, uint32_t pair_b,
+                                                  uint32_t wh, uint16_t sc, int lane, int half,
+                                                  uint8_t* row_ptr) {
     constexpr int VPL = HD / 32;
-    uint32_t lo0 = 0u, lo1 = 0u, wh = 0u;
-    const uint16_t sc = quant<HD, BITS>(v, lane, wht_norm, rot, lo0, lo1, wh);
-
     uint8_t* lo_plane = row_ptr + static_cast<size_t>(half) * (HD / 2);
     if constexpr (VPL == 16) {
         /* STRICT 4-BYTE ALIGNMENT (NO uint2!): odd slots sit at addr % 8 == 4. */
@@ -224,19 +230,14 @@ __device__ __forceinline__ void store_head(float (&v)[HD / 32], int lane, int ha
         *reinterpret_cast<uint16_t*>(lo_plane + static_cast<size_t>(lane) * 2) = static_cast<uint16_t>(lo0);
     } else if constexpr (VPL == 2) {
         lo_plane[lane] = static_cast<uint8_t>(lo0);
-    } else { /* VPL == 1 (HD == 32): combine even/odd lane nibble pair into 1 byte */
-        const uint32_t peer = __shfl_xor_sync(0xffffffffu, lo0, 1);
+    } else { /* VPL == 1 (HD == 32): even lane writes combined nibble pair */
         if ((lane & 1) == 0) {
-            lo_plane[lane >> 1] = static_cast<uint8_t>((lo0 & 15u) | ((peer & 15u) << 4));
+            lo_plane[lane >> 1] = static_cast<uint8_t>(pair_b);
         }
     }
 
     if constexpr (BITS == 6) {
         constexpr int G = 16 / VPL;
-        if constexpr (G >= 2)  wh |= __shfl_xor_sync(0xffffffffu, wh, 1);
-        if constexpr (G >= 4)  wh |= __shfl_xor_sync(0xffffffffu, wh, 2);
-        if constexpr (G >= 8)  wh |= __shfl_xor_sync(0xffffffffu, wh, 4);
-        if constexpr (G >= 16) wh |= __shfl_xor_sync(0xffffffffu, wh, 8);
         if ((lane & (G - 1)) == 0) {
             uint8_t* hi_plane = row_ptr + static_cast<size_t>(HD) + static_cast<size_t>(half) * (HD / 4);
             *reinterpret_cast<uint32_t*>(hi_plane + static_cast<size_t>(lane / G) * 4) = wh;
@@ -247,6 +248,37 @@ __device__ __forceinline__ void store_head(float (&v)[HD / 32], int lane, int ha
         constexpr size_t SOFF = static_cast<size_t>(HD) * BITS / 4;
         row_ptr[SOFF + 2 * half]     = static_cast<uint8_t>(sc & 0xFFu);
         row_ptr[SOFF + 2 * half + 1] = static_cast<uint8_t>(sc >> 8);
+    }
+}
+
+/* Store one head half (0 = K, 1 = V) into token row `row_ptr` and optionally a second
+ * destination `row_ptr2` (for streamed KV: host mirror always + resident ring slot when present).
+ * Strictly 4-byte aligned (NEVER uint2!). */
+template <int HD, int BITS>
+__device__ __forceinline__ void store_head(float (&v)[HD / 32], int lane, int half,
+                                           float wht_norm, int rot, uint8_t* row_ptr,
+                                           uint8_t* row_ptr2 = nullptr) {
+    constexpr int VPL = HD / 32;
+    uint32_t lo0 = 0u, lo1 = 0u, wh = 0u;
+    const uint16_t sc = quant<HD, BITS>(v, lane, wht_norm, rot, lo0, lo1, wh);
+
+    uint32_t pair_b = 0u;
+    if constexpr (VPL == 1) {
+        const uint32_t peer = __shfl_xor_sync(0xffffffffu, lo0, 1);
+        pair_b = (lo0 & 15u) | ((peer & 15u) << 4);
+    }
+
+    if constexpr (BITS == 6) {
+        constexpr int G = 16 / VPL;
+        if constexpr (G >= 2)  wh |= __shfl_xor_sync(0xffffffffu, wh, 1);
+        if constexpr (G >= 4)  wh |= __shfl_xor_sync(0xffffffffu, wh, 2);
+        if constexpr (G >= 8)  wh |= __shfl_xor_sync(0xffffffffu, wh, 4);
+        if constexpr (G >= 16) wh |= __shfl_xor_sync(0xffffffffu, wh, 8);
+    }
+
+    write_packed_head<HD, BITS>(lo0, lo1, pair_b, wh, sc, lane, half, row_ptr);
+    if (row_ptr2) {
+        write_packed_head<HD, BITS>(lo0, lo1, pair_b, wh, sc, lane, half, row_ptr2);
     }
 }
 

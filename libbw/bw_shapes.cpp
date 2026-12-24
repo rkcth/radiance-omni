@@ -281,22 +281,98 @@ int bw_shape_rope(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     return o.finish(operand, out);
 }
 
+static inline bool bw_shape_mul_ok(int64_t a, int64_t b, int64_t* out) {
+    if (a <= 0 || b <= 0 || a > INT64_MAX / b) return false;
+    *out = a * b;
+    return true;
+}
+
 int bw_shape_kv_store(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M  = gi(p, n_p, "M", 0);
     const int64_t hd = gi(p, n_p, "head_dim", 0);
     const int64_t nk = gi(p, n_p, "n_head_kv", 0);
     const int64_t bs = gi(p, n_p, "block_size", 16);
-    if (gi(p, n_p, "rope_dim", 0) != 0) return RAD_E_UNSUPPORTED;
-    if (M <= 0 || hd <= 0 || nk <= 0 || bs <= 0) return RAD_E_UNSUPPORTED;
+    const int64_t rope_dim = gi(p, n_p, "rope_dim", 0);
+    if (M <= 0 || hd <= 0 || hd > (INT64_MAX / 4) || nk <= 0 || bs <= 0 || rope_dim < 0)
+        return RAD_E_UNSUPPORTED;
     const uint32_t kdt = act_dt(p, n_p, "kv_dtype");
-    const int64_t nb = (M + bs - 1) / bs + 1;
-    const int64_t row_el = bw_kv_row_elems(kdt, hd);
+    int64_t row_el = 0;
+    if (rope_dim > 0) {
+        if (kdt != RAD_I8 || nk != 1) return RAD_E_UNSUPPORTED;
+        if ((rope_dim & 1) || rope_dim >= 2 * hd) return RAD_E_UNSUPPORTED;
+        const int64_t L = 2 * hd - rope_dim;
+        if (L <= 0 || (L % 128) != 0) return RAD_E_UNSUPPORTED;
+        row_el = L + 4 * (L / 128) + 2 * rope_dim;
+    } else {
+        row_el = bw_kv_row_elems(kdt, hd);
+    }
     if (row_el <= 0) return RAD_E_UNSUPPORTED;
+    const int64_t nb = (M + bs - 1) / bs + 1;
     OpdList o;
     o.t(RAD_BF16, { M, nk, hd });
     o.t(RAD_BF16, { M, nk, hd });
     o.t(RAD_I32,  { M }, RAD_FILL_INDEX, nb * bs, -1, RAD_OPD_F_IDX_UNIQUE);
     o.t(kdt,      { nb, nk, bs, row_el });
+    return o.finish(operand, out);
+}
+
+/* Matches libref/ref_shapes.cpp::kv_store_streamed (`M <= bs` keeps the 1-block synthetic probe
+ * injective on `res[1]` so two blocks never collide on the same ring slot during rad-check). */
+int bw_shape_kv_store_streamed(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M  = gi(p, n_p, "M", 0);
+    const int64_t hd = gi(p, n_p, "head_dim", 0);
+    const int64_t nk = gi(p, n_p, "n_head_kv", 0);
+    const int64_t bs = gi(p, n_p, "block_size", 0);
+    const int64_t rope_dim = gi(p, n_p, "rope_dim", 0);
+    if (M <= 0 || hd <= 0 || hd > (INT64_MAX / 4) || nk <= 0 || bs <= 0 || M > bs || rope_dim < 0)
+        return RAD_E_UNSUPPORTED;
+    const uint32_t kdt = act_dt(p, n_p, "kv_dtype");
+    if (kdt != RAD_BF16 && kdt != RAD_F8E4M3 && kdt != RAD_I8 && kdt != RAD_I4R && kdt != RAD_I6R)
+        return RAD_E_UNSUPPORTED;
+    int64_t row_el = 0;
+    if (rope_dim > 0) {
+        if (kdt != RAD_I8 || nk != 1) return RAD_E_UNSUPPORTED;
+        if ((rope_dim & 1) || rope_dim >= 2 * hd) return RAD_E_UNSUPPORTED;
+        const int64_t L = 2 * hd - rope_dim;
+        if (L <= 0 || (L % 128) != 0) return RAD_E_UNSUPPORTED;
+        row_el = L + 4 * (L / 128) + 2 * rope_dim;
+    } else {
+        row_el = bw_kv_row_elems(kdt, hd);
+    }
+    if (row_el <= 0) return RAD_E_UNSUPPORTED;
+    int64_t tmp = 0, row_bytes = 0;
+    const int64_t elem_b = (kdt == static_cast<uint32_t>(RAD_BF16)) ? 2 : 1;
+    if (!bw_shape_mul_ok(nk, bs, &tmp) || !bw_shape_mul_ok(tmp, row_el, &tmp) ||
+        !bw_shape_mul_ok(tmp, elem_b, &row_bytes))
+        return RAD_E_UNSUPPORTED;
+    OpdList o;
+    o.t(RAD_BF16, { M, nk, hd });
+    o.t(RAD_BF16, { M, nk, hd });
+    o.t(RAD_I32,  { M }, RAD_FILL_INDEX, bs, -1, RAD_OPD_F_IDX_UNIQUE);
+    o.t(kdt,      { 1, nk, bs, row_el });
+    o.t(RAD_I32,  { 1 }, RAD_FILL_INDEX, 1, 0);
+    o.t(RAD_U8,   { 1, row_bytes });
+    o.skip(); /* optional slot_block (ABI 52) */
+    return o.finish(operand, out);
+}
+
+int bw_shape_kv_resolve(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M      = gi(p, n_p, "M", 0);
+    const int64_t blocks = gi(p, n_p, "blocks", 0);
+    const int64_t slots  = gi(p, n_p, "slots", 0);
+    const int64_t pitch  = gi(p, n_p, "sel_pitch", 0);
+    const int64_t bbytes = gi(p, n_p, "block_bytes", 0);
+    if (M <= 0 || blocks <= 0 || slots <= 0 || slots > (1LL << 29) || pitch <= 0 || bbytes <= 0)
+        return RAD_E_UNSUPPORTED;
+    OpdList o;
+    o.t_idx({ M, pitch }, blocks, -1);
+    o.t_idx({ M },        pitch + 1, -1);
+    o.t_idx({ blocks },   slots, -1);
+    o.t_idx({ slots },    blocks, -1);
+    o.t_idx({ slots, 2 }, 2, 0);
+    o.t_idx({ 16 },       2, 0);
+    o.t(RAD_U8, { blocks, bbytes });
+    o.t(RAD_U8, { slots, bbytes });
     return o.finish(operand, out);
 }
 
@@ -507,6 +583,38 @@ int bw_shape_qk_norm_rope_gate_kv_store(const RadParam* p, int n_p, int operand,
     o.t(Q,       { M, nkv, hd });
     o.t(RAD_I32, { M }, RAD_FILL_INDEX, nblk * bs, -1, RAD_OPD_F_IDX_UNIQUE);
     o.t(KVD,     { nblk, nkv, bs, row_el });
+    return o.finish(operand, out);
+}
+
+int bw_shape_qk_norm_rope_gate_kv_store_streamed(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    /* Validate ALL streamed + base preconditions up front so operands 0..14 agree all-or-nothing.
+     * `M <= bs` matches libref/ref_shapes.cpp::kv_store_streamed (1-block synthetic probe). */
+    const uint32_t KVD = act_dt(p, n_p, "kv_dtype");
+    const uint32_t Q   = act_dt(p, n_p, "q_dtype");
+    const int64_t M    = gi(p, n_p, "M", 0), hd = gi(p, n_p, "head_dim", 0);
+    const int64_t nq   = gi(p, n_p, "n_head", 0), nkv = gi(p, n_p, "n_head_kv", 0);
+    const int64_t rot  = gi(p, n_p, "rot", 0), bs = gi(p, n_p, "block_size", 0);
+    if (M <= 0 || hd < 2 || hd > 512 || (hd & 1) || nq < 0 || nkv <= 0 ||
+        rot < 2 || (rot & 1) || rot > hd || bs <= 0 || M > bs)
+        return RAD_E_UNSUPPORTED;
+    if (KVD != RAD_BF16 && KVD != RAD_F8E4M3 && KVD != RAD_I8 && KVD != RAD_I4R && KVD != RAD_I6R)
+        return RAD_E_UNSUPPORTED;
+    const int64_t row_el = bw_kv_row_elems(KVD, hd);
+    if (row_el <= 0) return RAD_E_UNSUPPORTED;
+    int64_t tmp = 0, row_bytes = 0;
+    const int64_t elem_b = (KVD == static_cast<uint32_t>(RAD_BF16)) ? 2 : 1;
+    if (!bw_shape_mul_ok(nkv, bs, &tmp) || !bw_shape_mul_ok(tmp, row_el, &tmp) ||
+        !bw_shape_mul_ok(tmp, elem_b, &row_bytes))
+        return RAD_E_UNSUPPORTED;
+    if (operand < 9) return bw_shape_qk_norm_rope_gate(p, n_p, operand, out);
+    OpdList o;
+    for (int i = 0; i < 9; ++i) o.skip();
+    o.t(Q,       { M, nkv, hd });
+    o.t(RAD_I32, { M }, RAD_FILL_INDEX, bs, -1, RAD_OPD_F_IDX_UNIQUE);
+    o.t(KVD,     { 1, nkv, bs, row_el });
+    o.t(RAD_I32, { 1 }, RAD_FILL_INDEX, 1, 0);
+    o.t(RAD_U8,  { 1, row_bytes });
+    o.skip(); /* optional slot_block (ABI 52) */
     return o.finish(operand, out);
 }
 

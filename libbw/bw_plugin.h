@@ -74,11 +74,17 @@ int bw_rad_rope                       (const RadArgs*, RadStream);
 int bw_rad_ds41_rope_rows             (const RadArgs*, RadStream);
 int bw_rad_rope_table                 (const RadArgs*, RadStream);
 int bw_rad_qk_norm_rope               (const RadArgs*, RadStream);
-int bw_rad_kv_store                   (const RadArgs*, RadStream);
-int bw_rad_qkv_norm_rope              (const RadArgs*, RadStream);
-int bw_rad_qkv_norm_rope_kv_store     (const RadArgs*, RadStream);
-int bw_rad_qk_norm_rope_gate          (const RadArgs*, RadStream);
-int bw_rad_qk_norm_rope_gate_kv_store (const RadArgs*, RadStream);
+int bw_rad_kv_store                            (const RadArgs*, RadStream);
+int bw_rad_kv_store_streamed                   (const RadArgs*, RadStream);
+int bw_rad_qkv_norm_rope                       (const RadArgs*, RadStream);
+int bw_rad_qkv_norm_rope_kv_store              (const RadArgs*, RadStream);
+int bw_rad_qk_norm_rope_gate                   (const RadArgs*, RadStream);
+int bw_rad_qk_norm_rope_gate_kv_store          (const RadArgs*, RadStream);
+int bw_rad_qk_norm_rope_gate_kv_store_streamed (const RadArgs*, RadStream);
+
+/* Live Host-RAM Sparse-KV Streaming (bw_kv_resolve.cu) */
+int     bw_rad_kv_resolve         (const RadArgs*, RadStream);
+int64_t bw_rad_kv_resolve_scratch (const RadArgs*);
 
 /* Paged attention (bw_attn.cu) */
 int bw_rad_attn_paged       (const RadArgs*, RadStream);
@@ -528,6 +534,10 @@ int bw_shape_dsa_token_select            (const RadParam*, int, int, RadOpdDesc*
 int bw_shape_mqa_attn_sparse             (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_pixtral_rope                (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_embed_attn                  (const RadParam*, int, int, RadOpdDesc*);
+
+int bw_shape_kv_store_streamed                   (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_qk_norm_rope_gate_kv_store_streamed (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_kv_resolve                          (const RadParam*, int, int, RadOpdDesc*);
 
 #ifdef __cplusplus
 }
