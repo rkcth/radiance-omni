@@ -382,6 +382,332 @@ TEST(rad_graft_dflash2_vocab_flags_quantizers_and_head_modes) {
         CHECK(out_f.find("dflash.draft_head.weight") == nullptr);
         CHECK(out_f.find("mtp.draft_head.weight") == nullptr);
         CHECK(out_f.find("dflash.fc.weight") != nullptr);
+        /* Omitting --tap-mode preserves the drafter config.json's tap_mode ("readout"). */
+        CHECK_EQ(std::string(out_f.get_s("draft.dflash_config.tap_mode", "")),
+                 std::string("readout"));
+    }
+}
+
+namespace {
+
+/* Write a tiny 2-layer BF16 qwen4exp base .rad (layer 0 GDN, layer 1 gated full attention)
+ * with a full-vocab RAD_U2 mtp.draft_head.weight for --tap-mode hc_mean round-trip testing. */
+bool write_qwen4exp_base_rad(const std::string& path) {
+    constexpr int64_t E = 128, HC = 4, HN = HC * E, LR = 64, V = 256;
+    constexpr int64_t NH = 4, NKV = 1, HD = 64, NFF = 128, NEXP = 2;
+    constexpr int64_t GDN_NK = 2, GDN_NV = 4, GDN_DK = 32, GDN_DV = 32, GDN_CONV = 4;
+    constexpr int64_t QKV_D = GDN_NK * GDN_DK * 2 + GDN_NV * GDN_DV; /* 256 */
+    constexpr int64_t V_D   = GDN_NV * GDN_DV;                       /* 128 */
+    constexpr int64_t AB_D  = GDN_NV * 2;                            /* 8 */
+
+    RadWriter w;
+    if (w.begin(path.c_str()) != RAD_OK) return false;
+    w.set_arch("qwen4exp");
+    w.set_model_name("tiny-qwen4exp-hcmean-graft-test");
+    w.set_quant("");
+    w.set_created_by("graft_dflash2_test");
+
+    w.meta_i("n_layers", 2);
+    w.meta_i("n_embd", E);
+    w.meta_i("n_head", NH);
+    w.meta_i("n_head_kv", NKV);
+    w.meta_i("head_dim", HD);
+    w.meta_i("n_ff", NFF);
+    w.meta_i("n_vocab", V);
+    w.meta_i("n_ctx_train", 4096);
+    w.meta_f("rms_eps", 1e-6);
+    w.meta_f("rope_theta", 10000.0);
+
+    w.meta_s("full_attention_interval", "2");
+    w.meta_s("hc_count", std::to_string(HC));
+    w.meta_s("hc_lowrank", std::to_string(LR));
+    w.meta_s("hidden_act", "silu");
+    w.meta_s("layer_types", "linear_attention full_attention");
+    w.meta_s("linear_conv_kernel_dim", std::to_string(GDN_CONV));
+    w.meta_s("linear_key_head_dim", std::to_string(GDN_DK));
+    w.meta_s("linear_num_key_heads", std::to_string(GDN_NK));
+    w.meta_s("linear_num_value_heads", std::to_string(GDN_NV));
+    w.meta_s("linear_value_head_dim", std::to_string(GDN_DV));
+    w.meta_s("moe_intermediate_size", std::to_string(NFF));
+    w.meta_s("mtp_num_hidden_layers", "1");
+    w.meta_s("num_experts", std::to_string(NEXP));
+    w.meta_s("num_experts_per_tok", "1");
+    w.meta_s("output_gate_type", "sigmoid");
+    w.meta_s("partial_rotary_factor", "0.25");
+    w.meta_s("rope_parameters.partial_rotary_factor", "0.25");
+    w.meta_s("shared_expert_intermediate_size", std::to_string(NFF));
+
+    struct WSpec {
+        std::string name;
+        RadEncoding enc;
+        std::vector<int64_t> shape;
+        int32_t layer;
+        uint8_t fill;
+    };
+    const RadEncoding bf16 = rad_enc_plain(RAD_BF16);
+    const RadEncoding f32  = rad_enc_plain(RAD_F32);
+    const RadEncoding u2   = u2_head_enc();
+
+    std::vector<WSpec> specs = {
+        { "token_embd.weight",          bf16, { V, E },    -1, 0x11 },
+        { "output.weight",              bf16, { V, E },    -1, 0x3b },
+        { "output_hc_norm.weight",      bf16, { HN },      -1, 0x01 },
+        { "output_hc_down.weight",      bf16, { LR, HN },  -1, 0x01 },
+        { "output_hc_up.weight",        bf16, { HN, LR },  -1, 0x01 },
+        /* Layer 0: GDN + MoE */
+        { "blk.0.attn_hc_norm.weight",    bf16, { HN },            0, 0x01 },
+        { "blk.0.attn_hc_down.weight",    bf16, { LR, HN },        0, 0x01 },
+        { "blk.0.attn_hc_up.weight",      bf16, { HN, LR },        0, 0x01 },
+        { "blk.0.attn_hc_inject.weight",  bf16, { HC, HN },        0, 0x01 },
+        { "blk.0.ssm_inz.weight",         bf16, { QKV_D + V_D, E }, 0, 0x01 },
+        { "blk.0.ssm_in_ba.weight",       bf16, { AB_D, E },       0, 0x01 },
+        { "blk.0.ssm_conv1d.weight",      bf16, { QKV_D, GDN_CONV }, 0, 0x01 },
+        { "blk.0.ssm_a_log",              f32,  { GDN_NV },        0, 0x00 },
+        { "blk.0.ssm_dt.bias",            bf16, { GDN_NV },        0, 0x01 },
+        { "blk.0.ssm_norm.weight",        bf16, { GDN_DV },        0, 0x01 },
+        { "blk.0.ssm_out.weight",         bf16, { E, V_D },        0, 0x01 },
+        { "blk.0.ffn_hc_norm.weight",     bf16, { HN },            0, 0x01 },
+        { "blk.0.ffn_hc_down.weight",     bf16, { LR, HN },        0, 0x01 },
+        { "blk.0.ffn_hc_up.weight",       bf16, { HN, LR },        0, 0x01 },
+        { "blk.0.ffn_hc_inject.weight",   bf16, { HC, HN },        0, 0x01 },
+        { "blk.0.ffn_gate_inp.weight",    bf16, { NEXP, E },       0, 0x01 },
+        { "blk.0.ffn_gate_up_exps.0.weight", bf16, { 2 * NFF, E }, 0, 0x01 },
+        { "blk.0.ffn_down_exps.0.weight",    bf16, { E, NFF },     0, 0x01 },
+        { "blk.0.ffn_gate_up_exps.1.weight", bf16, { 2 * NFF, E }, 0, 0x01 },
+        { "blk.0.ffn_down_exps.1.weight",    bf16, { E, NFF },     0, 0x01 },
+        { "blk.0.ffn_gate_up_shexp.weight",  bf16, { 2 * NFF, E }, 0, 0x01 },
+        { "blk.0.ffn_down_shexp.weight",     bf16, { E, NFF },     0, 0x01 },
+        { "blk.0.ffn_gate_inp_shexp.weight", bf16, { 1, E },       0, 0x01 },
+        /* Layer 1: Gated full attention + MoE */
+        { "blk.1.attn_hc_norm.weight",    bf16, { HN },            1, 0x01 },
+        { "blk.1.attn_hc_down.weight",    bf16, { LR, HN },        1, 0x01 },
+        { "blk.1.attn_hc_up.weight",      bf16, { HN, LR },        1, 0x01 },
+        { "blk.1.attn_hc_inject.weight",  bf16, { HC, HN },        1, 0x01 },
+        { "blk.1.attn_qg.weight",         bf16, { 2 * NH * HD, E }, 1, 0x01 },
+        { "blk.1.attn_k.weight",          bf16, { NKV * HD, E },   1, 0x01 },
+        { "blk.1.attn_v.weight",          bf16, { NKV * HD, E },   1, 0x01 },
+        { "blk.1.attn_q_norm.weight",     bf16, { HD },            1, 0x01 },
+        { "blk.1.attn_k_norm.weight",     bf16, { HD },            1, 0x01 },
+        { "blk.1.attn_output.weight",     bf16, { E, NH * HD },    1, 0x01 },
+        { "blk.1.ffn_hc_norm.weight",     bf16, { HN },            1, 0x01 },
+        { "blk.1.ffn_hc_down.weight",     bf16, { LR, HN },        1, 0x01 },
+        { "blk.1.ffn_hc_up.weight",       bf16, { HN, LR },        1, 0x01 },
+        { "blk.1.ffn_hc_inject.weight",   bf16, { HC, HN },        1, 0x01 },
+        { "blk.1.ffn_gate_inp.weight",    bf16, { NEXP, E },       1, 0x01 },
+        { "blk.1.ffn_gate_up_exps.0.weight", bf16, { 2 * NFF, E }, 1, 0x01 },
+        { "blk.1.ffn_down_exps.0.weight",    bf16, { E, NFF },     1, 0x01 },
+        { "blk.1.ffn_gate_up_exps.1.weight", bf16, { 2 * NFF, E }, 1, 0x01 },
+        { "blk.1.ffn_down_exps.1.weight",    bf16, { E, NFF },     1, 0x01 },
+        { "blk.1.ffn_gate_up_shexp.weight",  bf16, { 2 * NFF, E }, 1, 0x01 },
+        { "blk.1.ffn_down_shexp.weight",     bf16, { E, NFF },     1, 0x01 },
+        { "blk.1.ffn_gate_inp_shexp.weight", bf16, { 1, E },       1, 0x01 },
+        /* MTP head (stripped by --strip-mtp; draft_head raw-copied by --head auto) */
+        { "mtp.draft_head.weight",        u2,   { V, E },          2, 0x6d },
+    };
+
+    std::vector<int64_t> ids;
+    for (const WSpec& s : specs) {
+        RadWriter::Weight rw{};
+        rw.name = s.name;
+        rw.enc = s.enc;
+        rw.rank = (uint32_t)s.shape.size();
+        for (size_t d = 0; d < s.shape.size(); ++d) rw.shape[d] = s.shape[d];
+        rw.layer = s.layer;
+        const int64_t idx = w.add_weight(rw);
+        if (idx < 0) return false;
+        ids.push_back(idx);
+    }
+    if (w.seal() != RAD_OK) return false;
+    for (size_t i = 0; i < specs.size(); ++i) {
+        for (int k = 0; k < specs[i].enc.n_planes; ++k) {
+            const int64_t nb = w.plane_bytes(ids[i], k);
+            std::vector<uint8_t> data((size_t)nb, (uint8_t)(specs[i].fill ^ (uint8_t)(k * 13)));
+            if (w.write_plane(ids[i], k, 0, data.data(), nb) != RAD_OK) return false;
+        }
+    }
+    return w.finish() == RAD_OK;
+}
+
+bool write_qwen4exp_draft_dir(const std::string& dir, const char* tap_mode_json,
+                              const char* target_ids_json, int64_t n_taps) {
+    constexpr int64_t E = 128, FF = 256, V = 256, NH = 4, NKV = 1, HD = 32;
+    constexpr int64_t SEL_RANK = 32, TAPS = 2, GRP = 16;
+    constexpr int64_t CD = 2 * TAPS * (E / GRP);
+    if (mkdir(dir.c_str(), 0755) != 0) return false;
+
+    std::string cfg =
+        "{\n"
+        "  \"architectures\": [\"DFlash2DraftModel\"],\n"
+        "  \"num_hidden_layers\": 1,\n"
+        "  \"hidden_size\": 128,\n"
+        "  \"intermediate_size\": 256,\n"
+        "  \"num_attention_heads\": 4,\n"
+        "  \"num_key_value_heads\": 1,\n"
+        "  \"head_dim\": 32,\n"
+        "  \"sliding_window\": 2048,\n"
+        "  \"use_sliding_window\": true,\n"
+        "  \"layer_types\": [\"sliding_attention\"],\n"
+        "  \"is_causal\": false,\n"
+        "  \"rms_norm_eps\": 1e-6,\n"
+        "  \"rope_theta\": 10000.0,\n"
+        "  \"dflash_config\": {\n"
+        "    \"block_size\": 8,\n"
+        "    \"mask_token_id\": 2,\n"
+        "    \"conv_kernel_size\": 2,\n"
+        "    \"conv_group_size\": 16,\n"
+        "    \"selector_rank\": 32,\n"
+        "    \"selector_top_k\": 16,\n";
+    if (tap_mode_json && *tap_mode_json) {
+        cfg += "    \"tap_mode\": \"";
+        cfg += tap_mode_json;
+        cfg += "\",\n";
+    }
+    cfg += "    \"target_layer_ids\": ";
+    cfg += target_ids_json;
+    cfg += "\n  }\n}\n";
+    if (!tiny::write_text(dir + "/config.json", cfg)) return false;
+
+    tiny::Rng rng(77);
+    auto mk = [&](std::string name, std::vector<int64_t> shape, float val = 0.05f) {
+        return tiny::noise(std::move(name), std::move(shape), rng, 0.02f, val, "BF16");
+    };
+    std::vector<tiny::Tensor> ts = {
+        mk("fc.weight",                                        { E, n_taps * E }),
+        mk("hidden_norm.weight",                               { E }, 1.0f),
+        mk("norm.weight",                                      { E }, 1.0f),
+        mk("candidate_selector.hidden_projection.weight",      { SEL_RANK, E }),
+        mk("candidate_selector.predecessor_codebook",          { V, SEL_RANK }),
+        mk("candidate_selector.successor_codebook",            { V, SEL_RANK }),
+        mk("layers.0.input_layernorm.weight",                  { E }, 1.0f),
+        mk("layers.0.post_attention_layernorm.weight",         { E }, 1.0f),
+        mk("layers.0.self_attn.q_norm.weight",                 { HD }, 1.0f),
+        mk("layers.0.self_attn.k_norm.weight",                 { HD }, 1.0f),
+        mk("layers.0.self_attn.q_proj.weight",                 { NH * HD, E }),
+        mk("layers.0.self_attn.k_proj.weight",                 { NKV * HD, E }),
+        mk("layers.0.self_attn.v_proj.weight",                 { NKV * HD, E }),
+        mk("layers.0.self_attn.o_proj.weight",                 { E, NH * HD }),
+        mk("layers.0.mlp.gate_proj.weight",                    { FF, E }),
+        mk("layers.0.mlp.up_proj.weight",                      { FF, E }),
+        mk("layers.0.mlp.down_proj.weight",                    { E, FF }),
+        mk("layers.0.attention_conv.kernel_projection.weight", { CD, E }),
+        mk("layers.0.attention_conv.base_kernel",              { 2, TAPS, E }),
+        mk("layers.0.mlp_conv.kernel_projection.weight",       { CD, E }),
+        mk("layers.0.mlp_conv.base_kernel",                    { 2, TAPS, E }),
+    };
+    return tiny::write_safetensors(dir + "/model.safetensors", ts);
+}
+
+int count_meta_key(const RadFile& f, const char* key) {
+    int n = 0;
+    for (int64_t i = 0; i < f.meta_count(); ++i)
+        if (std::strcmp(f.str(f.meta_at(i).key), key) == 0) ++n;
+    return n;
+}
+
+}  /* namespace */
+
+TEST(rad_graft_dflash2_qwen4exp_tap_mode_hc_mean) {
+    tiny::TempDir dir("graft_qfn_hcmean");
+    REQUIRE(dir.ok());
+    const std::string base_rad      = dir / "qwen4exp_base.rad";
+    const std::string draft_unset   = dir / "draft_unset";
+    const std::string draft_a_xx    = dir / "draft_a_xx";
+    const std::string out_hcmean    = dir / "out_hcmean.rad";
+    const std::string out_default   = dir / "out_default.rad";
+    const std::string out_override  = dir / "out_override.rad";
+    const std::string out_bad       = dir / "out_bad.rad";
+    const std::string recipe        = dir / "qfn.recipe";
+
+    REQUIRE(write_qwen4exp_base_rad(base_rad));
+    /* draft_unset: no tap_mode in config.json (like incoai/Qwen3.8-Flash-Next-DFlash2); taps [0]. */
+    REQUIRE(write_qwen4exp_draft_dir(draft_unset, nullptr, "[0]", 1));
+    /* draft_a_xx: config.json sets tap_mode="a_x.x" with final-layer tap [0, 1] -> only valid once
+     * overridden via --tap-mode hc_mean (proving no duplicate/shadowed tap_mode key!). */
+    REQUIRE(write_qwen4exp_draft_dir(draft_a_xx, "a_x.x", "[0, 1]", 2));
+    REQUIRE(tiny::write_text(
+        recipe,
+        "dflash.draft_head.weight        rtn codes=u2 zero=u8 group=128 scale=f16 rule=search\n"
+        "dflash.fc.weight                rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search\n"
+        "dflash.blk.*.attn_q.weight      rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search\n"
+        "dflash.blk.*.attn_k.weight      rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search\n"
+        "dflash.blk.*.attn_v.weight      rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search\n"
+        "dflash.blk.*.attn_output.weight rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search\n"
+        "dflash.blk.*.ffn_gate_up.weight rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search\n"
+        "dflash.blk.*.ffn_down.weight    rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search\n"));
+
+    const std::vector<std::string> env = {
+        "ROCR_VISIBLE_DEVICES=99",
+        "OMP_WAIT_POLICY=passive",
+        "OMP_NUM_THREADS=2",
+        std::string("RADIANCE_HOME=") + RAD_E2E_HOME,
+    };
+
+    /* 1. --tap-mode hc_mean writes draft.dflash_config.tap_mode=hc_mean cleanly & passes lint. */
+    {
+        std::string log;
+        const int rc = tiny::run(
+            { RAD_GRAFT_DFLASH2_BIN, base_rad, "--draft", draft_unset, "--recipe", recipe,
+              "--tap-mode", "hc_mean", "--head", "auto", "--strip-mtp",
+              "--kernels", "libref", "-o", out_hcmean },
+            env, &log);
+        if (rc != 0) std::fprintf(stderr, "rad-graft-dflash2 (hc_mean) failed:\n%s\n", log.c_str());
+        REQUIRE_EQ(rc, 0);
+
+        RadFile out_f;
+        REQUIRE_EQ(out_f.open(out_hcmean.c_str()), RAD_OK);
+        CHECK_EQ(count_meta_key(out_f, "draft.dflash_config.tap_mode"), 1);
+        CHECK_EQ(std::string(out_f.get_s("draft.dflash_config.tap_mode", "")),
+                 std::string("hc_mean"));
+        CHECK(out_f.find("dflash.draft_head.weight") != nullptr);
+        CHECK(out_f.find("mtp.draft_head.weight") == nullptr);
+    }
+
+    /* 2. Omitting --tap-mode leaves draft.dflash_config.tap_mode unset when absent in config.json. */
+    {
+        std::string log;
+        const int rc = tiny::run(
+            { RAD_GRAFT_DFLASH2_BIN, base_rad, "--draft", draft_unset, "--recipe", recipe,
+              "--head", "shared", "--strip-mtp", "--kernels", "libref", "-o", out_default },
+            env, &log);
+        if (rc != 0) std::fprintf(stderr, "rad-graft-dflash2 (default) failed:\n%s\n", log.c_str());
+        REQUIRE_EQ(rc, 0);
+
+        RadFile out_f;
+        REQUIRE_EQ(out_f.open(out_default.c_str()), RAD_OK);
+        CHECK_EQ(count_meta_key(out_f, "draft.dflash_config.tap_mode"), 0);
+        CHECK(out_f.get_s("draft.dflash_config.tap_mode", nullptr) == nullptr);
+    }
+
+    /* 3. --tap-mode hc_mean cleanly overrides an existing config.json tap_mode without duplicates
+     *    (and enables final-layer tap id 1 on the 2-layer model). */
+    {
+        std::string log;
+        const int rc = tiny::run(
+            { RAD_GRAFT_DFLASH2_BIN, base_rad, "--draft", draft_a_xx, "--recipe", recipe,
+              "--tap-mode", "hc_mean", "--head", "shared", "--strip-mtp",
+              "--kernels", "libref", "-o", out_override },
+            env, &log);
+        if (rc != 0) std::fprintf(stderr, "rad-graft-dflash2 (override) failed:\n%s\n", log.c_str());
+        REQUIRE_EQ(rc, 0);
+
+        RadFile out_f;
+        REQUIRE_EQ(out_f.open(out_override.c_str()), RAD_OK);
+        CHECK_EQ(count_meta_key(out_f, "draft.dflash_config.tap_mode"), 1);
+        CHECK_EQ(std::string(out_f.get_s("draft.dflash_config.tap_mode", "")),
+                 std::string("hc_mean"));
+    }
+
+    /* 4. Unknown --tap-mode fails closed during declare/lint and publishes no output file. */
+    {
+        std::string log;
+        const int rc = tiny::run(
+            { RAD_GRAFT_DFLASH2_BIN, base_rad, "--draft", draft_unset, "--recipe", recipe,
+              "--tap-mode", "bogus", "--head", "shared", "--strip-mtp",
+              "--kernels", "libref", "-o", out_bad },
+            env, &log);
+        CHECK(rc != 0);
+        struct stat st{};
+        CHECK(::lstat(out_bad.c_str(), &st) != 0);
     }
 }
 

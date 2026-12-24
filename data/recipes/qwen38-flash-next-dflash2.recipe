@@ -1,0 +1,26 @@
+# Companion DFlash2 quantization recipe for Qwen3.8-Flash-Next (`qwen4exp_fp8`) with
+# `incoai/Qwen3.8-Flash-Next-DFlash2` (5L, block_size=8, non-causal SWA=2048, 32Q/8KV h128,
+# selector_rank=256, selector_top_k=16, target_layer_ids=[5, 15, 25, 35, 45]).
+#
+# `incoai/Qwen3.8-Flash-Next-DFlash2` was trained on completed layer outputs averaged across the
+# 4 hyper-connection sub-streams (`tap_mode=hc_mean`). Pass `--tap-mode hc_mean` when grafting so
+# the container records `draft.dflash_config.tap_mode=hc_mean` cleanly with zero runtime env vars:
+#
+#   rad-graft-dflash2 <qwen3.8-flash-next.omni|base.rad> \
+#       --draft <incoai/Qwen3.8-Flash-Next-DFlash2 dir> \
+#       --recipe data/recipes/qwen38-flash-next-dflash2.recipe \
+#       --tap-mode hc_mean --head auto --strip-mtp \
+#       -o qwen38-flash-next-dflash2.rad
+#
+# Drafter trunk linears are quantized to rotated int8 (`fwht128`), matching `qwen4-35b-a3b-df2.recipe`
+# while keeping norms, convolutions, and candidate-selector codebooks in BF16. `--head auto`
+# raw-copies the base full-vocab 2-bit `mtp.draft_head.weight` (zero double-quantization) or uses
+# `dflash.draft_head.weight` below when `--bf16-head` / `rad-convert` is supplied.
+dflash.draft_head.weight             rtn  codes=u2 zero=u8 group=128 scale=f16 rule=search
+dflash.fc.weight                     rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.attn_q.weight           rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.attn_k.weight           rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.attn_v.weight           rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.attn_output.weight      rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.ffn_gate_up.weight      rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.ffn_down.weight         rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search

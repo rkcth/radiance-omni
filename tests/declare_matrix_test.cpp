@@ -96,8 +96,12 @@ struct BackendEnv {
     bool init(const std::string& kdir, const std::string& stem) {
         lib_stem = stem;
         const std::string home = RAD_MATRIX_HOME;
-        const std::string gpu_so = kdir + "/" + stem + ".so";
-        const std::string gen_so = home + "/kernels/libgeneric.so";
+        const std::string gpu_so = (stem == "bw_schema_probe")
+            ? (home + "/testkernels/bwprobe/bw_schema_probe.so")
+            : (kdir + "/" + stem + ".so");
+        const std::string gen_so = fs::exists(fs::path(kdir) / "libgeneric.so")
+            ? (kdir + "/libgeneric.so")
+            : (home + "/kernels/libgeneric.so");
         const std::string ref_so = home + "/kernels/libref.so";
         const std::string qnt_so = home + "/quantizers/libquant.so";
 
@@ -2179,6 +2183,130 @@ TEST(declare_matrix_mistrallarge5_blackwell) {
         }
     }
     if (tested == 0) SKIP("no libr4d or libbw kernel library found in %s", kdir.c_str());
+}
+
+/* Qwen3.8-Flash-Next (`qwen4exp_fp8`) + incoai DFlash2 (`tap_mode=hc_mean`, 5L, 32Q/8KV h128,
+ * SWA=2048, selector_rank=256, selector_top_k=16): verifies `pool_rows` (k=4 on `b_h`) and every
+ * DFlash2 op resolve with zero device-band misses on BOTH libr4d and libbw / bw_schema_probe. */
+TEST(declare_matrix_qwen38_flash_next_dflash2_hc_mean) {
+    std::string kdir;
+    auto libs = discover_gpu_libs(&kdir);
+    const char* only = std::getenv("RAD_DECLARE_MATRIX_ONLY");
+    if ((!only || !*only || std::strcmp(only, "libbw") == 0) &&
+        fs::exists(fs::path(kdir) / "libbw.so") &&
+        std::find(libs.begin(), libs.end(), "libbw") == libs.end()) {
+        libs.push_back("libbw");
+    } else if ((!only || !*only || std::strcmp(only, "bw_schema_probe") == 0) &&
+               fs::exists(fs::path(RAD_MATRIX_HOME) / "testkernels/bwprobe/bw_schema_probe.so") &&
+               std::find(libs.begin(), libs.end(), "libbw") == libs.end()) {
+        libs.push_back("bw_schema_probe");
+    }
+
+    auto qfn_hcmean_meta = []() {
+        RadModelMeta m{};
+        m.arch_id     = "qwen4exp";
+        m.name        = "matrix-qwen38-flash-next-df2-hcmean";
+        m.quant       = "";
+        m.n_layers    = 4;
+        m.n_embd      = 2560;
+        m.n_head      = 24;
+        m.n_head_kv   = 2;
+        m.head_dim    = 256;
+        m.n_ff        = 640;
+        m.n_vocab     = 248320;
+        m.n_ctx_train = 262144;
+        m.rms_eps     = 1e-6f;
+        m.rope_theta  = 1e7f;
+        m.rope_scale  = 1.0f;
+        MetaKV kv(m);
+        kv.set("full_attention_interval", "4")
+          .set("hc_count", "4")
+          .set("hc_lowrank", "320")
+          .set("heads_per_ngram", "8")
+          .set("hidden_act", "silu")
+          .set("indexer_budget", "2048")
+          .set("indexer_compress_ratio", "4")
+          .set("indexer_head_dim", "128")
+          .set("indexer_n_heads", "4")
+          .set("layer_types", "linear_attention linear_attention linear_attention full_attention")
+          .set("linear_conv_kernel_dim", "4")
+          .set("linear_key_head_dim", "128")
+          .set("linear_num_key_heads", "16")
+          .set("linear_num_value_heads", "48")
+          .set("linear_value_head_dim", "128")
+          .set("make_ngram_vocab_size_divisible_by", "128")
+          .set("moe_intermediate_size", "640")
+          .set("mtp_num_hidden_layers", "0")
+          .set("ngram_size", "3")
+          .set("ngram_vocab_size_base", "20000000")
+          .set("num_experts", "512")
+          .set("num_experts_per_tok", "10")
+          .set("output_gate_type", "sigmoid")
+          .set("partial_rotary_factor", "0.25")
+          .set("ple_conv_kernel_size", "4")
+          .set("ple_embed_dim", "2560")
+          .set("ple_layer_ids", "2")
+          .set("shared_expert_intermediate_size", "640")
+          .set("split_ngram_parts", "128")
+          .set("rope_parameters.partial_rotary_factor", "0.25")
+          .set("eos_token_id", "248044")
+          .set("draft.architectures", "DFlash2DraftModel")
+          .set("draft.num_hidden_layers", "5")
+          .set("draft.hidden_size", "2560")
+          .set("draft.head_dim", "128")
+          .set("draft.num_attention_heads", "32")
+          .set("draft.num_key_value_heads", "8")
+          .set("draft.intermediate_size", "7680")
+          .set("draft.rms_norm_eps", "1e-06")
+          .set("draft.rope_theta", "10000")
+          .set("draft.vocab_size", "248320")
+          .set("draft.is_causal", "0")
+          .set("draft.use_sliding_window", "1")
+          .set("draft.sliding_window", "2048")
+          .set("draft.dflash_config.tap_mode", "hc_mean")
+          .set("draft.dflash_config.target_layer_ids", "0 1 2 3")
+          .set("draft.dflash_config.block_size", "8")
+          .set("draft.dflash_config.mask_token_id", "248077")
+          .set("draft.dflash_config.selector_rank", "256")
+          .set("draft.dflash_config.selector_top_k", "16")
+          .set("draft.dflash_config.conv_kernel_size", "2")
+          .set("draft.dflash_config.conv_group_size", "16");
+        return kv;
+    };
+
+    int tested = 0;
+    for (const std::string& lib : libs) {
+        if (lib != "libr4d" && lib != "libbw" && lib != "bw_schema_probe") continue;
+        ++tested;
+        BackendEnv env;
+        REQUIRE(env.init(kdir, lib));
+        std::string why;
+        CompiledRecipe qfn_df2;
+        REQUIRE(qfn_df2.load_file("qwen38-flash-next-dflash2.recipe", env.reg, &why));
+        if (lib == "libr4d") {
+            REQUIRE(qfn_df2.load_file("qwen4exp-w4nl64-i8-hc8m.recipe", env.reg, &why));
+            REQUIRE(qfn_df2.load_text(kQwen4PlainAuxRecipe, "inline:qwen4-aux", env.reg, &why));
+            for (uint32_t kv : { (uint32_t)RAD_BF16, (uint32_t)RAD_I8 }) {
+                for (int tp : { 1, 2 }) {
+                    check_declare_case(env, "qwen38-flash-next-df2-hcmean", "qwen4exp_fp8",
+                                       qfn_hcmean_meta(), qfn_df2, kv, tp, /*max_spec=*/7);
+                }
+            }
+        } else {
+            /* Blackwell (libbw / bw_schema_probe): IQ8R trunk + BF16 HC mix + hc_mean DFlash2. */
+            REQUIRE(qfn_df2.load_text(
+                "*_hc_down.weight cast dtype=bf16\n"
+                "*_hc_up.weight   cast dtype=bf16\n",
+                "inline:bw-hc-bf16", env.reg, &why));
+            REQUIRE(qfn_df2.load_file("qwen4-35b-a3b-iq8r.recipe", env.reg, &why));
+            REQUIRE(qfn_df2.load_text(kQwen4PlainAuxRecipe, "inline:qwen4-aux", env.reg, &why));
+            for (uint32_t kv : { (uint32_t)RAD_BF16, (uint32_t)RAD_I8 }) {
+                check_declare_case(env, "qwen38-flash-next-df2-hcmean-bw", "qwen4exp_fp8",
+                                   qfn_hcmean_meta(), qfn_df2, kv, /*tp=*/1, /*max_spec=*/7);
+            }
+        }
+    }
+    if (tested == 0) SKIP("no libr4d, libbw, or bw_schema_probe kernel library found in %s", kdir.c_str());
 }
 
 RAD_TEST_MAIN()

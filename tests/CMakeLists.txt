@@ -939,9 +939,9 @@ if(TARGET declare_matrix_test)
     RAD_MATRIX_HOME="${RAD_PLUGIN_OUT}" RAD_MATRIX_RECIPES="${CMAKE_SOURCE_DIR}/data/recipes")
   target_link_libraries(declare_matrix_test PRIVATE ktq_import_headers)
   set_target_properties(declare_matrix_test PROPERTIES ENABLE_EXPORTS ON)
-  foreach(_dm_dep libref libquant libgeneric libr4d libr3d libhalo libbw ktqi qwen4exp_fp8 qwen35_fp8
-                  qwen35_bf16 qwen35_ktq qwen4_ktq nemochonk_ktq gemma4 gemma4_bf16 gemma4_ktq
-                  museglimmer museglimmer_ktq ernie55 mistrallarge5)
+  foreach(_dm_dep libref libquant libgeneric libr4d libr3d libhalo libbw bw_schema_probe ktqi
+                  qwen4exp_fp8 qwen35_fp8 qwen35_bf16 qwen35_ktq qwen4_ktq nemochonk_ktq
+                  gemma4 gemma4_bf16 gemma4_ktq museglimmer museglimmer_ktq ernie55 mistrallarge5)
     if(TARGET ${_dm_dep})
       add_dependencies(declare_matrix_test ${_dm_dep})
     endif()

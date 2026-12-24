@@ -47,6 +47,7 @@ struct GraftArgs {
     std::string out_path;
     std::string recipe_path;
     std::string bf16_head_dir;
+    std::string tap_mode;
     std::string home;
     std::vector<std::string> hierarchy;
     HeadMode head_mode = HeadMode::Auto;
@@ -58,8 +59,9 @@ void usage() {
     std::fprintf(stderr,
         "usage: rad-graft-dflash2 <base.rad|base.omni> --draft <dflash2_dir> -o <out.rad>\n"
         "                         [--recipe <file.recipe>] [--head auto|u2|shared]\n"
-        "                         [--bf16-head <safetensors_dir>] [--strip-mtp]\n"
-        "                         [--plan-only] [--home <dir>] [--kernels <list>]\n");
+        "                         [--bf16-head <safetensors_dir>] [--tap-mode <mode>]\n"
+        "                         [--strip-mtp] [--plan-only] [--home <dir>]\n"
+        "                         [--kernels <list>]\n");
 }
 
 bool is_mtp_meta(std::string_view k) {
@@ -258,8 +260,14 @@ int run_graft(const GraftArgs& a) {
     }
     for (size_t i = 0; i < dmeta.keys.size(); ++i) {
         if (!is_draft_meta(dmeta.keys[i])) continue;
+        if (!a.tap_mode.empty() &&
+            (dmeta.keys[i] == "draft.dflash_config.tap_mode" ||
+             dmeta.keys[i] == "draft.tap_mode"))
+            continue;
         meta.kv(dmeta.keys[i], dmeta.vals[i]);
     }
+    if (!a.tap_mode.empty())
+        meta.kv("draft.dflash_config.tap_mode", a.tap_mode);
     meta.finish();
 
     RadArchProbe probe{};
@@ -551,8 +559,14 @@ int run_graft(const GraftArgs& a) {
     }
     for (size_t i = 0; i < dmeta.keys.size(); ++i) {
         if (!is_draft_meta(dmeta.keys[i])) continue;
+        if (!a.tap_mode.empty() &&
+            (dmeta.keys[i] == "draft.dflash_config.tap_mode" ||
+             dmeta.keys[i] == "draft.tap_mode"))
+            continue;
         writer.meta_s(dmeta.keys[i], dmeta.vals[i]);
     }
+    if (!a.tap_mode.empty())
+        writer.meta_s("draft.dflash_config.tap_mode", a.tap_mode);
     for (int64_t i = 0; i < base.profile_count(); ++i) {
         const RadFileProfile& p = base.profile()[i];
         writer.add_profile(p.layer, p.expert, p.share);
@@ -727,6 +741,12 @@ int main(int argc, char** argv) {
             a.recipe_path = rad_flag_value("rad-graft-dflash2", argc, argv, &i, "--recipe");
         } else if (arg == "--bf16-head") {
             a.bf16_head_dir = rad_flag_value("rad-graft-dflash2", argc, argv, &i, "--bf16-head");
+        } else if (arg == "--tap-mode") {
+            a.tap_mode = rad_flag_value("rad-graft-dflash2", argc, argv, &i, "--tap-mode");
+            if (a.tap_mode.empty()) {
+                RAD_ERR("rad-graft-dflash2: --tap-mode must not be empty");
+                return 2;
+            }
         } else if (arg == "--head") {
             const std::string v = rad_flag_value("rad-graft-dflash2", argc, argv, &i, "--head");
             if (v == "auto") a.head_mode = HeadMode::Auto;

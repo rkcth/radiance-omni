@@ -82,6 +82,7 @@
  * The vision tower is declared through arch/common/rad_block_vit.h, only when the container
  * carries one and the deployment asked for media; rad-convert writes only declared weights.
  */
+#include <cerrno>
 #include <cstdlib>
 #include <string>
 #include <vector>
@@ -311,13 +312,15 @@ struct Model {
     Dflash2       df{};
     Dflash2::Wire dfw{};
     rad_kvgroup   kv_draft = 0;
-    /* Its taps: for target layer id i, the block input of layer i + 1 -- the attention's input
-     * after the hyper-connection mix and its norm, `a_x.x` right after that layer's HC read
-     * (SGLang's Qwen 4 capture in _prepare_attn_stage, sglang PR #55182; RadixArk's
-     * Qwen4-35B-A3B-Dflash2 was trained on it). `pool_rows` at k = 1 copies those rows into the
-     * tap's column slice of `dflash_src` before the block overwrites `a_x.x`. The mean of the four
-     * sub-streams after layer i accepted 45 % at the first draft position against 56 % here. */
+    /* Its taps: two modes controlled by `draft.dflash_config.tap_mode` (or `draft.tap_mode`):
+     *   - default (`a_x.x` / `input` / absent): for target layer id i, the block input of layer
+     *     i + 1 (`a_x.x` right after layer i + 1's HC read; SGLang PR #55182, matching RadixArk's
+     *     Qwen4-35B-A3B-Dflash2). `pool_rows` at k = 1 copies those rows into `dflash_src`.
+     *   - opt-in `hc_mean`: completed layer i's wide residual stream `b_h` averaged across the
+     *     `hccfg.hc` (= 4) hyper-connection sub-streams via `pool_rows` at k = hccfg.hc after
+     *     layer i's feed-forward write completes (matching incoai/Qwen3.8-Flash-Next-DFlash2). */
     enum { MAX_TAPS = 8 };
+    bool     tap_hc_mean = false;
     int      n_taps = 0;
     int      tap_layer[MAX_TAPS] = {};
     rad_buf  b_dfsrc = 0;                 /* [max_tok, n_taps * n_embd] */
@@ -355,6 +358,12 @@ static bool tail_identity_on() {
 }
 
 static Model g_model[MAX_SLOTS];
+
+static bool layer_has_tap(const Model& m, int64_t li) {
+    for (int t = 0; t < m.n_taps; ++t)
+        if (m.tap_layer[t] == (int)li) return true;
+    return false;
+}
 
 /* The n-gram table's row count, by prime search.
  *
@@ -574,12 +583,15 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     RAD_ARCH_TRY(rad_declare_drafter(b, &drf));
 
     rad_note(b, "DFlash2 drafter: %lld layers at absolute %d..%d, %lld heads / %lld kv x %lld, "
-                "ffn %lld, %s attention with a %lld-token window, %d tap(s) of the wide stream's "
-                "sub-stream mean; one forward proposes %lld tokens through the candidate selector",
+                "ffn %lld, %s attention with a %lld-token window, %d tap(s) (%s); one forward "
+                "proposes %lld tokens through the candidate selector",
              (long long)dg.n_layer, base_layer, base_layer + (int)dg.n_layer - 1,
              (long long)dg.n_head, (long long)dg.n_head_kv, (long long)dg.head_dim,
              (long long)dg.n_ff, dc.causal ? "causal" : "non-causal", (long long)dc.window,
-             m.n_taps, (long long)dc.steps());
+             m.n_taps,
+             m.tap_hc_mean ? "hc_mean across wide residual streams"
+                           : "layer i+1 HC-mixed input a_x.x",
+             (long long)dc.steps());
     return RAD_OK;
 }
 
@@ -1610,30 +1622,75 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         } else {
             const char* da = rad_meta_gets(meta, "draft.architectures", "");
             if (da && std::strstr(da, "DFlash2")) {
-                m.n_taps = parse_layer_ids(
-                    rad_meta_gets(meta, "draft.dflash_config.target_layer_ids", nullptr),
-                    g.n_layer, m.tap_layer, Model::MAX_TAPS);
+                const char* raw_tap = rad_meta_gets(meta, "draft.dflash_config.tap_mode", nullptr);
+                if (!raw_tap || !*raw_tap)
+                    raw_tap = rad_meta_gets(meta, "draft.tap_mode", nullptr);
+                if (!raw_tap || !*raw_tap ||
+                    std::strcmp(raw_tap, "a_x.x") == 0 ||
+                    std::strcmp(raw_tap, "input") == 0) {
+                    m.tap_hc_mean = false;
+                } else if (std::strcmp(raw_tap, "hc_mean") == 0) {
+                    m.tap_hc_mean = true;
+                } else {
+                    fprintf(stderr, "radiance: qwen4exp: unknown DFlash2 tap_mode '%s' "
+                                    "(expected 'a_x.x', 'input', or 'hc_mean')\n", raw_tap);
+                    return RAD_E_INVAL;
+                }
+
+                const int64_t tap_limit = m.tap_hc_mean ? g.n_layer : (g.n_layer - 1);
+                const char* raw_ids = rad_meta_gets(meta, "draft.dflash_config.target_layer_ids",
+                                                    nullptr);
+                int n_taps = 0;
+                bool tap_err = false;
+                for_each_token(raw_ids, [&](const char* tok, size_t len) {
+                    if (n_taps >= Model::MAX_TAPS) {
+                        fprintf(stderr, "radiance: qwen4exp: DFlash2 target_layer_ids exceeds "
+                                        "MAX_TAPS (%d)\n", Model::MAX_TAPS);
+                        tap_err = true;
+                        return false;
+                    }
+                    std::string s(tok, len);
+                    char* end = nullptr;
+                    errno = 0;
+                    const long long v = std::strtoll(s.c_str(), &end, 10);
+                    if (errno != 0 || end != s.c_str() + s.size() || v < 0 || v >= tap_limit) {
+                        fprintf(stderr, "radiance: qwen4exp: DFlash2 target_layer_ids entry '%s' "
+                                        "must be an integer in [0, %lld) (%s)\n",
+                                s.c_str(), (long long)tap_limit,
+                                m.tap_hc_mean ? "hc_mean taps completed layer i's wide stream"
+                                              : "taps read layer i+1's HC block input");
+                        tap_err = true;
+                        return false;
+                    }
+                    m.tap_layer[n_taps++] = (int)v;
+                    return true;
+                });
+                if (tap_err) return RAD_E_INVAL;
+                m.n_taps = n_taps;
                 if (m.n_taps <= 0) {
                     fprintf(stderr, "radiance: qwen4exp: DFlash2 drafter declares no valid "
                                     "target_layer_ids\n");
                     return RAD_E_INVAL;
                 }
-                for (int t = 0; t < m.n_taps; ++t) {
-                    if (m.tap_layer[t] < 0 || m.tap_layer[t] >= g.n_layer - 1) {
-                        fprintf(stderr, "radiance: qwen4exp: DFlash2 target_layer_ids entry %d "
-                                        "must be in [0, %lld) (taps read layer i+1's HC block input)\n",
-                                m.tap_layer[t], (long long)(g.n_layer - 1));
-                        return RAD_E_INVAL;
-                    }
-                }
                 m.b_dfsrc = decl_b(b, nm.f("dflash_src"), g.act_dtype,
                                    {T, (int64_t)m.n_taps * g.n_embd});
-                m.op_tap = rw(b, RAD_OP(b, "pool_rows",
-                                  RAD_PARAMS(RAD_RANGE("M", 1, T),
-                                             RAD_INT("n", g.n_embd), RAD_INT("k", 1),
-                                             RAD_STR("dtype", g.dtype)),
-                                  RAD_NOWEIGHTS),
-                              {m.a_x.x}, {m.b_dfsrc});
+                if (m.tap_hc_mean) {
+                    if (m.hccfg.hc <= 0 || T > INT64_MAX / m.hccfg.hc) return RAD_E_INVAL;
+                    const int64_t k = m.hccfg.hc;
+                    m.op_tap = rw(b, RAD_OP(b, "pool_rows",
+                                      RAD_PARAMS(RAD_RANGE("M", k, T * k),
+                                                 RAD_INT("n", g.n_embd), RAD_INT("k", k),
+                                                 RAD_STR("dtype", g.dtype)),
+                                      RAD_NOWEIGHTS),
+                                  {m.b_h}, {m.b_dfsrc});
+                } else {
+                    m.op_tap = rw(b, RAD_OP(b, "pool_rows",
+                                      RAD_PARAMS(RAD_RANGE("M", 1, T),
+                                                 RAD_INT("n", g.n_embd), RAD_INT("k", 1),
+                                                 RAD_STR("dtype", g.dtype)),
+                                      RAD_NOWEIGHTS),
+                                  {m.a_x.x}, {m.b_dfsrc});
+                }
                 if (!m.b_dfsrc || !m.op_tap) return RAD_E_INVAL;
             }
         }
@@ -1833,9 +1890,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(lay.hc_mix.declare(b, nm, g, nm.f("blk.%lld.attn_hc", (long long)l),
                                         m.hccfg, hw, mixs));
         /* The previous layer's feed-forward write folded into this read (hc_write_read) at decode
-         * heights. Skip on m.ple_layer since wflush() always runs before m.ple.step().
+         * heights. Skip on m.ple_layer (and right after an hc_mean DFlash2 tap layer) since
+         * wflush() always runs before m.ple.step() / issue_taps().
          * RADIANCE_HC_WREAD=0 / RADIANCE_HC_WRITE_READ=0 keeps the pair. */
-        if (l > 0 && l != m.ple_layer && hc_wread_on())
+        if (l > 0 && l != m.ple_layer && !(m.tap_hc_mean && layer_has_tap(m, l - 1)) &&
+            hc_wread_on())
             RAD_ARCH_TRY(lay.hc_mix.declare_wread(b, m.b_inj2, kHcWreadRows));
 
         /* `Src::norm = nullptr` is the blocks' "input already normed and quantised" mode, and
@@ -2064,7 +2123,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     for (size_t l = 0; l + 1 < m.layers.size(); ++l) m.layers[l].mlp.xp_next = &m.layers[l + 1].mlp;
 
     /* ---- Sparse prefill gather of wide stream before output_hc.
-     * DFlash2 taps are validated strictly < g.n_layer - 1 above, so no tap reads output_hc.
+     * DFlash2 default taps are validated strictly < g.n_layer - 1 and hc_mean taps read `b_h`
+     * directly, so no DFlash2 tap reads output_hc.
      * DFly2-KV's mtp_fusion gathers post-mixer hidden states from m.a_x.x at batch->anchor_rows
      * (trunk token indices in [0, T)), so sparse_tail is disabled when DFly2 is active.
      * Capped at kSparseTailMaxRows so KLD mode's max_tok + max_seqs max_logit_rows does not
@@ -2500,13 +2560,21 @@ static const int32_t* pipe_bounds(RadCtx* c, const RadBatch* batch, Model& m) {
     return d;
 }
 
-/* The DFlash2 taps of target layer `li`: called once layer li + 1's HC read has left its normed
- * block input in `a_x.x`, it copies those rows into the tap's column slice (Model::op_tap). */
+/* The DFlash2 taps of target layer `li`:
+ *   - default (`a_x.x`): called once layer li + 1's HC read has left its normed block input in
+ *     `a_x.x`, copying those rows via `pool_rows` (k = 1) into the tap's column slice.
+ *   - opt-in (`hc_mean`): called once layer li's feed-forward write (and any steering/capture) has
+ *     finished updating `b_h`, averaging the `hccfg.hc` sub-streams via `pool_rows` (k = hc). */
 static void issue_taps(RadCtx* c, const Model& m, int64_t li, int64_t T) {
     for (int t = 0; t < m.n_taps; ++t) {
         if (m.tap_layer[t] != (int)li) continue;
-        RAD_ISSUE_N(c, m.op_tap, T, brows(m.a_x.x, T),
-                    bcol(m.b_dfsrc, (int64_t)t * m.g.n_embd, m.g.n_embd, T));
+        if (m.tap_hc_mean) {
+            RAD_ISSUE_N(c, m.op_tap, T * m.hccfg.hc, brows(m.b_h, T),
+                        bcol(m.b_dfsrc, (int64_t)t * m.g.n_embd, m.g.n_embd, T));
+        } else {
+            RAD_ISSUE_N(c, m.op_tap, T, brows(m.a_x.x, T),
+                        bcol(m.b_dfsrc, (int64_t)t * m.g.n_embd, m.g.n_embd, T));
+        }
     }
 }
 
@@ -2616,11 +2684,14 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
             l.npack.step(c, batch, r0(p), rn(p));
             if (nx && !ple_next) nx->hc_mix.read(c, T, r0(p), rn(p));
         }
+        /* hc_mean taps completed layer li's wide stream before the next layer's PLE adds into it
+         * (matching step_serial and covering li == n - 1 when nx == nullptr). */
+        if (m.tap_hc_mean) issue_taps(c, m, li, T);
         if (ple_next) {
             m.ple.step(c, batch);
             for (int64_t p = 0; p < K; ++p) nx->hc_mix.read(c, T, r0(p), rn(p));
         }
-        if (nx) issue_taps(c, m, li, T);
+        if (nx && !m.tap_hc_mean) issue_taps(c, m, li, T);
     }
     if (m.have_dfly2) {
         const uint32_t all_mask = (m.dfly_n_tgt > 0) ? ((1u << m.dfly_n_tgt) - 1u) : 0u;
@@ -2685,7 +2756,7 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
         if (li == m.ple_layer) { wflush(); m.ple.step(c, batch); }
         /* A checkpoint inside the step (RadBatch::ckpt_cut) cuts the reads' pieces there. */
         rd(l.hc_mix);
-        if (li > 0) issue_taps(c, m, li - 1, T);
+        if (li > 0 && !m.tap_hc_mean) issue_taps(c, m, li - 1, T);
         /* The calibration taps read the codes the mixer's GEMMs read: its input before it runs,
          * its output projection's input before the feed-forward's connection reuses the pair. */
         if (l.cs_in >= 0) m.calib.tap(c, (size_t)l.cs_in, T);
@@ -2738,6 +2809,10 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
         l.cast_route.step(c, batch, 0, T);
         l.cast_add.step(c, batch, 0, T);
         l.npack.step(c, batch, 0, T);
+        if (m.tap_hc_mean && layer_has_tap(m, li)) {
+            wflush();
+            issue_taps(c, m, li, T);
+        }
         if (!wfuse) dbg_resid(c, (int)li, "ffn", g.n_embd, m.b_h, m.a_x.x);
     }
     wflush();
