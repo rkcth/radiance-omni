@@ -16,7 +16,9 @@
  */
 #include "rad_abi.h"
 #include "rad_plugin.h"
+#include "rad_kv_i4r.h"
 #include "rad_sample.h"
+#include "mguard_wire.h"
 #include "rad_spechub.h"
 #include "rad_mtp_rrs.h"
 #include "rad_mtp_block.h"
@@ -3280,12 +3282,12 @@ void test_quant_gemms(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStrea
             std::vector<uint8_t> hkv_ref(kv_bytes, 0), hkv_bw(kv_bytes, 0);
 
             RadParam pnq[] = { P_I("M", M * NH), P_I("n", HD), P_F("eps", 1e-6), P_S("dtype", "bf16"), P_F("wadd", 0.0) };
-            RadTensor rt_nq[] = { make_2d(hq_ref.data(), RAD_BF16, M, NH * HD), make_1d(hqw.data(), RAD_BF16, HD),
-                                  make_2d(hq_ref.data(), RAD_BF16, M, NH * HD) };
+            RadTensor rt_nq[] = { make_2d(hq_ref.data(), RAD_BF16, M * NH, HD), make_1d(hqw.data(), RAD_BF16, HD),
+                                  make_2d(hq_ref.data(), RAD_BF16, M * NH, HD) };
             RadArgs ra_nq { rt_nq, 3, pnq, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
             RadParam pnk[] = { P_I("M", M * NK), P_I("n", HD), P_F("eps", 1e-6), P_S("dtype", "bf16"), P_F("wadd", 0.0) };
-            RadTensor rt_nk[] = { make_2d(hk_ref.data(), RAD_BF16, M, NK * HD), make_1d(hkw.data(), RAD_BF16, HD),
-                                  make_2d(hk_ref.data(), RAD_BF16, M, NK * HD) };
+            RadTensor rt_nk[] = { make_2d(hk_ref.data(), RAD_BF16, M * NK, HD), make_1d(hkw.data(), RAD_BF16, HD),
+                                  make_2d(hk_ref.data(), RAD_BF16, M * NK, HD) };
             RadArgs ra_nk { rt_nk, 3, pnk, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
             bool ok = launch_ref_ok(ref, "rmsnorm", ra_nq) && launch_ref_ok(ref, "rmsnorm", ra_nk);
 
@@ -9994,6 +9996,189 @@ void test_cuda_graph_capture_live(const LoadedPlugin& bw, cudaStream_t s) {
     if (mla_inst && kMla && kMla->fini) kMla->fini(mla_inst);
     if (gemm_inst && kGemm && kGemm->fini) kGemm->fini(gemm_inst);
     report("cuda_graph_capture_replay_live", nullptr, ok, ok ? 0.0 : 1.0, 0.0);
+
+    /* Phase 2 + Phase 4 CUDA-Graph capture/replay: rotated i6r kv_store + attn_paged_rot +
+     * sample_mguard_gate/apply + dfly2_init_block + dfly2_intra_merge + dfly2_block_gated_attn + dflash_tree. */
+    {
+        const RadKernelInfo* kKvRot   = bw.find_kernel("bw_kv_store_rot");
+        const RadKernelInfo* kAtRot   = bw.find_kernel("bw_attn_paged_rot");
+        const RadKernelInfo* kMgGate  = bw.find_kernel("bw_sample_mguard_gate");
+        const RadKernelInfo* kMgApp   = bw.find_kernel("bw_sample_mguard_apply");
+        const RadKernelInfo* kDfInit  = bw.find_kernel("bw_dfly2_init_block");
+        const RadKernelInfo* kDfMerge = bw.find_kernel("bw_dfly2_intra_merge");
+        const RadKernelInfo* kDfGate  = bw.find_kernel("bw_dfly2_block_gated_attn");
+        const RadKernelInfo* kDfTree  = bw.find_kernel("bw_dflash_tree");
+        bool ok2 = kKvRot && kAtRot && kMgGate && kMgApp && kDfInit && kDfMerge && kDfGate && kDfTree;
+
+        const int64_t rM = 2, rHD = 128, rNK = 2, rNH = 4, rGQA = 2, rBS = 16;
+        const int64_t rRowB = rad_kvr_row_bytes(rHD, 6);
+        std::vector<uint16_t> hRk(rM * rNK * rHD), hRv(rM * rNK * rHD), hRq(rM * rNH * rHD);
+        for (auto& v : hRk) v = rad_f32_to_bf16(rand_f32(1.0f));
+        for (auto& v : hRv) v = rad_f32_to_bf16(rand_f32(1.0f));
+        for (auto& v : hRq) v = rad_f32_to_bf16(rand_f32(1.0f));
+        std::vector<int32_t> hRsmap = { 0, 1 }, hRbt = { 0 }, hRsq = { 2 };
+        DevBuf dRk(hRk.size() * 2), dRv(hRv.size() * 2), dRq(hRq.size() * 2),
+               dRsmap(rM * 4), dRkv(1 * rNK * rBS * rRowB), dRbt(4), dRsq(4), dRout(hRq.size() * 2);
+        ok2 = ok2 && dRk.upload(hRk.data()) && dRv.upload(hRv.data()) && dRq.upload(hRq.data()) &&
+              dRsmap.upload(hRsmap.data()) && dRbt.upload(hRbt.data()) && dRsq.upload(hRsq.data()) &&
+              dRkv.ok && dRout.ok;
+
+        RadParam pKvR[] = { P_I("M", rM), P_I("head_dim", rHD), P_I("n_head_kv", rNK),
+                            P_I("block_size", rBS), P_S("kv_dtype", "i6r") };
+        RadTensor tKvR[] = { make_3d(dRk.ptr, RAD_BF16, rM, rNK, rHD),
+                             make_3d(dRv.ptr, RAD_BF16, rM, rNK, rHD),
+                             make_1d(dRsmap.ptr, RAD_I32, rM),
+                             make_4d(dRkv.ptr, RAD_I6R, 1, rNK, rBS, rRowB) };
+        RadArgs aKvR { tKvR, 4, pKvR, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
+
+        RadParam pAtR[] = { P_I("q_len", rM), P_I("head_dim", rHD), P_I("gqa", rGQA),
+                            P_I("block_size", rBS), P_I("causal", 1), P_I("window", 0),
+                            P_S("q_dtype", "bf16"), P_S("kv_dtype", "i6r"),
+                            P_F("scale", 1.0 / std::sqrt(double(rHD))), P_I("n_head", rNH) };
+        RadTensor tAtR[] = { make_3d(dRq.ptr, RAD_BF16, rM, rNH, rHD),
+                             make_4d(dRkv.ptr, RAD_I6R, 1, rNK, rBS, rRowB),
+                             make_2d(dRbt.ptr, RAD_I32, 1, 1), make_1d(dRsq.ptr, RAD_I32, 1),
+                             empty, empty, empty,
+                             make_3d(dRout.ptr, RAD_BF16, rM, rNH, rHD) };
+        RadArgs aAtR { tAtR, 8, pAtR, 10, nullptr, 0, nullptr, 0, 1, -1, 0 };
+
+        /* mguard minimal capture */
+        const int64_t mgM = 1, mgD = 16, mgG = 2, mgV = 16, mgK = 4;
+        RadMguardCfg mgCfg{};
+        mgCfg.tau_on = 0.2f; mgCfg.tau_off = 0.1f; mgCfg.scale_width = 0.5f; mgCfg.ema_alpha = 0.5f;
+        mgCfg.margin_lo = 0.5f; mgCfg.margin_hi = 1.5f; mgCfg.native_prob_min = 0.1f;
+        mgCfg.switch_hysteresis = 0.1f; mgCfg.n_groups = mgG; mgCfg.n_classes = 4;
+        mgCfg.n_vocab = mgV; mgCfg.logit_scale = 1.0f;
+        RadMguardRowDesc mgDesc{};
+        mgDesc.seq_slot = 0; mgDesc.parent_row = -1; mgDesc.flags = kRadMguardFlagCommitInplace;
+        mgDesc.n_pos = 1; mgDesc.top_k = mgK; mgDesc.anchor_group = -1;
+        std::vector<float> hMgH(mgM * mgD, 0.5f), hMgA(mgG * mgD, 0.25f), hMgLog(mgM * mgV, 1.0f),
+                           hMgCv = { 2.0f, 1.5f, 1.0f, 0.5f }, hMgLut(4 * mgG, -0.5f);
+        std::vector<int32_t> hMgCi = { 0, 1, 2, 3 };
+        std::vector<uint32_t> hMgSt(kRadMguardStateWords, 0u);
+        std::vector<uint8_t> hMgTc(mgV, 1u), hMgCs(kRadMguardMaxClasses, 0u);
+        hMgCs[1] = 1u; hMgCs[2] = 1u; hMgCs[3] = 1u;
+        DevBuf dMgH(hMgH.size() * 4), dMgA(hMgA.size() * 4), dMgCfg(sizeof(mgCfg)), dMgDesc(sizeof(mgDesc)),
+               dMgSeq(kRadMguardStateWords * 4), dMgRow(kRadMguardStateWords * 4),
+               dMgGate(kRadMguardGateWords * 4), dMgSp(sizeof(RadSampleParams)),
+               dMgLog(hMgLog.size() * 4), dMgCi(hMgCi.size() * 4), dMgCv(hMgCv.size() * 4),
+               dMgTc(hMgTc.size()), dMgLut(hMgLut.size() * 4), dMgCs(hMgCs.size());
+        ok2 = ok2 && dMgH.upload(hMgH.data()) && dMgA.upload(hMgA.data()) && dMgCfg.upload(&mgCfg) &&
+              dMgDesc.upload(&mgDesc) && dMgSeq.upload(hMgSt.data()) && dMgRow.upload(hMgSt.data()) &&
+              dMgLog.upload(hMgLog.data()) && dMgCi.upload(hMgCi.data()) && dMgCv.upload(hMgCv.data()) &&
+              dMgTc.upload(hMgTc.data()) && dMgLut.upload(hMgLut.data()) && dMgCs.upload(hMgCs.data());
+        RadParam pMgG[] = { P_I("M", mgM), P_I("d_model", mgD), P_I("n_groups", mgG) };
+        RadTensor tMgG[] = { make_2d(dMgH.ptr, RAD_F32, mgM, mgD), make_2d(dMgA.ptr, RAD_F32, mgG, mgD),
+                             make_1d(dMgCfg.ptr, RAD_U32, kRadMguardCfgWords),
+                             make_2d(dMgDesc.ptr, RAD_U32, mgM, kRadMguardRowDescWords),
+                             make_2d(dMgSeq.ptr, RAD_U32, 1, kRadMguardStateWords),
+                             make_2d(dMgRow.ptr, RAD_U32, mgM, kRadMguardStateWords),
+                             make_2d(dMgGate.ptr, RAD_U32, mgM, kRadMguardGateWords),
+                             make_2d(dMgSp.ptr, RAD_U32, mgM, sizeof(RadSampleParams) / 4), empty };
+        RadArgs aMgG { tMgG, 9, pMgG, 3, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        RadParam pMgA[] = { P_I("M", mgM), P_I("n_vocab", mgV), P_I("n_cand", mgK), P_I("vocab_off", 0) };
+        RadTensor tMgA[] = { make_2d(dMgLog.ptr, RAD_F32, mgM, mgV),
+                             make_2d(dMgCi.ptr, RAD_I32, mgM, mgK),
+                             make_2d(dMgCv.ptr, RAD_F32, mgM, mgK),
+                             make_2d(dMgGate.ptr, RAD_U32, mgM, kRadMguardGateWords),
+                             make_2d(dMgDesc.ptr, RAD_U32, mgM, kRadMguardRowDescWords),
+                             make_1d(dMgCfg.ptr, RAD_U32, kRadMguardCfgWords),
+                             make_1d(dMgTc.ptr, RAD_U8, mgV),
+                             make_2d(dMgLut.ptr, RAD_F32, 4, mgG),
+                             make_1d(dMgCs.ptr, RAD_U8, kRadMguardMaxClasses) };
+        RadArgs aMgA { tMgA, 9, pMgA, 4, nullptr, 0, nullptr, 0, 1, -1, 0 };
+
+        /* dfly2 + dflash_tree minimal capture */
+        const int64_t dfBlk = 2, dfN = 32, dfNH = 2, dfNK = 1, dfHD = 16;
+        std::vector<uint16_t> hDfA(dfN, rad_f32_to_bf16(0.5f)), hDfM(dfN, rad_f32_to_bf16(-0.25f));
+        std::vector<uint16_t> hDfQ(dfBlk * dfNH * dfHD, rad_f32_to_bf16(0.3f)),
+                              hDfKV(dfBlk * dfNK * dfHD, rad_f32_to_bf16(0.2f));
+        std::vector<float> hDfLse(dfBlk * dfNH, 0.5f);
+        std::vector<uint16_t> hDfGi(dfNH, rad_f32_to_bf16(0.1f));
+        std::vector<float>    hDfRb(dfNH * 4, 0.05f), hDfSk(dfNH, -1.0f), hDfGb(dfNH * 4, 0.0f);
+        DevBuf dDfA(hDfA.size() * 2), dDfM(hDfM.size() * 2), dDfIOut(dfBlk * dfN * 2),
+               dDfQ(hDfQ.size() * 2), dDfK(hDfKV.size() * 2), dDfV(hDfKV.size() * 2),
+               dDfCo(hDfQ.size() * 2), dDfLse(hDfLse.size() * 4), dDfMOut(hDfQ.size() * 2),
+               dDfGi(hDfGi.size() * 2), dDfRb(hDfRb.size() * 4), dDfSk(hDfSk.size() * 4),
+               dDfGb(hDfGb.size() * 4), dDfGOut(dfNH * dfHD * 2);
+        ok2 = ok2 && dDfA.upload(hDfA.data()) && dDfM.upload(hDfM.data()) &&
+              dDfQ.upload(hDfQ.data()) && dDfK.upload(hDfKV.data()) && dDfV.upload(hDfKV.data()) &&
+              dDfCo.upload(hDfQ.data()) && dDfLse.upload(hDfLse.data()) &&
+              dDfGi.upload(hDfGi.data()) && dDfRb.upload(hDfRb.data()) &&
+              dDfSk.upload(hDfSk.data()) && dDfGb.upload(hDfGb.data());
+        RadParam pDfI[] = { P_I("M", 1), P_I("block", dfBlk), P_I("n", dfN), P_S("dtype", "bf16") };
+        RadTensor tDfI[] = { make_2d(dDfA.ptr, RAD_BF16, 1, dfN), empty, empty,
+                             make_1d(dDfM.ptr, RAD_BF16, dfN), make_2d(dDfIOut.ptr, RAD_BF16, dfBlk, dfN) };
+        RadArgs aDfI { tDfI, 5, pDfI, 4, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        RadParam pDfM[] = { P_I("M", dfBlk), P_I("block", dfBlk), P_I("n_head", dfNH),
+                            P_I("n_head_kv", dfNK), P_I("head_dim", dfHD), P_I("causal", 1),
+                            P_S("dtype", "bf16"), P_F("scale", 0.25) };
+        RadTensor tDfM[] = { make_3d(dDfQ.ptr, RAD_BF16, dfBlk, dfNH, dfHD),
+                             make_3d(dDfK.ptr, RAD_BF16, dfBlk, dfNK, dfHD),
+                             make_3d(dDfV.ptr, RAD_BF16, dfBlk, dfNK, dfHD),
+                             make_3d(dDfCo.ptr, RAD_BF16, dfBlk, dfNH, dfHD),
+                             make_2d(dDfLse.ptr, RAD_F32, dfBlk, dfNH), empty,
+                             make_3d(dDfMOut.ptr, RAD_BF16, dfBlk, dfNH, dfHD) };
+        RadArgs aDfM { tDfM, 7, pDfM, 8, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        RadParam pDfG[] = { P_I("M", 1), P_I("slot", 1), P_I("max_slots", 4), P_I("n_head", dfNH),
+                            P_I("n_head_kv", dfNK), P_I("head_dim", dfHD), P_S("dtype", "bf16"), P_F("scale", 0.25) };
+        RadTensor tDfG[] = { make_3d(dDfQ.ptr, RAD_BF16, 1, dfNH, dfHD),
+                             make_3d(dDfK.ptr, RAD_BF16, 2, dfNK, dfHD),
+                             make_3d(dDfV.ptr, RAD_BF16, 2, dfNK, dfHD),
+                             make_3d(dDfCo.ptr, RAD_BF16, 1, dfNH, dfHD),
+                             make_2d(dDfGi.ptr, RAD_BF16, 1, dfNH),
+                             make_2d(dDfRb.ptr, RAD_F32, dfNH, 4),
+                             make_1d(dDfSk.ptr, RAD_F32, dfNH),
+                             make_2d(dDfGb.ptr, RAD_F32, dfNH, 4),
+                             make_3d(dDfGOut.ptr, RAD_BF16, 1, dfNH, dfHD) };
+        RadArgs aDfG { tDfG, 9, pDfG, 8, nullptr, 0, nullptr, 0, 1, -1, 0 };
+
+        const int64_t dtSteps = 2, dtK = 4, dtR = 8, dtNV = 16, dtNodes = 3;
+        std::vector<int32_t>  hDtC = { 1, 2, 3, 4, 5, 6, 7, 8 }, hDtAnc = { 0 };
+        std::vector<float>    hDtU(dtSteps * dtK, 0.5f);
+        std::vector<uint16_t> hDtP(dtNV * dtR, rad_f32_to_bf16(0.2f)), hDtS(dtNV * dtR, rad_f32_to_bf16(0.2f));
+        DevBuf dDtC(hDtC.size() * 4), dDtU(hDtU.size() * 4), dDtAnc(4),
+               dDtP(hDtP.size() * 2), dDtS(hDtS.size() * 2), dDtTok(dtNodes * 4), dDtPar(dtNodes * 4);
+        ok2 = ok2 && dDtC.upload(hDtC.data()) && dDtU.upload(hDtU.data()) && dDtAnc.upload(hDtAnc.data()) &&
+              dDtP.upload(hDtP.data()) && dDtS.upload(hDtS.data());
+        RadParam pDt[] = { P_I("M", 1), P_I("steps", dtSteps), P_I("top_k", dtK), P_I("rank", dtR),
+                           P_I("n_vocab", dtNV), P_I("anchor_stride", 1), P_I("nodes", dtNodes),
+                           P_F("temp", 1.0), P_S("dtype", "bf16") };
+        RadTensor tDt[] = { make_3d(dDtC.ptr, RAD_I32, 1, dtSteps, dtK),
+                            make_3d(dDtU.ptr, RAD_F32, 1, dtSteps, dtK), empty,
+                            make_1d(dDtAnc.ptr, RAD_I32, 1),
+                            make_2d(dDtP.ptr, RAD_BF16, dtNV, dtR),
+                            make_2d(dDtS.ptr, RAD_BF16, dtNV, dtR),
+                            make_2d(dDtTok.ptr, RAD_I32, 1, dtNodes),
+                            make_2d(dDtPar.ptr, RAD_I32, 1, dtNodes) };
+        RadArgs aDt { tDt, 8, pDt, 9, nullptr, 0, nullptr, 0, 1, -1, 0 };
+
+        cudaStream_t s_cap2 = nullptr;
+        cudaGraph_t graph2 = nullptr;
+        cudaGraphExec_t exec2 = nullptr;
+        if (ok2) ok2 = (cudaStreamCreateWithFlags(&s_cap2, cudaStreamNonBlocking) == cudaSuccess) && s_cap2;
+        if (ok2) {
+            RadStream rs2 = reinterpret_cast<RadStream>(s_cap2);
+            ok2 = (cudaStreamBeginCapture(s_cap2, cudaStreamCaptureModeThreadLocal) == cudaSuccess);
+            if (ok2) {
+                ok2 = (kKvRot->launch(&aKvR, rs2) == RAD_OK)
+                   && (kAtRot->launch(&aAtR, rs2) == RAD_OK)
+                   && (kMgGate->launch(&aMgG, rs2) == RAD_OK)
+                   && (kMgApp->launch(&aMgA, rs2) == RAD_OK)
+                   && (kDfInit->launch(&aDfI, rs2) == RAD_OK)
+                   && (kDfMerge->launch(&aDfM, rs2) == RAD_OK)
+                   && (kDfGate->launch(&aDfG, rs2) == RAD_OK)
+                   && (kDfTree->launch(&aDt, rs2) == RAD_OK);
+            }
+            if (cudaStreamEndCapture(s_cap2, &graph2) != cudaSuccess || !graph2) ok2 = false;
+            if (ok2) ok2 = (cudaGraphInstantiate(&exec2, graph2, 0) == cudaSuccess) && exec2;
+            if (ok2) ok2 = (cudaGraphLaunch(exec2, s_cap2) == cudaSuccess) && (cudaStreamSynchronize(s_cap2) == cudaSuccess);
+        }
+        if (exec2)  cudaGraphExecDestroy(exec2);
+        if (graph2) cudaGraphDestroy(graph2);
+        if (s_cap2) cudaStreamDestroy(s_cap2);
+        report("cuda_graph_capture_v320_i6r_parity", nullptr, ok2, ok2 ? 0.0 : 1.0, 0.0);
+    }
 #else
     (void)bw; (void)s;
     report("cuda_graph_capture_replay_live", nullptr, false, 1.0, 0.0);
@@ -14354,6 +14539,921 @@ void test_nemochonk_ml5_sdsa_vision(const LoadedPlugin& bw, const LoadedPlugin& 
     }
 }
 
+/* ================================================================== 25. v3.2.0 Phase 2 (i4r/i6r KV) + Phase 4 Parity */
+
+void test_v320_kv_rot_and_parity(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStream_t s) {
+    RadTensor empty{};
+
+    /* 25a. Standalone kv_store (i4r & i6r) across HD in {32, 64, 128, 256, 512}, bs in {4, 16},
+     * odd slot (addr % 8 == 4!), asserting bit-exact 0.000 byte parity with libref! */
+    const int kRotHds[] = { 32, 64, 128, 256, 512 };
+    const int kRotBits[] = { 4, 6 };
+    for (int bits : kRotBits) {
+        const uint32_t kdt = (bits == 4) ? RAD_I4R : RAD_I6R;
+        const char* kdt_s  = (bits == 4) ? "i4r" : "i6r";
+        for (int HD : kRotHds) {
+            const int64_t M = 3, NK = 2, BS = (HD == 512 ? 4 : 16), NBLK = 2;
+            const int64_t row_b = rad_kvr_row_bytes(HD, bits);
+            std::vector<uint16_t> hk(M * NK * HD), hv(M * NK * HD);
+            for (auto& v : hk) v = rad_f32_to_bf16(rand_f32(1.5f));
+            for (auto& v : hv) v = rad_f32_to_bf16(rand_f32(1.5f));
+            /* Include odd slot 1 (row_b % 8 == 4 -> addr % 8 == 4!) and block 1 odd slot! */
+            std::vector<int32_t> hsmap = { 0, 1, static_cast<int32_t>(BS + 1) };
+            const size_t kv_sz = static_cast<size_t>(NBLK * NK * BS * row_b);
+            std::vector<uint8_t> hkv_ref(kv_sz, 0xA5), hkv_bw(kv_sz, 0xA5);
+
+            RadParam p[] = { P_I("M", M), P_I("head_dim", HD), P_I("n_head_kv", NK),
+                             P_I("block_size", BS), P_S("kv_dtype", kdt_s) };
+            RadTensor rt[] = { make_3d(hk.data(), RAD_BF16, M, NK, HD),
+                               make_3d(hv.data(), RAD_BF16, M, NK, HD),
+                               make_1d(hsmap.data(), RAD_I32, M),
+                               make_4d(hkv_ref.data(), kdt, NBLK, NK, BS, row_b) };
+            RadArgs ra { rt, 4, p, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            bool ok = launch_ref_ok(ref, "kv_store", ra);
+            DevBuf dk(hk.size() * 2), dv(hv.size() * 2), dsmap(M * 4), dkv(kv_sz);
+            ok = ok && dk.upload(hk.data()) && dv.upload(hv.data()) &&
+                 dsmap.upload(hsmap.data()) && dkv.upload(hkv_bw.data());
+            RadTensor bt[] = { make_3d(dk.ptr, RAD_BF16, M, NK, HD),
+                               make_3d(dv.ptr, RAD_BF16, M, NK, HD),
+                               make_1d(dsmap.ptr, RAD_I32, M),
+                               make_4d(dkv.ptr, kdt, NBLK, NK, BS, row_b) };
+            RadArgs ba { bt, 4, p, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            ok = ok && launch_bw_ok(bw, "bw_kv_store_rot", ba, s) && dkv.download(hkv_bw.data());
+            int byte_mismatches = 0;
+            ok = ok && ((row_b % 8) == 4);
+            if (!g_dry_run) {
+                bool odd_changed = false;
+                for (int64_t off = 0; off < row_b; ++off)
+                    if (hkv_bw[static_cast<size_t>(row_b + off)] != 0xA5) odd_changed = true;
+                for (size_t i = 0; i < kv_sz; ++i)
+                    if (hkv_ref[i] != hkv_bw[i]) ++byte_mismatches;
+                ok = ok && odd_changed && (byte_mismatches == 0);
+            }
+            char lbl[64];
+            std::snprintf(lbl, sizeof(lbl), "kv_store_%s_hd%d_bs%d_oddslot", kdt_s, HD, (int)BS);
+            report(lbl, "kv_store", ok, static_cast<double>(byte_mismatches), 0.0);
+        }
+    }
+
+    /* 25b. Fused qkv_norm_rope_kv_store_rot & qk_norm_rope_gate_kv_store_rot (HD=128, 256, 512) */
+    for (int HD : { 128, 256, 512 }) {
+        const int bits = (HD == 256) ? 4 : 6;
+        const uint32_t kdt = (bits == 4) ? RAD_I4R : RAD_I6R;
+        const char* kdt_s  = (bits == 4) ? "i4r" : "i6r";
+        const int64_t M = 3, NH = 4, NK = 2, BS = 4, NBLK = 2;
+        const int64_t row_b = rad_kvr_row_bytes(HD, bits);
+        std::vector<uint16_t> hq(M * NH * HD), hk(M * NK * HD), hv(M * NK * HD), hqw(HD), hkw(HD);
+        for (auto& v : hq)  v = rad_f32_to_bf16(rand_f32(1.2f));
+        for (auto& v : hk)  v = rad_f32_to_bf16(rand_f32(1.2f));
+        for (auto& v : hv)  v = rad_f32_to_bf16(rand_f32(1.2f));
+        for (auto& v : hqw) v = rad_f32_to_bf16(0.8f + rand_f32(0.3f));
+        for (auto& v : hkw) v = rad_f32_to_bf16(0.8f + rand_f32(0.3f));
+        std::vector<int32_t> hpos = { 0, 3, 7 }, hsmap = { 0, 1, 5 };
+
+        /* qkv_norm_rope_kv_store_rot */
+        {
+            std::vector<uint16_t> hq_ref = hq, hk_ref = hk, hq_bw = hq, hk_bw = hk;
+            std::vector<uint8_t> hkv_ref(static_cast<size_t>(NBLK * NK * BS * row_b), 0),
+                                 hkv_bw(static_cast<size_t>(NBLK * NK * BS * row_b), 0);
+            RadParam pnq[] = { P_I("M", M * NH), P_I("n", HD), P_F("eps", 1e-6), P_S("dtype", "bf16"), P_F("wadd", 0.0) };
+            RadTensor rt_nq[] = { make_2d(hq_ref.data(), RAD_BF16, M * NH, HD), make_1d(hqw.data(), RAD_BF16, HD),
+                                  make_2d(hq_ref.data(), RAD_BF16, M * NH, HD) };
+            RadArgs ra_nq { rt_nq, 3, pnq, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            RadParam pnk[] = { P_I("M", M * NK), P_I("n", HD), P_F("eps", 1e-6), P_S("dtype", "bf16"), P_F("wadd", 0.0) };
+            RadTensor rt_nk[] = { make_2d(hk_ref.data(), RAD_BF16, M * NK, HD), make_1d(hkw.data(), RAD_BF16, HD),
+                                  make_2d(hk_ref.data(), RAD_BF16, M * NK, HD) };
+            RadArgs ra_nk { rt_nk, 3, pnk, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            bool ok = launch_ref_ok(ref, "rmsnorm", ra_nq) && launch_ref_ok(ref, "rmsnorm", ra_nk);
+            const int64_t qkv_w = (NH + 2 * NK) * HD;
+            std::vector<uint16_t> hqkv(static_cast<size_t>(M * qkv_w), 0);
+            for (int64_t r = 0; r < M; ++r) {
+                std::memcpy(&hqkv[r * qkv_w], &hq_ref[r * NH * HD], static_cast<size_t>(NH * HD) * 2);
+                std::memcpy(&hqkv[r * qkv_w + NH * HD], &hk_ref[r * NK * HD], static_cast<size_t>(NK * HD) * 2);
+            }
+            RadParam prp[] = { P_I("M", M), P_I("head_dim", HD), P_I("n_head", NH), P_I("n_head_kv", NK),
+                               P_F("theta", 1000000.0), P_F("scale", 1.0), P_S("mode", "neox"), P_I("rotary_dim", HD) };
+            RadTensor rtrp[] = { make_2d(hqkv.data(), RAD_BF16, M, qkv_w), make_1d(hpos.data(), RAD_I32, M) };
+            RadArgs rarp { rtrp, 2, prp, 8, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            ok = ok && launch_ref_ok(ref, "rope", rarp);
+            for (int64_t r = 0; r < M; ++r) {
+                std::memcpy(&hq_ref[r * NH * HD], &hqkv[r * qkv_w], static_cast<size_t>(NH * HD) * 2);
+                std::memcpy(&hk_ref[r * NK * HD], &hqkv[r * qkv_w + NH * HD], static_cast<size_t>(NK * HD) * 2);
+            }
+            RadParam pkv[] = { P_I("M", M), P_I("head_dim", HD), P_I("n_head_kv", NK),
+                               P_I("block_size", BS), P_S("kv_dtype", kdt_s) };
+            RadTensor rtkv[] = { make_3d(hk_ref.data(), RAD_BF16, M, NK, HD),
+                                 make_3d(hv.data(), RAD_BF16, M, NK, HD),
+                                 make_1d(hsmap.data(), RAD_I32, M),
+                                 make_4d(hkv_ref.data(), kdt, NBLK, NK, BS, row_b) };
+            RadArgs rakv { rtkv, 4, pkv, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            ok = ok && launch_ref_ok(ref, "kv_store", rakv);
+
+            DevBuf dq(hq_bw.size() * 2), dk(hk_bw.size() * 2), dv(hv.size() * 2),
+                   dpos(M * 4), dqw(HD * 2), dkw(HD * 2), dsmap(M * 4), dkv(hkv_bw.size());
+            ok = ok && dq.upload(hq_bw.data()) && dk.upload(hk_bw.data()) && dv.upload(hv.data()) &&
+                 dpos.upload(hpos.data()) && dqw.upload(hqw.data()) && dkw.upload(hkw.data()) &&
+                 dsmap.upload(hsmap.data()) && dkv.upload(hkv_bw.data());
+            RadParam pf[] = { P_I("M", M), P_I("head_dim", HD), P_I("n_head", NH), P_I("n_head_kv", NK),
+                              P_F("theta", 1000000.0), P_F("eps", 1e-6), P_F("scale", 1.0), P_S("mode", "neox"),
+                              P_I("rotary_dim", HD), P_F("wadd", 0.0), P_S("dtype", "bf16"),
+                              P_I("v_norm", 0), P_I("block_size", BS), P_S("kv_dtype", kdt_s) };
+            RadTensor bt[] = { make_3d(dq.ptr, RAD_BF16, M, NH, HD),
+                               make_3d(dk.ptr, RAD_BF16, M, NK, HD),
+                               make_3d(dv.ptr, RAD_BF16, M, NK, HD),
+                               make_1d(dpos.ptr, RAD_I32, M),
+                               make_1d(dqw.ptr, RAD_BF16, HD), make_1d(dkw.ptr, RAD_BF16, HD),
+                               make_1d(dsmap.ptr, RAD_I32, M),
+                               make_4d(dkv.ptr, kdt, NBLK, NK, BS, row_b) };
+            RadArgs ba { bt, 8, pf, 14, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            ok = ok && launch_bw_ok(bw, "bw_qkv_norm_rope_kv_store_rot", ba, s) &&
+                 dq.download(hq_bw.data()) && dk.download(hk_bw.data()) && dkv.download(hkv_bw.data());
+            double worst = 0.0;
+            if (!g_dry_run) {
+                worst = std::max(bf16_ulp_check(hq_ref, hq_bw, 2.0, 2e-4),
+                                 bf16_ulp_check(hk_ref, hk_bw, 2.0, 2e-4));
+                /* Verify dequantized KV matches within quant tolerance! */
+                std::vector<float> dr(HD), db(HD);
+                for (int64_t r = 0; r < M; ++r) {
+                    const int64_t sl = hsmap[r];
+                    const int64_t blk = sl / BS, boff = sl % BS;
+                    for (int64_t kh = 0; kh < NK; ++kh) {
+                        const size_t base = static_cast<size_t>(((blk * NK + kh) * BS + boff) * row_b);
+                        rad_kvr_get(hkv_ref.data() + base, HD, bits, 0, dr.data());
+                        rad_kvr_get(hkv_bw.data() + base, HD, bits, 0, db.data());
+                        worst = std::max(worst, f32_rel_check(dr, db, 5e-2, 2e-2));
+                        rad_kvr_get(hkv_ref.data() + base, HD, bits, 1, dr.data());
+                        rad_kvr_get(hkv_bw.data() + base, HD, bits, 1, db.data());
+                        worst = std::max(worst, f32_rel_check(dr, db, 5e-2, 2e-2));
+                    }
+                }
+                ok = ok && (worst <= 1.0);
+            }
+            char lbl[64];
+            std::snprintf(lbl, sizeof(lbl), "qkv_norm_rope_kv_store_%s_hd%d", kdt_s, HD);
+            report(lbl, "qkv_norm_rope_kv_store", ok, worst, 1.0);
+        }
+
+        /* qk_norm_rope_gate_kv_store_rot */
+        {
+            const int64_t ROT = HD;
+            std::vector<uint16_t> hqg(M * NH * 2 * HD), hqo_ref(M * NH * HD, 0), hko_ref(M * NK * HD, 0), hgo_ref(M * NH * HD, 0);
+            std::vector<uint16_t> hqo_bw(M * NH * HD, 0), hko_bw(M * NK * HD, 0), hgo_bw(M * NH * HD, 0);
+            for (auto& v : hqg) v = rad_f32_to_bf16(rand_f32(1.1f));
+            std::vector<float> hcs(16 * ROT), hqw_f(HD), hkw_f(HD);
+            for (int p = 0; p < 16; ++p)
+                for (int j = 0; j < ROT / 2; ++j) {
+                    const double ang = double(p) * std::pow(10000.0, -2.0 * double(j) / double(ROT));
+                    hcs[p * ROT + j] = static_cast<float>(std::cos(ang));
+                    hcs[p * ROT + ROT / 2 + j] = static_cast<float>(std::sin(ang));
+                }
+            for (int d = 0; d < HD; ++d) { hqw_f[d] = rad_bf16_to_f32(hqw[d]); hkw_f[d] = rad_bf16_to_f32(hkw[d]); }
+            std::vector<uint8_t> hkv_ref(static_cast<size_t>(NBLK * NK * BS * row_b), 0),
+                                 hkv_bw(static_cast<size_t>(NBLK * NK * BS * row_b), 0);
+
+            /* Reference via bw_qk_norm_rope_gate -> libref kv_store or host RMSNorm+RoPE -> libref kv_store */
+            for (int64_t r = 0; r < M; ++r) {
+                const int64_t p = hpos[r];
+                for (int64_t kh = 0; kh < NK; ++kh) {
+                    float ss = 0.0f;
+                    for (int64_t d = 0; d < HD; ++d) {
+                        const float x = rad_bf16_to_f32(hk[r * NK * HD + kh * HD + d]);
+                        ss += x * x;
+                    }
+                    const float inv = 1.0f / std::sqrt(ss / float(HD) + 1e-6f);
+                    std::vector<float> tmp(HD);
+                    for (int64_t d = 0; d < HD; ++d)
+                        tmp[d] = rad_bf16_to_f32(rad_f32_to_bf16(rad_bf16_to_f32(hk[r * NK * HD + kh * HD + d]) * inv * (hkw_f[d] + 1.0f)));
+                    for (int64_t j = 0; j < ROT / 2; ++j) {
+                        const float c = hcs[p * ROT + j], sn = hcs[p * ROT + ROT / 2 + j];
+                        const float x0 = tmp[j], x1 = tmp[j + ROT / 2];
+                        tmp[j] = x0 * c - x1 * sn;
+                        tmp[j + ROT / 2] = x0 * sn + x1 * c;
+                    }
+                    for (int64_t d = 0; d < HD; ++d) hko_ref[r * NK * HD + kh * HD + d] = rad_f32_to_bf16(tmp[d]);
+                }
+            }
+            RadParam pkv[] = { P_I("M", M), P_I("head_dim", HD), P_I("n_head_kv", NK),
+                               P_I("block_size", BS), P_S("kv_dtype", kdt_s) };
+            RadTensor rtkv[] = { make_3d(hko_ref.data(), RAD_BF16, M, NK, HD),
+                                 make_3d(hv.data(), RAD_BF16, M, NK, HD),
+                                 make_1d(hsmap.data(), RAD_I32, M),
+                                 make_4d(hkv_ref.data(), kdt, NBLK, NK, BS, row_b) };
+            RadArgs rakv { rtkv, 4, pkv, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            bool ok = launch_ref_ok(ref, "kv_store", rakv);
+
+            DevBuf dqg(hqg.size() * 2), dk(hk.size() * 2), dcs(hcs.size() * 4), dpos(M * 4),
+                   dqw(HD * 4), dkw(HD * 4), dqo(hqo_bw.size() * 2), dko(hko_bw.size() * 2),
+                   dgo(hgo_bw.size() * 2), dv(hv.size() * 2), dsmap(M * 4), dkv(hkv_bw.size());
+            ok = ok && dqg.upload(hqg.data()) && dk.upload(hk.data()) && dcs.upload(hcs.data()) &&
+                 dpos.upload(hpos.data()) && dqw.upload(hqw_f.data()) && dkw.upload(hkw_f.data()) &&
+                 dv.upload(hv.data()) && dsmap.upload(hsmap.data()) && dkv.upload(hkv_bw.data());
+            RadParam pf[] = { P_I("M", M), P_I("head_dim", HD), P_I("n_head", NH), P_I("n_head_kv", NK),
+                              P_I("rot", ROT), P_S("q_dtype", "bf16"), P_F("eps", 1e-6), P_F("wadd", 1.0),
+                              P_I("cs_f32", 1), P_I("pos_i64", 0), P_I("block_size", BS), P_S("kv_dtype", kdt_s) };
+            RadTensor bt[] = { make_2d(dqg.ptr, RAD_BF16, M, NH * 2 * HD),
+                               make_3d(dk.ptr, RAD_BF16, M, NK, HD),
+                               make_2d(dcs.ptr, RAD_F32, 16, ROT),
+                               make_1d(dpos.ptr, RAD_I32, M),
+                               make_1d(dqw.ptr, RAD_F32, HD), make_1d(dkw.ptr, RAD_F32, HD),
+                               make_3d(dqo.ptr, RAD_BF16, M, NH, HD),
+                               make_3d(dko.ptr, RAD_BF16, M, NK, HD),
+                               make_3d(dgo.ptr, RAD_BF16, M, NH, HD),
+                               make_3d(dv.ptr, RAD_BF16, M, NK, HD),
+                               make_1d(dsmap.ptr, RAD_I32, M),
+                               make_4d(dkv.ptr, kdt, NBLK, NK, BS, row_b) };
+            RadArgs ba { bt, 12, pf, 12, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            ok = ok && launch_bw_ok(bw, "bw_qk_norm_rope_gate_kv_store_rot", ba, s) &&
+                 dko.download(hko_bw.data()) && dkv.download(hkv_bw.data());
+            double worst = 0.0;
+            if (!g_dry_run) {
+                worst = bf16_ulp_check(hko_ref, hko_bw, 2.0, 2e-4);
+                std::vector<float> dr(HD), db(HD);
+                for (int64_t r = 0; r < M; ++r) {
+                    const int64_t sl = hsmap[r];
+                    const int64_t blk = sl / BS, boff = sl % BS;
+                    for (int64_t kh = 0; kh < NK; ++kh) {
+                        const size_t base = static_cast<size_t>(((blk * NK + kh) * BS + boff) * row_b);
+                        rad_kvr_get(hkv_ref.data() + base, HD, bits, 0, dr.data());
+                        rad_kvr_get(hkv_bw.data() + base, HD, bits, 0, db.data());
+                        worst = std::max(worst, f32_rel_check(dr, db, 5e-2, 2e-2));
+                        rad_kvr_get(hkv_ref.data() + base, HD, bits, 1, dr.data());
+                        rad_kvr_get(hkv_bw.data() + base, HD, bits, 1, db.data());
+                        worst = std::max(worst, f32_rel_check(dr, db, 5e-2, 2e-2));
+                    }
+                }
+                ok = ok && (worst <= 1.0);
+            }
+            char lbl[64];
+            std::snprintf(lbl, sizeof(lbl), "qk_norm_rope_gate_kv_%s_hd%d", kdt_s, HD);
+            report(lbl, "qk_norm_rope_gate_kv_store", ok, worst, 1.0);
+        }
+    }
+
+    /* 25c. Rotated attn_paged (GQA=16 HD=128 Muse, GQA=12 HD=256 Flash-Next, GQA=8/16 HD=512 Gemma 4,
+     * tc512 q_len=8 HD=512 i6r/bf16, tc256 i6r, gqa=1 i4r, Split-KV ctx=544 i6r, all-zero & mixed-zero KV scales!) */
+    struct RotAttnCase {
+        const char* name;
+        int64_t q_len, ctx, hd, gqa, nk, bs;
+        int bits; /* 0 = bf16, 4 = i4r, 6 = i6r */
+        int zero_mode; /* 0 = normal, 1 = all-zero KV, 2 = mixed-zero KV */
+        bool want_lse;
+    };
+    const RotAttnCase rot_cases[] = {
+        { "attn_rot_gqa16_hd128_i6r",       1,  48, 128, 16, 1, 16, 6, 0, false },
+        { "attn_rot_gqa12_hd256_i4r",       1,  36, 256, 12, 1, 16, 4, 0, false },
+        { "attn_rot_gqa8_hd512_i6r",        1,  20, 512,  8, 1,  4, 6, 0, false },
+        { "attn_rot_gqa16_hd512_i4r",       1,  12, 512, 16, 1,  4, 4, 0, false },
+        { "attn_rot_gqa16_hd512_i6r",       1,  16, 512, 16, 1,  4, 6, 0, false },
+        { "attn_bf16_gqa16_hd512",          1,  16, 512, 16, 1,  4, 0, 0, false },
+        { "attn_rot_gqa1_hd128_i4r",        1,  24, 128,  1, 2, 16, 4, 0, false },
+        { "attn_tc256_q8_i6r",              8,  32, 256,  4, 1, 16, 6, 0, false },
+        { "attn_tc512_q8_i6r",              8,  24, 512,  4, 1,  4, 6, 0, true  },
+        { "attn_tc512_q8_bf16",             8,  20, 512,  4, 1,  4, 0, 0, true  },
+        { "attn_rot_splitk_ctx544_i6r",     1, 544, 128,  4, 1, 16, 6, 0, true  },
+        { "attn_rot_gqa16_splitk_ctx544_i6r", 1, 544, 128, 16, 1, 16, 6, 0, true },
+        { "attn_rot_allzero_hd128_tc",      8,  16, 128,  2, 1, 16, 6, 1, false },
+        { "attn_rot_mixedzero_hd512_tc",    8,  16, 512,  2, 1,  4, 4, 2, false },
+    };
+    for (const auto& c : rot_cases) {
+        const int64_t nh = c.nk * c.gqa;
+        const int64_t nblk = (c.ctx + c.bs - 1) / c.bs;
+        const uint32_t kdt = (c.bits == 0) ? RAD_BF16 : (c.bits == 4 ? RAD_I4R : RAD_I6R);
+        const char* kdt_s  = (c.bits == 0) ? "bf16" : (c.bits == 4 ? "i4r" : "i6r");
+        const int64_t row_el = (c.bits == 0) ? (2 * c.hd) : rad_kvr_row_bytes(c.hd, c.bits);
+        const size_t el_sz = (c.bits == 0) ? 2u : 1u;
+
+        std::vector<uint16_t> hq(static_cast<size_t>(c.q_len * nh * c.hd));
+        std::vector<uint16_t> hk(static_cast<size_t>(c.ctx * c.nk * c.hd), 0),
+                              hv(static_cast<size_t>(c.ctx * c.nk * c.hd), 0);
+        for (auto& v : hq) v = rad_f32_to_bf16(rand_f32(1.0f));
+        for (int64_t t = 0; t < c.ctx; ++t) {
+            const bool is_zero = (c.zero_mode == 1) || (c.zero_mode == 2 && (t & 1));
+            if (!is_zero) {
+                for (int64_t i = 0; i < c.nk * c.hd; ++i) {
+                    hk[static_cast<size_t>(t * c.nk * c.hd + i)] = rad_f32_to_bf16(rand_f32(0.8f));
+                    hv[static_cast<size_t>(t * c.nk * c.hd + i)] = rad_f32_to_bf16(rand_f32(0.8f));
+                }
+            }
+        }
+        std::vector<int32_t> hsmap(static_cast<size_t>(c.ctx)), hbt(static_cast<size_t>(nblk)), hsq = { static_cast<int32_t>(c.ctx) };
+        for (int64_t t = 0; t < c.ctx; ++t) hsmap[t] = static_cast<int32_t>(t);
+        for (int64_t b = 0; b < nblk; ++b) hbt[b] = static_cast<int32_t>(b);
+        std::vector<uint8_t> hkv(static_cast<size_t>(nblk * c.nk * c.bs * row_el) * el_sz, 0);
+        {
+            RadParam pkv[] = { P_I("M", c.ctx), P_I("head_dim", c.hd), P_I("n_head_kv", c.nk),
+                               P_I("block_size", c.bs), P_S("kv_dtype", kdt_s) };
+            RadTensor rtkv[] = { make_3d(hk.data(), RAD_BF16, c.ctx, c.nk, c.hd),
+                                 make_3d(hv.data(), RAD_BF16, c.ctx, c.nk, c.hd),
+                                 make_1d(hsmap.data(), RAD_I32, c.ctx),
+                                 make_4d(hkv.data(), kdt, nblk, c.nk, c.bs, row_el) };
+            RadArgs rakv { rtkv, 4, pkv, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            if (!launch_ref_ok(ref, "kv_store", rakv)) { fail_msg(c.name, "kv_store ref failed"); continue; }
+        }
+        std::vector<uint16_t> ho_ref(static_cast<size_t>(c.q_len * nh * c.hd), 0),
+                              ho_bw(static_cast<size_t>(c.q_len * nh * c.hd), 0);
+        std::vector<float> hlse_ref(static_cast<size_t>(c.q_len * nh), 0.0f),
+                           hlse_bw(static_cast<size_t>(c.q_len * nh), 0.0f);
+        const char* op_name = c.want_lse ? "attn_paged_lse" : "attn_paged";
+        const char* kn_name = c.want_lse ? (c.bits ? "bw_attn_paged_lse_rot" : "bw_attn_paged_lse")
+                                         : (c.bits ? "bw_attn_paged_rot" : "bw_attn_paged");
+        RadParam pa[] = { P_I("q_len", c.q_len), P_I("head_dim", c.hd), P_I("gqa", c.gqa),
+                          P_I("block_size", c.bs), P_I("causal", 1), P_I("window", 0),
+                          P_S("q_dtype", "bf16"), P_S("kv_dtype", kdt_s),
+                          P_F("scale", 1.0 / std::sqrt(double(c.hd))), P_I("max_ctx", c.ctx),
+                          P_I("n_head", nh), P_I("max_seqs", 1) };
+        RadTensor rt[] = { make_3d(hq.data(), RAD_BF16, c.q_len, nh, c.hd),
+                           make_4d(hkv.data(), kdt, nblk, c.nk, c.bs, row_el),
+                           make_2d(hbt.data(), RAD_I32, 1, nblk), make_1d(hsq.data(), RAD_I32, 1),
+                           empty, empty, empty,
+                           make_3d(ho_ref.data(), RAD_BF16, c.q_len, nh, c.hd),
+                           make_2d(hlse_ref.data(), RAD_F32, c.q_len, nh) };
+        RadArgs ra { rt, c.want_lse ? 9 : 8, pa, 12, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        bool ok = launch_ref_ok(ref, op_name, ra);
+
+        const RadKernelInfo* kb = bw.find_kernel(kn_name);
+        const size_t sc_bytes = (kb && kb->scratch) ? kb->scratch(&ra) : 0;
+        DevBuf dq(hq.size() * 2), dkv(hkv.size()), dbt(hbt.size() * 4), dsq(4),
+               do_(ho_bw.size() * 2), dlse(hlse_bw.size() * 4), dsc(sc_bytes);
+        ok = ok && dq.upload(hq.data()) && dkv.upload(hkv.data()) && dbt.upload(hbt.data()) && dsq.upload(hsq.data());
+        RadTensor bt[] = { make_3d(dq.ptr, RAD_BF16, c.q_len, nh, c.hd),
+                           make_4d(dkv.ptr, kdt, nblk, c.nk, c.bs, row_el),
+                           make_2d(dbt.ptr, RAD_I32, 1, nblk), make_1d(dsq.ptr, RAD_I32, 1),
+                           empty, empty, empty,
+                           make_3d(do_.ptr, RAD_BF16, c.q_len, nh, c.hd),
+                           make_2d(dlse.ptr, RAD_F32, c.q_len, nh) };
+        RadArgs ba { bt, c.want_lse ? 9 : 8, pa, 12, dsc.ptr, static_cast<int64_t>(sc_bytes), nullptr, 0, 1, -1, 0 };
+        ok = ok && launch_bw_ok(bw, kn_name, ba, s) && do_.download(ho_bw.data()) &&
+             (!c.want_lse || dlse.download(hlse_bw.data()));
+        double worst = 0.0;
+        if (!g_dry_run) {
+            for (uint16_t u : ho_bw) {
+                if (std::isnan(rad_bf16_to_f32(u))) { ok = false; worst = std::numeric_limits<double>::infinity(); }
+            }
+            worst = std::max(worst, bf16_ulp_check(ho_ref, ho_bw, 4.0, 2e-2));
+            if (c.want_lse) worst = std::max(worst, f32_rel_check(hlse_ref, hlse_bw, 1e-2, 5e-3));
+            ok = ok && (worst <= 1.0);
+        }
+        report(c.name, op_name, ok, worst, 1.0);
+    }
+
+    /* 25d. attn_paged_qrow / qrow_rot / tree_rot / qrow_tree / qrow_tree_rot / sink_rot / ahead / qrow_ahead */
+    {
+        const int64_t QL = 4, CTX = 10, HD = 128, NH = 4, NK = 2, GQA = 2, BS = 16, NBLK = 1;
+        const int64_t Q_PITCH = 3 * NH * HD;
+        std::vector<uint16_t> hq_packed(QL * Q_PITCH), hq_dense(QL * NH * HD);
+        for (int64_t r = 0; r < QL; ++r) {
+            for (int64_t j = 0; j < Q_PITCH; ++j) hq_packed[r * Q_PITCH + j] = rad_f32_to_bf16(rand_f32(0.8f));
+            for (int64_t j = 0; j < NH * HD; ++j) hq_dense[r * NH * HD + j] = hq_packed[r * Q_PITCH + j];
+        }
+        std::vector<uint16_t> hk(CTX * NK * HD), hv(CTX * NK * HD);
+        for (auto& v : hk) v = rad_f32_to_bf16(rand_f32(0.7f));
+        for (auto& v : hv) v = rad_f32_to_bf16(rand_f32(0.7f));
+        std::vector<int32_t> hsmap(CTX), hbt = { 0 }, hsq = { static_cast<int32_t>(CTX) };
+        for (int64_t t = 0; t < CTX; ++t) hsmap[t] = static_cast<int32_t>(t);
+        std::vector<int32_t> hpar = { -1, 0, 0, 1 };
+        std::vector<float> hsinks(NH, -0.5f);
+
+        for (int rot = 0; rot < 2; ++rot) {
+            const uint32_t kdt = rot ? RAD_I6R : RAD_BF16;
+            const char* kdt_s  = rot ? "i6r" : "bf16";
+            const int64_t row_el = rot ? rad_kvr_row_bytes(HD, 6) : (2 * HD);
+            const size_t el_sz = rot ? 1u : 2u;
+            std::vector<uint8_t> hkv(static_cast<size_t>(NBLK * NK * BS * row_el) * el_sz, 0);
+            RadParam pkv[] = { P_I("M", CTX), P_I("head_dim", HD), P_I("n_head_kv", NK),
+                               P_I("block_size", BS), P_S("kv_dtype", kdt_s) };
+            RadTensor rtkv[] = { make_3d(hk.data(), RAD_BF16, CTX, NK, HD),
+                                 make_3d(hv.data(), RAD_BF16, CTX, NK, HD),
+                                 make_1d(hsmap.data(), RAD_I32, CTX),
+                                 make_4d(hkv.data(), kdt, NBLK, NK, BS, row_el) };
+            RadArgs rakv { rtkv, 4, pkv, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            bool base_ok = launch_ref_ok(ref, "kv_store", rakv);
+
+            DevBuf dqp(hq_packed.size() * 2), dqd(hq_dense.size() * 2), dkv(hkv.size()),
+                   dbt(4), dsq(4), dpar(QL * 4), dsink(NH * 4), do_(QL * NH * HD * 2);
+            base_ok = base_ok && dqp.upload(hq_packed.data()) && dqd.upload(hq_dense.data()) &&
+                      dkv.upload(hkv.data()) && dbt.upload(hbt.data()) && dsq.upload(hsq.data()) &&
+                      dpar.upload(hpar.data()) && dsink.upload(hsinks.data());
+
+            /* (1) attn_paged_qrow & attn_paged_qrow_rot */
+            {
+                std::vector<uint16_t> ho_ref(QL * NH * HD, 0), ho_bw(QL * NH * HD, 0);
+                RadParam pa[] = { P_I("q_len", QL), P_I("head_dim", HD), P_I("gqa", GQA),
+                                  P_I("block_size", BS), P_I("causal", 1), P_I("window", 0),
+                                  P_S("q_dtype", "bf16"), P_S("kv_dtype", kdt_s),
+                                  P_F("scale", 1.0 / std::sqrt(double(HD))), P_I("n_head", NH) };
+                RadTensor rt[] = { make_3d(hq_dense.data(), RAD_BF16, QL, NH, HD),
+                                   make_4d(hkv.data(), kdt, NBLK, NK, BS, row_el),
+                                   make_2d(hbt.data(), RAD_I32, 1, 1), make_1d(hsq.data(), RAD_I32, 1),
+                                   empty, empty, empty, make_3d(ho_ref.data(), RAD_BF16, QL, NH, HD) };
+                RadArgs ra { rt, 8, pa, 10, nullptr, 0, nullptr, 0, 1, -1, 0 };
+                bool ok = base_ok && launch_ref_ok(ref, "attn_paged", ra);
+                RadTensor bt[] = { make_3d(dqp.ptr, RAD_BF16, QL, NH, HD, Q_PITCH, HD),
+                                   make_4d(dkv.ptr, kdt, NBLK, NK, BS, row_el),
+                                   make_2d(dbt.ptr, RAD_I32, 1, 1), make_1d(dsq.ptr, RAD_I32, 1),
+                                   empty, empty, empty, make_3d(do_.ptr, RAD_BF16, QL, NH, HD) };
+                RadArgs ba { bt, 8, pa, 10, nullptr, 0, nullptr, 0, 1, -1, 0 };
+                const char* kn = rot ? "bw_attn_paged_qrow_rot" : "bw_attn_paged_qrow";
+                ok = ok && launch_bw_ok(bw, kn, ba, s) && do_.download(ho_bw.data());
+                double err = g_dry_run ? 0.0 : bf16_ulp_check(ho_ref, ho_bw, 4.0, 2e-2);
+                report(kn, "attn_paged_qrow", ok && err <= 1.0, err, 1.0);
+            }
+
+            /* (2) attn_paged_tree_rot + attn_paged_qrow_tree / qrow_tree_rot */
+            {
+                std::vector<uint16_t> ho_ref(QL * NH * HD, 0), ho_bw(QL * NH * HD, 0);
+                RadParam pa[] = { P_I("q_len", QL), P_I("head_dim", HD), P_I("gqa", GQA),
+                                  P_I("block_size", BS), P_I("causal", 1), P_I("window", 0),
+                                  P_S("q_dtype", "bf16"), P_S("kv_dtype", kdt_s),
+                                  P_F("scale", 1.0 / std::sqrt(double(HD))), P_I("n_head", NH) };
+                RadTensor rt[] = { make_3d(hq_dense.data(), RAD_BF16, QL, NH, HD),
+                                   make_4d(hkv.data(), kdt, NBLK, NK, BS, row_el),
+                                   make_2d(hbt.data(), RAD_I32, 1, 1), make_1d(hsq.data(), RAD_I32, 1),
+                                   empty, empty, empty, make_3d(ho_ref.data(), RAD_BF16, QL, NH, HD),
+                                   make_1d(hpar.data(), RAD_I32, QL) };
+                RadArgs ra { rt, 9, pa, 10, nullptr, 0, nullptr, 0, 1, -1, 0 };
+                bool ok = base_ok && launch_ref_ok(ref, "attn_paged_tree", ra);
+                if (rot) {
+                    RadTensor bt_t[] = { make_3d(dqd.ptr, RAD_BF16, QL, NH, HD),
+                                         make_4d(dkv.ptr, kdt, NBLK, NK, BS, row_el),
+                                         make_2d(dbt.ptr, RAD_I32, 1, 1), make_1d(dsq.ptr, RAD_I32, 1),
+                                         empty, empty, empty, make_3d(do_.ptr, RAD_BF16, QL, NH, HD),
+                                         make_1d(dpar.ptr, RAD_I32, QL) };
+                    RadArgs ba_t { bt_t, 9, pa, 10, nullptr, 0, nullptr, 0, 1, -1, 0 };
+                    bool okt = ok && launch_bw_ok(bw, "bw_attn_paged_tree_rot", ba_t, s) && do_.download(ho_bw.data());
+                    double err = g_dry_run ? 0.0 : bf16_ulp_check(ho_ref, ho_bw, 4.0, 2e-2);
+                    report("bw_attn_paged_tree_rot", "attn_paged_tree", okt && err <= 1.0, err, 1.0);
+                }
+                RadTensor bt_qt[] = { make_3d(dqp.ptr, RAD_BF16, QL, NH, HD, Q_PITCH, HD),
+                                      make_4d(dkv.ptr, kdt, NBLK, NK, BS, row_el),
+                                      make_2d(dbt.ptr, RAD_I32, 1, 1), make_1d(dsq.ptr, RAD_I32, 1),
+                                      empty, empty, empty, make_3d(do_.ptr, RAD_BF16, QL, NH, HD),
+                                      make_1d(dpar.ptr, RAD_I32, QL) };
+                RadArgs ba_qt { bt_qt, 9, pa, 10, nullptr, 0, nullptr, 0, 1, -1, 0 };
+                const char* kn = rot ? "bw_attn_paged_qrow_tree_rot" : "bw_attn_paged_qrow_tree";
+                ok = ok && launch_bw_ok(bw, kn, ba_qt, s) && do_.download(ho_bw.data());
+                double err = g_dry_run ? 0.0 : bf16_ulp_check(ho_ref, ho_bw, 4.0, 2e-2);
+                report(kn, "attn_paged_qrow_tree", ok && err <= 1.0, err, 1.0);
+            }
+
+            /* (3) attn_paged_sink_rot */
+            if (rot) {
+                std::vector<uint16_t> ho_ref(QL * NH * HD, 0), ho_bw(QL * NH * HD, 0);
+                RadParam pa[] = { P_I("q_len", QL), P_I("head_dim", HD), P_I("gqa", GQA),
+                                  P_I("block_size", BS), P_I("causal", 1), P_I("window", 0),
+                                  P_S("q_dtype", "bf16"), P_S("kv_dtype", kdt_s),
+                                  P_F("scale", 1.0 / std::sqrt(double(HD))), P_I("n_head", NH) };
+                RadTensor rt[] = { make_3d(hq_dense.data(), RAD_BF16, QL, NH, HD),
+                                   make_4d(hkv.data(), kdt, NBLK, NK, BS, row_el),
+                                   make_2d(hbt.data(), RAD_I32, 1, 1), make_1d(hsq.data(), RAD_I32, 1),
+                                   empty, empty, empty, make_1d(hsinks.data(), RAD_F32, NH),
+                                   make_3d(ho_ref.data(), RAD_BF16, QL, NH, HD) };
+                RadArgs ra { rt, 9, pa, 10, nullptr, 0, nullptr, 0, 1, -1, 0 };
+                bool ok = base_ok && launch_ref_ok(ref, "attn_paged_sink", ra);
+                RadTensor bt[] = { make_3d(dqd.ptr, RAD_BF16, QL, NH, HD),
+                                   make_4d(dkv.ptr, kdt, NBLK, NK, BS, row_el),
+                                   make_2d(dbt.ptr, RAD_I32, 1, 1), make_1d(dsq.ptr, RAD_I32, 1),
+                                   empty, empty, empty, make_1d(dsink.ptr, RAD_F32, NH),
+                                   make_3d(do_.ptr, RAD_BF16, QL, NH, HD) };
+                RadArgs ba { bt, 9, pa, 10, nullptr, 0, nullptr, 0, 1, -1, 0 };
+                ok = ok && launch_bw_ok(bw, "bw_attn_paged_sink_rot", ba, s) && do_.download(ho_bw.data());
+                double err = g_dry_run ? 0.0 : bf16_ulp_check(ho_ref, ho_bw, 4.0, 2e-2);
+                report("bw_attn_paged_sink_rot", "attn_paged_sink", ok && err <= 1.0, err, 1.0);
+            }
+
+            /* (4) attn_paged_ahead / ahead_rot / qrow_ahead / qrow_ahead_rot (behind-only window=4, causal=0) */
+            {
+                const int64_t WIN = 4;
+                std::vector<uint16_t> ho_ref(QL * NH * HD, 0), ho_bw(QL * NH * HD, 0);
+                /* Exact CPU oracle for behind-only window: k in [max(0, wpos - WIN + 1), CTX). */
+                std::vector<float> kd(CTX * NK * HD), vd(CTX * NK * HD);
+                for (int64_t t = 0; t < CTX; ++t) {
+                    for (int64_t kh = 0; kh < NK; ++kh) {
+                        if (rot) {
+                            const size_t base = static_cast<size_t>((kh * BS + t) * row_el);
+                            rad_kvr_get(hkv.data() + base, HD, 6, 0, kd.data() + (t * NK + kh) * HD);
+                            rad_kvr_get(hkv.data() + base, HD, 6, 1, vd.data() + (t * NK + kh) * HD);
+                        } else {
+                            for (int64_t d = 0; d < HD; ++d) {
+                                kd[(t * NK + kh) * HD + d] = rad_bf16_to_f32(hk[(t * NK + kh) * HD + d]);
+                                vd[(t * NK + kh) * HD + d] = rad_bf16_to_f32(hv[(t * NK + kh) * HD + d]);
+                            }
+                        }
+                    }
+                }
+                const float sc = 1.0f / std::sqrt(float(HD));
+                for (int64_t r = 0; r < QL; ++r) {
+                    const int64_t wpos = CTX - QL + r;
+                    const int64_t klo = std::max<int64_t>(0, wpos - WIN + 1);
+                    for (int64_t h = 0; h < NH; ++h) {
+                        const int64_t kh = h / GQA;
+                        float mx = -INFINITY;
+                        std::vector<float> scs(CTX, -INFINITY);
+                        for (int64_t k = klo; k < CTX; ++k) {
+                            float dot = 0.0f;
+                            for (int64_t d = 0; d < HD; ++d)
+                                dot += rad_bf16_to_f32(hq_dense[(r * NH + h) * HD + d]) * kd[(k * NK + kh) * HD + d];
+                            scs[k] = dot * sc;
+                            if (scs[k] > mx) mx = scs[k];
+                        }
+                        float sum = 0.0f;
+                        for (int64_t k = klo; k < CTX; ++k) { scs[k] = std::exp(scs[k] - mx); sum += scs[k]; }
+                        for (int64_t d = 0; d < HD; ++d) {
+                            float acc = 0.0f;
+                            for (int64_t k = klo; k < CTX; ++k) acc += scs[k] * vd[(k * NK + kh) * HD + d];
+                            ho_ref[(r * NH + h) * HD + d] = rad_f32_to_bf16(acc / sum);
+                        }
+                    }
+                }
+                RadParam pa[] = { P_I("q_len", QL), P_I("head_dim", HD), P_I("gqa", GQA),
+                                  P_I("block_size", BS), P_I("causal", 0), P_I("window", WIN),
+                                  P_S("q_dtype", "bf16"), P_S("kv_dtype", kdt_s),
+                                  P_F("scale", sc), P_I("n_head", NH) };
+                for (int qrow = 0; qrow < 2; ++qrow) {
+                    const char* op = qrow ? "attn_paged_qrow_ahead" : "attn_paged_ahead";
+                    const char* kn = qrow ? (rot ? "bw_attn_paged_qrow_ahead_rot" : "bw_attn_paged_qrow_ahead")
+                                          : (rot ? "bw_attn_paged_ahead_rot" : "bw_attn_paged_ahead");
+                    RadTensor qt = qrow ? make_3d(dqp.ptr, RAD_BF16, QL, NH, HD, Q_PITCH, HD)
+                                        : make_3d(dqd.ptr, RAD_BF16, QL, NH, HD);
+                    RadTensor bt[] = { qt, make_4d(dkv.ptr, kdt, NBLK, NK, BS, row_el),
+                                       make_2d(dbt.ptr, RAD_I32, 1, 1), make_1d(dsq.ptr, RAD_I32, 1),
+                                       empty, empty, empty, make_3d(do_.ptr, RAD_BF16, QL, NH, HD) };
+                    RadArgs ba { bt, 8, pa, 10, nullptr, 0, nullptr, 0, 1, -1, 0 };
+                    bool ok = base_ok && launch_bw_ok(bw, kn, ba, s) && do_.download(ho_bw.data());
+                    double err = g_dry_run ? 0.0 : bf16_ulp_check(ho_ref, ho_bw, 4.0, 2e-2);
+                    report(kn, op, ok && err <= 1.0, err, 1.0);
+                }
+            }
+        }
+    }
+
+    /* 25e. Phase 4: sample_mguard_gate & sample_mguard_apply (with deferred commit + spec tree + sharded vocab_off!) */
+    {
+        const int64_t M = 3, D = 64, NG = 4, NC = 6, NV = 32, K = 8;
+        RadMguardCfg cfg{};
+        cfg.tau_on = 0.25f; cfg.tau_off = 0.15f; cfg.scale_width = 0.4f; cfg.ema_alpha = 0.6f;
+        cfg.margin_lo = 0.2f; cfg.margin_hi = 2.0f; cfg.native_prob_min = 0.05f;
+        cfg.switch_hysteresis = 0.1f; cfg.n_groups = NG; cfg.n_classes = NC;
+        cfg.n_vocab = NV; cfg.logit_scale = 1.0f;
+        cfg.tau_on_anchored = 0.15f; cfg.tau_off_anchored = 0.10f;
+        cfg.margin_lo_anchored = 0.1f; cfg.margin_hi_anchored = 3.0f;
+
+        std::vector<RadMguardRowDesc> desc(M);
+        std::memset(desc.data(), 0, sizeof(RadMguardRowDesc) * M);
+        /* Row 0: root seq 0 with 2 spec children (rows 1, 2); row 2 is child of row 0. */
+        desc[0].seq_slot = 0; desc[0].parent_row = -1; desc[0].flags = kRadMguardFlagPromptAnchored;
+        desc[0].n_pos = 3; desc[0].top_k = K; desc[0].anchor_group = 1;
+        desc[1].seq_slot = 0; desc[1].parent_row = 0; desc[1].flags = kRadMguardFlagPromptAnchored;
+        desc[1].n_pos = 0; desc[1].top_k = K; desc[1].anchor_group = 1;
+        desc[2].seq_slot = 0; desc[2].parent_row = 1; desc[2].flags = kRadMguardFlagPromptRelax;
+        desc[2].n_pos = 0; desc[2].top_k = K; desc[2].anchor_group = -1;
+        desc[2].prompt_relaxed_mask[0] = (1u << 2);
+
+        std::vector<uint16_t> hHid(M * D), hAproj(NG * D);
+        for (auto& v : hHid)   v = rad_f32_to_bf16(rand_f32(1.5f) + 0.5f);
+        for (auto& v : hAproj) v = rad_f32_to_bf16(rand_f32(0.8f));
+        std::vector<uint32_t> hSeq_ref(2 * kRadMguardStateWords, 0u), hSeq_bw(2 * kRadMguardStateWords, 0u);
+        std::vector<uint32_t> hRow_ref(M * kRadMguardStateWords, 0u), hRow_bw(M * kRadMguardStateWords, 0u);
+        /* Seed row_state[0] so deferred commit copies it into seq_state[0]! */
+        hRow_ref[0 * kRadMguardStateWords + kRadMguardStateInitOff] = 1u;
+        hRow_ref[0 * kRadMguardStateWords + kRadMguardStateGroupOff] = 1u;
+        hRow_ref[0 * kRadMguardStateWords + 1] = rad_mg_f32_to_u32(0.45f);
+        hRow_bw = hRow_ref;
+        std::vector<int32_t> hCommit = { 0, 0 }; /* seq_slot=0, winning_row=0 */
+        std::vector<uint32_t> hGate_ref(M * kRadMguardGateWords, 0u), hGate_bw(M * kRadMguardGateWords, 0u);
+        std::vector<uint32_t> hSp_ref(M * (sizeof(RadSampleParams) / 4), 0u), hSp_bw(M * (sizeof(RadSampleParams) / 4), 0u);
+
+        RadParam pg[] = { P_I("M", M), P_I("d_model", D), P_I("n_groups", NG) };
+        RadTensor rtg[] = { make_2d(hHid.data(), RAD_BF16, M, D), make_2d(hAproj.data(), RAD_BF16, NG, D),
+                            make_1d(&cfg, RAD_U32, kRadMguardCfgWords),
+                            make_2d(desc.data(), RAD_U32, M, kRadMguardRowDescWords),
+                            make_2d(hSeq_ref.data(), RAD_U32, 2, kRadMguardStateWords),
+                            make_2d(hRow_ref.data(), RAD_U32, M, kRadMguardStateWords),
+                            make_2d(hGate_ref.data(), RAD_U32, M, kRadMguardGateWords),
+                            make_2d(hSp_ref.data(), RAD_U32, M, sizeof(RadSampleParams) / 4),
+                            make_2d(hCommit.data(), RAD_I32, 1, 2) };
+        RadArgs rag { rtg, 9, pg, 3, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        bool ok = launch_ref_ok(ref, "sample_mguard_gate", rag);
+
+        DevBuf dHid(hHid.size() * 2), dA(hAproj.size() * 2), dCfg(sizeof(cfg)),
+               dDesc(sizeof(RadMguardRowDesc) * M), dSeq(hSeq_bw.size() * 4), dRow(hRow_bw.size() * 4),
+               dGate(hGate_bw.size() * 4), dSp(hSp_bw.size() * 4), dCom(hCommit.size() * 4);
+        ok = ok && dHid.upload(hHid.data()) && dA.upload(hAproj.data()) && dCfg.upload(&cfg) &&
+             dDesc.upload(desc.data()) && dSeq.upload(hSeq_bw.data()) && dRow.upload(hRow_bw.data()) &&
+             dCom.upload(hCommit.data());
+        RadTensor btg[] = { make_2d(dHid.ptr, RAD_BF16, M, D), make_2d(dA.ptr, RAD_BF16, NG, D),
+                            make_1d(dCfg.ptr, RAD_U32, kRadMguardCfgWords),
+                            make_2d(dDesc.ptr, RAD_U32, M, kRadMguardRowDescWords),
+                            make_2d(dSeq.ptr, RAD_U32, 2, kRadMguardStateWords),
+                            make_2d(dRow.ptr, RAD_U32, M, kRadMguardStateWords),
+                            make_2d(dGate.ptr, RAD_U32, M, kRadMguardGateWords),
+                            make_2d(dSp.ptr, RAD_U32, M, sizeof(RadSampleParams) / 4),
+                            make_2d(dCom.ptr, RAD_I32, 1, 2) };
+        RadArgs bag { btg, 9, pg, 3, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        ok = ok && launch_bw_ok(bw, "bw_sample_mguard_gate", bag, s) &&
+             dGate.download(hGate_bw.data()) && dRow.download(hRow_bw.data()) &&
+             dSeq.download(hSeq_bw.data()) && dSp.download(hSp_bw.data());
+        double err_g = 0.0;
+        if (!g_dry_run) {
+            for (int64_t r = 0; r < M; ++r) {
+                const int32_t ka_r = static_cast<int32_t>(hGate_ref[r * 2 + 0]);
+                const int32_t ka_b = static_cast<int32_t>(hGate_bw[r * 2 + 0]);
+                const float g_r = rad_mg_u32_to_f32(hGate_ref[r * 2 + 1]);
+                const float g_b = rad_mg_u32_to_f32(hGate_bw[r * 2 + 1]);
+                if (ka_r != ka_b) { ok = false; err_g = 1e9; }
+                err_g = std::max(err_g, std::fabs(double(g_r) - double(g_b)));
+            }
+            ok = ok && (hSp_ref == hSp_bw) && (err_g <= 1e-4);
+        }
+        report("bw_sample_mguard_gate", "sample_mguard_gate", ok, err_g, 1e-4);
+
+        /* Stage 2: sample_mguard_apply (with duplicate candidate dedup + sharded vocab_off=16!) */
+        const int64_t V_SHARD = 16, V_OFF = 16;
+        std::vector<float> hLog_init(M * V_SHARD);
+        for (auto& v : hLog_init) v = rand_f32(3.0f);
+        std::vector<float> hLog_ref = hLog_init, hLog_bw = hLog_init;
+        std::vector<int32_t> hCi(M * K);
+        std::vector<float>   hCv(M * K);
+        for (int64_t r = 0; r < M; ++r) {
+            for (int64_t k = 0; k < K; ++k) {
+                hCi[r * K + k] = static_cast<int32_t>((k == 3) ? 18 : (16 + k)); /* duplicate id 18! */
+                hCv[r * K + k] = 5.0f - 0.35f * float(k);
+            }
+        }
+        std::vector<uint8_t> hTc(NV), hCs(kRadMguardMaxClasses, 0u);
+        hCs[1] = kRadMguardClsTrueNative;
+        hCs[2] = kRadMguardClsTrueNative;
+        hCs[3] = static_cast<uint8_t>(kRadMguardClsTrueNative | kRadMguardClsForeignWiden);
+        hCs[4] = kRadMguardClsTrueNative;
+        for (int64_t v = 0; v < NV; ++v) hTc[v] = static_cast<uint8_t>(v % NC);
+        std::vector<float> hLut(NC * NG, 0.0f);
+        for (int64_t c = 0; c < NC; ++c)
+            for (int64_t g = 0; g < NG; ++g)
+                hLut[c * NG + g] = (c == (g + 1) % NC || c == 0) ? 0.0f : -2.5f;
+        /* Force gate active on row 0 & 1 and inactive on row 2. */
+        hGate_ref[0] = 1u; hGate_ref[1] = rad_mg_f32_to_u32(0.85f);
+        hGate_ref[2] = 1u; hGate_ref[3] = rad_mg_f32_to_u32(0.65f);
+        hGate_ref[4] = static_cast<uint32_t>(-1); hGate_ref[5] = rad_mg_f32_to_u32(0.0f);
+
+        RadParam pa[] = { P_I("M", M), P_I("n_vocab", V_SHARD), P_I("n_cand", K), P_I("vocab_off", V_OFF) };
+        RadTensor rta[] = { make_2d(hLog_ref.data(), RAD_F32, M, V_SHARD),
+                            make_2d(hCi.data(), RAD_I32, M, K), make_2d(hCv.data(), RAD_F32, M, K),
+                            make_2d(hGate_ref.data(), RAD_U32, M, kRadMguardGateWords),
+                            make_2d(desc.data(), RAD_U32, M, kRadMguardRowDescWords),
+                            make_1d(&cfg, RAD_U32, kRadMguardCfgWords),
+                            make_1d(hTc.data(), RAD_U8, NV),
+                            make_2d(hLut.data(), RAD_F32, NC, NG),
+                            make_1d(hCs.data(), RAD_U8, kRadMguardMaxClasses) };
+        RadArgs raa { rta, 9, pa, 4, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        bool oka = launch_ref_ok(ref, "sample_mguard_apply", raa);
+
+        DevBuf dLog(hLog_bw.size() * 4), dCi(hCi.size() * 4), dCv(hCv.size() * 4),
+               dGa(hGate_ref.size() * 4), dTc(hTc.size()), dLut(hLut.size() * 4), dCs(hCs.size());
+        oka = oka && dLog.upload(hLog_bw.data()) && dCi.upload(hCi.data()) && dCv.upload(hCv.data()) &&
+              dGa.upload(hGate_ref.data()) && dTc.upload(hTc.data()) && dLut.upload(hLut.data()) &&
+              dCs.upload(hCs.data());
+        RadTensor bta[] = { make_2d(dLog.ptr, RAD_F32, M, V_SHARD),
+                            make_2d(dCi.ptr, RAD_I32, M, K), make_2d(dCv.ptr, RAD_F32, M, K),
+                            make_2d(dGa.ptr, RAD_U32, M, kRadMguardGateWords),
+                            make_2d(dDesc.ptr, RAD_U32, M, kRadMguardRowDescWords),
+                            make_1d(dCfg.ptr, RAD_U32, kRadMguardCfgWords),
+                            make_1d(dTc.ptr, RAD_U8, NV),
+                            make_2d(dLut.ptr, RAD_F32, NC, NG),
+                            make_1d(dCs.ptr, RAD_U8, kRadMguardMaxClasses) };
+        RadArgs baa { bta, 9, pa, 4, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        oka = oka && launch_bw_ok(bw, "bw_sample_mguard_apply", baa, s) && dLog.download(hLog_bw.data());
+        double err_a = g_dry_run ? 0.0 : max_abs_diff_f32(hLog_ref, hLog_bw);
+        report("bw_sample_mguard_apply", "sample_mguard_apply", oka && err_a <= 1e-4, err_a, 1e-4);
+    }
+
+    /* 25f. Phase 4: dflash_tree (with & without hp, exact tie-breaking, dry frontier) */
+    for (int with_hp = 0; with_hp < 2; ++with_hp) {
+        const int64_t M = 2, STEPS = 4, K = 8, R = 32, NV = 64, NODES = 12;
+        std::vector<int32_t> hCand(M * STEPS * K), hAnc = { 3, 17 };
+        std::vector<float>    hUn(M * STEPS * K);
+        std::vector<uint16_t> hHp(M * STEPS * R), hPred(NV * R), hSucc(NV * R);
+        for (int64_t i = 0; i < M * STEPS * K; ++i) {
+            hCand[i] = (i % 13 == 12) ? -1 : static_cast<int32_t>((i * 7 + 5) % NV);
+            hUn[i] = rand_f32(2.0f);
+        }
+        /* Plant exact score tie at step 0 candidates 0 and 1. */
+        hUn[1] = hUn[0];
+        for (auto& v : hHp)   v = rad_f32_to_bf16(rand_f32(0.8f));
+        for (auto& v : hPred) v = rad_f32_to_bf16(rand_f32(0.4f));
+        for (auto& v : hSucc) v = rad_f32_to_bf16(rand_f32(0.4f));
+        std::vector<int32_t> hTok_r(M * NODES, -99), hPar_r(M * NODES, -99),
+                             hTok_b(M * NODES, -99), hPar_b(M * NODES, -99);
+        RadParam pt[] = { P_I("M", M), P_I("steps", STEPS), P_I("top_k", K), P_I("rank", R),
+                          P_I("n_vocab", NV), P_I("anchor_stride", 1), P_I("nodes", NODES),
+                          P_F("temp", 0.8), P_S("dtype", "bf16") };
+        RadTensor rtt[] = { make_3d(hCand.data(), RAD_I32, M, STEPS, K),
+                            make_3d(hUn.data(), RAD_F32, M, STEPS, K),
+                            with_hp ? make_3d(hHp.data(), RAD_BF16, M, STEPS, R) : empty,
+                            make_1d(hAnc.data(), RAD_I32, M),
+                            make_2d(hPred.data(), RAD_BF16, NV, R), make_2d(hSucc.data(), RAD_BF16, NV, R),
+                            make_2d(hTok_r.data(), RAD_I32, M, NODES),
+                            make_2d(hPar_r.data(), RAD_I32, M, NODES) };
+        RadArgs rat { rtt, 8, pt, 9, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        bool ok = launch_ref_ok(ref, "dflash_tree", rat);
+        DevBuf dC(hCand.size() * 4), dU(hUn.size() * 4), dH(hHp.size() * 2), dAnc(M * 4),
+               dP(hPred.size() * 2), dS(hSucc.size() * 2), dT(hTok_b.size() * 4), dPar(hPar_b.size() * 4);
+        ok = ok && dC.upload(hCand.data()) && dU.upload(hUn.data()) && dH.upload(hHp.data()) &&
+             dAnc.upload(hAnc.data()) && dP.upload(hPred.data()) && dS.upload(hSucc.data());
+        RadTensor btt[] = { make_3d(dC.ptr, RAD_I32, M, STEPS, K),
+                            make_3d(dU.ptr, RAD_F32, M, STEPS, K),
+                            with_hp ? make_3d(dH.ptr, RAD_BF16, M, STEPS, R) : empty,
+                            make_1d(dAnc.ptr, RAD_I32, M),
+                            make_2d(dP.ptr, RAD_BF16, NV, R), make_2d(dS.ptr, RAD_BF16, NV, R),
+                            make_2d(dT.ptr, RAD_I32, M, NODES),
+                            make_2d(dPar.ptr, RAD_I32, M, NODES) };
+        RadArgs bat { btt, 8, pt, 9, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        ok = ok && launch_bw_ok(bw, "bw_dflash_tree", bat, s) &&
+             dT.download(hTok_b.data()) && dPar.download(hPar_b.data());
+        int diff = 0;
+        if (!g_dry_run) {
+            for (size_t i = 0; i < hTok_r.size(); ++i)
+                if (hTok_r[i] != hTok_b[i] || hPar_r[i] != hPar_b[i]) ++diff;
+            ok = ok && (diff == 0);
+        }
+        report(with_hp ? "bw_dflash_tree(hp)" : "bw_dflash_tree(no_hp)", "dflash_tree", ok, double(diff), 0.0);
+    }
+
+    /* 25g. Phase 4: dfly2_init_block (with & without mtp), dfly2_intra_merge (causal/non-causal/gate/-inf lse),
+     * dfly2_block_gated_attn (slot=0 & slot=3) */
+    for (int with_mtp = 0; with_mtp < 2; ++with_mtp) {
+        const int64_t S = 2, BLK = 6, N = 128;
+        std::vector<uint16_t> hAnc(S * N), hDelta(S * N), hGate(N), hMask(N);
+        for (auto& v : hAnc)   v = rad_f32_to_bf16(rand_f32(1.0f));
+        for (auto& v : hDelta) v = rad_f32_to_bf16(rand_f32(0.5f));
+        for (auto& v : hGate)  v = rad_f32_to_bf16(rand_f32(0.5f));
+        for (auto& v : hMask)  v = rad_f32_to_bf16(rand_f32(1.0f));
+        std::vector<uint16_t> ho_r(S * BLK * N, 0), ho_b(S * BLK * N, 0);
+        RadParam pi[] = { P_I("M", S), P_I("block", BLK), P_I("n", N), P_S("dtype", "bf16") };
+        RadTensor rti[] = { make_2d(hAnc.data(), RAD_BF16, S, N),
+                            with_mtp ? make_2d(hDelta.data(), RAD_BF16, S, N) : empty,
+                            with_mtp ? make_1d(hGate.data(), RAD_BF16, N) : empty,
+                            make_1d(hMask.data(), RAD_BF16, N),
+                            make_2d(ho_r.data(), RAD_BF16, S * BLK, N) };
+        RadArgs rai { rti, 5, pi, 4, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        bool ok = launch_ref_ok(ref, "dfly2_init_block", rai);
+        DevBuf dA(hAnc.size() * 2), dD(hDelta.size() * 2), dG(hGate.size() * 2), dM(hMask.size() * 2), dO(ho_b.size() * 2);
+        ok = ok && dA.upload(hAnc.data()) && dD.upload(hDelta.data()) && dG.upload(hGate.data()) && dM.upload(hMask.data());
+        RadTensor bti[] = { make_2d(dA.ptr, RAD_BF16, S, N),
+                            with_mtp ? make_2d(dD.ptr, RAD_BF16, S, N) : empty,
+                            with_mtp ? make_1d(dG.ptr, RAD_BF16, N) : empty,
+                            make_1d(dM.ptr, RAD_BF16, N),
+                            make_2d(dO.ptr, RAD_BF16, S * BLK, N) };
+        RadArgs bai { bti, 5, pi, 4, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        ok = ok && launch_bw_ok(bw, "bw_dfly2_init_block", bai, s) && dO.download(ho_b.data());
+        double err = g_dry_run ? 0.0 : bf16_ulp_check(ho_r, ho_b, 1.0, 1e-4);
+        report(with_mtp ? "bw_dfly2_init_block(mtp)" : "bw_dfly2_init_block(nomtp)",
+               "dfly2_init_block", ok && err <= 1.0, err, 1.0);
+    }
+
+    for (int cfg_idx = 0; cfg_idx < 2; ++cfg_idx) {
+        const int64_t S = 2, BLK = 6, NH = 8, NK = 2, HD = 128, M = S * BLK;
+        const int causal = (cfg_idx == 0) ? 1 : 0;
+        const bool has_gate = (cfg_idx == 0);
+        std::vector<uint16_t> hq(M * NH * HD), hk(M * NK * HD), hv(M * NK * HD), hco(M * NH * HD), hgate(M * NH * HD);
+        std::vector<float> hlse(M * NH);
+        for (auto& v : hq)    v = rad_f32_to_bf16(rand_f32(1.0f));
+        for (auto& v : hk)    v = rad_f32_to_bf16(rand_f32(0.8f));
+        for (auto& v : hv)    v = rad_f32_to_bf16(rand_f32(0.8f));
+        for (auto& v : hco)   v = rad_f32_to_bf16(rand_f32(0.6f));
+        for (auto& v : hgate) v = rad_f32_to_bf16(rand_f32(1.2f));
+        for (int64_t i = 0; i < M * NH; ++i) hlse[i] = (i % 7 == 0) ? -INFINITY : rand_f32(2.0f);
+        std::vector<uint16_t> ho_r(M * NH * HD, 0), ho_b(M * NH * HD, 0);
+        RadParam pm[] = { P_I("M", M), P_I("block", BLK), P_I("n_head", NH), P_I("n_head_kv", NK),
+                          P_I("head_dim", HD), P_I("causal", causal), P_S("dtype", "bf16"),
+                          P_F("scale", 1.0 / std::sqrt(double(HD))) };
+        RadTensor rtm[] = { make_3d(hq.data(), RAD_BF16, M, NH, HD),
+                            make_3d(hk.data(), RAD_BF16, M, NK, HD),
+                            make_3d(hv.data(), RAD_BF16, M, NK, HD),
+                            make_3d(hco.data(), RAD_BF16, M, NH, HD),
+                            make_2d(hlse.data(), RAD_F32, M, NH),
+                            has_gate ? make_3d(hgate.data(), RAD_BF16, M, NH, HD) : empty,
+                            make_3d(ho_r.data(), RAD_BF16, M, NH, HD) };
+        RadArgs ram { rtm, 7, pm, 8, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        bool ok = launch_ref_ok(ref, "dfly2_intra_merge", ram);
+        DevBuf dq(hq.size() * 2), dk(hk.size() * 2), dv(hv.size() * 2), dco(hco.size() * 2),
+               dlse(hlse.size() * 4), dg(hgate.size() * 2), dO(ho_b.size() * 2);
+        ok = ok && dq.upload(hq.data()) && dk.upload(hk.data()) && dv.upload(hv.data()) &&
+             dco.upload(hco.data()) && dlse.upload(hlse.data()) && dg.upload(hgate.data());
+        RadTensor btm[] = { make_3d(dq.ptr, RAD_BF16, M, NH, HD),
+                            make_3d(dk.ptr, RAD_BF16, M, NK, HD),
+                            make_3d(dv.ptr, RAD_BF16, M, NK, HD),
+                            make_3d(dco.ptr, RAD_BF16, M, NH, HD),
+                            make_2d(dlse.ptr, RAD_F32, M, NH),
+                            has_gate ? make_3d(dg.ptr, RAD_BF16, M, NH, HD) : empty,
+                            make_3d(dO.ptr, RAD_BF16, M, NH, HD) };
+        RadArgs bam { btm, 7, pm, 8, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        ok = ok && launch_bw_ok(bw, "bw_dfly2_intra_merge", bam, s) && dO.download(ho_b.data());
+        double err = g_dry_run ? 0.0 : bf16_ulp_check(ho_r, ho_b, 2.0, 1e-3);
+        report(cfg_idx == 0 ? "bw_dfly2_intra_merge(causal+gate)" : "bw_dfly2_intra_merge(noncausal)",
+               "dfly2_intra_merge", ok && err <= 1.0, err, 1.0);
+    }
+
+    for (int64_t slot : { 0, 3 }) {
+        const int64_t S = 2, MAX_SLOTS = 8, NH = 8, NK = 2, HD = 128;
+        const int64_t kv_rows = (slot + 1) * S;
+        std::vector<uint16_t> hq(S * NH * HD), hk(kv_rows * NK * HD), hv(kv_rows * NK * HD),
+                              hco(S * NH * HD), hgi(S * NH);
+        std::vector<float>    hrb(NH * MAX_SLOTS), hsk(NH), hgb(NH * MAX_SLOTS);
+        for (auto& v : hq)  v = rad_f32_to_bf16(rand_f32(1.0f));
+        for (auto& v : hk)  v = rad_f32_to_bf16(rand_f32(0.8f));
+        for (auto& v : hv)  v = rad_f32_to_bf16(rand_f32(0.8f));
+        for (auto& v : hco) v = rad_f32_to_bf16(rand_f32(0.6f));
+        for (auto& v : hgi) v = rad_f32_to_bf16(rand_f32(1.0f));
+        for (auto& v : hrb) v = rand_f32(0.3f);
+        for (auto& v : hsk) v = rand_f32(0.5f) - 1.0f;
+        for (auto& v : hgb) v = rand_f32(0.3f);
+        std::vector<uint16_t> ho_r(S * NH * HD, 0), ho_b(S * NH * HD, 0);
+        RadParam pg[] = { P_I("M", S), P_I("slot", slot), P_I("max_slots", MAX_SLOTS), P_I("n_head", NH),
+                          P_I("n_head_kv", NK), P_I("head_dim", HD), P_S("dtype", "bf16"),
+                          P_F("scale", 1.0 / std::sqrt(double(HD))) };
+        RadTensor rtg[] = { make_3d(hq.data(), RAD_BF16, S, NH, HD),
+                            make_3d(hk.data(), RAD_BF16, kv_rows, NK, HD),
+                            make_3d(hv.data(), RAD_BF16, kv_rows, NK, HD),
+                            make_3d(hco.data(), RAD_BF16, S, NH, HD),
+                            make_2d(hgi.data(), RAD_BF16, S, NH),
+                            make_2d(hrb.data(), RAD_F32, NH, MAX_SLOTS),
+                            make_1d(hsk.data(), RAD_F32, NH),
+                            make_2d(hgb.data(), RAD_F32, NH, MAX_SLOTS),
+                            make_3d(ho_r.data(), RAD_BF16, S, NH, HD) };
+        RadArgs rag { rtg, 9, pg, 8, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        bool ok = launch_ref_ok(ref, "dfly2_block_gated_attn", rag);
+        DevBuf dq(hq.size() * 2), dk(hk.size() * 2), dv(hv.size() * 2), dco(hco.size() * 2),
+               dgi(hgi.size() * 2), drb(hrb.size() * 4), dsk(hsk.size() * 4), dgb(hgb.size() * 4), dO(ho_b.size() * 2);
+        ok = ok && dq.upload(hq.data()) && dk.upload(hk.data()) && dv.upload(hv.data()) &&
+             dco.upload(hco.data()) && dgi.upload(hgi.data()) && drb.upload(hrb.data()) &&
+             dsk.upload(hsk.data()) && dgb.upload(hgb.data());
+        RadTensor btg[] = { make_3d(dq.ptr, RAD_BF16, S, NH, HD),
+                            make_3d(dk.ptr, RAD_BF16, kv_rows, NK, HD),
+                            make_3d(dv.ptr, RAD_BF16, kv_rows, NK, HD),
+                            make_3d(dco.ptr, RAD_BF16, S, NH, HD),
+                            make_2d(dgi.ptr, RAD_BF16, S, NH),
+                            make_2d(drb.ptr, RAD_F32, NH, MAX_SLOTS),
+                            make_1d(dsk.ptr, RAD_F32, NH),
+                            make_2d(dgb.ptr, RAD_F32, NH, MAX_SLOTS),
+                            make_3d(dO.ptr, RAD_BF16, S, NH, HD) };
+        RadArgs bag { btg, 9, pg, 8, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        ok = ok && launch_bw_ok(bw, "bw_dfly2_block_gated_attn", bag, s) && dO.download(ho_b.data());
+        double err = g_dry_run ? 0.0 : bf16_ulp_check(ho_r, ho_b, 2.0, 1e-3);
+        char lbl[64];
+        std::snprintf(lbl, sizeof(lbl), "bw_dfly2_block_gated_attn(slot%d)", (int)slot);
+        report(lbl, "dfly2_block_gated_attn", ok && err <= 1.0, err, 1.0);
+    }
+
+    /* 25h. Regression: 3D [slot+1, S, hd] MQA (n_head_kv == 1) layout on dfly2_block_gated_attn. */
+    {
+        const int64_t S = 2, SLOT = 1, MAX_SLOTS = 4, NH = 4, NK = 1, HD = 128;
+        const int64_t kv_rows = (SLOT + 1) * S;
+        std::vector<uint16_t> hq(S * NH * HD), hk(kv_rows * HD), hv(kv_rows * HD),
+                              hco(S * NH * HD), hgi(S * NH);
+        std::vector<float>    hrb(NH * MAX_SLOTS), hsk(NH), hgb(NH * MAX_SLOTS);
+        for (auto& v : hq)  v = rad_f32_to_bf16(rand_f32(1.0f));
+        for (auto& v : hk)  v = rad_f32_to_bf16(rand_f32(0.8f));
+        for (auto& v : hv)  v = rad_f32_to_bf16(rand_f32(0.8f));
+        for (auto& v : hco) v = rad_f32_to_bf16(rand_f32(0.6f));
+        for (auto& v : hgi) v = rad_f32_to_bf16(rand_f32(1.0f));
+        for (auto& v : hrb) v = rand_f32(0.3f);
+        for (auto& v : hsk) v = rand_f32(0.5f) - 1.0f;
+        for (auto& v : hgb) v = rand_f32(0.3f);
+        std::vector<uint16_t> ho_r(S * NH * HD, 0), ho_b(S * NH * HD, 0);
+        RadParam pg[] = { P_I("M", S), P_I("slot", SLOT), P_I("max_slots", MAX_SLOTS), P_I("n_head", NH),
+                          P_I("n_head_kv", NK), P_I("head_dim", HD), P_S("dtype", "bf16"),
+                          P_F("scale", 1.0 / std::sqrt(double(HD))) };
+        RadTensor rtg[] = { make_3d(hq.data(), RAD_BF16, S, NH, HD),
+                            make_3d(hk.data(), RAD_BF16, SLOT + 1, S, HD),
+                            make_3d(hv.data(), RAD_BF16, SLOT + 1, S, HD),
+                            make_3d(hco.data(), RAD_BF16, S, NH, HD),
+                            make_2d(hgi.data(), RAD_BF16, S, NH),
+                            make_2d(hrb.data(), RAD_F32, NH, MAX_SLOTS),
+                            make_1d(hsk.data(), RAD_F32, NH),
+                            make_2d(hgb.data(), RAD_F32, NH, MAX_SLOTS),
+                            make_3d(ho_r.data(), RAD_BF16, S, NH, HD) };
+        RadArgs rag { rtg, 9, pg, 8, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        bool ok = launch_ref_ok(ref, "dfly2_block_gated_attn", rag);
+        DevBuf dq(hq.size() * 2), dk(hk.size() * 2), dv(hv.size() * 2), dco(hco.size() * 2),
+               dgi(hgi.size() * 2), drb(hrb.size() * 4), dsk(hsk.size() * 4), dgb(hgb.size() * 4), dO(ho_b.size() * 2);
+        ok = ok && dq.upload(hq.data()) && dk.upload(hk.data()) && dv.upload(hv.data()) &&
+             dco.upload(hco.data()) && dgi.upload(hgi.data()) && drb.upload(hrb.data()) &&
+             dsk.upload(hsk.data()) && dgb.upload(hgb.data());
+        RadTensor btg[] = { make_3d(dq.ptr, RAD_BF16, S, NH, HD),
+                            make_3d(dk.ptr, RAD_BF16, SLOT + 1, S, HD),
+                            make_3d(dv.ptr, RAD_BF16, SLOT + 1, S, HD),
+                            make_3d(dco.ptr, RAD_BF16, S, NH, HD),
+                            make_2d(dgi.ptr, RAD_BF16, S, NH),
+                            make_2d(drb.ptr, RAD_F32, NH, MAX_SLOTS),
+                            make_1d(dsk.ptr, RAD_F32, NH),
+                            make_2d(dgb.ptr, RAD_F32, NH, MAX_SLOTS),
+                            make_3d(dO.ptr, RAD_BF16, S, NH, HD) };
+        RadArgs bag { btg, 9, pg, 8, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        ok = ok && launch_bw_ok(bw, "bw_dfly2_block_gated_attn", bag, s) && dO.download(ho_b.data());
+        double err = g_dry_run ? 0.0 : bf16_ulp_check(ho_r, ho_b, 2.0, 1e-3);
+        report("bw_dfly2_block_gated_attn(mqa_3d_kvh1)", "dfly2_block_gated_attn", ok && err <= 1.0, err, 1.0);
+    }
+}
+
 }  /* namespace */
 
 int main(int argc, char** argv) {
@@ -14472,6 +15572,7 @@ int main(int argc, char** argv) {
     test_collectives(bw, ref, s);
     test_spechub_ops(bw, s);
     test_nemochonk_ml5_sdsa_vision(bw, ref, s);
+    test_v320_kv_rot_and_parity(bw, ref, s);
     test_cuda_event_error_hygiene(bw, s);
     test_cuda_vmm_live(s);
     test_cuda_graph_capture_live(bw, s);

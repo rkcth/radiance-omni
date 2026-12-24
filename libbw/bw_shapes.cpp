@@ -43,6 +43,15 @@ uint32_t act_dt(const RadParam* p, int n_p, const char* key = "dtype") {
     return dt != RAD_DT_INVALID ? dt : static_cast<uint32_t>(RAD_BF16);
 }
 
+/* Defensive KV row width helper: independently rejects non-power-of-2 head_dim for i4r/i6r. */
+int64_t bw_kv_row_elems(uint32_t kdt, int64_t hd) {
+    if (hd <= 0) return 0;
+    if (kdt == static_cast<uint32_t>(RAD_I4R) || kdt == static_cast<uint32_t>(RAD_I6R)) {
+        if (hd != 32 && hd != 64 && hd != 128 && hd != 256 && hd != 512) return 0;
+    }
+    return rad_kv_row_elems(kdt, hd);
+}
+
 constexpr int64_t BW_SAMPLE_CAND = 64;
 constexpr int64_t sample_params_words() {
     return static_cast<int64_t>(sizeof(RadSampleParams) / sizeof(uint32_t));
@@ -281,7 +290,8 @@ int bw_shape_kv_store(const RadParam* p, int n_p, int operand, RadOpdDesc* out) 
     if (M <= 0 || hd <= 0 || nk <= 0 || bs <= 0) return RAD_E_UNSUPPORTED;
     const uint32_t kdt = act_dt(p, n_p, "kv_dtype");
     const int64_t nb = (M + bs - 1) / bs + 1;
-    const int64_t row_el = (kdt == RAD_I8) ? (2 * hd + 4) : (2 * hd);
+    const int64_t row_el = bw_kv_row_elems(kdt, hd);
+    if (row_el <= 0) return RAD_E_UNSUPPORTED;
     OpdList o;
     o.t(RAD_BF16, { M, nk, hd });
     o.t(RAD_BF16, { M, nk, hd });
@@ -451,7 +461,8 @@ int bw_shape_qkv_norm_rope_kv_store(const RadParam* p, int n_p, int operand, Rad
     const int64_t nk = gi(p, n_p, "n_head_kv", 0), bs = gi(p, n_p, "block_size", 16);
     if (M <= 0 || hd <= 0 || nk <= 0 || bs <= 0) return RAD_E_UNSUPPORTED;
     const int64_t nblk = (M + bs - 1) / bs + 1;
-    const int64_t row_el = (KVD == RAD_I8) ? (2 * hd + 4) : (2 * hd);
+    const int64_t row_el = bw_kv_row_elems(KVD, hd);
+    if (row_el <= 0) return RAD_E_UNSUPPORTED;
     OpdList o;
     for (int i = 0; i < 6; ++i) o.skip();
     o.t(RAD_I32, { M }, RAD_FILL_INDEX, nblk * bs, -1, RAD_OPD_F_IDX_UNIQUE);
@@ -489,7 +500,8 @@ int bw_shape_qk_norm_rope_gate_kv_store(const RadParam* p, int n_p, int operand,
     const int64_t nkv  = gi(p, n_p, "n_head_kv", 0), bs = gi(p, n_p, "block_size", 16);
     if (M <= 0 || hd <= 0 || nkv <= 0 || bs <= 0) return RAD_E_UNSUPPORTED;
     const int64_t nblk   = (M + bs - 1) / bs + 2;
-    const int64_t row_el = (KVD == RAD_I8) ? (2 * hd + 4) : (2 * hd);
+    const int64_t row_el = bw_kv_row_elems(KVD, hd);
+    if (row_el <= 0) return RAD_E_UNSUPPORTED;
     OpdList o;
     for (int i = 0; i < 9; ++i) o.skip();
     o.t(Q,       { M, nkv, hd });
@@ -2759,6 +2771,101 @@ int bw_shape_embed_attn(const RadParam* p, int n_p, int operand, RadOpdDesc* out
     o.t(dt, { M, D });
     o.t_idx({ S + 1 }, M, -1, RAD_OPD_F_IDX_CU);
     o.t(dt, { M, G * D });
+    return o.finish(operand, out);
+}
+
+int bw_shape_attn_paged_lse(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    if (operand < 8) return bw_shape_attn_paged(p, n_p, operand, out);
+    if (operand != 8 || !out) return RAD_E_SHAPE;
+    const int64_t ql  = gi(p, n_p, "q_len", 0);
+    const int64_t gqa = gi(p, n_p, "gqa", 1);
+    const int64_t nh  = gi(p, n_p, "n_head", gqa);
+    if (ql <= 0 || nh <= 0) return RAD_E_UNSUPPORTED;
+    OpdList o;
+    for (int i = 0; i < 8; ++i) o.skip();
+    o.t(RAD_F32, { ql, nh });
+    return o.finish(operand, out);
+}
+
+int bw_shape_dflash_tree(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M     = gi(p, n_p, "M", 0);
+    const int64_t steps = gi(p, n_p, "steps", 0);
+    const int64_t K     = gi(p, n_p, "top_k", 0);
+    const int64_t R     = gi(p, n_p, "rank", 0);
+    const int64_t nv    = gi(p, n_p, "n_vocab", 0);
+    const int64_t astr  = gi(p, n_p, "anchor_stride", 1);
+    const int64_t N     = gi(p, n_p, "nodes", steps);
+    if (M <= 0 || steps <= 0 || steps > 255 || K <= 0 || K > 64 || R <= 0 || R > 512 ||
+        nv <= 0 || astr <= 0 || N <= 0 || N > 64 || N * K > 4096)
+        return RAD_E_UNSUPPORTED;
+    const int64_t rows = M * steps;
+    OpdList o;
+    o.t_idx({ rows, K }, nv);
+    o.t(RAD_F32,  { rows, K });
+    o.t(RAD_BF16, { rows, R });
+    o.t_idx({ M * astr }, nv);
+    o.t(RAD_BF16, { nv, R });
+    o.t(RAD_BF16, { nv, R });
+    o.t_idx({ M, N }, nv);
+    o.t_idx({ M, N }, N + 1);
+    return o.finish(operand, out);
+}
+
+int bw_shape_dfly2_init_block(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), block = gi(p, n_p, "block", 0), n = gi(p, n_p, "n", 0);
+    if (M < 1 || block < 1 || block > 64 || n < 1) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    OpdList o;
+    o.t(D, { M, n });
+    o.t(D, { M, n });
+    o.t(D, { n });
+    o.t(D, { n });
+    o.t(D, { M * block, n });
+    return o.finish(operand, out);
+}
+
+int bw_shape_dfly2_intra_merge(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M   = gi(p, n_p, "M", 0);
+    const int64_t blk = gi(p, n_p, "block", 0);
+    const int64_t nh  = gi(p, n_p, "n_head", 0);
+    const int64_t kvh = gi(p, n_p, "n_head_kv", 0);
+    const int64_t hd  = gi(p, n_p, "head_dim", 0);
+    if (M < 1 || blk < 1 || blk > 64 || (M % blk) != 0 || nh < 1 || kvh < 1 ||
+        (nh % kvh) != 0 || hd < 1 || hd > 2048)
+        return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    OpdList o;
+    o.t(D, { M, nh * hd });
+    o.t(D, { M, kvh * hd });
+    o.t(D, { M, kvh * hd });
+    o.t(D, { M, nh * hd });
+    o.t(RAD_F32, { M, nh });
+    o.t(D, { M, nh * hd });
+    o.t(D, { M, nh * hd });
+    return o.finish(operand, out);
+}
+
+int bw_shape_dfly2_block_gated_attn(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M    = gi(p, n_p, "M", 0);
+    const int64_t slot = gi(p, n_p, "slot", -1);
+    const int64_t ms   = gi(p, n_p, "max_slots", 0);
+    const int64_t nh   = gi(p, n_p, "n_head", 0);
+    const int64_t kvh  = gi(p, n_p, "n_head_kv", 0);
+    const int64_t hd   = gi(p, n_p, "head_dim", 0);
+    if (M < 1 || ms < 1 || ms > 64 || slot < 0 || slot >= ms || nh < 1 || kvh < 1 ||
+        (nh % kvh) != 0 || hd < 1 || hd > 2048)
+        return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    OpdList o;
+    o.t(D, { M, nh * hd });
+    o.t(D, { (slot + 1) * M, kvh * hd });
+    o.t(D, { (slot + 1) * M, kvh * hd });
+    o.t(D, { M, nh * hd });
+    o.t(D, { M, nh });
+    o.t(RAD_F32, { nh, ms });
+    o.t(RAD_F32, { nh });
+    o.t(RAD_F32, { nh, ms });
+    o.t(D, { M, nh * hd });
     return o.finish(operand, out);
 }
 

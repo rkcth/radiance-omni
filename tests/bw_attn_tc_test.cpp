@@ -730,23 +730,35 @@ double max_abs_diff_bf16(const std::vector<uint16_t>& a, const std::vector<uint1
 }  /* namespace */
 
 TEST(routing_and_static_split_kv_envelope) {
-    /* Low-batch decode (q_len * gqa < 16) stays on warp / Split-KV FlashDecoding path. */
+    /* Single-token decode (q_len == 1, even at gqa == 16) and low-batch decode (q_len * gqa < 16)
+     * stay on warp / GQA / Split-KV FlashDecoding path (avoids BM=64 batch-decode serialization). */
     CHECK(!bw_attn::use_tensor_core_path(1, 1, 128, RAD_BF16, RAD_BF16));
     CHECK(!bw_attn::use_tensor_core_path(1, 8, 128, RAD_BF16, RAD_BF16));
     CHECK(!bw_attn::use_tensor_core_path(3, 4, 128, RAD_BF16, RAD_I8));
     CHECK(!bw_attn::use_tensor_core_path(1, 15, 128, RAD_BF16, RAD_F8E4M3));
+    CHECK(!bw_attn::use_tensor_core_path(1, 16, 128, RAD_BF16, RAD_BF16));
+    CHECK(!bw_attn::use_tensor_core_path(1, 16, 512, RAD_BF16, RAD_I6R));
 
-    /* Prefill / verify / high-GQA (q_len * gqa >= 16) routes to Tensor-Core path. */
-    CHECK(bw_attn::use_tensor_core_path(1, 16, 128, RAD_BF16, RAD_BF16));
+    /* Prefill / verify / multi-token high-GQA (q_len >= 2 && q_len * gqa >= 16) routes to TC. */
+    CHECK(bw_attn::use_tensor_core_path(2, 16, 128, RAD_BF16, RAD_BF16));
+    CHECK(bw_attn::use_tensor_core_path(2, 16, 512, RAD_BF16, RAD_I6R));
     CHECK(bw_attn::use_tensor_core_path(4, 4, 128, RAD_BF16, RAD_I8));
     CHECK(bw_attn::use_tensor_core_path(16, 1, 64, RAD_BF16, RAD_F8E4M3));
     CHECK(bw_attn::use_tensor_core_path(512, 8, 256, RAD_BF16, RAD_BF16));
 
-    /* F32/F16 queries or head_dim > 256 keep exact warp/Split-KV path. */
+    /* F32/F16 queries, F32 KV, or head_dim > 512 keep exact warp/Split-KV path;
+     * HD == 512 and rotated i4r/i6r (HD in {64,128,256,512}) route to Tensor-Core FA2 / tc512. */
     CHECK(!bw_attn::use_tensor_core_path(64, 4, 128, RAD_F32, RAD_BF16));
     CHECK(!bw_attn::use_tensor_core_path(64, 4, 128, RAD_F16, RAD_F16));
-    CHECK(!bw_attn::use_tensor_core_path(64, 4, 512, RAD_BF16, RAD_BF16));
+    CHECK(bw_attn::use_tensor_core_path(64, 4, 512, RAD_BF16, RAD_BF16));
+    CHECK(!bw_attn::use_tensor_core_path(64, 4, 768, RAD_BF16, RAD_BF16));
     CHECK(!bw_attn::use_tensor_core_path(64, 4, 128, RAD_BF16, RAD_F32));
+    CHECK(bw_attn::use_tensor_core_path(16, 4, 64, RAD_BF16, RAD_I4R));
+    CHECK(bw_attn::use_tensor_core_path(16, 4, 128, RAD_BF16, RAD_I6R));
+    CHECK(bw_attn::use_tensor_core_path(16, 4, 256, RAD_BF16, RAD_I4R));
+    CHECK(bw_attn::use_tensor_core_path(16, 4, 512, RAD_BF16, RAD_I6R));
+    CHECK(!bw_attn::use_tensor_core_path(16, 4, 32, RAD_BF16, RAD_I4R));
+    CHECK(!bw_attn::use_tensor_core_path(16, 4, 96, RAD_BF16, RAD_I6R));
 
     /* Effective q_len for uniform vs ragged batches. */
     CHECK_EQ(bw_attn::effective_q_len(8, 8, false), 1);

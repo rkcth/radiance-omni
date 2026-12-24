@@ -1316,3 +1316,800 @@ extern "C" int bw_rad_dflash_markov_greedy(const RadArgs* a, RadStream s) {
 extern "C" int bw_rad_dflash_markov_greedy_f32(const RadArgs* a, RadStream s) {
     return bw_launch_markov_greedy(a, s, RAD_F32, "bw_dflash_markov_greedy_f32");
 }
+
+/* ================================================================== dflash_tree
+ * Best-first tree growth over DFlash2's candidate lattice (exact parity with libref/ref_quant.cpp):
+ *   - 1 CTA of 128 threads per sequence m.
+ *   - Static SMEM <= 45 KiB (supports nodes <= 64, top_k <= 64, nodes * top_k <= 4096, rank <= 512,
+ *     steps <= 255): zero dynamic alloc, zero cudaFuncSetAttribute, 100% CUDA-Graph safe, 0 B spills.
+ */
+namespace {
+
+static constexpr int kDfTreeThreads   = 128;
+static constexpr int kDfTreeMaxNodes  = 64;
+static constexpr int kDfTreeMaxFront  = 4096;
+static constexpr int kDfTreeMaxRank   = 512;
+static constexpr int kDfTreeMaxK      = 64;
+
+struct DflashTreeCfg {
+    int64_t M;
+    int64_t steps;
+    int64_t K;
+    int64_t R;
+    int64_t nv;
+    int64_t astr;
+    int64_t N;
+    float   temp;
+    int     has_hp;
+    bw::TensorView cand_v;
+    bw::TensorView un_v;
+    bw::TensorView hp_v;
+    bw::TensorView anc_v;
+    bw::TensorView pred_v;
+    bw::TensorView succ_v;
+    bw::TensorView out_v;
+    bw::TensorView par_v;
+};
+static_assert(sizeof(DflashTreeCfg) == 7 * sizeof(int64_t) + 2 * sizeof(int) + 8 * sizeof(bw::TensorView),
+              "DflashTreeCfg must have no implicit padding");
+
+__global__ __launch_bounds__(kDfTreeThreads) void bw_dflash_tree_kernel(
+    const void* cand, const void* un, const void* hp, const void* anc,
+    const void* pred, const void* succ, void* out, void* par, DflashTreeCfg cfg) {
+    const int64_t m = static_cast<int64_t>(blockIdx.x);
+    if (m >= cfg.M) return;
+
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid  = tid >> 5;
+
+    __shared__ float    f_lp[kDfTreeMaxFront];
+    __shared__ int32_t  f_tok[kDfTreeMaxFront];
+    __shared__ uint16_t f_par_l[kDfTreeMaxFront];
+    __shared__ uint32_t f_taken[kDfTreeMaxFront / 32];
+    __shared__ float    s_ax[kDfTreeMaxRank];
+    __shared__ float    s_x[kDfTreeMaxK];
+    __shared__ int32_t  s_ctok[kDfTreeMaxK];
+    __shared__ float    sel_lp[kDfTreeMaxNodes + 1];
+    __shared__ int32_t  sel_tok[kDfTreeMaxNodes + 1];
+    __shared__ int16_t  sel_l[kDfTreeMaxNodes + 1];
+    __shared__ int32_t  s_fcount;
+    __shared__ int32_t  s_sel_cnt;
+    __shared__ float    s_wbest_lp[4];
+    __shared__ int32_t  s_wbest_id[4];
+    __shared__ int32_t  s_best_f;
+
+    for (int i = tid; i < kDfTreeMaxFront / 32; i += kDfTreeThreads) f_taken[i] = 0u;
+    if (tid == 0) {
+        s_fcount   = 0;
+        s_sel_cnt  = 1;
+        sel_l[0]   = -1;
+        sel_tok[0] = static_cast<int32_t>(bw::ld_int(cfg.anc_v.dtype, anc, bw::offlin(cfg.anc_v, m * cfg.astr)));
+        sel_lp[0]  = 0.0f;
+    }
+    __syncthreads();
+
+    const int64_t cs  = bw::laststride(cfg.cand_v);
+    const int64_t us  = bw::laststride(cfg.un_v);
+    const int64_t hs  = cfg.has_hp ? bw::laststride(cfg.hp_v) : 1;
+    const int64_t ps  = bw::laststride(cfg.pred_v);
+    const int64_t sxs = bw::laststride(cfg.succ_v);
+    const int64_t os  = bw::laststride(cfg.out_v);
+    const int64_t pps = bw::laststride(cfg.par_v);
+
+    auto expand_node = [&](int32_t n_idx) {
+        const int32_t l = static_cast<int32_t>(sel_l[n_idx]) + 1;
+        if (l >= cfg.steps) return;
+        const int64_t r  = m * cfg.steps + l;
+        const int64_t cb = bw::rowoff(cfg.cand_v, r, cfg.K);
+        const int64_t ub = bw::rowoff(cfg.un_v, r, cfg.K);
+        const int64_t hb = cfg.has_hp ? bw::rowoff(cfg.hp_v, r, cfg.R) : 0;
+        const int64_t pid = static_cast<int64_t>(sel_tok[n_idx]);
+        const bool pid_ok = (pid >= 0 && pid < cfg.nv);
+        const int64_t pb = pid_ok ? bw::rowoff(cfg.pred_v, pid, cfg.R) : 0;
+
+        for (int64_t i = tid; i < cfg.R; i += kDfTreeThreads) {
+            const float pv = pid_ok ? bw::ld_dt(cfg.pred_v.dtype, pred, pb + i * ps) : 0.0f;
+            const float hv = cfg.has_hp ? bw::ld_dt(cfg.hp_v.dtype, hp, hb + i * hs) : 1.0f;
+            s_ax[i] = pv * hv;
+        }
+        __syncthreads();
+
+        for (int64_t c = tid; c < cfg.K; c += kDfTreeThreads) {
+            const int64_t tok = bw::ld_int(cfg.cand_v.dtype, cand, cb + c * cs);
+            s_ctok[c] = static_cast<int32_t>(tok);
+            if (tok >= 0 && tok < cfg.nv) {
+                float sc = bw::ld_dt(cfg.un_v.dtype, un, ub + c * us);
+                const int64_t sb = bw::rowoff(cfg.succ_v, tok, cfg.R);
+                for (int64_t i = 0; i < cfg.R; ++i) {
+                    sc += s_ax[i] * bw::ld_dt(cfg.succ_v.dtype, succ, sb + i * sxs);
+                }
+                s_x[c] = sc / cfg.temp;
+            } else {
+                s_x[c] = -INFINITY;
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            float mx = -INFINITY;
+            for (int64_t c = 0; c < cfg.K; ++c) {
+                if (s_x[c] > mx) mx = s_x[c];
+            }
+            if (mx > -INFINITY) {
+                float sum = 0.0f;
+                for (int64_t c = 0; c < cfg.K; ++c) {
+                    if (s_x[c] > -INFINITY) sum += expf(s_x[c] - mx);
+                }
+                const float lse = mx + logf(sum);
+                const float parent_lp = sel_lp[n_idx];
+                int32_t fc = s_fcount;
+                for (int64_t c = 0; c < cfg.K; ++c) {
+                    if (!(s_x[c] > -INFINITY)) continue;
+                    if (fc < kDfTreeMaxFront) {
+                        f_lp[fc]    = parent_lp + (s_x[c] - lse);
+                        f_tok[fc]   = s_ctok[c];
+                        f_par_l[fc] = static_cast<uint16_t>((static_cast<uint32_t>(n_idx) & 0xFFu) |
+                                                            ((static_cast<uint32_t>(l) & 0xFFu) << 8));
+                        ++fc;
+                    }
+                }
+                s_fcount = fc;
+            }
+        }
+        __syncthreads();
+    };
+
+    expand_node(0);
+
+    const int64_t out_row = bw::rowoff(cfg.out_v, m, cfg.N);
+    const int64_t par_row = bw::rowoff(cfg.par_v, m, cfg.N);
+
+    for (int64_t j = 1; j <= cfg.N; ++j) {
+        const int32_t fc = s_fcount;
+        float   my_lp = -INFINITY;
+        int32_t my_id = -1;
+        for (int32_t f = tid; f < fc; f += kDfTreeThreads) {
+            if ((f_taken[f >> 5] >> (f & 31)) & 1u) continue;
+            const float lp = f_lp[f];
+            if (my_id < 0 || lp > my_lp || (lp == my_lp && f < my_id)) {
+                my_lp = lp;
+                my_id = f;
+            }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float   olp = __shfl_down_sync(0xffffffffu, my_lp, off);
+            const int32_t oid = __shfl_down_sync(0xffffffffu, my_id, off);
+            if (oid >= 0 && (my_id < 0 || olp > my_lp || (olp == my_lp && oid < my_id))) {
+                my_lp = olp;
+                my_id = oid;
+            }
+        }
+        if (lane == 0) { s_wbest_lp[wid] = my_lp; s_wbest_id[wid] = my_id; }
+        __syncthreads();
+
+        if (tid == 0) {
+            float   blp = -INFINITY;
+            int32_t bid = -1;
+            for (int w = 0; w < 4; ++w) {
+                const int32_t oid = s_wbest_id[w];
+                const float   olp = s_wbest_lp[w];
+                if (oid >= 0 && (bid < 0 || olp > blp || (olp == blp && oid < bid))) {
+                    blp = olp;
+                    bid = oid;
+                }
+            }
+            s_best_f = bid;
+            const int32_t sc = s_sel_cnt;
+            int32_t tok_out = 0;
+            int32_t par_out = sc - 1;
+            if (bid < 0) {
+                sel_l[sc]   = static_cast<int16_t>(cfg.steps);
+                sel_tok[sc] = 0;
+                sel_lp[sc]  = -INFINITY;
+            } else {
+                f_taken[bid >> 5] |= (1u << (bid & 31));
+                const uint16_t pl = f_par_l[bid];
+                par_out     = static_cast<int32_t>(pl & 0xFFu);
+                sel_l[sc]   = static_cast<int16_t>(pl >> 8);
+                sel_tok[sc] = f_tok[bid];
+                sel_lp[sc]  = f_lp[bid];
+                tok_out     = f_tok[bid];
+            }
+            s_sel_cnt = sc + 1;
+            bw::st_int(cfg.out_v.dtype, out, out_row + (j - 1) * os, tok_out);
+            bw::st_int(cfg.par_v.dtype, par, par_row + (j - 1) * pps, par_out);
+        }
+        __syncthreads();
+
+        if (j < cfg.N && s_best_f >= 0) {
+            expand_node(static_cast<int32_t>(j));
+        }
+    }
+}
+
+/* ================================================================== DFly2-KV drafter ops
+ * Clean-room Blackwell sm_120 implementations of dfly2_init_block, dfly2_intra_merge, and
+ * dfly2_block_gated_attn matching libref/ref_attn.cpp:1989-2242 verbatim (0 B spills, CUDA-Graph safe).
+ */
+struct Dfly2HeadStrides {
+    int64_t rs, hs, ds;
+};
+
+/* Exact parity with libref/ref_attn.cpp::head_strides (using bw::row_stride, NOT rank-3 shortcut,
+ * so 3D [S, block, hd] / [slot+1, S, hd] with n_head_kv == 1 AND flattened 3D [S, block, nh*hd]
+ * never alias hs to a row/block stride!). */
+static inline Dfly2HeadStrides bw_dfly2_head_strides(const RadTensor* t, int64_t nh, int64_t hd) {
+    if (!t || t->rank == 0) return { nh * hd, hd, 1 };
+    const int64_t ds = t->stride[t->rank - 1];
+    const bool split_heads = (t->rank >= 3 && t->shape[t->rank - 1] == hd && t->shape[t->rank - 2] == nh);
+    const int64_t hs = split_heads ? t->stride[t->rank - 2] : (hd * ds);
+    return { bw::row_stride(t, nh * hd), hs, ds };
+}
+
+/* Verify that leading dimensions above a flattened 2D row view (stride rs) are dense-compatible. */
+static inline bool bw_dfly2_leading_strides_ok(const RadTensor* t, int64_t cols, int64_t rs) {
+    if (!t || t->rank <= 2) return true;
+    int64_t span = 1;
+    int first_outer = static_cast<int>(t->rank) - 1;
+    for (int i = static_cast<int>(t->rank) - 1; i >= 0; --i) {
+        span *= t->shape[i];
+        if (span >= cols) { first_outer = i - 1; break; }
+    }
+    if (first_outer < 0) return true;
+    int64_t row_span = t->shape[first_outer];
+    for (int i = first_outer - 1; i >= 0; --i) {
+        if (t->shape[i] != 1 && t->stride[i] != row_span * rs) return false;
+        row_span *= t->shape[i];
+    }
+    return true;
+}
+
+static inline bool bw_dfly2_head_layout_ok(const RadTensor* t, int64_t nh, int64_t hd, int64_t rs) {
+    if (!t) return false;
+    if (t->rank >= 3) {
+        const int64_t last = t->shape[t->rank - 1];
+        const bool is_split_heads = (last == hd && t->shape[t->rank - 2] == nh);
+        const bool is_flat_heads  = (last == nh * hd);
+        const bool is_mqa_3d      = (nh == 1 && last == hd);
+        if (!is_split_heads && !is_flat_heads && !is_mqa_3d) return false;
+    }
+    return bw_dfly2_leading_strides_ok(t, nh * hd, rs);
+}
+
+struct Dfly2InitCfg {
+    bw::TensorView av;
+    bw::TensorView dv;
+    bw::TensorView gv;
+    bw::TensorView mv;
+    bw::TensorView ov;
+    int64_t S;
+    int64_t block;
+    int64_t n;
+    int     has_mtp;
+    int     pad0;
+};
+static_assert(sizeof(Dfly2InitCfg) == 5 * sizeof(bw::TensorView) + 3 * sizeof(int64_t) + 2 * sizeof(int),
+              "Dfly2InitCfg must have no implicit padding");
+
+__global__ void bw_dfly2_init_block_kernel(
+    const void* anchor_emb, const void* mtp_delta,
+    const void* mtp_gate, const void* mask_emb,
+    void* out, Dfly2InitCfg cfg) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t total = cfg.S * cfg.block * cfg.n;
+    if (idx >= total) return;
+
+    const int64_t d    = idx % cfg.n;
+    const int64_t rem  = idx / cfg.n;
+    const int64_t slot = rem % cfg.block;
+    const int64_t s    = rem / cfg.block;
+
+    const int64_t ob   = bw::rowoff(cfg.ov, s * cfg.block + slot, cfg.n);
+    const int64_t o_ds = bw::laststride(cfg.ov);
+
+    if (slot == 0) {
+        const int64_t ab = bw::rowoff(cfg.av, s, cfg.n);
+        float v = bw::ld_dt(cfg.av.dtype, anchor_emb, ab + d * bw::laststride(cfg.av));
+        if (cfg.has_mtp) {
+            const int64_t db = bw::rowoff(cfg.dv, s, cfg.n);
+            const float g  = bw::ld_dt(cfg.gv.dtype, mtp_gate, bw::offlin(cfg.gv, d));
+            const float md = bw::ld_dt(cfg.dv.dtype, mtp_delta, db + d * bw::laststride(cfg.dv));
+            v += bw::round_dt(cfg.ov.dtype, md * g);
+        }
+        bw::st_dt(cfg.ov.dtype, out, ob + d * o_ds, v);
+    } else {
+        const float mv_val = bw::ld_dt(cfg.mv.dtype, mask_emb, bw::offlin(cfg.mv, d));
+        bw::st_dt(cfg.ov.dtype, out, ob + d * o_ds, mv_val);
+    }
+}
+
+struct Dfly2IntraMergeCfg {
+    int64_t rows;
+    int64_t block;
+    int64_t n_head;
+    int64_t n_head_kv;
+    int64_t gqa;
+    int64_t head_dim;
+    int     causal;
+    int     has_gate;
+    float   scale;
+    uint32_t q_dt;
+    uint32_t k_dt;
+    uint32_t v_dt;
+    uint32_t co_dt;
+    uint32_t g_dt;
+    uint32_t o_dt;
+    int     pad_dt;
+    Dfly2HeadStrides qs, ks, vs, cos, gs, os;
+    int64_t lse_rs, lse_cs;
+};
+static_assert(sizeof(Dfly2IntraMergeCfg) == 26 * sizeof(int64_t) + 10 * sizeof(int),
+              "Dfly2IntraMergeCfg must have no implicit padding");
+
+__global__ __launch_bounds__(256) void bw_dfly2_intra_merge_kernel(
+    const void* q, const void* k_d, const void* v_d,
+    const void* ctx_out, const float* ctx_lse, const void* gate,
+    void* out, Dfly2IntraMergeCfg cfg) {
+    const int64_t wid  = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+    const int warp_loc = threadIdx.x >> 5;
+    const int lane     = threadIdx.x & 31;
+    if (wid >= cfg.rows * cfg.n_head) return;
+
+    __shared__ float s_wd[8][64];
+    float* wd = s_wd[warp_loc];
+
+    const int64_t h    = wid % cfg.n_head;
+    const int64_t r    = wid / cfg.n_head;
+    const int64_t s    = r / cfg.block;
+    const int64_t slot = r % cfg.block;
+    const int64_t kh   = h / cfg.gqa;
+    const int64_t jlim = cfg.causal ? (slot + 1) : cfg.block;
+    const int64_t r0   = s * cfg.block;
+
+    const int64_t qb  = r * cfg.qs.rs + h * cfg.qs.hs;
+    const int64_t ob  = r * cfg.os.rs + h * cfg.os.hs;
+
+    const float lse_c = ctx_lse[r * cfg.lse_rs + h * cfg.lse_cs];
+    if (isnan(lse_c) || lse_c == INFINITY) {
+        for (int64_t d = lane; d < cfg.head_dim; d += 32) {
+            bw::st_dt(cfg.o_dt, out, ob + d * cfg.os.ds, NAN);
+        }
+        return;
+    }
+
+    float md = -INFINITY;
+    for (int64_t j = 0; j < jlim; ++j) {
+        const int64_t kb = (r0 + j) * cfg.ks.rs + kh * cfg.ks.hs;
+        float dot = 0.0f;
+        for (int64_t d = lane; d < cfg.head_dim; d += 32) {
+            dot = fmaf(bw::ld_dt(cfg.q_dt, q, qb + d * cfg.qs.ds),
+                       bw::ld_dt(cfg.k_dt, k_d, kb + d * cfg.ks.ds), dot);
+        }
+        const float sc = bw::warp_sum_f32(dot) * cfg.scale;
+        if (lane == 0) wd[j] = sc;
+        if (sc > md) md = sc;
+    }
+    __syncwarp();
+
+    const bool has_ctx = (lse_c != -INFINITY);
+    const float mx = has_ctx ? fmaxf(lse_c, md) : md;
+    if (!isfinite(mx)) {
+        for (int64_t d = lane; d < cfg.head_dim; d += 32) {
+            bw::st_dt(cfg.o_dt, out, ob + d * cfg.os.ds, 0.0f);
+        }
+        return;
+    }
+
+    const float w_ctx = has_ctx ? expf(lse_c - mx) : 0.0f;
+    float denom = w_ctx;
+    if (lane == 0) {
+        for (int64_t j = 0; j < jlim; ++j) {
+            const float wj = expf(wd[j] - mx);
+            wd[j] = wj;
+            denom += wj;
+        }
+    }
+    denom = __shfl_sync(0xffffffffu, denom, 0);
+    __syncwarp();
+    const float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+
+    const int64_t cob = r * cfg.cos.rs + h * cfg.cos.hs;
+    const int64_t gb  = cfg.has_gate ? (r * cfg.gs.rs + h * cfg.gs.hs) : 0;
+
+    for (int64_t d = lane; d < cfg.head_dim; d += 32) {
+        float acc = has_ctx ? (w_ctx * bw::ld_dt(cfg.co_dt, ctx_out, cob + d * cfg.cos.ds)) : 0.0f;
+        for (int64_t j = 0; j < jlim; ++j) {
+            const int64_t vb = (r0 + j) * cfg.vs.rs + kh * cfg.vs.hs;
+            acc = fmaf(wd[j], bw::ld_dt(cfg.v_dt, v_d, vb + d * cfg.vs.ds), acc);
+        }
+        float val = acc * inv;
+        if (cfg.has_gate) {
+            const float gv  = bw::ld_dt(cfg.g_dt, gate, gb + d * cfg.gs.ds);
+            const float sig = bw::round_dt(cfg.o_dt, 1.0f / (1.0f + expf(-gv)));
+            val = bw::round_dt(cfg.o_dt, val) * sig;
+        }
+        bw::st_dt(cfg.o_dt, out, ob + d * cfg.os.ds, val);
+    }
+}
+
+struct Dfly2BlockGatedCfg {
+    int64_t S;
+    int64_t slot;
+    int64_t max_slots;
+    int64_t n_head;
+    int64_t n_head_kv;
+    int64_t gqa;
+    int64_t head_dim;
+    float   scale;
+    uint32_t q_dt;
+    uint32_t k_dt;
+    uint32_t v_dt;
+    uint32_t co_dt;
+    uint32_t gi_dt;
+    uint32_t rb_dt;
+    uint32_t sk_dt;
+    uint32_t gb_dt;
+    uint32_t o_dt;
+    Dfly2HeadStrides qs, ks, vs, cos, os;
+    int64_t gi_rs, gi_cs;
+    int64_t rb_rs, rb_cs;
+    int64_t gb_rs, gb_cs;
+    bw::TensorView sk_v;
+};
+static_assert(sizeof(Dfly2BlockGatedCfg) == 28 * sizeof(int64_t) + 10 * sizeof(int) + sizeof(bw::TensorView),
+              "Dfly2BlockGatedCfg must have no implicit padding");
+
+__global__ __launch_bounds__(256) void bw_dfly2_block_gated_attn_kernel(
+    const void* q, const void* k_blk, const void* v_blk,
+    const void* ctx_out, const void* gate_in,
+    const void* rel_bias, const void* sink, const void* gate_bias,
+    void* out, Dfly2BlockGatedCfg cfg) {
+    const int64_t wid  = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+    const int warp_loc = threadIdx.x >> 5;
+    const int lane     = threadIdx.x & 31;
+    if (wid >= cfg.S * cfg.n_head) return;
+
+    __shared__ float s_w[8][64];
+    float* w = s_w[warp_loc];
+
+    const int64_t h  = wid % cfg.n_head;
+    const int64_t s  = wid / cfg.n_head;
+    const int64_t kh = h / cfg.gqa;
+    const int64_t qb = s * cfg.qs.rs + h * cfg.qs.hs;
+
+    const float sk = bw::ld_dt(cfg.sk_dt, sink, bw::offlin(cfg.sk_v, h));
+    float mx = sk;
+    for (int64_t j = 0; j <= cfg.slot; ++j) {
+        const int64_t kb = (j * cfg.S + s) * cfg.ks.rs + kh * cfg.ks.hs;
+        float dot = 0.0f;
+        for (int64_t d = lane; d < cfg.head_dim; d += 32) {
+            dot = fmaf(bw::ld_dt(cfg.q_dt, q, qb + d * cfg.qs.ds),
+                       bw::ld_dt(cfg.k_dt, k_blk, kb + d * cfg.ks.ds), dot);
+        }
+        const float rb = bw::ld_dt(cfg.rb_dt, rel_bias, h * cfg.rb_rs + (cfg.slot - j) * cfg.rb_cs);
+        const float lg = bw::warp_sum_f32(dot) * cfg.scale + rb;
+        if (lane == 0) w[j] = lg;
+        if (lg > mx) mx = lg;
+    }
+    __syncwarp();
+
+    float sum_exp = expf(sk - mx);
+    if (lane == 0) {
+        for (int64_t j = 0; j <= cfg.slot; ++j) {
+            const float wj = expf(w[j] - mx);
+            w[j] = wj;
+            sum_exp += wj;
+        }
+    }
+    sum_exp = __shfl_sync(0xffffffffu, sum_exp, 0);
+    __syncwarp();
+
+    const float inv = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
+    const float gate_v = tanhf(bw::ld_dt(cfg.gi_dt, gate_in, s * cfg.gi_rs + h * cfg.gi_cs) +
+                               bw::ld_dt(cfg.gb_dt, gate_bias, h * cfg.gb_rs + cfg.slot * cfg.gb_cs));
+
+    const int64_t cob = s * cfg.cos.rs + h * cfg.cos.hs;
+    const int64_t ob  = s * cfg.os.rs + h * cfg.os.hs;
+    for (int64_t d = lane; d < cfg.head_dim; d += 32) {
+        float acc = 0.0f;
+        for (int64_t j = 0; j <= cfg.slot; ++j) {
+            const int64_t vb = (j * cfg.S + s) * cfg.vs.rs + kh * cfg.vs.hs;
+            acc = fmaf(w[j], bw::ld_dt(cfg.v_dt, v_blk, vb + d * cfg.vs.ds), acc);
+        }
+        const float term = bw::round_dt(cfg.o_dt, (acc * inv) * gate_v);
+        const float base_v = bw::ld_dt(cfg.co_dt, ctx_out, cob + d * cfg.cos.ds);
+        bw::st_dt(cfg.o_dt, out, ob + d * cfg.os.ds, base_v + term);
+    }
+}
+
+}  /* namespace */
+
+extern "C" int bw_rad_dflash_tree(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 8) return RAD_E_INVAL;
+    const RadTensor* cand = rad_arg_in(a, 0);
+    const RadTensor* un   = rad_arg_in(a, 1);
+    const RadTensor* hp   = rad_arg_in(a, 2);  /* optional */
+    const RadTensor* anc  = rad_arg_in(a, 3);
+    const RadTensor* pred = rad_arg_in(a, 4);
+    const RadTensor* succ = rad_arg_in(a, 5);
+    const RadTensor* out  = rad_arg_in(a, 6);
+    const RadTensor* par  = rad_arg_in(a, 7);
+    if (!cand || !un || !anc || !pred || !succ || !out || !par) return RAD_E_INVAL;
+    if (!bw::is_int_dt(cand->dtype) || !bw::is_float_dt(un->dtype) ||
+        (hp && !bw::is_float_dt(hp->dtype)) || !bw::is_int_dt(anc->dtype) ||
+        !bw::is_float_dt(pred->dtype) || !bw::is_float_dt(succ->dtype) ||
+        !bw::is_int_dt(out->dtype) || !bw::is_int_dt(par->dtype))
+        return RAD_E_DTYPE;
+
+    DflashTreeCfg cfg;
+    std::memset(&cfg, 0, sizeof cfg);
+    cfg.steps = rad_args_geti_or(a, "steps", 0);
+    cfg.K     = rad_args_geti_or(a, "top_k", 0);
+    if (cfg.steps <= 0 || cfg.K <= 0 || cfg.steps > INT64_MAX / cfg.K) return RAD_E_SHAPE;
+    const int64_t sk = cfg.steps * cfg.K;
+    const int64_t cand_nel = rad_tensor_numel(cand);
+    if (cand_nel <= 0 || (cand_nel % sk) != 0) return RAD_E_SHAPE;
+    cfg.M = bw::band_rows(cand_nel / sk, rad_args_geti_or(a, "M", 0));
+    cfg.R     = rad_args_geti_or(a, "rank", pred->rank >= 2 ? pred->shape[pred->rank - 1] : 0);
+    cfg.nv    = rad_args_geti_or(a, "n_vocab", pred->rank >= 2 ? pred->shape[pred->rank - 2] : 0);
+    cfg.astr  = rad_args_geti_or(a, "anchor_stride", 1);
+    cfg.N     = rad_args_geti_or(a, "nodes", cfg.steps);
+    cfg.temp  = static_cast<float>(rad_args_getf_or(a, "temp", 1.0));
+    if (cfg.M <= 0 || !bw::grid_fits_1d(cfg.M) || cfg.R <= 0 || cfg.nv <= 0 ||
+        cfg.astr <= 0 || cfg.N <= 0 || !(cfg.temp > 0.0f) || !std::isfinite(cfg.temp))
+        return RAD_E_SHAPE;
+    if (cfg.N > kDfTreeMaxNodes || cfg.K > kDfTreeMaxK || cfg.R > kDfTreeMaxRank ||
+        cfg.steps > 255 || cfg.N * cfg.K > kDfTreeMaxFront)
+        return RAD_E_UNSUPPORTED;
+    if (cfg.M > INT64_MAX / sk || cfg.nv > INT64_MAX / cfg.R ||
+        (cfg.M - 1) > (INT64_MAX - 1) / cfg.astr || cfg.M > INT64_MAX / cfg.N ||
+        cfg.M > INT64_MAX / (cfg.steps * cfg.R))
+        return RAD_E_SHAPE;
+    if (rad_tensor_numel(un) < cfg.M * sk ||
+        rad_tensor_numel(anc) < (cfg.M - 1) * cfg.astr + 1 ||
+        rad_tensor_numel(out) < cfg.M * cfg.N ||
+        rad_tensor_numel(par) < cfg.M * cfg.N ||
+        rad_tensor_numel(pred) < cfg.nv * cfg.R ||
+        rad_tensor_numel(succ) < cfg.nv * cfg.R ||
+        (hp && rad_tensor_numel(hp) < cfg.M * cfg.steps * cfg.R))
+        return RAD_E_SHAPE;
+
+    cfg.has_hp = hp ? 1 : 0;
+    cfg.cand_v = bw::make_view(cand);
+    cfg.un_v   = bw::make_view(un);
+    cfg.hp_v   = bw::make_view(hp);
+    cfg.anc_v  = bw::make_view(anc);
+    cfg.pred_v = bw::make_view(pred);
+    cfg.succ_v = bw::make_view(succ);
+    cfg.out_v  = bw::make_view(out);
+    cfg.par_v  = bw::make_view(par);
+
+    bw::drain_stale_error("bw_dflash_tree");
+    bw_dflash_tree_kernel<<<static_cast<unsigned>(cfg.M), kDfTreeThreads, 0, bw::to_cuda_stream(s)>>>(
+        cand->data, un->data, hp ? hp->data : nullptr, anc->data,
+        pred->data, succ->data, out->data, par->data, cfg);
+    return bw::check_cuda(cudaGetLastError());
+}
+
+extern "C" int bw_rad_dfly2_init_block(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 5) return RAD_E_INVAL;
+    const RadTensor* anchor_emb = rad_arg_in(a, 0);
+    const RadTensor* mtp_delta  = rad_arg_in(a, 1);  /* optional */
+    const RadTensor* mtp_gate   = rad_arg_in(a, 2);  /* optional */
+    const RadTensor* mask_emb   = rad_arg_in(a, 3);
+    const RadTensor* out        = rad_arg_in(a, 4);
+    if (!anchor_emb || !mask_emb || !out) return RAD_E_INVAL;
+    if ((mtp_delta != nullptr) != (mtp_gate != nullptr)) return RAD_E_INVAL;
+    if (!bw::is_float_dt(anchor_emb->dtype) || !bw::is_float_dt(mask_emb->dtype) || !bw::is_float_dt(out->dtype))
+        return RAD_E_DTYPE;
+    if (mtp_delta && (!bw::is_float_dt(mtp_delta->dtype) || !bw::is_float_dt(mtp_gate->dtype)))
+        return RAD_E_DTYPE;
+
+    const int64_t block = rad_args_geti_or(a, "block", 0);
+    const int64_t n     = rad_args_geti_or(a, "n", 0);
+    if (block < 1 || block > 64 || n <= 0) return RAD_E_SHAPE;
+    const int64_t S = rad_tensor_numel(anchor_emb) / n;
+    if (S <= 0 || rad_tensor_numel(anchor_emb) != S * n) return RAD_E_SHAPE;
+    if (S > INT64_MAX / block || S * block > INT64_MAX / n) return RAD_E_SHAPE;
+    const int64_t total = S * block * n;
+    const int64_t grid_i64 = (total + 255) / 256;
+    if (!bw::grid_fits_1d(grid_i64)) return RAD_E_SHAPE;
+    if (rad_tensor_numel(mask_emb) != n) return RAD_E_SHAPE;
+    if (rad_tensor_numel(out) < total) return RAD_E_SHAPE;
+    if (mtp_delta && (rad_tensor_numel(mtp_delta) < S * n || rad_tensor_numel(mtp_gate) != n))
+        return RAD_E_SHAPE;
+
+    Dfly2InitCfg cfg;
+    std::memset(&cfg, 0, sizeof cfg);
+    cfg.av      = bw::make_view(anchor_emb);
+    cfg.dv      = bw::make_view(mtp_delta);
+    cfg.gv      = bw::make_view(mtp_gate);
+    cfg.mv      = bw::make_view(mask_emb);
+    cfg.ov      = bw::make_view(out);
+    cfg.S       = S;
+    cfg.block   = block;
+    cfg.n       = n;
+    cfg.has_mtp = mtp_delta ? 1 : 0;
+
+    bw::drain_stale_error("bw_dfly2_init_block");
+    bw_dfly2_init_block_kernel<<<static_cast<unsigned>(grid_i64), 256, 0, bw::to_cuda_stream(s)>>>(
+        anchor_emb->data, mtp_delta ? mtp_delta->data : nullptr,
+        mtp_gate ? mtp_gate->data : nullptr, mask_emb->data, out->data, cfg);
+    return bw::check_cuda(cudaGetLastError());
+}
+
+extern "C" int bw_rad_dfly2_intra_merge(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 7) return RAD_E_INVAL;
+    const RadTensor* q       = rad_arg_in(a, 0);
+    const RadTensor* k_d     = rad_arg_in(a, 1);
+    const RadTensor* v_d     = rad_arg_in(a, 2);
+    const RadTensor* ctx_out = rad_arg_in(a, 3);
+    const RadTensor* ctx_lse = rad_arg_in(a, 4);
+    const RadTensor* gate    = rad_arg_in(a, 5);  /* optional */
+    const RadTensor* out     = rad_arg_in(a, 6);
+    if (!q || !k_d || !v_d || !ctx_out || !ctx_lse || !out) return RAD_E_INVAL;
+    if (ctx_lse->dtype != RAD_F32) return RAD_E_DTYPE;
+    if (!bw::is_float_dt(q->dtype) || !bw::is_float_dt(k_d->dtype) || !bw::is_float_dt(v_d->dtype) ||
+        !bw::is_float_dt(ctx_out->dtype) || !bw::is_float_dt(out->dtype) ||
+        (gate && !bw::is_float_dt(gate->dtype)))
+        return RAD_E_DTYPE;
+
+    Dfly2IntraMergeCfg cfg;
+    std::memset(&cfg, 0, sizeof cfg);
+    cfg.block     = rad_args_geti_or(a, "block", 0);
+    cfg.n_head    = rad_args_geti_or(a, "n_head", 0);
+    cfg.n_head_kv = rad_args_geti_or(a, "n_head_kv", 0);
+    cfg.head_dim  = rad_args_geti_or(a, "head_dim", 0);
+    cfg.causal    = static_cast<int>(rad_args_geti_or(a, "causal", 0));
+    if (cfg.block < 1 || cfg.block > 64 || cfg.n_head <= 0 || cfg.n_head_kv <= 0 ||
+        (cfg.n_head % cfg.n_head_kv) != 0 || cfg.head_dim <= 0 || cfg.head_dim > 2048 ||
+        cfg.n_head > INT64_MAX / cfg.head_dim)
+        return RAD_E_SHAPE;
+    const int64_t q_row_w  = cfg.n_head * cfg.head_dim;
+    const int64_t kv_row_w = cfg.n_head_kv * cfg.head_dim;
+    cfg.gqa  = cfg.n_head / cfg.n_head_kv;
+    cfg.rows = rad_tensor_numel(q) / q_row_w;
+    if (cfg.rows <= 0 || (cfg.rows % cfg.block) != 0 ||
+        cfg.rows > INT64_MAX / q_row_w || cfg.rows > INT64_MAX / kv_row_w)
+        return RAD_E_SHAPE;
+    if (rad_tensor_numel(k_d) < cfg.rows * kv_row_w ||
+        rad_tensor_numel(v_d) < cfg.rows * kv_row_w ||
+        rad_tensor_numel(ctx_out) < cfg.rows * q_row_w ||
+        rad_tensor_numel(ctx_lse) < cfg.rows * cfg.n_head ||
+        rad_tensor_numel(out) < cfg.rows * q_row_w ||
+        (gate && rad_tensor_numel(gate) < cfg.rows * q_row_w))
+        return RAD_E_SHAPE;
+
+    cfg.scale    = static_cast<float>(rad_args_getf_or(a, "scale", 1.0 / std::sqrt(static_cast<double>(cfg.head_dim))));
+    if (!std::isfinite(cfg.scale)) return RAD_E_INVAL;
+    cfg.has_gate = gate ? 1 : 0;
+    cfg.q_dt     = q->dtype;
+    cfg.k_dt     = k_d->dtype;
+    cfg.v_dt     = v_d->dtype;
+    cfg.co_dt    = ctx_out->dtype;
+    cfg.g_dt     = gate ? gate->dtype : static_cast<uint32_t>(RAD_BF16);
+    cfg.o_dt     = out->dtype;
+    cfg.qs       = bw_dfly2_head_strides(q, cfg.n_head, cfg.head_dim);
+    cfg.ks       = bw_dfly2_head_strides(k_d, cfg.n_head_kv, cfg.head_dim);
+    cfg.vs       = bw_dfly2_head_strides(v_d, cfg.n_head_kv, cfg.head_dim);
+    cfg.cos      = bw_dfly2_head_strides(ctx_out, cfg.n_head, cfg.head_dim);
+    cfg.gs       = gate ? bw_dfly2_head_strides(gate, cfg.n_head, cfg.head_dim) : Dfly2HeadStrides{ 0, 0, 1 };
+    cfg.os       = bw_dfly2_head_strides(out, cfg.n_head, cfg.head_dim);
+    cfg.lse_rs   = bw::row_stride(ctx_lse, cfg.n_head);
+    cfg.lse_cs   = (ctx_lse->rank >= 1) ? ctx_lse->stride[ctx_lse->rank - 1] : 1;
+    if (!bw_dfly2_head_layout_ok(q, cfg.n_head, cfg.head_dim, cfg.qs.rs) ||
+        !bw_dfly2_head_layout_ok(k_d, cfg.n_head_kv, cfg.head_dim, cfg.ks.rs) ||
+        !bw_dfly2_head_layout_ok(v_d, cfg.n_head_kv, cfg.head_dim, cfg.vs.rs) ||
+        !bw_dfly2_head_layout_ok(ctx_out, cfg.n_head, cfg.head_dim, cfg.cos.rs) ||
+        !bw_dfly2_head_layout_ok(out, cfg.n_head, cfg.head_dim, cfg.os.rs) ||
+        !bw_dfly2_leading_strides_ok(ctx_lse, cfg.n_head, cfg.lse_rs) ||
+        (gate && !bw_dfly2_head_layout_ok(gate, cfg.n_head, cfg.head_dim, cfg.gs.rs)))
+        return RAD_E_STRIDE;
+
+    bw::drain_stale_error("bw_dfly2_intra_merge");
+    if (cfg.rows > INT64_MAX / cfg.n_head) return RAD_E_SHAPE;
+    const int64_t n_warps  = cfg.rows * cfg.n_head;
+    const int64_t grid_i64 = (n_warps + 7) / 8;
+    if (!bw::grid_fits_1d(grid_i64)) return RAD_E_SHAPE;
+    bw_dfly2_intra_merge_kernel<<<static_cast<unsigned>(grid_i64), 256, 0, bw::to_cuda_stream(s)>>>(
+        q->data, k_d->data, v_d->data, ctx_out->data,
+        static_cast<const float*>(ctx_lse->data), gate ? gate->data : nullptr,
+        out->data, cfg);
+    return bw::check_cuda(cudaGetLastError());
+}
+
+extern "C" int bw_rad_dfly2_block_gated_attn(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 9) return RAD_E_INVAL;
+    const RadTensor* q         = rad_arg_in(a, 0);
+    const RadTensor* k_blk     = rad_arg_in(a, 1);
+    const RadTensor* v_blk     = rad_arg_in(a, 2);
+    const RadTensor* ctx_out   = rad_arg_in(a, 3);
+    const RadTensor* gate_in   = rad_arg_in(a, 4);
+    const RadTensor* rel_bias  = rad_arg_in(a, 5);
+    const RadTensor* sink      = rad_arg_in(a, 6);
+    const RadTensor* gate_bias = rad_arg_in(a, 7);
+    const RadTensor* out       = rad_arg_in(a, 8);
+    if (!q || !k_blk || !v_blk || !ctx_out || !gate_in || !rel_bias || !sink || !gate_bias || !out)
+        return RAD_E_INVAL;
+    if (!bw::is_float_dt(q->dtype) || !bw::is_float_dt(k_blk->dtype) || !bw::is_float_dt(v_blk->dtype) ||
+        !bw::is_float_dt(ctx_out->dtype) || !bw::is_float_dt(gate_in->dtype) ||
+        !bw::is_float_dt(rel_bias->dtype) || !bw::is_float_dt(sink->dtype) ||
+        !bw::is_float_dt(gate_bias->dtype) || !bw::is_float_dt(out->dtype))
+        return RAD_E_DTYPE;
+
+    Dfly2BlockGatedCfg cfg;
+    std::memset(&cfg, 0, sizeof cfg);
+    cfg.slot      = rad_args_geti_or(a, "slot", -1);
+    cfg.max_slots = rad_args_geti_or(a, "max_slots", 0);
+    cfg.n_head    = rad_args_geti_or(a, "n_head", 0);
+    cfg.n_head_kv = rad_args_geti_or(a, "n_head_kv", 0);
+    cfg.head_dim  = rad_args_geti_or(a, "head_dim", 0);
+    if (cfg.max_slots < 1 || cfg.max_slots > 64 || cfg.slot < 0 || cfg.slot >= cfg.max_slots ||
+        cfg.n_head <= 0 || cfg.n_head_kv <= 0 || (cfg.n_head % cfg.n_head_kv) != 0 ||
+        cfg.head_dim <= 0 || cfg.head_dim > 2048 ||
+        cfg.n_head > INT64_MAX / cfg.head_dim || cfg.n_head > INT64_MAX / cfg.max_slots)
+        return RAD_E_SHAPE;
+    const int64_t q_row_w  = cfg.n_head * cfg.head_dim;
+    const int64_t kv_row_w = cfg.n_head_kv * cfg.head_dim;
+    cfg.gqa = cfg.n_head / cfg.n_head_kv;
+    cfg.S   = rad_tensor_numel(q) / q_row_w;
+    if (cfg.S <= 0 || cfg.S > INT64_MAX / q_row_w ||
+        rad_tensor_numel(q) != cfg.S * q_row_w ||
+        cfg.S > INT64_MAX / (cfg.slot + 1))
+        return RAD_E_SHAPE;
+    const int64_t kv_rows = (cfg.slot + 1) * cfg.S;
+    if (kv_rows > INT64_MAX / kv_row_w) return RAD_E_SHAPE;
+    if (rad_tensor_numel(k_blk) < kv_rows * kv_row_w ||
+        rad_tensor_numel(v_blk) < kv_rows * kv_row_w ||
+        rad_tensor_numel(ctx_out) < cfg.S * q_row_w ||
+        rad_tensor_numel(gate_in) < cfg.S * cfg.n_head ||
+        rad_tensor_numel(rel_bias) < cfg.n_head * cfg.max_slots ||
+        rad_tensor_numel(sink) < cfg.n_head ||
+        rad_tensor_numel(gate_bias) < cfg.n_head * cfg.max_slots ||
+        rad_tensor_numel(out) < cfg.S * q_row_w)
+        return RAD_E_SHAPE;
+
+    cfg.scale = static_cast<float>(rad_args_getf_or(a, "scale", 1.0 / std::sqrt(static_cast<double>(cfg.head_dim))));
+    if (!std::isfinite(cfg.scale)) return RAD_E_INVAL;
+    cfg.q_dt  = q->dtype;
+    cfg.k_dt  = k_blk->dtype;
+    cfg.v_dt  = v_blk->dtype;
+    cfg.co_dt = ctx_out->dtype;
+    cfg.gi_dt = gate_in->dtype;
+    cfg.rb_dt = rel_bias->dtype;
+    cfg.sk_dt = sink->dtype;
+    cfg.gb_dt = gate_bias->dtype;
+    cfg.o_dt  = out->dtype;
+    cfg.qs    = bw_dfly2_head_strides(q, cfg.n_head, cfg.head_dim);
+    cfg.ks    = bw_dfly2_head_strides(k_blk, cfg.n_head_kv, cfg.head_dim);
+    cfg.vs    = bw_dfly2_head_strides(v_blk, cfg.n_head_kv, cfg.head_dim);
+    cfg.cos   = bw_dfly2_head_strides(ctx_out, cfg.n_head, cfg.head_dim);
+    cfg.os    = bw_dfly2_head_strides(out, cfg.n_head, cfg.head_dim);
+    if (rel_bias->rank > 2 || gate_bias->rank > 2) return RAD_E_SHAPE;
+    cfg.gi_rs = bw::row_stride(gate_in, cfg.n_head);
+    cfg.gi_cs = (gate_in->rank >= 1) ? gate_in->stride[gate_in->rank - 1] : 1;
+    cfg.rb_rs = (rel_bias->rank == 2) ? rel_bias->stride[0] : cfg.max_slots;
+    cfg.rb_cs = (rel_bias->rank >= 1) ? rel_bias->stride[rel_bias->rank - 1] : 1;
+    cfg.gb_rs = (gate_bias->rank == 2) ? gate_bias->stride[0] : cfg.max_slots;
+    cfg.gb_cs = (gate_bias->rank >= 1) ? gate_bias->stride[gate_bias->rank - 1] : 1;
+    cfg.sk_v  = bw::make_view(sink);
+    if (!bw_dfly2_head_layout_ok(q, cfg.n_head, cfg.head_dim, cfg.qs.rs) ||
+        !bw_dfly2_head_layout_ok(k_blk, cfg.n_head_kv, cfg.head_dim, cfg.ks.rs) ||
+        !bw_dfly2_head_layout_ok(v_blk, cfg.n_head_kv, cfg.head_dim, cfg.vs.rs) ||
+        !bw_dfly2_head_layout_ok(ctx_out, cfg.n_head, cfg.head_dim, cfg.cos.rs) ||
+        !bw_dfly2_head_layout_ok(out, cfg.n_head, cfg.head_dim, cfg.os.rs) ||
+        !bw_dfly2_leading_strides_ok(gate_in, cfg.n_head, cfg.gi_rs))
+        return RAD_E_STRIDE;
+
+    bw::drain_stale_error("bw_dfly2_block_gated_attn");
+    if (cfg.S > INT64_MAX / cfg.n_head) return RAD_E_SHAPE;
+    const int64_t n_warps  = cfg.S * cfg.n_head;
+    const int64_t grid_i64 = (n_warps + 7) / 8;
+    if (!bw::grid_fits_1d(grid_i64)) return RAD_E_SHAPE;
+    bw_dfly2_block_gated_attn_kernel<<<static_cast<unsigned>(grid_i64), 256, 0, bw::to_cuda_stream(s)>>>(
+        q->data, k_blk->data, v_blk->data, ctx_out->data, gate_in->data,
+        rel_bias->data, sink->data, gate_bias->data, out->data, cfg);
+    return bw::check_cuda(cudaGetLastError());
+}

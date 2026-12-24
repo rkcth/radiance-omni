@@ -14,10 +14,14 @@
 namespace bw_attn {
 
 constexpr int     kMaxHd           = 512;
-constexpr int     kTcMaxHd         = 256;
+constexpr int     kTcMaxHd         = 512;
 constexpr int     kMaxKvSplits     = 64;
 constexpr int     kTcBlockM        = 64;
 constexpr int     kTcBlockN        = 32;
+constexpr int     kTc256BlockM     = 32;
+constexpr int     kTc256BlockN     = 32;
+constexpr int     kTc512BlockM     = 16;
+constexpr int     kTc512BlockN     = 16;
 constexpr int64_t kTcMinQGroup     = 16;
 constexpr int64_t kMaxScratchBytes = 32LL * 1024LL * 1024LL;
 
@@ -31,15 +35,20 @@ static inline int64_t effective_q_len(int64_t rows, int64_t n_seq, bool has_cu) 
     return (rows + n_seq - 1) / n_seq;
 }
 
-/* Route prefill/mixed/verify rows (q_len * gqa >= 16) to the SM120 BF16 Tensor-Core paged
- * attention path; keep low-batch decode (q_len * gqa < 16), F32/F16 queries, and head_dim > 256
- * on the warp-per-row / GQA / Split-KV FlashDecoding path. */
+/* Route prefill/mixed/verify rows (q_len >= 2 and q_len * gqa >= 16) to the SM120 BF16
+ * Tensor-Core paged attention path (`tc_kernel` for HD <= 128, 2-warp split-D `tc256_kernel`
+ * for HD <= 256, 4-warp quarter-D `tc512_kernel` for HD == 512); keep all single-token decode
+ * (q_len == 1, including gqa == 16!), low-batch decode (q_len * gqa < 16), F32/F16 queries,
+ * and HD == 32 rotated caches on the warp-per-row / GQA / Split-KV FlashDecoding path. */
 static inline bool use_tensor_core_path(int64_t q_len_eff, int64_t gqa, int64_t head_dim,
                                         uint32_t q_dtype, uint32_t kv_dtype) {
-    if (q_len_eff <= 0 || gqa <= 0) return false;
+    if (q_len_eff < 2 || gqa <= 0) return false;
     if (q_len_eff < (kTcMinQGroup + gqa - 1) / gqa) return false; /* overflow-safe q_len*gqa >= 16 */
     if (head_dim <= 0 || head_dim > kTcMaxHd) return false;
     if (q_dtype != RAD_BF16) return false;
+    if (kv_dtype == RAD_I4R || kv_dtype == RAD_I6R) {
+        return head_dim == 64 || head_dim == 128 || head_dim == 256 || head_dim == 512;
+    }
     return kv_dtype == RAD_BF16 || kv_dtype == RAD_I8 || kv_dtype == RAD_F8E4M3;
 }
 
@@ -121,6 +130,7 @@ static inline int tc_hd_bucket(int64_t head_dim) {
     if (head_dim <= 64)  return 64;
     if (head_dim <= 128) return 128;
     if (head_dim <= 256) return 256;
+    if (head_dim <= 512) return 512;
     return 0;
 }
 
