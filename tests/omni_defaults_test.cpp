@@ -3127,21 +3127,77 @@ TEST(v310_vram_tiered_i6r_i4r_and_16gb_arena_guard) {
             CHECK_EQ(rd_unk.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI4rTight);
         }
 
-        /* Qwen4-35B-A3B (gqa=8 at TP=1/2, gqa=4 at TP=4) MUST stay on VerifiedI8! */
+        /* Qwen4-35B-A3B (gqa=8 at TP=1/2, gqa=4 at TP=4, head_dim=256):
+         *   - On certified RDNA4 (`kBackendR4d`) with ample VRAM: promotes to VerifiedI6r ("i6r").
+         *   - On certified RDNA4 with tight VRAM (<=18 GiB or 32 GB tp=1 <6 GiB headroom):
+         *     promotes to VerifiedI4rTight ("i4r").
+         *   - On uncertified Blackwell (`sm_120`, `kBackendBw`): stays safely on VerifiedI8 ("i8")
+         *     even if ops report i6r/i4r support!
+         *   - On non-256 head_dim: falls back cleanly to VerifiedI8 ("i8"). */
         for (int64_t gqa : { (int64_t)8, (int64_t)4 }) {
             auto q4 = make_qwen4_df2_ctx();
-            q4.model_head_dim = 256;
-            q4.model_gqa      = gqa;
-            q4.has_kv_i8_ops  = true;
-            q4.has_kv_i6r_ops = true;
-            q4.has_kv_i4r_ops = true;
+            q4.model_head_dim               = 256;
+            q4.model_gqa                    = gqa;
+            q4.has_kv_i8_ops                = true;
+            q4.has_kv_i6r_ops               = true;
+            q4.has_kv_i4r_ops               = true;
+            q4.static_weight_bytes_per_card = 12LL << 30;
+            q4.expert_weight_bytes_per_card = 4LL << 30;
             Config c;
             REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
             omni::ResolvedDefaults rd;
             omni::resolve_auto_defaults(q4, &c, &rd, empty_env);
             CHECK_EQ(rd.model_profile.profile_id, std::string("qwen4-35b-a3b"));
-            CHECK_EQ(c.kv_cache_dtype, std::string("i8"));
-            CHECK_EQ(rd.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI8);
+            CHECK_EQ(c.kv_cache_dtype, std::string("i6r"));
+            CHECK_EQ(rd.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI6r);
+            CHECK_EQ(rd.model_profile.verified_i6r_backends, std::string("r4d"));
+            CHECK_EQ(rd.model_profile.verified_i4r_backends, std::string("r4d"));
+            CHECK(rd.model_profile.kv_fallback_reason.empty());
+
+            /* Tight VRAM (32 GB tp=1 with <6 GiB headroom) -> VerifiedI4rTight ("i4r") on RDNA4. */
+            auto q4_tight = q4;
+            q4_tight.tp                           = 1;
+            q4_tight.n_cards                      = 1;
+            q4_tight.min_card_vram_bytes          = 32LL << 30;
+            q4_tight.min_card_free_vram_bytes     = 30LL << 30;
+            q4_tight.static_weight_bytes_per_card = 20LL << 30;
+            q4_tight.expert_weight_bytes_per_card = 8LL << 30;
+            Config c_t;
+            REQUIRE_EQ(parse_cli({}, &c_t), RAD_OK);
+            omni::ResolvedDefaults rd_t;
+            omni::resolve_auto_defaults(q4_tight, &c_t, &rd_t, empty_env);
+            CHECK_EQ(rd_t.model_profile.profile_id, std::string("qwen4-35b-a3b"));
+            CHECK_EQ(c_t.kv_cache_dtype, std::string("i4r"));
+            CHECK_EQ(rd_t.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI4rTight);
+
+            /* Uncertified Blackwell (`sm_120`, `kBackendBw`) -> falls back to VerifiedI8 ("i8")
+             * under both ample VRAM (i6r gate) and tight VRAM (i4r gate). */
+            for (const auto& base_ctx : { q4, q4_tight }) {
+                auto q4_bw = base_ctx;
+                q4_bw.gpu_arch       = "sm_120";
+                q4_bw.device_backend = "cuda";
+                Config c_bw;
+                REQUIRE_EQ(parse_cli({}, &c_bw), RAD_OK);
+                omni::ResolvedDefaults rd_bw;
+                omni::resolve_auto_defaults(q4_bw, &c_bw, &rd_bw, empty_env);
+                CHECK_EQ(rd_bw.model_profile.profile_id, std::string("qwen4-35b-a3b"));
+                CHECK_EQ(c_bw.kv_cache_dtype, std::string("i8"));
+                CHECK_EQ(rd_bw.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI8);
+                CHECK(rd_bw.model_profile.kv_fallback_reason.find("not yet certified") != std::string::npos);
+            }
+
+            /* Non-256 head_dim -> falls back to VerifiedI8 ("i8") under both ample and tight VRAM. */
+            for (const auto& base_ctx : { q4, q4_tight }) {
+                auto q4_hd = base_ctx;
+                q4_hd.model_head_dim = 128;
+                Config c_hd;
+                REQUIRE_EQ(parse_cli({}, &c_hd), RAD_OK);
+                omni::ResolvedDefaults rd_hd;
+                omni::resolve_auto_defaults(q4_hd, &c_hd, &rd_hd, empty_env);
+                CHECK_EQ(rd_hd.model_profile.profile_id, std::string("qwen4-35b-a3b"));
+                CHECK_EQ(c_hd.kv_cache_dtype, std::string("i8"));
+                CHECK_EQ(rd_hd.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI8);
+            }
         }
     }
 

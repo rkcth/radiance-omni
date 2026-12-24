@@ -595,10 +595,26 @@ static const RadConstraint cAttnDecodeH256Gqa2I8[] = {
     C_GE("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 2), C_EQ("block_size", 16),
     C_GE("causal", 0), C_LE("q_len", 32), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
 };
+static const RadConstraint cAttnDecodeH256Gqa2I4r[] = {
+    C_GE("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 2), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 32), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i4r"),
+};
+static const RadConstraint cAttnDecodeH256Gqa2I6r[] = {
+    C_GE("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 2), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 32), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i6r"),
+};
 /* attn_paged_qrow_tree on the same kernel: causal only (a tree has no two-sided reading). */
 static const RadConstraint cAttnTreeDecodeH256Gqa2I8[] = {
     C_GE("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 2), C_EQ("block_size", 16),
     C_EQ("causal", 1), C_LE("q_len", 32), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnTreeDecodeH256Gqa2I4r[] = {
+    C_GE("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 2), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_LE("q_len", 32), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i4r"),
+};
+static const RadConstraint cAttnTreeDecodeH256Gqa2I6r[] = {
+    C_GE("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 2), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_LE("q_len", 32), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i6r"),
 };
 static const RadConstraint cAttnTreeDecodeH256Gqa2Bf16[] = {
     C_GE("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 2), C_EQ("block_size", 16),
@@ -628,6 +644,14 @@ static const RadConstraint cAttnQrowH128G8Bf16[] = {
 static const RadConstraint cAttnPrefillH256Gqa2I8[] = {
     C_GE("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 2), C_EQ("block_size", 16),
     C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),
+};
+static const RadConstraint cAttnPrefillH256Gqa2I4r[] = {
+    C_GE("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 2), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i4r"),
+};
+static const RadConstraint cAttnPrefillH256Gqa2I6r[] = {
+    C_GE("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 2), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i6r"),
 };
 static const RadConstraint cAttnPrefillH256Gqa2Bf16[] = {
     C_GE("window", 0), C_EQ("head_dim", 256), C_EQ("gqa", 2), C_EQ("block_size", 16),
@@ -1163,6 +1187,25 @@ static const RadConstraint cAttnDecodeH128G16I8[] = {
 static const RadConstraint cAttnDecodeH128G16Bf16[] = {
     C_EQ("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
     C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
+/* Rotated i4r/i6r at head_dim 128, gqa 16 (Muse Glimmer 1.5 global + sliding window layers):
+ * window >= 0 covers both full (window=0) and sliding (window=2048) layers in one fast WMMA
+ * split-KV decode (16 waves = 256 rows = all 16 DFlash2 verify rows) and prefill path. */
+static const RadConstraint cAttnPrefillH128G16I4r[] = {
+    C_GE("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i4r"),
+};
+static const RadConstraint cAttnPrefillH128G16I6r[] = {
+    C_GE("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
+    C_EQ("causal", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i6r"),
+};
+static const RadConstraint cAttnDecodeH128G16I4r[] = {
+    C_GE("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i4r"),
+};
+static const RadConstraint cAttnDecodeH128G16I6r[] = {
+    C_GE("window", 0), C_EQ("head_dim", 128), C_EQ("gqa", 16), C_EQ("block_size", 16),
+    C_GE("causal", 0), C_LE("q_len", 16), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i6r"),
 };
 /* Key rename: libr4d writes C_IN("q_dtype","bf16") and C_IN("kv_dtype","bf16"); docs/OPS.md's
  * `attn_dense` has one `dtype`. The predicate is unchanged.
@@ -3367,6 +3410,18 @@ ROW_DEV_NOTUNE("attn_prefill_h256_gqa2_i8", "attn_paged", "attn",
     D_2,
     R4D_PRIO_ATTN_PREFILL, cAttnPrefillH256Gqa2I8, r4d_rad_attn_prefill_h256_gqa2_i8, r4d_rad_attn_prefill_h256_gqa2_i8_scratch, nullptr, nullptr, nullptr, nullptr, nullptr, RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT),
 
+ROW_DEV_NOTUNE("attn_prefill_h256_gqa2_i4r", "attn_paged", "attn",
+    D_18,
+    "head_dim 256, 2 queries per kv head, paged block 16, varlen, window taken from the launch argument (0 = full attention)",
+    "bf16 query (rotated at load), i4r kv cache, bf16 out (the merge un-rotates)",
+    R4D_PRIO_ATTN_PREFILL, cAttnPrefillH256Gqa2I4r, r4d_rad_attn_prefill_h256_gqa2_i4r, r4d_rad_attn_prefill_h256_gqa2_i4r_scratch, nullptr, nullptr, nullptr, nullptr, nullptr, RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT),
+
+ROW_DEV_NOTUNE("attn_prefill_h256_gqa2_i6r", "attn_paged", "attn",
+    D_18,
+    "head_dim 256, 2 queries per kv head, paged block 16, varlen, window taken from the launch argument (0 = full attention)",
+    "bf16 query (rotated at load), i6r kv cache, bf16 out (the merge un-rotates)",
+    R4D_PRIO_ATTN_PREFILL, cAttnPrefillH256Gqa2I6r, r4d_rad_attn_prefill_h256_gqa2_i6r, r4d_rad_attn_prefill_h256_gqa2_i6r_scratch, nullptr, nullptr, nullptr, nullptr, nullptr, RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT),
+
 ROW_DEV_NOTUNE("attn_prefill_h256_gqa2_bf16kv", "attn_paged", "attn",
     D_18,
     "head_dim 256, 2 queries per kv head, paged block 16, varlen, window taken from the launch argument (0 = full attention)",
@@ -3384,6 +3439,18 @@ ROW_DEV("attn_decode_h256_gqa2_i8", "attn_paged", "attn",
     D_11,
     D_1,
     R4D_PRIO_ATTN_DECODE, cAttnDecodeH256Gqa2I8, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_h256_gqa2_i8, r4d_rad_attn_decode_h256_gqa2_i8_scratch, nullptr, nullptr, nullptr),
+
+ROW_DEV("attn_decode_h256_gqa2_i4r", "attn_paged", "attn",
+    D_20,
+    D_11,
+    "bf16 query (rotated at load), i4r kv cache, bf16 out (the merge un-rotates), f16 partials",
+    R4D_PRIO_ATTN_DECODE, cAttnDecodeH256Gqa2I4r, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_h256_gqa2_i4r, r4d_rad_attn_decode_h256_gqa2_i4r_scratch, nullptr, nullptr, nullptr),
+
+ROW_DEV("attn_decode_h256_gqa2_i6r", "attn_paged", "attn",
+    D_20,
+    D_11,
+    "bf16 query (rotated at load), i6r kv cache, bf16 out (the merge un-rotates), f16 partials",
+    R4D_PRIO_ATTN_DECODE, cAttnDecodeH256Gqa2I6r, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_h256_gqa2_i6r, r4d_rad_attn_decode_h256_gqa2_i6r_scratch, nullptr, nullptr, nullptr),
 
 ROW_DEV("attn_decode_h256_gqa2_bf16kv", "attn_paged", "attn",
     D_20,
@@ -3460,6 +3527,18 @@ ROW_DEV("attn_qrow_decode_h256_gqa2_i8", "attn_paged_qrow", "attn",
     "bf16 query (any row pitch, a multiple of 4), i8 kv cache (int8 K and V, one f16 scale each per token and head), bf16 out, f16 partials",
     R4D_PRIO_ATTN_DECODE, cAttnDecodeH256Gqa2I8, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_qrow_decode_h256_gqa2_i8, r4d_rad_attn_qrow_decode_h256_gqa2_i8_scratch, nullptr, nullptr, nullptr),
 
+ROW_DEV("attn_qrow_decode_h256_gqa2_i4r", "attn_paged_qrow", "attn",
+    "paged attention reading q at its own row pitch, sliding window, split-KV (decode / verify)",
+    D_11,
+    "bf16 query (any row pitch, a multiple of 4, rotated at load), i4r kv cache, bf16 out (the merge un-rotates), f16 partials",
+    R4D_PRIO_ATTN_DECODE, cAttnDecodeH256Gqa2I4r, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_qrow_decode_h256_gqa2_i4r, r4d_rad_attn_qrow_decode_h256_gqa2_i4r_scratch, nullptr, nullptr, nullptr),
+
+ROW_DEV("attn_qrow_decode_h256_gqa2_i6r", "attn_paged_qrow", "attn",
+    "paged attention reading q at its own row pitch, sliding window, split-KV (decode / verify)",
+    D_11,
+    "bf16 query (any row pitch, a multiple of 4, rotated at load), i6r kv cache, bf16 out (the merge un-rotates), f16 partials",
+    R4D_PRIO_ATTN_DECODE, cAttnDecodeH256Gqa2I6r, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_qrow_decode_h256_gqa2_i6r, r4d_rad_attn_qrow_decode_h256_gqa2_i6r_scratch, nullptr, nullptr, nullptr),
+
 ROW_DEV("attn_qrow_decode_h256_gqa2_bf16kv", "attn_paged_qrow", "attn",
     "paged attention reading q at its own row pitch, sliding window, split-KV (decode / verify)",
     D_11,
@@ -3472,6 +3551,18 @@ ROW_DEV("attn_qrow_tree_decode_h256_gqa2_i8", "attn_paged_qrow_tree", "attn",
     "head_dim 256, 2 queries per kv head, paged block 16, q_len*gqa <= 64, causal",
     "bf16 query (any row pitch, a multiple of 4), i8 kv cache (int8 K and V, one f16 scale each per token and head), i32 parents, bf16 out, f16 partials",
     R4D_PRIO_ATTN_DECODE, cAttnTreeDecodeH256Gqa2I8, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_qrow_tree_decode_h256_gqa2_i8, r4d_rad_attn_qrow_decode_h256_gqa2_i8_scratch, nullptr, nullptr, nullptr),
+
+ROW_DEV("attn_qrow_tree_decode_h256_gqa2_i4r", "attn_paged_qrow_tree", "attn",
+    "paged attention over a tree verify, q at its own row pitch, sliding window, split-KV",
+    "head_dim 256, 2 queries per kv head, paged block 16, q_len*gqa <= 64, causal",
+    "bf16 query (any row pitch, a multiple of 4, rotated at load), i4r kv cache, i32 parents, bf16 out (the merge un-rotates), f16 partials",
+    R4D_PRIO_ATTN_DECODE, cAttnTreeDecodeH256Gqa2I4r, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_qrow_tree_decode_h256_gqa2_i4r, r4d_rad_attn_qrow_decode_h256_gqa2_i4r_scratch, nullptr, nullptr, nullptr),
+
+ROW_DEV("attn_qrow_tree_decode_h256_gqa2_i6r", "attn_paged_qrow_tree", "attn",
+    "paged attention over a tree verify, q at its own row pitch, sliding window, split-KV",
+    "head_dim 256, 2 queries per kv head, paged block 16, q_len*gqa <= 64, causal",
+    "bf16 query (any row pitch, a multiple of 4, rotated at load), i6r kv cache, i32 parents, bf16 out (the merge un-rotates), f16 partials",
+    R4D_PRIO_ATTN_DECODE, cAttnTreeDecodeH256Gqa2I6r, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_qrow_tree_decode_h256_gqa2_i6r, r4d_rad_attn_qrow_decode_h256_gqa2_i6r_scratch, nullptr, nullptr, nullptr),
 
 ROW_DEV("attn_qrow_tree_decode_h256_gqa2_bf16kv", "attn_paged_qrow_tree", "attn",
     "paged attention over a tree verify, q at its own row pitch, sliding window, split-KV",
@@ -4525,6 +4616,30 @@ ROW_DEV("attn_decode_h128_gqa16_bf16kv", "attn_paged", "attn",
     "head_dim 128, 16 queries per kv head, paged block 16, q_len*gqa <= 256, no window",
     D_7,
     R4D_PRIO_ATTN_DECODE, cAttnDecodeH128G16Bf16, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_h128_gqa16_bf16, r4d_rad_attn_decode_h128_gqa16_scratch, nullptr, nullptr, r4d_shape_attn_paged),
+
+ROW_DEV_NOTUNE("attn_prefill_h128_gqa16_i4r", "attn_paged", "attn",
+    D_18,
+    "head_dim 128, 16 queries per kv head, paged block 16, varlen, window >= 0 (0 = full)",
+    "bf16 query (rotated at load), i4r kv cache, bf16 out (the merge un-rotates)",
+    R4D_PRIO_ATTN_PREFILL, cAttnPrefillH128G16I4r, r4d_rad_attn_prefill_h128_gqa16_i4r, r4d_rad_attn_prefill_h128_gqa16_i4r_scratch, nullptr, nullptr, nullptr, nullptr, nullptr, RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT),
+
+ROW_DEV_NOTUNE("attn_prefill_h128_gqa16_i6r", "attn_paged", "attn",
+    D_18,
+    "head_dim 128, 16 queries per kv head, paged block 16, varlen, window >= 0 (0 = full)",
+    "bf16 query (rotated at load), i6r kv cache, bf16 out (the merge un-rotates)",
+    R4D_PRIO_ATTN_PREFILL, cAttnPrefillH128G16I6r, r4d_rad_attn_prefill_h128_gqa16_i6r, r4d_rad_attn_prefill_h128_gqa16_i6r_scratch, nullptr, nullptr, nullptr, nullptr, nullptr, RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT),
+
+ROW_DEV("attn_decode_h128_gqa16_i4r", "attn_paged", "attn",
+    D_20,
+    "head_dim 128, 16 queries per kv head, paged block 16, q_len*gqa <= 256, window >= 0 (0 = full)",
+    "bf16 query (rotated at load), i4r kv cache, bf16 out (the merge un-rotates), f16 partials",
+    R4D_PRIO_ATTN_DECODE, cAttnDecodeH128G16I4r, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_h128_gqa16_i4r, r4d_rad_attn_decode_h128_gqa16_i4r_scratch, nullptr, nullptr, nullptr),
+
+ROW_DEV("attn_decode_h128_gqa16_i6r", "attn_paged", "attn",
+    D_20,
+    "head_dim 128, 16 queries per kv head, paged block 16, q_len*gqa <= 256, window >= 0 (0 = full)",
+    "bf16 query (rotated at load), i6r kv cache, bf16 out (the merge un-rotates), f16 partials",
+    R4D_PRIO_ATTN_DECODE, cAttnDecodeH128G16I6r, ROW(tAttnSplit), nullptr, nullptr, nullptr, r4d_rad_attn_decode_h128_gqa16_i6r, r4d_rad_attn_decode_h128_gqa16_i6r_scratch, nullptr, nullptr, nullptr),
 
 ROW_DEV_NOTUNE("attn_vit_h72_bf16", "attn_dense", "attn",
     "dense non-causal vision-encoder attention, varlen over images / windows",
@@ -6476,10 +6591,10 @@ extern "C" int rad_kernel_chain(int i) {
         "qkv_norm_rope_kv_store_i4r", "qkv_norm_rope_kv_store_i6r",
         /* the split-KV decode and its merge (r4d_decode_launch_win); their prefill kernel stays
          * plain, and the backend chains only the kernels named r4dchain* */
-        "attn_decode_h256_gqa2_i8", "attn_decode_h256_gqa2_bf16kv",
-        "attn_qrow_decode_h256_gqa2_i8", "attn_qrow_decode_h256_gqa2_bf16kv",
+        "attn_decode_h256_gqa2_i8", "attn_decode_h256_gqa2_i4r", "attn_decode_h256_gqa2_i6r", "attn_decode_h256_gqa2_bf16kv",
+        "attn_qrow_decode_h256_gqa2_i8", "attn_qrow_decode_h256_gqa2_i4r", "attn_qrow_decode_h256_gqa2_i6r", "attn_qrow_decode_h256_gqa2_bf16kv",
         /* ...and their tree verify forms (O_TREE instances, the same launch) */
-        "attn_qrow_tree_decode_h256_gqa2_i8", "attn_qrow_tree_decode_h256_gqa2_bf16kv",
+        "attn_qrow_tree_decode_h256_gqa2_i8", "attn_qrow_tree_decode_h256_gqa2_i4r", "attn_qrow_tree_decode_h256_gqa2_i6r", "attn_qrow_tree_decode_h256_gqa2_bf16kv",
         /* the fused junction: at two ranks its one-shot form at the decode width (a wider launch
          * stays plain), on the per-row, the grouped and the rotated int8 grids; at four ranks its
          * tail form (the two-shot with the junction after it) only. The mHC pair's four-rank
@@ -6631,6 +6746,7 @@ extern "C" int rad_kernel_chain(int i) {
         "attn_decode_h256_gqa4_i8", "attn_decode_h256_gqa4_bf16kv",
         "attn_decode_h256_gqa8_bf16kv", "attn_decode_h256_gqa8_i8",
         "attn_decode_h128_gqa8_bf16kv", "attn_decode_h128_gqa8_i8",
+        "attn_decode_h128_gqa16_i4r", "attn_decode_h128_gqa16_i6r",
         "attn_window_h128_gqa1_bf16kv", "attn_window_h128_gqa1_i8kv",
         "attn_qrow_h128_gqa1_bf16kv", "attn_qrow_h128_gqa1_i8kv",
         /* the routed experts' rows summed back to token order, where that is one launch. The gated

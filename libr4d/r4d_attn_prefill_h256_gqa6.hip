@@ -165,7 +165,8 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
     static_assert(!I8 || !(OPT & (O_QK8 | O_PV8)), "the i8 cache has no e4m3 legs");
     constexpr int I4R   = ((OPT & O_I4R) && K6 && !I8) ? 1 : 0;
     static_assert(!I4R || !(OPT & (O_QK8 | O_PV8)), "the i4r cache has no e4m3 legs");
-    static_assert(!I4R || HEAD_DIM == 256, "the rotated int4 cache's transforms are 256 wide");
+    static_assert(!I4R || HEAD_DIM == 128 || HEAD_DIM == 256,
+                  "the rotated cache's fragment-map transforms support HEAD_DIM 128 or 256");
     constexpr int R6    = (I4R && (OPT & O_R6)) ? 1 : 0;   // i6r: the high-pair planes
     // A token's row in a page, and where in it V's codes, V's scales and K's scales start (and,
     // i6r, K's and V's high-pair planes).
@@ -188,7 +189,9 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
     static_assert(!(OPT & (O_QK8 | O_PV8)) || !KVP,
                   "the e4m3 legs need an 8-bit cache, or they compile to the exact form");
     constexpr int SPLIT = (OPT & O_PSPLIT) ? 1 : 0;
-    static_assert(!SPLIT || !WIN, "the split partition has no window floor (the merge's WIN has)");
+    /* SPLIT with WIN is only used at a.splits == 1 for rotated caches (I4R) so the combine kernel
+     * un-rotates the single windowed segment without spilling the prefill epilogue. */
+    static_assert(!SPLIT || !WIN || I4R, "the split partition has no window floor (the merge's WIN has)");
     static_assert(!QK8 || KWIDE, "QK8 raw-byte staging is written for the wide K fetch");
     typedef DT16<F16> D;
     typedef typename D::frag frag16;
@@ -210,7 +213,7 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
     constexpr float PSHIFT = D::SHIFT;
     constexpr float PGROW  = PV8 ? 8.0f : D::GROW;   // e4m3 max is 448 = 2^8.8
     static_assert(!KWIDE || KPASS == 1, "the wide K fetch is one straight-line pass");
-    static_assert(!K6 || I8 || KWIDE, "k6_v4 K is staged sixteen dims a thread");
+    static_assert(!K6 || I8 || I4R || KWIDE, "k6_v4 K is staged sixteen dims a thread");
     static_assert((!QK8 && !PV8) || CTG, "the 8-bit fragment maps are written for CONTIG");
 
     constexpr int KSTR8 = HEAD_DIM + 8, VSTR8 = TILE + 8;
@@ -251,15 +254,26 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
 
     const int* __restrict__ bt = a.block_table + (size_t)seq * a.max_blocks;
 
-    // SPLIT: tps tiles a segment, as r4d_attn_tps cuts tiles(ctx). A segment at or past the merge's
-    // segment count u = ceil(tiles / tps) is never read: exit. One wholly past this workgroup's
-    // causal end must still be written, since the merge reads all u segments of every row: its walk
-    // is empty, so the epilogue stores the empty partial (O = 0, m_ref = -3e38, l = 0), and the
-    // prologue's prefetch of tile tstart stays inside the sequence. (A separate early store spills
-    // k6_v4's next-tile fetch addresses inside the tile loop.)
-    const int sp_tps = SPLIT ? ((ctx + TILE - 1) / TILE + a.splits - 1) / a.splits : 0;
+    if constexpr (SPLIT && WIN) {
+        if (a.window > 0 && a.splits != 1) __builtin_trap();
+    }
+
+    // First window tile, taken at this workgroup's first query row (the one reaching furthest
+    // back), so fully masked tiles are never walked. Starts at 0 without a window.
+    const int64_t wlo0 = (WIN && a.window > 0)
+                       ? ((int64_t)ctx - qlen + (int64_t)qb * BLOCK_Q - a.window + 1) : 0;
+    const int tb_w = (WIN && a.window > 0 && wlo0 > 0) ? (int)(wlo0 / TILE) : 0;
+
+    // SPLIT: tps tiles a segment, as r4d_attn_tps cuts tiles(ctx) (or tiles from tb_w when WIN &&
+    // I4R with a.splits == 1). A segment at or past the merge's segment count u = ceil(tiles / tps)
+    // is never read: exit. One wholly past this workgroup's causal end must still be written, since
+    // the merge reads all u segments of every row: its walk is empty, so the epilogue stores the
+    // empty partial (O = 0, m_ref = -3e38, l = 0), and the prologue's prefetch of tile tstart stays
+    // inside the sequence. (A separate early store spills k6_v4's next-tile fetch addresses inside
+    // the tile loop.)
+    const int sp_tps = SPLIT ? (((ctx + TILE - 1) / TILE - tb_w) + a.splits - 1) / a.splits : 0;
     if constexpr (SPLIT) {
-        if (ctx > 0 && sp * sp_tps >= (ctx + TILE - 1) / TILE) return;
+        if (ctx > 0 && tb_w + sp * sp_tps >= (ctx + TILE - 1) / TILE) return;
     }
 
     const float kdesc = a.k_descale ? a.k_descale[seq * a.kv_heads + kvh] : 1.0f;
@@ -271,16 +285,28 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
     {
         const uint16_t* qp = (const uint16_t*)a.q
                            + ((size_t)(qoff + qrow) * a.q_heads + qhead) * HEAD_DIM;
-        if (I4R && (a.i4r_rot & 1)) {
-            // The query rotated as the cache's keys are (r4d_kv_i4r.h): lane (c, h) holds dims
-            // 16 t + 8 h + e, rot256_frag's map; then folded and narrowed as below.
-            static_assert(!I4R || CTG, "the query's rotation reads the contiguous map");
-            static_assert(!I4R || F16, "the rotated query is packed f16");
-            uint32_t qw[16][4];
-            r4d_i4r::rot256_frag_pk(qp, lane, FOLDQ ? mul : 1.0f, qw);
-            #pragma unroll
-            for (int t = 0; t < NKS; ++t)
-                qf[t] = D::mk(make_uint2(qw[t][0], qw[t][1]), make_uint2(qw[t][2], qw[t][3]));
+        if constexpr (I4R) {
+            if (a.i4r_rot & 1) {
+                // The query rotated as the cache's keys are (r4d_kv_i4r.h): lane (c, h) holds dims
+                // 16 t + 8 h + e, rot_frag_pk's map; then folded and narrowed as below.
+                static_assert(!I4R || CTG, "the query's rotation reads the contiguous map");
+                static_assert(!I4R || F16, "the rotated query is packed f16");
+                uint32_t qw[NKS][4];
+                r4d_i4r::rot_frag_pk<HEAD_DIM>(qp, lane, FOLDQ ? mul : 1.0f, qw);
+                #pragma unroll
+                for (int t = 0; t < NKS; ++t)
+                    qf[t] = D::mk(make_uint2(qw[t][0], qw[t][1]), make_uint2(qw[t][2], qw[t][3]));
+            } else {
+                #pragma unroll
+                for (int t = 0; t < NKS; ++t) {
+                    const uint2 l0 = *(const uint2*)(qp + 16 * t + (CTG ? 8 * h : 4 * h));
+                    const uint2 h0 = *(const uint2*)(qp + 16 * t + (CTG ? 8 * h + 4 : 8 + 4 * h));
+                    qf[t] = D::mk(make_uint2(r4d_qcvt<D, FOLDQ, F16>(l0.x, mul),
+                                             r4d_qcvt<D, FOLDQ, F16>(l0.y, mul)),
+                                  make_uint2(r4d_qcvt<D, FOLDQ, F16>(h0.x, mul),
+                                             r4d_qcvt<D, FOLDQ, F16>(h0.y, mul)));
+                }
+            }
         } else {
         #pragma unroll
         for (int t = 0; t < NKS; ++t) {
@@ -324,13 +350,8 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
     const int klimit_cta = a.causal ? (ctx - qlen + qmax_cta) : (ctx - 1);
     const int ctiles = (min(klimit_cta + 1, ctx) + TILE - 1) / TILE;
     // SPLIT: the segment's tiles, clipped at the causal end (empty when it starts past it).
-    const int ntiles = SPLIT ? min((sp + 1) * sp_tps, ctiles) : ctiles;
-    // First window tile, taken at this workgroup's first query row (the one reaching furthest
-    // back), not the chunk's row 0, so fully masked tiles are never walked. Starts at 0 without a
-    // window.
-    const int wlo0 = (WIN && a.window > 0) ? (ctx - qlen + qb * BLOCK_Q - a.window + 1) : 0;
-    const int tstart = SPLIT ? sp * sp_tps
-                     : (WIN && a.window > 0 && wlo0 > 0) ? (wlo0 / TILE) : 0;
+    const int tstart = SPLIT ? (tb_w + sp * sp_tps) : tb_w;
+    const int ntiles = SPLIT ? min(tb_w + (sp + 1) * sp_tps, ctiles) : ctiles;
 
     // ---- staging, split into a global fetch (registers) and an LDS store ------------------------
     // The split lets GPREV move the fetch out from between the barriers.
@@ -371,6 +392,7 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
                     if (bk_c < 0) {
                         if constexpr (I8) v4c[r][2 * j] = v4c[r][2 * j + 1] = 0;
                         else              v4c[r][j] = 0;
+                        if constexpr (R6) v4h[r][j] = 0;
                         sc[j] = 0;
                         continue;
                     }
@@ -474,7 +496,7 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
                             kreg[p * (KEL / 8) + q] = make_uint4(0u, 0u, 0u, 0u);
                     } else {
                         kreg[p] = make_uint4(0u, 0u, 0u, 0u);
-                        if constexpr (I8) ksc8[p] = 0;
+                        if constexpr (I8 || I4R) ksc8[p] = 0;
                     }
                     continue;
                 }
@@ -486,16 +508,18 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
                     for (int q = 0; q < (KVP ? (KEL / 8) : 1); ++q)
                         kreg[p * (KEL / 8) + q] = *(const uint4*)(g + 8 * q);
                 } else if (I4R) {
-                    // i4r: the chunk's nibbles (sixteen dims in 8 bytes, or eight in 4) and the
-                    // key's scale; i6r: and the chunk's high-pair word (the wide fetch only).
-                    static_assert(!R6 || KWIDE, "i6r K is staged sixteen dims a thread");
+                    // i4r/i6r: strictly 4-byte uint32_t loads (ROWB % 8 == 4 on odd slots).
+                    // KWIDE stages 16 dims (two nibble dwords + chunk high-pair word); !KWIDE
+                    // (HEAD_DIM=128) stages 8 dims (one nibble dword + half-chunk high-pair word).
                     const uint8_t* rp = (const uint8_t*)a.kv + o;
                     if constexpr (KWIDE) {
-                        const uint2 r = *(const uint2*)(rp + ch * 8);
-                        kreg[p] = make_uint4(r.x, r.y, R6 ? *(const uint32_t*)(rp + KHOFF + ch * 4) : 0u,
+                        const uint32_t lo0 = *(const uint32_t*)(rp + ch * 8);
+                        const uint32_t lo1 = *(const uint32_t*)(rp + ch * 8 + 4);
+                        kreg[p] = make_uint4(lo0, lo1, R6 ? *(const uint32_t*)(rp + KHOFF + ch * 4) : 0u,
                                              0);
                     } else {
-                        kreg[p] = make_uint4(*(const uint32_t*)(rp + ch * 4), 0, 0, 0);
+                        kreg[p] = make_uint4(*(const uint32_t*)(rp + ch * 4), 0,
+                                             R6 ? *(const uint32_t*)(rp + KHOFF + (ch >> 1) * 4) : 0u, 0);
                     }
                     ksc8[p] = *(const uint16_t*)(rp + KSOFF);
                 } else if (I8) {
@@ -583,7 +607,8 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
                     } else {
                         const uint4 r = kreg[p];
                         if constexpr (I4R)
-                            rq_x8_to_f16x4w_mr<R6 ? 6 : 4>(q ? r.y : r.x, r.z, q,
+                            rq_x8_to_f16x4w_mr<R6 ? 6 : 4>(q ? r.y : r.x, r.z,
+                                                           KWIDE ? q : (ch & 1),
                                                            ksc8[p] | (ksc8[p] << 16), w4);
                         else if constexpr (I8)
                             i8x8_to_f16x4w(q ? make_uint2(r.z, r.w) : make_uint2(r.x, r.y),
@@ -848,27 +873,29 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
     const float inv = (l_i > 0.0f) ? (vdesc / l_i) : 0.0f;
     uint16_t* op = (uint16_t*)a.out
                  + ((size_t)(qoff + qpos) * a.q_heads + qhead) * HEAD_DIM;
-    if (I4R && (a.i4r_rot & 2)) {
-        // The rotated int4 cache: the row normalised, un-rotated once (r4d_kv_i4r.h, the query's
-        // map), then rounded. The partner lane (h ^ 1) holds the same row, so it is live too.
-        // In place over the accumulator (NKS = 16 fragments of eight f32, lane-contiguous): a
-        // second 128-float array beside it spilled the epilogue.
-        #pragma unroll
-        for (int dt = 0; dt < NKS; ++dt)
+    if constexpr (I4R) {
+        if (a.i4r_rot & 2) {
+            // The rotated int4/int6 cache: the row normalised, un-rotated once (r4d_kv_i4r.h, the
+            // query's map), then rounded. The partner lane (h ^ 1) holds the same row, so it is
+            // live too. In place over the accumulator (NKS fragments of eight f32, lane-contiguous):
+            // a second array beside it spilled the epilogue.
             #pragma unroll
-            for (int e = 0; e < 8; ++e) acc[dt][e] = acc[dt][e] * inv;
-        float (&ov)[128] = *reinterpret_cast<float (*)[128]>(&acc[0]);
-        r4d_i4r::unrot256_frag(ov, lane);
-        #pragma unroll
-        for (int dt = 0; dt < NKS; ++dt) {
-            uint32_t tw[4];
+            for (int dt = 0; dt < NKS; ++dt)
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) acc[dt][e] = acc[dt][e] * inv;
+            float (&ov)[HEAD_DIM / 2] = *reinterpret_cast<float (*)[HEAD_DIM / 2]>(&acc[0]);
+            r4d_i4r::unrot_frag<HEAD_DIM>(ov, lane);
             #pragma unroll
-            for (int e = 0; e < 8; e += 2)
-                tw[e >> 1] = (uint32_t)f32_to_bf16(ov[8 * dt + e])
-                           | ((uint32_t)f32_to_bf16(ov[8 * dt + e + 1]) << 16);
-            *(uint4*)(op + dt * 16 + 8 * h) = make_uint4(tw[0], tw[1], tw[2], tw[3]);
+            for (int dt = 0; dt < NKS; ++dt) {
+                uint32_t tw[4];
+                #pragma unroll
+                for (int e = 0; e < 8; e += 2)
+                    tw[e >> 1] = (uint32_t)f32_to_bf16(ov[8 * dt + e])
+                               | ((uint32_t)f32_to_bf16(ov[8 * dt + e + 1]) << 16);
+                *(uint4*)(op + dt * 16 + 8 * h) = make_uint4(tw[0], tw[1], tw[2], tw[3]);
+            }
+            return;
         }
-        return;
     }
     #pragma unroll
     for (int dt = 0; dt < NKS; ++dt) {

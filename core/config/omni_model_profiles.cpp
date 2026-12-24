@@ -154,9 +154,12 @@ const std::vector<ModelDefaultProfile>& model_default_profiles() {
         },
 
         /* 1b. Qwen4-35B-A3B (`qwen4exp` with gqa=8/4 or unspecified):
-         *     - Empirically verified i8 KV cache (+0.000056 nats / +0.27% True-BF16 KL on
-         *       Superquant RCO-4.3, 36/36 100% 256K NIAH, 2.09M KV on 2x R9700).
-         *     - Stays on VerifiedI8 (gqa=8/4 does not promote to i6r yet).
+         *     - Live 2x R9700 3-Gate Cert PASS on AMD RDNA4 (`kBackendR4d` only; `kBackendBw`
+         *       stays off until live Modal Blackwell certification passes):
+         *       i6r: 0.000246 mean KLD, PPL 1.0001x, 6/6 128K NIAH, +16.2% c1_5 (451.4 tok/s),
+         *       2.62M KV cap; tight-VRAM i4r: 0.000359 mean KLD, PPL 1.0001x, 6/6 128K NIAH,
+         *       19/20 SWE20, 3.65M KV cap. Falls back cleanly to VerifiedI8 on uncertified
+         *       backends (e.g. Blackwell) or non-256 head_dim.
          *     - Official Qwen4-35B-A3B coding default:
          *       temperature=0.6, top_p=0.95, top_k=20, presence_penalty=0.0.
          *     - DFlash2 -> d=7 adaptive (draft-depth-load=off); Serial MTP -> d=2 + suffix:6. */
@@ -165,13 +168,19 @@ const std::vector<ModelDefaultProfile>& model_default_profiles() {
             "Qwen4-35B-A3B",
             { "qwen4exp", "qwen4moe", "qwen4" },
             { "qwen4", "qwen4exp", "qwen4moe" },
-            std::string("i8"),
-            KvTestStatus::VerifiedI8,
-            "+0.000056 nats (+0.27% True-BF16 KL on Superquant RCO-4.3), 36/36 (100%) 256K NIAH, 2.09M KV on 2x R9700",
+            std::string("i6r"),
+            KvTestStatus::VerifiedI6r,
+            "Live 2x R9700 3-Gate Cert: i6r 0.000246 mean KLD, PPL 1.0001x, 6/6 128K NIAH, +16.2% c1_5 (451.4 tok/s), 2.62M KV cap; tight-VRAM i4r 0.000359 KLD, 6/6 NIAH, 19/20 SWE20, 3.65M KV cap",
             ModelSamplingDefaults{ 0.6f, 0.95f, 20, std::nullopt, 0.0f },
             "Qwen4-35B-A3B official coding default (T=0.6, top_p=0.95, top_k=20, presence_penalty=0.0)",
             ModelDraftPolicy::Qwen4Auto,
             "DFlash2 -> d=7 adaptive (draft-depth-load=off); Serial MTP -> d=2 + suffix:6",
+            {},
+            /*allow_tight_vram_i4r=*/true,
+            /*kv_i6r_requires_h256_gqa6_12=*/false,
+            /*verified_head_dims=*/{ 256 },
+            /*verified_i6r_backends=*/kBackendR4d,
+            /*verified_i4r_backends=*/kBackendR4d,
         },
 
         /* 2. Inkling 2 (`inkling2`):

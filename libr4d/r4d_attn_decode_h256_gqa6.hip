@@ -136,7 +136,8 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
     constexpr int K6    = ((OPT & O_K6) && V4) ? 1 : 0;
     constexpr int I8    = ((OPT & O_I8) && K6) ? 1 : 0;
     constexpr int I4R   = ((OPT & O_I4R) && K6 && !I8) ? 1 : 0;
-    static_assert(!I4R || HEAD_DIM == 256, "the rotated int4 cache's transforms are 256 wide");
+    static_assert(!I4R || HEAD_DIM == 128 || HEAD_DIM == 256,
+                  "the rotated cache's fragment-map transforms support HEAD_DIM 128 or 256");
     constexpr int R6    = (I4R && (OPT & O_R6)) ? 1 : 0;   // i6r: the high-pair planes
     // A token's row in a page, and where in it V's codes, V's scales and K's scales start (and,
     // i6r, K's and V's high-pair planes).
@@ -250,17 +251,30 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
                                                         + (size_t)qhead * HEAD_DIM
                                  : (const uint16_t*)a.q
                                    + ((size_t)(qoff + qrow) * a.q_heads + qhead) * HEAD_DIM;
-        if (I4R && (a.i4r_rot & 1)) {
-            // The query rotated as the cache's keys are (r4d_kv_i4r.h), in f32, then folded and
-            // narrowed as below. Lane (c, h) holds dims 16 t + 8 h + e, the map rot256_frag takes.
-            // Keys stored unrotated (the ablation switch) take the plain load below.
-            static_assert(!I4R || CTG, "the query's rotation reads the contiguous map");
-            static_assert(!I4R || F16, "the rotated query is packed f16");
-            uint32_t qw[16][4];
-            r4d_i4r::rot256_frag_pk(qp, lane, FOLDQ ? mul : 1.0f, qw);
-            #pragma unroll
-            for (int t = 0; t < NKS; ++t)
-                qf[t] = D::mk(make_uint2(qw[t][0], qw[t][1]), make_uint2(qw[t][2], qw[t][3]));
+        if constexpr (I4R) {
+            if (a.i4r_rot & 1) {
+                // The query rotated as the cache's keys are (r4d_kv_i4r.h), in f32, then folded
+                // and narrowed as below. Lane (c, h) holds dims 16 t + 8 h + e, the map
+                // rot_frag_pk takes. Keys stored unrotated (the ablation switch) take the plain
+                // load below.
+                static_assert(!I4R || CTG, "the query's rotation reads the contiguous map");
+                static_assert(!I4R || F16, "the rotated query is packed f16");
+                uint32_t qw[NKS][4];
+                r4d_i4r::rot_frag_pk<HEAD_DIM>(qp, lane, FOLDQ ? mul : 1.0f, qw);
+                #pragma unroll
+                for (int t = 0; t < NKS; ++t)
+                    qf[t] = D::mk(make_uint2(qw[t][0], qw[t][1]), make_uint2(qw[t][2], qw[t][3]));
+            } else {
+                #pragma unroll
+                for (int t = 0; t < NKS; ++t) {
+                    const uint2 l0 = *(const uint2*)(qp + 16 * t + (CTG ? 8 * h : 4 * h));
+                    const uint2 h0 = *(const uint2*)(qp + 16 * t + (CTG ? 8 * h + 4 : 8 + 4 * h));
+                    qf[t] = D::mk(make_uint2(r4d_qcvt<D, FOLDQ, F16>(l0.x, mul),
+                                             r4d_qcvt<D, FOLDQ, F16>(l0.y, mul)),
+                                  make_uint2(r4d_qcvt<D, FOLDQ, F16>(h0.x, mul),
+                                             r4d_qcvt<D, FOLDQ, F16>(h0.y, mul)));
+                }
+            }
         } else {
         #pragma unroll
         for (int t = 0; t < NKS; ++t) {
@@ -1305,7 +1319,9 @@ static inline int r4d_decode_depth(const R4DArgs* a) {
 
 static inline int r4d_decode_splits(const R4DArgs* a, int tile) {
     if (a->splits > 0) return a->splits;
-    const int tiles = (a->max_ctx + tile - 1) / tile;
+    const int span  = (a->window > 0 && (int64_t)a->window + a->q_len < a->max_ctx)
+                    ? (int)((int64_t)a->window + a->q_len) : a->max_ctx;
+    const int tiles = (span + tile - 1) / tile;
     const int units = std::max(1, a->kv_heads * a->num_seqs);
     const int gqa = a->kv_heads > 0 ? std::max(1, a->q_heads / a->kv_heads) : 1;
     int s = 256 / units;
@@ -1315,12 +1331,12 @@ static inline int r4d_decode_splits(const R4DArgs* a, int tile) {
         // max(kVerifySplitsMin, 128 / units) so it stays monotone in depth for declare-time scratch
         // sizing, matches 128 / units on single-head verify, and stays on the vectorised merge
         // (<= 64 splits) whenever units >= 2.
-        const int depth = r4d_decode_depth(a);
+        const int depth = std::min(r4d_decode_depth(a), span);
         const int hi = std::max(kVerifySplitsMin, 128 / units);
         s = (depth > kVerifyDeepFrom ? 256 : 128) / units;
         if (s > hi) s = hi;
     } else if (a->q_len * gqa > 32) {
-        const int depth = r4d_decode_depth(a);
+        const int depth = std::min(r4d_decode_depth(a), span);
         s = (depth > kVerifyDeepFrom ? 512 : 128) / units;
         if (s > kVerifyDeepMax) s = kVerifyDeepMax;
         if (depth > kVerifyMinFrom) {
@@ -1372,6 +1388,7 @@ static inline long r4d_decode_scratch(const R4DArgs* a, int splits, int opt) {
 template <int HEAD_DIM, int GQA, int OPT, int KVP>
 static int r4d_decode_launch_win(const R4DArgs* a, hipStream_t s) {
     constexpr int TILE = 16, BS = 16, JPB = 2, VECMIN = 256, PF16 = (OPT & O_PF16) ? 1 : 0;
+    constexpr int ROT = (OPT & O_I4R) ? 1 : 0;
     if (a->head_dim != HEAD_DIM || a->block_size != BS) return -1;
     if (a->q_heads / a->kv_heads != GQA) return -2;
     const int rows = a->q_len * GQA;
@@ -1395,16 +1412,16 @@ static int r4d_decode_launch_win(const R4DArgs* a, hipStream_t s) {
 
     const int jobs3 = r4d_q_total(*a) * a->q_heads;
     if (splits <= 64 && jobs3 >= VECMIN && a->chain)
-        hipLaunchKernelGGL((r4dchain_attn_splitkv_combine_vec<HEAD_DIM, 4, PF16, JPB, 1>),
+        hipLaunchKernelGGL((r4dchain_attn_splitkv_combine_vec<HEAD_DIM, 4, PF16, JPB, 1, ROT>),
                            dim3((jobs3 + JPB - 1) / JPB), dim3(32 * JPB), 0, s, *a, splits, TILE);
     else if (splits <= 64 && jobs3 >= VECMIN)
-        hipLaunchKernelGGL((r4d_attn_splitkv_combine_vec_kernel<HEAD_DIM, 4, PF16, JPB, 1>),
+        hipLaunchKernelGGL((r4d_attn_splitkv_combine_vec_kernel<HEAD_DIM, 4, PF16, JPB, 1, 0, ROT>),
                            dim3((jobs3 + JPB - 1) / JPB), dim3(32 * JPB), 0, s, *a, splits, TILE);
     else if (a->chain)
-        hipLaunchKernelGGL((r4dchain_attn_splitkv_combine<HEAD_DIM, 4, PF16, 1>), dim3(jobs3),
+        hipLaunchKernelGGL((r4dchain_attn_splitkv_combine<HEAD_DIM, 4, PF16, 1, ROT>), dim3(jobs3),
                            dim3(HEAD_DIM), splits * sizeof(float), s, *a, splits, TILE);
     else
-        hipLaunchKernelGGL((r4d_attn_splitkv_combine_kernel<HEAD_DIM, 4, PF16, 1>), dim3(jobs3),
+        hipLaunchKernelGGL((r4d_attn_splitkv_combine_kernel<HEAD_DIM, 4, PF16, 1, 0, ROT>), dim3(jobs3),
                            dim3(HEAD_DIM), splits * sizeof(float), s, *a, splits, TILE);
     e = hipGetLastError();
     return e == hipSuccess ? 0 : -100 - (int)e;

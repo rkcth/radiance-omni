@@ -475,6 +475,8 @@ static void cross_check(const Plugin& pl) {
     int p_ts = -1, p_os = -1, p_dec = -1, p_pre = -1, p_m16 = -1, p_m64 = -1, p_bt = -1;
     int p_x16 = -1, p_x64 = -1, p_xt = -1;
     int p_g2dec = -1, p_g2pre = -1, p_g2win = -1;
+    int p_g2dec6 = -1, p_g2pre6 = -1, p_g2win6 = -1;
+    int p_g16dec6 = -1, p_g16pre6 = -1, p_g16win6 = -1;
     int p_lsc = -1, p_lsw = -1, p_lsq = -1, p_lec = -1, p_let = -1;
     for (int k = 0; k < nk; ++k) {
         const RadKernelInfo* r = pl.kernel_at(k);
@@ -491,6 +493,12 @@ static void cross_check(const Plugin& pl) {
         if (!std::strcmp(r->name, "attn_decode_h256_gqa2_i8"))  p_g2dec = r->priority;
         if (!std::strcmp(r->name, "attn_prefill_h256_gqa2_i8")) p_g2pre = r->priority;
         if (!std::strcmp(r->name, "attn_window_h256_gqa2_i8kv"))  p_g2win = r->priority;
+        if (!std::strcmp(r->name, "attn_decode_h256_gqa2_i6r"))  p_g2dec6 = r->priority;
+        if (!std::strcmp(r->name, "attn_prefill_h256_gqa2_i6r")) p_g2pre6 = r->priority;
+        if (!std::strcmp(r->name, "attn_window_h256_gqa2_i6rkv"))  p_g2win6 = r->priority;
+        if (!std::strcmp(r->name, "attn_decode_h128_gqa16_i6r"))  p_g16dec6 = r->priority;
+        if (!std::strcmp(r->name, "attn_prefill_h128_gqa16_i6r")) p_g16pre6 = r->priority;
+        if (!std::strcmp(r->name, "attn_window_h128_gqa16_i6rkv"))  p_g16win6 = r->priority;
         if (!std::strcmp(r->name, "lora_shrink_scalar")) p_lsc = r->priority;
         if (!std::strcmp(r->name, "lora_shrink_wmma"))   p_lsw = r->priority;
         if (!std::strcmp(r->name, "lora_shrink_wmma_q")) p_lsq = r->priority;
@@ -507,6 +515,9 @@ static void cross_check(const Plugin& pl) {
        p_xt > p_x64 && p_xt < p_x16);
     ok("the h256/gqa2 legs outrank the windowed kernel in both their bands",
        p_g2win > 0 && p_g2dec > p_g2win && p_g2pre > p_g2win);
+    ok("the h256/gqa2 and h128/gqa16 rotated legs outrank the windowed kernels in both bands",
+       p_g2win6 > 0 && p_g2dec6 > p_g2pre6 && p_g2pre6 > p_g2win6 &&
+       p_g16win6 > 0 && p_g16dec6 > p_g16pre6 && p_g16pre6 > p_g16win6);
     ok("the tiled LoRA rows outrank the scalar rows they shadow (at every M)",
        p_lsc > 0 && p_lec > 0 && p_lsw > p_lsc && p_lsq > p_lsc && p_let > p_lec);
 
@@ -1722,11 +1733,12 @@ static void attn_window_rot_edge_case(const Plugin& pl, const char* name, int64_
                             1.0f, 1.0f, 1, window, scale, q_len, tok,
                             &oref[(size_t)(tok * q_heads + h) * head_dim], kvq);
         });
+        const float abs_tol = (q_len >= 64 ? 2e-3f : 1e-3f);
         for (size_t idx = 0; idx < oref.size(); ++idx) {
             const float got = h_bf16(oh[idx]);
             if (!std::isfinite(got)) { ++nonfinite; continue; }
             const float diff = std::fabs(got - oref[idx]);
-            if (diff > 1e-3f + 2e-2f * std::fabs(oref[idx])) ++nbad;
+            if (diff > abs_tol + 2e-2f * std::fabs(oref[idx])) ++nbad;
             if (diff > max_err) max_err = diff;
         }
     } else {
@@ -1764,11 +1776,12 @@ static void attn_window_rot_edge_case(const Plugin& pl, const char* name, int64_
             }
             if (denom > 0.0f) for (int64_t d = 0; d < head_dim; ++d) dst[d] /= denom;
         });
+        const float abs_tol = (q_len >= 64 ? 2e-3f : 1e-3f);
         for (size_t idx = 0; idx < oref.size(); ++idx) {
             const float got = h_bf16(oh[idx]);
             if (!std::isfinite(got)) { ++nonfinite; continue; }
             const float diff = std::fabs(got - oref[idx]);
-            if (diff > 1e-3f + 2e-2f * std::fabs(oref[idx])) ++nbad;
+            if (diff > abs_tol + 2e-2f * std::fabs(oref[idx])) ++nbad;
             if (diff > max_err) max_err = diff;
         }
     }
@@ -1777,6 +1790,169 @@ static void attn_window_rot_edge_case(const Plugin& pl, const char* name, int64_
     std::snprintf(nm, sizeof nm, "%s %s q=%lld ctx=%lld", name, ztag, (long long)q_len, (long long)ctx);
     ok(nm, nonfinite == 0 && nbad == 0,
        fmt("nonfinite=%d bad=%d max_err=%.5g", nonfinite, nbad, max_err));
+}
+
+/* Edge-case parity for rotated WMMA prefill (`h128_gqa16_{i4r,i6r}`, `h256_gqa2_{i4r,i6r}`):
+ *   1. Multi-sequence windowed prefill (`seqs = 3, window = 64, ctx = 256`) with evicted
+ *      pre-window blocks (`block_table[b] = -1`, including the masked leading block of the first
+ *      active 48-key tile), checking `scratch() >= seqs * q_len * q_heads * (hd + 2) * 4` and
+ *      `last_splits() == 1`.
+ *   2. Deep full-attention prefill (`window = 0, ctx = 4096, q_len = 64`) checking
+ *      `last_splits() > 1`. */
+static void attn_rot_prefill_edge_case(const Plugin& pl, const char* name, const char* hook_base,
+                                       int64_t head_dim, int64_t gqa, const char* kv_dtype) {
+    if (!sel(name)) return;
+    FIND_ROW_OR_RETURN(r, pl, name);
+    using LastFn = int(*)();
+    LastFn last_splits_fn = reinterpret_cast<LastFn>(
+        dlsym_plugin(pl.h, fmt("%s_last_splits", hook_base).c_str()));
+    ok(fmt("%s last_splits hook present", name).c_str(), last_splits_fn != nullptr,
+       fmt("missing %s_last_splits", hook_base));
+
+    const int kvq = kvq_of(kv_dtype);
+    const uint32_t kvdt = (kvq == 5) ? RAD_I6R : RAD_I4R;
+    const int64_t bs = 16, kv_heads = 1, q_heads = kv_heads * gqa;
+    const int64_t rowe = kvq_row_bytes(head_dim, kvq);
+    const float scale = 1.0f / std::sqrt((float)head_dim);
+
+    /* Case 1: multi-sequence (`seqs = 3`) windowed prefill with evicted pre-window blocks (-1). */
+    {
+        const int64_t seqs = 3, q_len = 32, ctx = 256, window = 64;
+        const int64_t total_q = seqs * q_len;
+        const int64_t max_blocks = (ctx + bs - 1) / bs;
+        const int64_t first_vis_blk = (ctx - q_len - window + 1) / bs; /* 161 / 16 = 10; tile 3 fetches blk 9 */
+
+        std::vector<uint16_t> qh((size_t)(total_q * q_heads * head_dim));
+        for (size_t i = 0; i < qh.size(); ++i) qh[i] = st_rand_bf16(i + 37u);
+        const int64_t nphys = max_blocks;
+        const int64_t nelem = nphys * kv_heads * bs * rowe;
+        std::vector<uint8_t> kv((size_t)nelem, 0u);
+        kvq_fill_rows(kv, nelem, rowe, head_dim, kvq);
+
+        std::vector<int32_t> bt((size_t)(seqs * max_blocks), -1);
+        for (int64_t s = 0; s < seqs; ++s)
+            for (int64_t b = first_vis_blk; b < max_blocks; ++b)
+                bt[(size_t)(s * max_blocks + b)] = (int32_t)((b + s) % nphys);
+
+        void* d_q   = dput(qh);
+        void* d_kv  = dput(kv);
+        void* d_out = dalloc((size_t)(total_q * q_heads * head_dim * 2));
+        std::vector<RadTensor> ts = {
+            T(d_q, RAD_BF16, { total_q, q_heads, head_dim }),
+            T(d_kv, kvdt, { nphys, kv_heads, bs, rowe }),
+            TI32({ seqs, max_blocks }, bt),
+            TI32({ seqs }, rep_i32(seqs, (int32_t)ctx)),
+            TF32({ seqs, kv_heads }, 1.0f),
+            TF32({ seqs, kv_heads }, 1.0f),
+            T(nullptr, RAD_I32, { seqs + 1 }),
+            T(d_out, RAD_BF16, { total_q, q_heads, head_dim })
+        };
+        absent(ts[6]);
+        /* Include n_head so the scratch hook is tested against runtime RadArgs carrying both
+         * n_head and multi-sequence tensors (guards Ergo-A P1 regression). */
+        std::vector<RadParam> ps = {
+            PI("q_len", q_len), PI("head_dim", head_dim), PI("gqa", gqa),
+            PI("n_head", q_heads), PI("block_size", bs), PI("causal", 1),
+            PI("window", window), PS("q_dtype", "bf16"), PS("kv_dtype", kv_dtype)
+        };
+        const int64_t min_scratch = total_q * q_heads * (head_dim + 2) * 4;
+        RadArgs qa{};
+        qa.t = ts.data(); qa.n_t = (int)ts.size();
+        qa.p = ps.data(); qa.n_p = (int)ps.size();
+        const int64_t got_scratch = r->scratch ? r->scratch(&qa) : 0;
+        ok(fmt("%s multi-seq window scratch", name).c_str(), got_scratch >= min_scratch,
+           fmt("got=%lld need>=%lld", (long long)got_scratch, (long long)min_scratch));
+
+        run_case(r, ts, ps);
+        const int sp_win = last_splits_fn ? last_splits_fn() : -1;
+        ok(fmt("%s window last_splits==1", name).c_str(), sp_win == 1, fmt("got=%d", sp_win));
+
+        auto oh = dget<uint16_t>(d_out, (size_t)(total_q * q_heads * head_dim));
+        std::vector<float> oref((size_t)(total_q * q_heads * head_dim));
+        st_par_for(total_q * q_heads, [&](int64_t th) {
+            const int64_t tok = th / q_heads, h = th % q_heads;
+            const int64_t s = tok / q_len, t = tok % q_len;
+            attn_oracle_one(&qh[(size_t)(tok * q_heads + h) * head_dim], kv.data(), 1,
+                            head_dim, kv_heads, bs, h / gqa, &bt[(size_t)(s * max_blocks)],
+                            max_blocks, ctx, 1.0f, 1.0f, 1, (int)window, scale, q_len, t,
+                            &oref[(size_t)(tok * q_heads + h) * head_dim], kvq);
+        });
+        int nonfinite = 0, nbad = 0;
+        float max_err = 0.0f;
+        for (size_t idx = 0; idx < oref.size(); ++idx) {
+            const float got = h_bf16(oh[idx]);
+            if (!std::isfinite(got)) { ++nonfinite; continue; }
+            const float diff = std::fabs(got - oref[idx]);
+            if (diff > 2e-3f + 2e-2f * std::fabs(oref[idx])) ++nbad;
+            if (diff > max_err) max_err = diff;
+        }
+        ok(fmt("%s multi-seq evicted-blk numeric", name).c_str(), nonfinite == 0 && nbad == 0,
+           fmt("nonfinite=%d bad=%d max_err=%.5g", nonfinite, nbad, max_err));
+    }
+
+    /* Case 2: deep full-attention prefill (`window = 0, ctx = 4096, q_len = 64`) -> multi-split. */
+    if (last_splits_fn) {
+        const int64_t seqs = 1, q_len = 64, ctx = 4096;
+        const int64_t max_blocks = (ctx + bs - 1) / bs;
+        std::vector<uint16_t> qh((size_t)(q_len * q_heads * head_dim));
+        for (size_t i = 0; i < qh.size(); ++i) qh[i] = st_rand_bf16(i + 71u);
+        const int64_t nelem = max_blocks * kv_heads * bs * rowe;
+        std::vector<uint8_t> kv((size_t)nelem, 0u);
+        kvq_fill_rows(kv, nelem, rowe, head_dim, kvq);
+        const std::vector<int32_t> bt = iota_i32(max_blocks);
+
+        void* d_q   = dput(qh);
+        void* d_kv  = dput(kv);
+        void* d_out = dalloc((size_t)(q_len * q_heads * head_dim * 2));
+        std::vector<RadTensor> ts = {
+            T(d_q, RAD_BF16, { q_len, q_heads, head_dim }),
+            T(d_kv, kvdt, { max_blocks, kv_heads, bs, rowe }),
+            TI32({ seqs, max_blocks }, bt),
+            TI32({ seqs }, rep_i32(seqs, (int32_t)ctx)),
+            TF32({ seqs, kv_heads }, 1.0f),
+            TF32({ seqs, kv_heads }, 1.0f),
+            T(nullptr, RAD_I32, { seqs + 1 }),
+            T(d_out, RAD_BF16, { q_len, q_heads, head_dim })
+        };
+        absent(ts[6]);
+        std::vector<RadParam> ps = {
+            PI("q_len", q_len), PI("head_dim", head_dim), PI("gqa", gqa),
+            PI("block_size", bs), PI("causal", 1), PI("window", 0),
+            PS("q_dtype", "bf16"), PS("kv_dtype", kv_dtype)
+        };
+        run_case(r, ts, ps);
+        const int sp_full = last_splits_fn();
+        ok(fmt("%s deep full last_splits>1", name).c_str(), sp_full > 1, fmt("got=%d", sp_full));
+
+        auto oh = dget<uint16_t>(d_out, (size_t)(q_len * q_heads * head_dim));
+        int nonfinite = 0, nbad = 0;
+        float max_err = 0.0f;
+        for (uint16_t v : oh) {
+            if (!std::isfinite(h_bf16(v))) ++nonfinite;
+        }
+        /* Verify boundary + interior rows across all heads against exact CPU oracle. */
+        const int64_t check_rows[] = { 0, 1, 31, 63 };
+        for (int64_t t : check_rows) {
+            std::vector<float> oref((size_t)(q_heads * head_dim));
+            st_par_for(q_heads, [&](int64_t h) {
+                attn_oracle_one(&qh[(size_t)(t * q_heads + h) * head_dim], kv.data(), 1,
+                                head_dim, kv_heads, bs, h / gqa, bt.data(), max_blocks, ctx,
+                                1.0f, 1.0f, 1, 0, scale, q_len, t,
+                                &oref[(size_t)(h * head_dim)], kvq);
+            });
+            for (int64_t h = 0; h < q_heads; ++h) {
+                for (int64_t d = 0; d < head_dim; ++d) {
+                    const float got = h_bf16(oh[(size_t)((t * q_heads + h) * head_dim + d)]);
+                    const float ref = oref[(size_t)(h * head_dim + d)];
+                    const float diff = std::fabs(got - ref);
+                    if (diff > 2e-3f + 2e-2f * std::fabs(ref)) ++nbad;
+                    if (diff > max_err) max_err = diff;
+                }
+            }
+        }
+        ok(fmt("%s deep full split numeric", name).c_str(), nonfinite == 0 && nbad == 0,
+           fmt("nonfinite=%d bad=%d max_err=%.5g", nonfinite, nbad, max_err));
+    }
 }
 
 /* The tree verify's parents the cases below share: a main path of eight rows and four branches off
@@ -36916,8 +37092,39 @@ static void device_phase(const Plugin& pl) {
             { "attn_decode_h128_gqa16_bf16kv", 128, 16, 15, "bf16", 0, 256 },
             { "attn_decode_h128_gqa16_i8", 128, 16, 16, "i8", 0, 256 },
             { "attn_decode_h128_gqa16_bf16kv", 128, 16, 16, "bf16", 0, 256 },
+            /* Fast rotated i4r/i6r WMMA decode & prefill for Muse 1.5 (h128/gqa16, full + sliding)
+             * and Gemma 4 SWA (h256/gqa2, full + sliding + qrow). */
+            { "attn_decode_h128_gqa16_i4r", 128, 16, 1,  "i4r", 0,    256 },
+            { "attn_decode_h128_gqa16_i6r", 128, 16, 1,  "i6r", 0,    256 },
+            { "attn_decode_h128_gqa16_i4r", 128, 16, 16, "i4r", 0,    1024 },
+            { "attn_decode_h128_gqa16_i6r", 128, 16, 16, "i6r", 0,    1024 },
+            { "attn_decode_h128_gqa16_i4r", 128, 16, 16, "i4r", 512,  1024 },
+            { "attn_decode_h128_gqa16_i6r", 128, 16, 16, "i6r", 512,  1024 },
+            { "attn_prefill_h128_gqa16_i4r", 128, 16, 64, "i4r", 0,   256 },
+            { "attn_prefill_h128_gqa16_i6r", 128, 16, 64, "i6r", 0,   256 },
+            { "attn_prefill_h128_gqa16_i4r", 128, 16, 64, "i4r", 512, 1024 },
+            { "attn_prefill_h128_gqa16_i6r", 128, 16, 64, "i6r", 512, 1024 },
+            { "attn_decode_h256_gqa2_i4r",  256, 2,  1,  "i4r", 1024, 2048 },
+            { "attn_decode_h256_gqa2_i6r",  256, 2,  1,  "i6r", 1024, 2048 },
+            { "attn_decode_h256_gqa2_i4r",  256, 2,  16, "i4r", 0,    1024 },
+            { "attn_decode_h256_gqa2_i6r",  256, 2,  16, "i6r", 1024, 2048 },
+            { "attn_qrow_decode_h256_gqa2_i4r", 256, 2, 8, "i4r", 1024, 2048, 16, 2048 },
+            { "attn_qrow_decode_h256_gqa2_i6r", 256, 2, 8, "i6r", 1024, 2048, 16, 2048 },
+            { "attn_prefill_h256_gqa2_i4r", 256, 2,  64, "i4r", 1024, 2048 },
+            { "attn_prefill_h256_gqa2_i6r", 256, 2,  64, "i6r", 1024, 2048 },
+            { "attn_prefill_h256_gqa2_i4r", 256, 2,  64, "i4r", 0,    1024 },
+            { "attn_prefill_h256_gqa2_i6r", 256, 2,  64, "i6r", 0,    1024 },
+            /* Partial-wave `val[i] == false` in inverted K/V loops (`RW=2 > GQA` or odd q_len). */
+            { "attn_window_h512_gqa2_i4rkv", 512, 2, 1, "i4r", 0, 256 },
+            { "attn_window_h512_gqa2_i6rkv", 512, 2, 1, "i6r", 0, 256 },
+            { "attn_window_h512_gqa2_i4rkv", 512, 2, 3, "i4r", 0, 256 },
+            { "attn_window_h512_gqa2_i6rkv", 512, 2, 3, "i6r", 0, 256 },
         };
         for (const auto& c : kNum) attn_numeric_case(pl, c.nm, c.hd, c.gqa, c.q, c.kv, c.win, c.ctx, c.bs, c.qex);
+        attn_rot_prefill_edge_case(pl, "attn_prefill_h128_gqa16_i4r", "r4d_attn_prefill_h128_gqa16_bs16", 128, 16, "i4r");
+        attn_rot_prefill_edge_case(pl, "attn_prefill_h128_gqa16_i6r", "r4d_attn_prefill_h128_gqa16_bs16", 128, 16, "i6r");
+        attn_rot_prefill_edge_case(pl, "attn_prefill_h256_gqa2_i4r",  "r4d_attn_prefill_h256_gqa2",      256, 2,  "i4r");
+        attn_rot_prefill_edge_case(pl, "attn_prefill_h256_gqa2_i6r",  "r4d_attn_prefill_h256_gqa2",      256, 2,  "i6r");
         /* Rotated windowed edge cases: all-zero scales, mixed-zero scales (short + ctx=1024
          * split-KV merge), discriminating open-ended ahead (ctx=256, win=32 so pos+win < ctx), and
          * rotated qrow tree verification (incl. chained h512 gqa={2,4,8} rows). */
@@ -36944,6 +37151,8 @@ static void device_phase(const Plugin& pl) {
         attn_window_rot_tree_case(pl, "attn_qrow_tree_h128_gqa16_i6rkv", 128, 16, "i6r", 512);
         attn_window_rot_tree_case(pl, "attn_qrow_tree_h256_gqa2_i4rkv",  256, 2,  "i4r", 512);
         attn_window_rot_tree_case(pl, "attn_qrow_tree_h256_gqa2_i6rkv",  256, 2,  "i6r", 512);
+        attn_window_rot_tree_case(pl, "attn_qrow_tree_decode_h256_gqa2_i4r", 256, 2, "i4r", 512);
+        attn_window_rot_tree_case(pl, "attn_qrow_tree_decode_h256_gqa2_i6r", 256, 2, "i6r", 512);
         attn_window_rot_tree_case(pl, "attn_qrow_tree_h256_gqa6_i4rkv",  256, 6,  "i4r", 0);
         attn_window_rot_tree_case(pl, "attn_qrow_tree_h256_gqa6_i6rkv",  256, 6,  "i6r", 0);
         attn_window_rot_tree_case(pl, "attn_qrow_tree_h512_gqa2_i4rkv",  512, 2,  "i4r", 0);

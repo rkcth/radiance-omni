@@ -121,8 +121,12 @@ long r4d_attn_decode_h256_gqa6_scratch_bytes(const R4DArgs* a);
 // decode (q_len*gqa <= 64, i.e. q_len <= 32) and windowed prefill, which is the h256/gqa6
 // r4d_attn_prefill_kernel with the window bit on.
 int  r4d_attn_prefill_h256_gqa2_i8kv  (const R4DArgs* a, hipStream_t stream);
+int  r4d_attn_prefill_h256_gqa2_i4rkv (const R4DArgs* a, hipStream_t stream);
+int  r4d_attn_prefill_h256_gqa2_i6rkv (const R4DArgs* a, hipStream_t stream);
 int  r4d_attn_prefill_h256_gqa2_bf16kv(const R4DArgs* a, hipStream_t stream);
 int  r4d_attn_decode_h256_gqa2_i8kv   (const R4DArgs* a, hipStream_t stream);
+int  r4d_attn_decode_h256_gqa2_i4rkv  (const R4DArgs* a, hipStream_t stream);
+int  r4d_attn_decode_h256_gqa2_i6rkv  (const R4DArgs* a, hipStream_t stream);
 int  r4d_attn_decode_h256_gqa2_bf16kv (const R4DArgs* a, hipStream_t stream);
 long r4d_attn_decode_h256_gqa2_scratch_bytes(const R4DArgs* a);
 /* Gemma 3 sliding window (r4d_attn_paged_h128_gqa2w.hip): head_dim 128, gqa 2, window >= 1. */
@@ -140,9 +144,13 @@ int  r4d_attn_decode_h128_gqa8w_bf16kv (const R4DArgs* a, hipStream_t stream);
 long r4d_attn_decode_h128_gqa8w_scratch_bytes(const R4DArgs* a);
 // ...with q at R4DArgs::q_ld (attn_paged_qrow).
 int  r4d_attn_decode_h256_gqa2_qld_i8kv   (const R4DArgs* a, hipStream_t stream);
+int  r4d_attn_decode_h256_gqa2_qld_i4rkv  (const R4DArgs* a, hipStream_t stream);
+int  r4d_attn_decode_h256_gqa2_qld_i6rkv  (const R4DArgs* a, hipStream_t stream);
 int  r4d_attn_decode_h256_gqa2_qld_bf16kv (const R4DArgs* a, hipStream_t stream);
 // ...and a tree verify's mask from R4DArgs::spec_parent (attn_paged_qrow_tree).
 int  r4d_attn_decode_h256_gqa2_qld_tree_i8kv   (const R4DArgs* a, hipStream_t stream);
+int  r4d_attn_decode_h256_gqa2_qld_tree_i4rkv  (const R4DArgs* a, hipStream_t stream);
+int  r4d_attn_decode_h256_gqa2_qld_tree_i6rkv  (const R4DArgs* a, hipStream_t stream);
 int  r4d_attn_decode_h256_gqa2_qld_tree_bf16kv (const R4DArgs* a, hipStream_t stream);
 // The geometry the attention kernels above are compiled for, so a caller can check a model
 // before the first launch.

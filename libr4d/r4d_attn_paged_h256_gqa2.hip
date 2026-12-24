@@ -16,6 +16,7 @@ using std::max;
 #include "r4d_attn_prefill_h256_gqa6.hip"
 #include "r4d_attn_decode_h256_gqa6.hip"
 #include "r4d_attn_prefill_split.h"
+#include "rad_kv_i4r.h"
 
 #define CHK4() do { hipError_t e_ = hipGetLastError(); if (e_ != hipSuccess) return -100 - (int)e_; } while (0)
 
@@ -34,6 +35,12 @@ extern "C" long r4d_attn_decode_h256_gqa2_scratch_bytes(const R4DArgs* a) {
 extern "C" int r4d_attn_decode_h256_gqa2_i8kv(const R4DArgs* a, hipStream_t s) {
     return r4d_decode_launch_win<B_HEAD_DIM, B_GQA, (B_OPT & ~O_KRAW) | O_KVI8, 0>(a, s);
 }
+extern "C" int r4d_attn_decode_h256_gqa2_i4rkv(const R4DArgs* a, hipStream_t s) {
+    return r4d_decode_launch_win<B_HEAD_DIM, B_GQA, (B_OPT & ~O_KRAW) | O_KVI4R, 0>(a, s);
+}
+extern "C" int r4d_attn_decode_h256_gqa2_i6rkv(const R4DArgs* a, hipStream_t s) {
+    return r4d_decode_launch_win<B_HEAD_DIM, B_GQA, (B_OPT & ~O_KRAW) | O_KVI6R, 0>(a, s);
+}
 extern "C" int r4d_attn_decode_h256_gqa2_bf16kv(const R4DArgs* a, hipStream_t s) {
     return r4d_decode_launch_win<B_HEAD_DIM, B_GQA, B_OPT, 1>(a, s);
 }
@@ -42,12 +49,26 @@ extern "C" int r4d_attn_decode_h256_gqa2_bf16kv(const R4DArgs* a, hipStream_t s)
 extern "C" int r4d_attn_decode_h256_gqa2_qld_i8kv(const R4DArgs* a, hipStream_t s) {
     return r4d_decode_launch_win<B_HEAD_DIM, B_GQA, (B_OPT & ~O_KRAW) | O_KVI8 | O_QLD, 0>(a, s);
 }
+extern "C" int r4d_attn_decode_h256_gqa2_qld_i4rkv(const R4DArgs* a, hipStream_t s) {
+    return r4d_decode_launch_win<B_HEAD_DIM, B_GQA, (B_OPT & ~O_KRAW) | O_KVI4R | O_QLD, 0>(a, s);
+}
+extern "C" int r4d_attn_decode_h256_gqa2_qld_i6rkv(const R4DArgs* a, hipStream_t s) {
+    return r4d_decode_launch_win<B_HEAD_DIM, B_GQA, (B_OPT & ~O_KRAW) | O_KVI6R | O_QLD, 0>(a, s);
+}
 extern "C" int r4d_attn_decode_h256_gqa2_qld_bf16kv(const R4DArgs* a, hipStream_t s) {
     return r4d_decode_launch_win<B_HEAD_DIM, B_GQA, B_OPT | O_QLD, 1>(a, s);
 }
 // ...and a tree verify's mask (O_TREE, attn_paged_qrow_tree), again its own instances.
 extern "C" int r4d_attn_decode_h256_gqa2_qld_tree_i8kv(const R4DArgs* a, hipStream_t s) {
     return r4d_decode_launch_win<B_HEAD_DIM, B_GQA, (B_OPT & ~O_KRAW) | O_KVI8 | O_QLD | O_TREE,
+                                 0>(a, s);
+}
+extern "C" int r4d_attn_decode_h256_gqa2_qld_tree_i4rkv(const R4DArgs* a, hipStream_t s) {
+    return r4d_decode_launch_win<B_HEAD_DIM, B_GQA, (B_OPT & ~O_KRAW) | O_KVI4R | O_QLD | O_TREE,
+                                 0>(a, s);
+}
+extern "C" int r4d_attn_decode_h256_gqa2_qld_tree_i6rkv(const R4DArgs* a, hipStream_t s) {
+    return r4d_decode_launch_win<B_HEAD_DIM, B_GQA, (B_OPT & ~O_KRAW) | O_KVI6R | O_QLD | O_TREE,
                                  0>(a, s);
 }
 extern "C" int r4d_attn_decode_h256_gqa2_qld_tree_bf16kv(const R4DArgs* a, hipStream_t s) {
@@ -61,6 +82,8 @@ extern "C" int r4d_attn_decode_h256_gqa2_qld_tree_bf16kv(const R4DArgs* a, hipSt
 #define P_NWARPS 24
 #define P_TILE   48
 #define P_OPT    3955211
+/* Prefetch 2 (same as h256/gqa6 and gqa8) for rotated i4r/i6r caches: avoids register spills. */
+#define P_OPT_ROT 3954187
 
 #define P_BQ ((P_NWARPS * 16) / B_GQA)
 
@@ -81,38 +104,80 @@ extern "C" int r4d_attn_prefill_h256_gqa2_splits(int q_len, int total_q, int num
 extern "C" int r4d_attn_prefill_h256_gqa2_last_splits(void) { return g_prefill_last_splits; }
 
 // a->splits > 1 with a->scratch set and no window is the split form: segments in the scratch, then
-// the merge. Anything else is the plain (windowed) form, unchanged.
+// the merge. Rotated caches (XOPT & O_I4R) always take the O_PSPLIT form (at splits >= 1 when
+// window <= 0, or splits == 1 with WIN == 1 when window > 0) so the merge un-rotates each row
+// cleanly with zero scratch spills in the prefill kernel.
 template <int KVP, int XOPT = 0>
 static int prefill_launch_h256_gqa2(const R4DArgs* a, hipStream_t s) {
     if (a->head_dim != B_HEAD_DIM || a->block_size != B_BLOCK_SIZE) return -1;
     if (a->q_heads / a->kv_heads != B_GQA) return -2;
     constexpr int BQ = P_BQ;
-    const int splits =
-        (a->scratch && a->splits > 1 && prefill_h256_gqa2_can_split(a)) ? a->splits : 1;
-    g_prefill_last_splits = splits;
-    dim3 grid((a->q_len + BQ - 1) / BQ * splits, a->kv_heads, a->num_seqs);
-    if (splits > 1) {
+    constexpr bool IS_ROT = (XOPT & O_I4R) != 0;
+    if constexpr (IS_ROT) {
+        if (!a->scratch) return R4D_NO(RAD_E_SCRATCH);
+        const bool windowed = !prefill_h256_gqa2_can_split(a);
+        const int splits = windowed ? 1 : (a->splits > 1 ? a->splits : 1);
+        R4DArgs r = *a;
+        r.splits = splits;
+        g_prefill_last_splits = splits;
+        dim3 grid((r.q_len + BQ - 1) / BQ * splits, r.kv_heads, r.num_seqs);
+        if (windowed) {
+            hipLaunchKernelGGL((r4d_attn_prefill_kernel<P_NWARPS, P_TILE, B_HEAD_DIM, B_GQA,
+                                                        B_BLOCK_SIZE, KVP, P_OPT_ROT | XOPT | O_PSPLIT, 1>),
+                               grid, dim3(P_NWARPS * 32), 0, s, r);
+        } else {
+            hipLaunchKernelGGL((r4d_attn_prefill_kernel<P_NWARPS, P_TILE, B_HEAD_DIM, B_GQA,
+                                                        B_BLOCK_SIZE, KVP, P_OPT_ROT | XOPT | O_PSPLIT, 0>),
+                               grid, dim3(P_NWARPS * 32), 0, s, r);
+        }
+        CHK4();
+        return r4d_prefill_combine<B_HEAD_DIM, 2, 256, 1>(&r, splits, P_TILE, s);
+    } else {
+        const int splits =
+            (a->scratch && a->splits > 1 && prefill_h256_gqa2_can_split(a)) ? a->splits : 1;
+        g_prefill_last_splits = splits;
+        dim3 grid((a->q_len + BQ - 1) / BQ * splits, a->kv_heads, a->num_seqs);
+        if (splits > 1) {
+            hipLaunchKernelGGL((r4d_attn_prefill_kernel<P_NWARPS, P_TILE, B_HEAD_DIM, B_GQA,
+                                                        B_BLOCK_SIZE, KVP, P_OPT | XOPT | O_PSPLIT, 0>),
+                               grid, dim3(P_NWARPS * 32), 0, s, *a);
+            CHK4();
+            // The full-attention legs' merge constants, as r4d_decode_launch_win takes them: two rows
+            // a block, the wave form from 256 rows.
+            return r4d_prefill_combine<B_HEAD_DIM, 2, 256>(a, splits, P_TILE, s);
+        }
         hipLaunchKernelGGL((r4d_attn_prefill_kernel<P_NWARPS, P_TILE, B_HEAD_DIM, B_GQA,
-                                                    B_BLOCK_SIZE, KVP, P_OPT | XOPT | O_PSPLIT, 0>),
+                                                    B_BLOCK_SIZE, KVP, P_OPT | XOPT, 1>),
                            grid, dim3(P_NWARPS * 32), 0, s, *a);
         CHK4();
-        // The full-attention legs' merge constants, as r4d_decode_launch_win takes them: two rows
-        // a block, the wave form from 256 rows.
-        return r4d_prefill_combine<B_HEAD_DIM, 2, 256>(a, splits, P_TILE, s);
+        return 0;
     }
-    hipLaunchKernelGGL((r4d_attn_prefill_kernel<P_NWARPS, P_TILE, B_HEAD_DIM, B_GQA,
-                                                B_BLOCK_SIZE, KVP, P_OPT | XOPT, 1>),
-                       grid, dim3(P_NWARPS * 32), 0, s, *a);
-    CHK4();
-    return 0;
 }
 
-/* The split's f32 partials at declare (r4d_prefill_scratch). None for a windowed layer: `window`
- * is the op's parameter, the same at declare and at every launch, and a windowed launch never
- * splits. */
-static int64_t prefill_scratch_h256_gqa2(const RadArgs* a, long long row) {
-    if (r4d_geti_or(a, "window", 0) > 0) return 0;
-    return r4d_prefill_scratch(a, B_HEAD_DIM, row, P_BQ, P_TILE);
+/* The split's f32 partials at declare (r4d_prefill_scratch). None for a non-rotated windowed layer;
+ * rotated layers (`one = true`) always hold at least one segment of every row so the merge
+ * un-rotates cleanly with zero prefill spills. */
+static int64_t prefill_scratch_h256_gqa2(const RadArgs* a, long long row, bool one = false) {
+    const bool windowed = r4d_geti_or(a, "window", 0) > 0;
+    int64_t need = windowed ? 0 : r4d_prefill_scratch(a, B_HEAD_DIM, row, P_BQ, P_TILE);
+    if (one) {
+        R4DArgs r;
+        if (a->n_t > 0 && fill_paged_row(a, &r, B_HEAD_DIM, row) == RAD_OK) {
+            need = std::max<int64_t>(need, (int64_t)r4d_decode_scratch(&r, 1, 0));
+        } else {
+            const long long n_head   = r4d_geti_or(a, "n_head", 0);
+            const long long max_seqs = r4d_geti_or(a, "max_seqs", 0);
+            const long long band     = std::max(1LL, r4d_geti_or(a, "q_len", 1));
+            if (n_head > 0 && max_seqs > 0) {
+                /* Declare time: q_len is the band's upper bound on total step rows (r4d_prefill_scratch). */
+                need = std::max<int64_t>(need, (int64_t)band * n_head * (B_HEAD_DIM + 2) * 4);
+            } else if (n_head > 0) {
+                const long long nseq = std::max(1LL, r4d_geti_or(a, "num_seqs", 1));
+                need = std::max<int64_t>(need, (int64_t)band * nseq * n_head * (B_HEAD_DIM + 2) * 4);
+            }
+        }
+    }
+    return need;
 }
 extern "C" int64_t r4d_rad_attn_prefill_h256_gqa2_scratch(const RadArgs* a) {
     return prefill_scratch_h256_gqa2(a, 2LL * B_HEAD_DIM);
@@ -120,22 +185,54 @@ extern "C" int64_t r4d_rad_attn_prefill_h256_gqa2_scratch(const RadArgs* a) {
 extern "C" int64_t r4d_rad_attn_prefill_h256_gqa2_i8_scratch(const RadArgs* a) {
     return prefill_scratch_h256_gqa2(a, 2LL * B_HEAD_DIM + 4);
 }
+extern "C" int64_t r4d_rad_attn_prefill_h256_gqa2_i4r_scratch(const RadArgs* a) {
+    return prefill_scratch_h256_gqa2(a, 260, true);
+}
+extern "C" int64_t r4d_rad_attn_prefill_h256_gqa2_i6r_scratch(const RadArgs* a) {
+    return prefill_scratch_h256_gqa2(a, 388, true);
+}
 
 extern "C" int r4d_attn_prefill_h256_gqa2_i8kv(const R4DArgs* a, hipStream_t s) {
     return prefill_launch_h256_gqa2<0, O_KVI8>(a, s);
+}
+extern "C" int r4d_attn_prefill_h256_gqa2_i4rkv(const R4DArgs* a, hipStream_t s) {
+    return prefill_launch_h256_gqa2<0, O_KVI4R>(a, s);
+}
+extern "C" int r4d_attn_prefill_h256_gqa2_i6rkv(const R4DArgs* a, hipStream_t s) {
+    return prefill_launch_h256_gqa2<0, O_KVI6R>(a, s);
 }
 extern "C" int r4d_attn_prefill_h256_gqa2_bf16kv(const R4DArgs* a, hipStream_t s) {
     return prefill_launch_h256_gqa2<1>(a, s);
 }
 
 /* Prefill RadArgs wrappers, defined in this unit rather than the h256 dispatch; the int8 cache's
- * token row is 2 * 256 + 4 bytes. */
+ * token row is 2 * 256 + 4 bytes, i4r is 260, i6r is 388. */
 extern "C" int r4d_rad_attn_prefill_h256_gqa2_i8(const RadArgs* a, RadStream s) {
     R4DArgs r;
     int rc = fill_paged_row(a, &r, B_HEAD_DIM, 2 * B_HEAD_DIM + 4);
     if (rc != RAD_OK) return rc;
     if (prefill_h256_gqa2_can_split(&r)) r.splits = r4d_prefill_splits(a, &r, P_BQ, P_TILE);
     return r4d_attn_prefill_h256_gqa2_i8kv(&r, (hipStream_t)s);
+}
+extern "C" int r4d_rad_attn_prefill_h256_gqa2_i4r(const RadArgs* a, RadStream s) {
+    R4DArgs r;
+    int rc = fill_paged_row(a, &r, B_HEAD_DIM, 260);
+    if (rc != RAD_OK) return rc;
+    r.i4r_rot = rad_kv_i4r_rot_mask();
+    if (!a->scratch || a->scratch_bytes < (int64_t)r4d_decode_scratch(&r, 1, 0))
+        return R4D_NO(RAD_E_SCRATCH);
+    r.splits = prefill_h256_gqa2_can_split(&r) ? r4d_prefill_splits(a, &r, P_BQ, P_TILE) : 1;
+    return r4d_attn_prefill_h256_gqa2_i4rkv(&r, (hipStream_t)s);
+}
+extern "C" int r4d_rad_attn_prefill_h256_gqa2_i6r(const RadArgs* a, RadStream s) {
+    R4DArgs r;
+    int rc = fill_paged_row(a, &r, B_HEAD_DIM, 388);
+    if (rc != RAD_OK) return rc;
+    r.i4r_rot = rad_kv_i4r_rot_mask();
+    if (!a->scratch || a->scratch_bytes < (int64_t)r4d_decode_scratch(&r, 1, 0))
+        return R4D_NO(RAD_E_SCRATCH);
+    r.splits = prefill_h256_gqa2_can_split(&r) ? r4d_prefill_splits(a, &r, P_BQ, P_TILE) : 1;
+    return r4d_attn_prefill_h256_gqa2_i6rkv(&r, (hipStream_t)s);
 }
 extern "C" int r4d_rad_attn_prefill_h256_gqa2_bf16(const RadArgs* a, RadStream s) {
     R4DArgs r;

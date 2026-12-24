@@ -63,6 +63,17 @@ using std::max;
 #ifndef R4D_ATTN_H128_SPLIT
 #define R4D_ATTN_H128_SPLIT 0
 #endif
+/* Rotated i4r/i6r KV cache support at head_dim 128 (Muse Glimmer 1.5 h128/gqa16, both full
+ * window=0 and sliding window>0 when R4D_ATTN_H128_ROT_WIN=1). */
+#ifndef R4D_ATTN_H128_ROT
+#define R4D_ATTN_H128_ROT 0
+#endif
+#if R4D_ATTN_H128_ROT && !R4D_ATTN_H128_SPLIT
+#error "R4D_ATTN_H128_ROT requires R4D_ATTN_H128_SPLIT"
+#endif
+#ifndef R4D_ATTN_H128_ROT_WIN
+#define R4D_ATTN_H128_ROT_WIN 0
+#endif
 /* A unit that instantiates a ratio a second time at another page size tags its entry points
  * (`_bs4`: r4d_rad_attn_decode_h256_gqa4_bs4_bf16), so the two units link side by side. Empty by
  * default: every other unit's names are unchanged. */
@@ -121,25 +132,39 @@ using std::max;
 // a->splits > 1 with a->scratch set is the KV split (r4d_attn_prefill_split.h): segments in the
 // scratch, then the merge. Enabled for head_dim 256 and any head_dim 128 unit that defines
 // R4D_ATTN_H128_SPLIT 1 (their rows declare the scratch); other 128 and 64 legs run the plain form.
-template <int HEAD_DIM, int OPT, int KVP>
+template <int HEAD_DIM, int OPT, int KVP, int WIN = 0>
 static int g8_prefill_launch(const R4DArgs* a, hipStream_t s) {
     if (a->head_dim != HEAD_DIM || a->block_size != G8_BLOCK_SIZE) return -1;
     if (a->q_heads / a->kv_heads != G8_GQA) return -2;
     constexpr int BQ = G8_P_BQ;
     constexpr bool CAN_SPLIT = HEAD_DIM == 256 || (HEAD_DIM == 128 && R4D_ATTN_H128_SPLIT);
-    /* The rotated int4 cache takes the split form even at one segment, so its merge un-rotates the
-     * rows: the plain form's un-rotation at the store spills ~300 bytes a lane at 240 VGPRs. The
-     * entry passes splits 1 only when the scratch holds a segment of every row (0 otherwise, the
-     * plain form). */
+    /* The rotated int4/int6 cache takes the split form even at one segment, so its merge
+     * un-rotates the rows without spilling the prefill epilogue. For windowed rotated launches
+     * (WIN == 1 && a->window > 0), only splits == 1 takes O_PSPLIT (multi-split windowed prefill
+     * is never used). */
     constexpr bool ONE_SPLIT = (OPT & O_I4R) != 0;
-    const bool split_form = CAN_SPLIT && a->scratch && (a->splits > 1 || (ONE_SPLIT && a->splits == 1));
+    const bool windowed = (WIN != 0) && (a->window > 0);
+    const bool split_form = CAN_SPLIT && a->scratch &&
+                            (windowed ? (ONE_SPLIT && a->splits == 1)
+                                      : (a->splits > 1 || (ONE_SPLIT && a->splits == 1)));
     const int splits = split_form ? a->splits : 1;
     g_prefill_last_splits = splits;
     dim3 grid((a->q_len + BQ - 1) / BQ * splits, a->kv_heads, a->num_seqs);
     if constexpr (CAN_SPLIT) {
         if (split_form) {
+            if constexpr (WIN && ONE_SPLIT) {
+                if (windowed) {
+                    hipLaunchKernelGGL((r4d_attn_prefill_kernel<G8_P_NWARPS, G8_P_TILE, HEAD_DIM,
+                                                                G8_GQA, G8_BLOCK_SIZE, KVP,
+                                                                OPT | O_PSPLIT, 1>),
+                                       grid, dim3(G8_P_NWARPS * 32), 0, s, *a);
+                    CHK8();
+                    return r4d_prefill_combine<HEAD_DIM, G8_D_JPB, G8_D_VECMIN, 1>(
+                        a, 1, G8_P_TILE, s);
+                }
+            }
             hipLaunchKernelGGL((r4d_attn_prefill_kernel<G8_P_NWARPS, G8_P_TILE, HEAD_DIM, G8_GQA,
-                                                        G8_BLOCK_SIZE, KVP, OPT | O_PSPLIT>),
+                                                        G8_BLOCK_SIZE, KVP, OPT | O_PSPLIT, 0>),
                                grid, dim3(G8_P_NWARPS * 32), 0, s, *a);
             CHK8();
             return r4d_prefill_combine<HEAD_DIM, G8_D_JPB, G8_D_VECMIN, (OPT & O_I4R) ? 1 : 0>(
@@ -147,7 +172,7 @@ static int g8_prefill_launch(const R4DArgs* a, hipStream_t s) {
         }
     }
     hipLaunchKernelGGL((r4d_attn_prefill_kernel<G8_P_NWARPS, G8_P_TILE, HEAD_DIM, G8_GQA,
-                                                G8_BLOCK_SIZE, KVP, OPT>),
+                                                G8_BLOCK_SIZE, KVP, OPT, WIN>),
                        grid, dim3(G8_P_NWARPS * 32), 0, s, *a);
     CHK8();
     return 0;
@@ -275,15 +300,15 @@ static int g8_usel_emit(const R4DArgs* a, RadStream stream) {
 }
 #endif
 
-template <int HEAD_DIM, int KVP, int XOPT = 0>
+template <int HEAD_DIM, int KVP, int XOPT = 0, int WIN = 0>
 /* Two dispatches: the attention kernel and the split-KV combine. R4DArgs is passed by value (184
  * bytes) like any other kernel argument. Non-null `gq` adds the output gate and quantiser to the
  * combine (attn_paged_gate_quant; R4DGateQuant in r4d_attn_decode_h256_gqa6.hip). `XOPT` adds
- * option bits to the attention kernel's (O_KVI8: the int8 cache). */
+ * option bits to the attention kernel's (O_KVI8: the int8 cache). `WIN` enables sliding window. */
 static int g8_decode_launch(const R4DArgs* a, RadStream stream,
                             const R4DGateQuant* gq = nullptr, float* lse_out = nullptr) {
     int emit_rc = RAD_OK;
-    /* The rotated int4 cache's merge un-rotates each row (O_I4R, r4d_kv_i4r.h). */
+    /* The rotated int4/int6 cache's merge un-rotates each row (O_I4R, r4d_kv_i4r.h). */
     constexpr int ROT = (XOPT & O_I4R) ? 1 : 0;
     if (a->head_dim != HEAD_DIM || a->block_size != G8_BLOCK_SIZE) return -1;
     if (a->q_heads / a->kv_heads != G8_GQA) return -2;
@@ -296,7 +321,7 @@ static int g8_decode_launch(const R4DArgs* a, RadStream stream,
      * kernel for the tiles handed back, each row's partial its one segment; then the merge below. */
     bool usel = false;
 #if G8_USEL
-    if constexpr (HEAD_DIM == 256 && KVP == 1 && XOPT == 0) {
+    if constexpr (HEAD_DIM == 256 && KVP == 1 && XOPT == 0 && WIN == 0) {
         if (g8_usel_shape(a)) {
             usel = true;
             splits = 1;
@@ -318,7 +343,7 @@ static int g8_decode_launch(const R4DArgs* a, RadStream stream,
     const bool chain = a->chain && (!gq || G8_GQA != 12 || r4d_chain_rows_ok(r4d_q_total(*a)));
 #define G8_LAUNCH_K(K_, NW, OPT_)                                                              \
     emit_rc = R4D_EMIT(stream, (K_<NW, G8_D_TILE, HEAD_DIM, G8_GQA, G8_BLOCK_SIZE, KVP,        \
-                                   G8_D_OPT | OPT_ | XOPT>),                                   \
+                                   G8_D_OPT | OPT_ | XOPT, WIN>),                              \
                        dim3(splits, a->kv_heads, a->num_seqs), dim3(NW * 32), 0, *a, splits)
 #define G8_LAUNCH(NW, OPT_)                                                                    \
     do { if (chain) G8_LAUNCH_K(r4dchain_attn_decode, NW, OPT_);                            \
@@ -358,19 +383,19 @@ static int g8_decode_launch(const R4DArgs* a, RadStream stream,
 #define G8_GQ_VEC(PF, GQV)                                                                     \
         (chain                                                                                 \
          ? R4D_EMIT(stream,                                                                    \
-                    (r4dchain_attn_splitkv_combine_vec_gq<HEAD_DIM, 4, PF, G8_D_JPB, 0, GQV, ROT>), \
+                    (r4dchain_attn_splitkv_combine_vec_gq<HEAD_DIM, 4, PF, G8_D_JPB, WIN, GQV, ROT>), \
                     dim3((jobs3 + G8_D_JPB - 1) / G8_D_JPB), dim3(32 * G8_D_JPB), 0, *a, splits, \
                     G8_D_TILE, *gq)                                                            \
          : R4D_EMIT(stream,                                                                    \
-                    (r4d_attn_splitkv_combine_vec_gq_kernel<HEAD_DIM, 4, PF, G8_D_JPB, 0, GQV, ROT>), \
+                    (r4d_attn_splitkv_combine_vec_gq_kernel<HEAD_DIM, 4, PF, G8_D_JPB, WIN, GQV, ROT>), \
                     dim3((jobs3 + G8_D_JPB - 1) / G8_D_JPB), dim3(32 * G8_D_JPB), 0, *a, splits, \
                     G8_D_TILE, *gq))
 #define G8_GQ_GEN(PF, GQV)                                                                     \
         (chain                                                                                 \
-         ? R4D_EMIT(stream, (r4dchain_attn_splitkv_combine_gq<HEAD_DIM, 4, PF, 0, GQV, ROT>),   \
+         ? R4D_EMIT(stream, (r4dchain_attn_splitkv_combine_gq<HEAD_DIM, 4, PF, WIN, GQV, ROT>), \
                     dim3(jobs3), dim3(HEAD_DIM), splits * sizeof(float), *a, splits, G8_D_TILE, \
                     *gq)                                                                       \
-         : R4D_EMIT(stream, (r4d_attn_splitkv_combine_gq_kernel<HEAD_DIM, 4, PF, 0, GQV, ROT>), \
+         : R4D_EMIT(stream, (r4d_attn_splitkv_combine_gq_kernel<HEAD_DIM, 4, PF, WIN, GQV, ROT>), \
                     dim3(jobs3), dim3(HEAD_DIM), splits * sizeof(float), *a, splits, G8_D_TILE, \
                     *gq))
         const bool i8 = gq->i8 != 0, rot = gq->rot != 0;
@@ -390,17 +415,17 @@ static int g8_decode_launch(const R4DArgs* a, RadStream stream,
         if (splits <= 64 && jobs3 >= G8_D_VECMIN) {
             const int blocks = (jobs3 + G8_D_JPB - 1) / G8_D_JPB;
             if (G8_D_OPT & 32)
-                emit_rc = R4D_EMIT(stream, (r4d_attn_splitkv_combine_vec_lse_kernel<HEAD_DIM, 4, 1, G8_D_JPB, 0, ROT>),
+                emit_rc = R4D_EMIT(stream, (r4d_attn_splitkv_combine_vec_lse_kernel<HEAD_DIM, 4, 1, G8_D_JPB, WIN, ROT>),
                                    dim3(blocks), dim3(32 * G8_D_JPB), 0, *a, splits, G8_D_TILE, lse_out);
             else
-                emit_rc = R4D_EMIT(stream, (r4d_attn_splitkv_combine_vec_lse_kernel<HEAD_DIM, 4, 0, G8_D_JPB, 0, ROT>),
+                emit_rc = R4D_EMIT(stream, (r4d_attn_splitkv_combine_vec_lse_kernel<HEAD_DIM, 4, 0, G8_D_JPB, WIN, ROT>),
                                    dim3(blocks), dim3(32 * G8_D_JPB), 0, *a, splits, G8_D_TILE, lse_out);
         } else {
             if (G8_D_OPT & 32)
-                emit_rc = R4D_EMIT(stream, (r4d_attn_splitkv_combine_lse_kernel<HEAD_DIM, 4, 1, 0, ROT>),
+                emit_rc = R4D_EMIT(stream, (r4d_attn_splitkv_combine_lse_kernel<HEAD_DIM, 4, 1, WIN, ROT>),
                                    dim3(jobs3), dim3(HEAD_DIM), splits * sizeof(float), *a, splits, G8_D_TILE, lse_out);
             else
-                emit_rc = R4D_EMIT(stream, (r4d_attn_splitkv_combine_lse_kernel<HEAD_DIM, 4, 0, 0, ROT>),
+                emit_rc = R4D_EMIT(stream, (r4d_attn_splitkv_combine_lse_kernel<HEAD_DIM, 4, 0, WIN, ROT>),
                                    dim3(jobs3), dim3(HEAD_DIM), splits * sizeof(float), *a, splits, G8_D_TILE, lse_out);
         }
     } else if (splits <= 64 && jobs3 >= G8_D_VECMIN) {
@@ -410,11 +435,11 @@ static int g8_decode_launch(const R4DArgs* a, RadStream stream,
                            dim3(32 * G8_D_JPB), 0, *a, splits, G8_D_TILE)
         /* The chained merge's template is <.., WIN, ROT>, the plain one's <.., WIN, SPAN, ROT>. */
         if (G8_D_OPT & 32) {
-            if (a->chain) G8_VEC(r4dchain_attn_splitkv_combine_vec, 1, 0, ROT);
-            else          G8_VEC(r4d_attn_splitkv_combine_vec_kernel, 1, 0, 0, ROT);
+            if (a->chain) G8_VEC(r4dchain_attn_splitkv_combine_vec, 1, WIN, ROT);
+            else          G8_VEC(r4d_attn_splitkv_combine_vec_kernel, 1, WIN, 0, ROT);
         } else {
-            if (a->chain) G8_VEC(r4dchain_attn_splitkv_combine_vec, 0, 0, ROT);
-            else          G8_VEC(r4d_attn_splitkv_combine_vec_kernel, 0, 0, 0, ROT);
+            if (a->chain) G8_VEC(r4dchain_attn_splitkv_combine_vec, 0, WIN, ROT);
+            else          G8_VEC(r4d_attn_splitkv_combine_vec_kernel, 0, WIN, 0, ROT);
         }
 #undef G8_VEC
     } else {
@@ -424,11 +449,11 @@ static int g8_decode_launch(const R4DArgs* a, RadStream stream,
         emit_rc = R4D_EMIT(stream, (K_<HEAD_DIM, 4, PF, ##__VA_ARGS__>), dim3(jobs3),          \
                            dim3(HEAD_DIM), splits * sizeof(float), *a, splits, G8_D_TILE)
         if (G8_D_OPT & 32) {
-            if (a->chain) G8_GEN(r4dchain_attn_splitkv_combine, 1, 0, ROT);
-            else          G8_GEN(r4d_attn_splitkv_combine_kernel, 1, 0, 0, ROT);
+            if (a->chain) G8_GEN(r4dchain_attn_splitkv_combine, 1, WIN, ROT);
+            else          G8_GEN(r4d_attn_splitkv_combine_kernel, 1, WIN, 0, ROT);
         } else {
-            if (a->chain) G8_GEN(r4dchain_attn_splitkv_combine, 0, 0, ROT);
-            else          G8_GEN(r4d_attn_splitkv_combine_kernel, 0, 0, 0, ROT);
+            if (a->chain) G8_GEN(r4dchain_attn_splitkv_combine, 0, WIN, ROT);
+            else          G8_GEN(r4d_attn_splitkv_combine_kernel, 0, WIN, 0, ROT);
         }
 #undef G8_GEN
     }
@@ -439,6 +464,33 @@ static int g8_decode_launch(const R4DArgs* a, RadStream stream,
 
 // ============================================================== the plugin ABI entry points
 
+#if R4D_ATTN_H256 || (R4D_ATTN_H128 && R4D_ATTN_H128_ROT)
+/* The split's f32 partials at declare, by the cache's token row (r4d_prefill_scratch). `one`: the
+ * rotated caches' launches always take the split form (g8_prefill_launch), so the region also
+ * holds one segment of every row of the band. */
+static int64_t g8_prefill_scratch_hd(const RadArgs* a, int head_dim, long long row, bool one = false) {
+    const long long win = r4d_geti_or(a, "window", 0);
+    int64_t need = (win > 0) ? 0 : r4d_prefill_scratch(a, head_dim, row, G8_P_BQ, G8_P_TILE);
+    if (one) {
+        R4DArgs r;
+        if (a->n_t > 0 && fill_paged_row(a, &r, head_dim, row) == RAD_OK) {
+            need = std::max<int64_t>(need, (int64_t)r4d_decode_scratch(&r, 1, 0));
+        } else {
+            const long long n_head   = r4d_geti_or(a, "n_head", 0);
+            const long long max_seqs = r4d_geti_or(a, "max_seqs", 0);
+            const long long band     = std::max(1LL, r4d_geti_or(a, "q_len", 1));
+            if (n_head > 0 && max_seqs > 0) {
+                /* Declare time: q_len is the band's upper bound on total step rows (r4d_prefill_scratch). */
+                need = std::max<int64_t>(need, (int64_t)band * n_head * (head_dim + 2) * 4);
+            } else if (n_head > 0) {
+                const long long nseq = std::max(1LL, r4d_geti_or(a, "num_seqs", 1));
+                need = std::max<int64_t>(need, (int64_t)band * nseq * n_head * (head_dim + 2) * 4);
+            }
+        }
+    }
+    return need;
+}
+#endif
 #if R4D_ATTN_H256
 /* The head_dim 256 prefill's KV split at this ratio's workgroup height (r4d_attn_prefill_split.h).
  * Test hooks (r4d_selftest), not plugin entries, named by ratio and page since gqa 6 exists at 16-
@@ -457,23 +509,8 @@ extern "C" int G8_HOOK(R4D_ATTN_GQA, G8_BLOCK_SIZE, _last_splits)(void) {
 #undef G8_HOOK
 #undef G8_HOOK_
 
-/* The split's f32 partials at declare, by the cache's token row (r4d_prefill_scratch). `one`: the
- * rotated caches' launches always take the split form (g8_prefill_launch), so the region also
- * holds one segment of every row of the band: 2048 rows of six heads, 12.7 MB. */
 static int64_t g8_prefill_scratch(const RadArgs* a, long long row, bool one = false) {
-    int64_t need = r4d_prefill_scratch(a, 256, row, G8_P_BQ, G8_P_TILE);
-    if (one) {
-        const long long n_head = r4d_geti_or(a, "n_head", 0);
-        const long long band   = std::max(1LL, r4d_geti_or(a, "q_len", 1));
-        if (n_head > 0) {
-            need = std::max<int64_t>(need, (int64_t)band * n_head * (256 + 2) * 4);
-        } else {
-            R4DArgs r;
-            if (fill_paged_row(a, &r, 256, row) == RAD_OK)
-                need = std::max<int64_t>(need, (int64_t)r4d_decode_scratch(&r, 1, 0));
-        }
-    }
-    return need;
+    return g8_prefill_scratch_hd(a, 256, row, one);
 }
 extern "C" int64_t GQ_SYM(r4d_rad_attn_prefill_h256_gqa, _scratch)(const RadArgs* a) {
     return g8_prefill_scratch(a, 512);
@@ -559,6 +596,7 @@ static int64_t g8_decode_scratch(const RadArgs* a, int head_dim, long long row =
         r.num_seqs   = (int)max_seqs;
         const long long q_hi = std::max(1LL, r4d_geti_or(a, "q_len", 1));
         r.max_ctx    = (int)r4d_geti_or(a, "max_ctx", 0);
+        r.window     = (int)r4d_geti_or(a, "window", 0);
         r.block_size = (int)r4d_geti_or(a, "block_size", 16);
         r.splits     = sp;
         if (r.max_ctx <= 0) return R4D_NO(RAD_E_INVAL);
@@ -724,6 +762,45 @@ extern "C" int GQ_SYM(r4d_rad_attn_decode_h128_gqa, _i8)(const RadArgs* a, RadSt
     if (rc != RAD_OK) return rc;
     return g8_decode_launch<128, 0, O_KVI8>(&r, stream);
 }
+#if R4D_ATTN_H128_ROT
+/* ---- the rotated int4 and int6 caches at head_dim 128: row bytes 132 (i4r) and 196 (i6r),
+ * serving full (window=0) and sliding (window>0 when R4D_ATTN_H128_ROT_WIN=1) layers. */
+#define G8_H128_ROT_ENTRIES(TAG, ROWB, XOPT)                                                   \
+extern "C" int64_t GQ_SYM(r4d_rad_attn_prefill_h128_gqa, _##TAG##_scratch)(const RadArgs* a) { \
+    return g8_prefill_scratch_hd(a, 128, ROWB, true);                                          \
+}                                                                                              \
+extern "C" int GQ_SYM(r4d_rad_attn_prefill_h128_gqa, _##TAG)(const RadArgs* a, RadStream s) { \
+    R4DArgs r;                                                                                 \
+    const int rc = fill_paged_row(a, &r, 128, ROWB);                                           \
+    if (rc != RAD_OK) return rc;                                                               \
+    r.i4r_rot = rad_kv_i4r_rot_mask();                                                         \
+    if (R4D_ATTN_H128_ROT_WIN && r.window > 0) {                                               \
+        r.splits = (a->scratch && a->scratch_bytes >= (int64_t)r4d_decode_scratch(&r, 1, 0))   \
+                 ? 1 : 0;                                                                      \
+    } else {                                                                                   \
+        r.splits = r4d_prefill_splits(a, &r, G8_P_BQ, G8_P_TILE);                              \
+        if (r.splits == 1 &&                                                                   \
+            !(a->scratch && a->scratch_bytes >= (int64_t)r4d_decode_scratch(&r, 1, 0)))        \
+            r.splits = 0;                                                                      \
+    }                                                                                          \
+    return g8_prefill_launch<128, G8_P_OPT_128 | (XOPT), 0, R4D_ATTN_H128_ROT_WIN>(            \
+        &r, (hipStream_t)s);                                                                   \
+}                                                                                              \
+extern "C" int64_t GQ_SYM(r4d_rad_attn_decode_h128_gqa, _##TAG##_scratch)(const RadArgs* a) {  \
+    return g8_decode_scratch(a, 128, ROWB);                                                    \
+}                                                                                              \
+extern "C" int GQ_SYM(r4d_rad_attn_decode_h128_gqa, _##TAG)(const RadArgs* a,                  \
+                                                            RadStream stream) {                \
+    R4DArgs r;                                                                                 \
+    const int rc = g8_decode_common(a, &r, 128, ROWB);                                         \
+    if (rc != RAD_OK) return rc;                                                               \
+    r.i4r_rot = rad_kv_i4r_rot_mask();                                                         \
+    return g8_decode_launch<128, 0, (XOPT), R4D_ATTN_H128_ROT_WIN>(&r, stream);                \
+}
+G8_H128_ROT_ENTRIES(i4r, 132, O_KVI4R)
+G8_H128_ROT_ENTRIES(i6r, 196, O_KVI6R)
+#undef G8_H128_ROT_ENTRIES
+#endif
 #endif
 
 #if R4D_ATTN_H256

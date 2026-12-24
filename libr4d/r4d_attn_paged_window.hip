@@ -218,9 +218,10 @@ __device__ __forceinline__ float f16_at(const unsigned char* p) {
 }
 
 /* Four contiguous elements of a rotated i4r (BITS=4) or i6r (BITS=6) slot row in LDS, at
- * d = c * 128 + lane * 4 .. + 3. Uses strictly 4-byte aligned uint32_t loads (NEVER uint2!).
- * Returns unscaled midrise levels (code + 0.5f); caller multiplies by scale (guarding scale == 0). */
-template <int HD, int BITS>
+ * d = c * 128 + lane * 4 .. + 3. Uses strictly 4-byte aligned uint32_t loads (NEVER uint2!) and
+ * branchless RDNA4 signed bit-field extraction (v_bfe_i32). When ADD_HALF is false, returns the
+ * raw integer codes (float)code so the caller can fold the midrise +0.5f bias once per row. */
+template <int HD, int BITS, bool ADD_HALF = true>
 __device__ __forceinline__ void lds4_kvr(const unsigned char* row, int half, int c, int lane,
                                          float (&f)[4]) {
     const int lo_byte = half * (HD / 2) + c * 64 + lane * 2;
@@ -230,19 +231,19 @@ __device__ __forceinline__ void lds4_kvr(const unsigned char* row, int half, int
         const uint32_t hb = *(const uint32_t*)(row + HD + half * (HD / 4) +
                                                4 * (c * 8 + (lane >> 2)));
         const uint32_t hq = hb >> (((lane & 1) << 4) | ((lane & 2) << 1));
-        const uint32_t hi[4] = { (hq >> 0) & 3u, (hq >> 2) & 3u, (hq >> 8) & 3u, (hq >> 10) & 3u };
+        constexpr int kHiOff[4] = { 0, 2, 8, 10 };
 #pragma unroll
         for (int e = 0; e < 4; ++e) {
-            const uint32_t u = ((lo16 >> (4 * e)) & 15u) | (hi[e] << 4);
-            const int code = (u >= 32u) ? ((int)u - 64) : (int)u;
-            f[e] = (float)code + 0.5f;
+            const int hi_s = ((int)(hq << (30 - kHiOff[e]))) >> 30;
+            const uint32_t lo_u = (lo16 >> (4 * e)) & 15u;
+            const int code = (int)(((uint32_t)hi_s << 4) | lo_u);
+            f[e] = ADD_HALF ? ((float)code + 0.5f) : (float)code;
         }
     } else {
 #pragma unroll
         for (int e = 0; e < 4; ++e) {
-            const uint32_t nib = (lo16 >> (4 * e)) & 15u;
-            const int code = (nib >= 8u) ? ((int)nib - 16) : (int)nib;
-            f[e] = (float)code + 0.5f;
+            const int code = ((int)(lo16 << (28 - 4 * e))) >> 28;
+            f[e] = ADD_HALF ? ((float)code + 0.5f) : (float)code;
         }
     }
 }
@@ -457,6 +458,8 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
 
     /* ---- this wave's query rows: row r is position r / GQA, head kh * GQA + r % GQA */
     float qf[RW][NC][EL], o[RW][NC][EL], m[RW], l[RW];
+    float q_half_sum[KV8 >= 3 ? RW : 1] = {};
+    float pv_bias[KV8 >= 3 ? RW : 1] = {};
     int pos[RW];
     bool val[RW];
     /* TREE: each row's ancestors inside the block (a bit per row of the block, itself included),
@@ -510,10 +513,18 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
         if constexpr (KV8 >= 3 && EL == 4) {
             r4d_i4r::fwd_chunked4<HD>(qf[i], lane, A.wht_norm, A.rot_mask & 1);
         }
+        float qsum = 0.0f;
 #pragma unroll
         for (int c = 0; c < NC; ++c)
 #pragma unroll
-            for (int e = 0; e < EL; ++e) qf[i][c][e] *= qs;
+            for (int e = 0; e < EL; ++e) {
+                qf[i][c][e] *= qs;
+                if constexpr (KV8 >= 3) qsum += qf[i][c][e];
+            }
+        if constexpr (KV8 >= 3) {
+            q_half_sum[i] = 0.5f * qsum;
+            pv_bias[i] = 0.0f;
+        }
     }
 
     /* ---- the key tiles, prefetched one ahead through registers */
@@ -565,6 +576,116 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
         const int kk = k0 + jl;
         const bool kok = (jl < 16 ? ok0 : ok1) && kk >= lo && kk < hi;
 
+        if constexpr (KV8 >= 3 && RW > 1 && RW * BK <= 64) {
+            /* Invert K and V loops (j outer, i inner) so each key's scale and bit-packed codes
+             * are loaded and unpacked ONCE across all RW query rows (2x fewer LDS loads & VALU
+             * decodes on Gemma 4 h512, keeping sc[RW][BK] <= 32 floats with zero spills). */
+            float sc[RW][BK];
+#pragma unroll
+            for (int i = 0; i < RW; ++i)
+#pragma unroll
+                for (int j = 0; j < BK; ++j) sc[i][j] = 0.0f;
+#pragma unroll
+            for (int j = 0; j < BK; ++j) {
+                const unsigned char* row = sb + j * KEY_BYTES;
+                const float ks_raw = kvr_scale<HD, KVR_BITS>(row, 0);
+                const float ks = isfinite(ks_raw) ? ks_raw : 0.0f;
+                if (ks != 0.0f) {
+                    float acc[RW] = {};
+#pragma unroll
+                    for (int i = 0; i < RW; ++i)
+                        if (val[i]) acc[i] = q_half_sum[i];
+#pragma unroll
+                    for (int c = 0; c < NC; ++c) {
+                        float k[4];
+                        lds4_kvr<HD, KVR_BITS, false>(row, 0, c, lane, k);
+#pragma unroll
+                        for (int i = 0; i < RW; ++i) {
+                            if (!val[i]) continue;
+#pragma unroll
+                            for (int e = 0; e < 4; ++e)
+                                acc[i] = __builtin_fmaf(qf[i][c][e], k[e], acc[i]);
+                        }
+                    }
+#pragma unroll
+                    for (int i = 0; i < RW; ++i)
+                        if (val[i]) sc[i][j] = acc[i] * ks;
+                }
+            }
+            float p_row[RW];
+#pragma unroll
+            for (int i = 0; i < RW; ++i) p_row[i] = 0.0f;
+            auto sm_step = [&](auto ic) __attribute__((always_inline)) {
+                constexpr int i = decltype(ic)::value;
+                if (!val[i]) return;
+                if constexpr (BK == 32) {
+                    reduce_scatter<16, BK>(sc[i], lane);
+                } else {
+#pragma unroll
+                    for (int j = 0; j < BK; ++j) sc[i][j] += shfl_xor(sc[i][j], 16);
+                    reduce_scatter<8, BK>(sc[i], lane);
+                }
+                const int pq = pos[i];
+                bool vis = kok && (causal ? kk <= (A.shared_window ? tbase : pq) : true);
+                if constexpr (TREE)
+                    if (tr[i] && vis && kk >= tbase) vis = ((tm[i] >> (kk - tbase)) & 1ull) != 0;
+                const int wpq = A.shared_window ? tbase : (TREE ? wq[i] : pq);
+                if (A.shared_window)
+                    vis = vis && (wpq - kk < window);
+                else if (window > 0)
+                    vis = vis && (wpq - kk < window) && (causal || A.ahead || kk - wpq < window);
+                const float sv = vis ? sc[i][0] : -__builtin_inff();
+                const float mn = __builtin_fmaxf(m[i], wave_max(sv));
+                if (mn == -__builtin_inff()) return;
+                const float corr = ex2(m[i] - mn);
+                const float p = vis ? ex2(sv - mn) : 0.0f;
+                l[i] = l[i] * corr + wave_sum((BK == 16 && lane >= 16) ? 0.0f : p);
+#pragma unroll
+                for (int c = 0; c < NC; ++c)
+#pragma unroll
+                    for (int e = 0; e < EL; ++e) o[i][c][e] *= corr;
+                pv_bias[i] *= corr;
+                p_row[i] = p;
+                m[i] = mn;
+            };
+            StaticFor<0, RW>::run(sm_step);
+#pragma unroll
+            for (int j = 0; j < BK; ++j) {
+                float pj[RW];
+                bool any_p = false;
+#pragma unroll
+                for (int i = 0; i < RW; ++i) {
+                    pj[i] = readlane(p_row[i], j);
+                    any_p = any_p || (pj[i] != 0.0f);
+                }
+                if (any_p) {
+                    const unsigned char* row = sb + j * KEY_BYTES;
+                    const float vs_raw = kvr_scale<HD, KVR_BITS>(row, 1);
+                    const float vs = isfinite(vs_raw) ? vs_raw : 0.0f;
+                    if (vs != 0.0f) {
+                        float pv[RW] = {};
+#pragma unroll
+                        for (int i = 0; i < RW; ++i) {
+                            if (!val[i]) continue;
+                            pv[i] = pj[i] * vs;
+                            pv_bias[i] = __builtin_fmaf(0.5f, pv[i], pv_bias[i]);
+                        }
+#pragma unroll
+                        for (int c = 0; c < NC; ++c) {
+                            float v[4];
+                            lds4_kvr<HD, KVR_BITS, false>(row, 1, c, lane, v);
+#pragma unroll
+                            for (int i = 0; i < RW; ++i) {
+                                if (!val[i]) continue;
+#pragma unroll
+                                for (int e = 0; e < 4; ++e)
+                                    o[i][c][e] = __builtin_fmaf(pv[i], v[e], o[i][c][e]);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
         auto row_step = [&](auto ic) __attribute__((always_inline)) {
             constexpr int i = decltype(ic)::value;
             if (!val[i]) return;                     /* uniform: one row, all lanes */
@@ -574,12 +695,14 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
                 const unsigned char* row = sb + j * KEY_BYTES;
                 float acc = 0.0f;
                 if constexpr (KV8 >= 3) {
-                    const float ks = kvr_scale<HD, KVR_BITS>(row, 0);
-                    if (ks != 0.0f && isfinite(ks)) {
+                    const float ks_raw = kvr_scale<HD, KVR_BITS>(row, 0);
+                    const float ks = isfinite(ks_raw) ? ks_raw : 0.0f;
+                    if (ks != 0.0f) {
+                        acc = q_half_sum[i];
 #pragma unroll
                         for (int c = 0; c < NC; ++c) {
                             float k[4];
-                            lds4_kvr<HD, KVR_BITS>(row, 0, c, lane, k);
+                            lds4_kvr<HD, KVR_BITS, false>(row, 0, c, lane, k);
 #pragma unroll
                             for (int e = 0; e < 4; ++e) acc = __builtin_fmaf(qf[i][c][e], k[e], acc);
                         }
@@ -624,19 +747,22 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
             for (int c = 0; c < NC; ++c)
 #pragma unroll
                 for (int e = 0; e < EL; ++e) o[i][c][e] *= corr;
+            if constexpr (KV8 >= 3) pv_bias[i] *= corr;
 #pragma unroll
             for (int j = 0; j < BK; ++j) {
                 const float pj = readlane(p, j);     /* uniform; a masked key's V is never read */
                 if (pj != 0.0f) {
                     const unsigned char* row = sb + j * KEY_BYTES;
                     if constexpr (KV8 >= 3) {
-                        const float vs = kvr_scale<HD, KVR_BITS>(row, 1);
-                        if (vs != 0.0f && isfinite(vs)) {
+                        const float vs_raw = kvr_scale<HD, KVR_BITS>(row, 1);
+                        const float vs = isfinite(vs_raw) ? vs_raw : 0.0f;
+                        if (vs != 0.0f) {
                             const float pv = pj * vs;
+                            pv_bias[i] = __builtin_fmaf(0.5f, pv, pv_bias[i]);
 #pragma unroll
                             for (int c = 0; c < NC; ++c) {
                                 float v[4];
-                                lds4_kvr<HD, KVR_BITS>(row, 1, c, lane, v);
+                                lds4_kvr<HD, KVR_BITS, false>(row, 1, c, lane, v);
 #pragma unroll
                                 for (int e = 0; e < 4; ++e)
                                     o[i][c][e] = __builtin_fmaf(pv, v[e], o[i][c][e]);
@@ -659,6 +785,21 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
             m[i] = mn;
         };
         StaticFor<0, RW>::run(row_step);
+        }
+    }
+
+    if constexpr (KV8 >= 3) {
+#pragma unroll
+        for (int i = 0; i < RW; ++i) {
+            if (!val[i]) continue;
+            const float pb = pv_bias[i];
+            if (pb != 0.0f) {
+#pragma unroll
+                for (int c = 0; c < NC; ++c)
+#pragma unroll
+                    for (int e = 0; e < EL; ++e) o[i][c][e] += pb;
+            }
+        }
     }
 
     /* ---- out: normalised bf16 rows, or this split's partials */
@@ -1037,76 +1178,127 @@ void attn_wmma_kernel(AttnArgs A) {
             const bool k_nz = keep && (ksc != 0.0f) && isfinite(ksc);
             const bool v_nz = keep && (vsc != 0.0f) && isfinite(vsc);
 
-            auto decode_elem = [&](const uint32_t* lo_arr, uint32_t hi_w, int j) -> float {
-                uint32_t nib;
-                if constexpr (VPL == 16)
-                    nib = (j < 8) ? ((lo_arr[0] >> (4 * j)) & 15u)
-                                  : ((lo_arr[1] >> (4 * (j - 8))) & 15u);
-                else
-                    nib = (lo_arr[0] >> (4 * j)) & 15u;
+            typedef _Float16 h2_t __attribute__((ext_vector_type(2)));
+            /* Packed 8-element f16 midrise decode (same v_perm_b32 + v_pk_add_f16 trick as
+             * r4d_dt16.h, unit scale: c + 0.5 for c in [-32, 31] is 100% exact in f16 and bf16). */
+            auto decode8_h2 = [](uint32_t lo, uint32_t hb, int half, h2_t (&out)[4]) __attribute__((always_inline)) {
+                uint32_t ev, od;
+                h2_t bias;
+                if constexpr (KVR_BITS == 6) {
+                    ev = ((lo & 0x0F0F0F0Fu) | ((half ? hb : hb << 4) & 0x30303030u)) ^ 0x20202020u;
+                    od = (((lo >> 4) & 0x0F0F0F0Fu) | ((half ? hb >> 2 : hb << 2) & 0x30303030u)) ^ 0x20202020u;
+                    bias = { (_Float16)544.0f, (_Float16)544.0f };
+                } else {
+                    const uint32_t u = lo ^ 0x88888888u;
+                    ev = u & 0x0F0F0F0Fu;
+                    od = (u >> 4) & 0x0F0F0F0Fu;
+                    bias = { (_Float16)520.0f, (_Float16)520.0f };
+                }
+#pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    const uint32_t sel = (uint32_t)b | 0x0c00u | ((uint32_t)(4 + b) << 16) | 0x0c000000u;
+                    const uint32_t x = (__builtin_amdgcn_perm(od, ev, sel) << 1) | 0x60016001u;
+                    out[b] = __builtin_bit_cast(h2_t, x) - bias;
+                }
+            };
+            auto decode4_f32 = [&](uint32_t lo16, uint32_t hi_w, int j) -> float {
+                const uint32_t nib = (lo16 >> (4 * j)) & 15u;
                 if constexpr (KVR_BITS == 6) {
                     const int dc = (kl * VPL + j) & 15;
                     const uint32_t u = nib | (((hi_w >> r4d_i4r::hi_bit(dc)) & 3u) << 4);
-                    const int code = (u >= 32u) ? ((int)u - 64) : (int)u;
+                    const int code = ((int)(u << 26)) >> 26;
                     return (float)code + 0.5f;
                 } else {
-                    const int code = (nib >= 8u) ? ((int)nib - 16) : (int)nib;
+                    const int code = ((int)(lo16 << (28 - 4 * j))) >> 28;
                     return (float)code + 0.5f;
                 }
             };
 
-            uint32_t* kdst = (uint32_t*)(kb + w * KS + kl * VPL * 2);
             if (k_nz) {
-                uint32_t lo_arr[VPL == 16 ? 2 : 1];
-                if constexpr (VPL == 16) {
-                    lo_arr[0] = *(const uint32_t*)(row + kl * 8);
-                    lo_arr[1] = *(const uint32_t*)(row + kl * 8 + 4);
-                } else if constexpr (VPL == 8) {
-                    lo_arr[0] = *(const uint32_t*)(row + kl * 4);
-                } else {
-                    const uint32_t kt0 = *(const uint32_t*)(row + (kl & ~1) * 2);
-                    lo_arr[0] = (kl & 1) ? (kt0 >> 16) : (kt0 & 0xffffu);
-                }
+                uint32_t* kdst = (uint32_t*)(kb + w * KS + kl * VPL * 2);
                 uint32_t hi_w = 0u;
                 if constexpr (KVR_BITS == 6) {
                     const int chunk = (kl * VPL) >> 4;
                     hi_w = *(const uint32_t*)(row + HD + 4 * chunk);
                 }
+                if constexpr (VPL == 16) {
+                    h2_t h[4];
+                    decode8_h2(*(const uint32_t*)(row + kl * 8), hi_w, 0, h);
 #pragma unroll
-                for (int p2 = 0; p2 < VPL / 2; ++p2) {
-                    const float a = decode_elem(lo_arr, hi_w, 2 * p2);
-                    const float b = decode_elem(lo_arr, hi_w, 2 * p2 + 1);
-                    /* c + 0.5f for c in [-32, 31] has <= 7 sig bits -> 100% exact in BF16! */
-                    kdst[p2] = (__float_as_uint(a) >> 16) | (__float_as_uint(b) & 0xffff0000u);
+                    for (int b = 0; b < 4; ++b)
+                        kdst[b] = (__float_as_uint((float)h[b][0]) >> 16) |
+                                  (__float_as_uint((float)h[b][1]) & 0xffff0000u);
+                    decode8_h2(*(const uint32_t*)(row + kl * 8 + 4), hi_w, 1, h);
+#pragma unroll
+                    for (int b = 0; b < 4; ++b)
+                        kdst[4 + b] = (__float_as_uint((float)h[b][0]) >> 16) |
+                                      (__float_as_uint((float)h[b][1]) & 0xffff0000u);
+                } else if constexpr (VPL == 8) {
+                    h2_t h0[4];
+                    decode8_h2(*(const uint32_t*)(row + kl * 4), hi_w, kl & 1, h0);
+#pragma unroll
+                    for (int b = 0; b < 4; ++b)
+                        kdst[b] = (__float_as_uint((float)h0[b][0]) >> 16) |
+                                  (__float_as_uint((float)h0[b][1]) & 0xffff0000u);
+                } else {
+                    static_assert(VPL == 4, "expected HD in {128, 256, 512}");
+                    const uint32_t kt0 = *(const uint32_t*)(row + (kl & ~1) * 2);
+                    const uint32_t lo16 = (kl & 1) ? (kt0 >> 16) : (kt0 & 0xffffu);
+#pragma unroll
+                    for (int p2 = 0; p2 < 2; ++p2) {
+                        const float a = decode4_f32(lo16, hi_w, 2 * p2);
+                        const float b = decode4_f32(lo16, hi_w, 2 * p2 + 1);
+                        kdst[p2] = (__float_as_uint(a) >> 16) | (__float_as_uint(b) & 0xffff0000u);
+                    }
                 }
             } else {
+                uint32_t* kdst = (uint32_t*)(kb + w * KS + kl * VPL * 2);
 #pragma unroll
                 for (int p2 = 0; p2 < VPL / 2; ++p2) kdst[p2] = 0u;
             }
 
             if (v_nz) {
                 const unsigned char* vlo = row + HD / 2;
-                uint32_t lo_arr[VPL == 16 ? 2 : 1];
-                if constexpr (VPL == 16) {
-                    lo_arr[0] = *(const uint32_t*)(vlo + kl * 8);
-                    lo_arr[1] = *(const uint32_t*)(vlo + kl * 8 + 4);
-                } else if constexpr (VPL == 8) {
-                    lo_arr[0] = *(const uint32_t*)(vlo + kl * 4);
-                } else {
-                    const uint32_t vt0 = *(const uint32_t*)(vlo + (kl & ~1) * 2);
-                    lo_arr[0] = (kl & 1) ? (vt0 >> 16) : (vt0 & 0xffffu);
-                }
                 uint32_t hi_w = 0u;
                 if constexpr (KVR_BITS == 6) {
                     const int chunk = (kl * VPL) >> 4;
                     hi_w = *(const uint32_t*)(row + HD + HD / 4 + 4 * chunk);
                 }
+                if constexpr (VPL == 16) {
+                    h2_t h[4];
+                    decode8_h2(*(const uint32_t*)(vlo + kl * 8), hi_w, 0, h);
 #pragma unroll
-                for (int j = 0; j < VPL; ++j) {
-                    const float vval = decode_elem(lo_arr, hi_w, j);
-                    /* Exact FP16 via f16x2_exact (v_cvt_pkrtz on gfx12). */
-                    const uint16_t h16 = (uint16_t)(f16x2_exact(vval, 0.0f) & 0xffffu);
-                    *(uint16_t*)(vb + (kl * VPL + j) * VS + w * 2) = h16;
+                    for (int b = 0; b < 4; ++b) {
+                        const uint32_t u0 = __builtin_bit_cast(uint32_t, h[b]);
+                        *(uint16_t*)(vb + (kl * 16 + 2 * b) * VS + w * 2)     = (uint16_t)(u0 & 0xffffu);
+                        *(uint16_t*)(vb + (kl * 16 + 2 * b + 1) * VS + w * 2) = (uint16_t)(u0 >> 16);
+                    }
+                    decode8_h2(*(const uint32_t*)(vlo + kl * 8 + 4), hi_w, 1, h);
+#pragma unroll
+                    for (int b = 0; b < 4; ++b) {
+                        const uint32_t u1 = __builtin_bit_cast(uint32_t, h[b]);
+                        *(uint16_t*)(vb + (kl * 16 + 8 + 2 * b) * VS + w * 2)     = (uint16_t)(u1 & 0xffffu);
+                        *(uint16_t*)(vb + (kl * 16 + 8 + 2 * b + 1) * VS + w * 2) = (uint16_t)(u1 >> 16);
+                    }
+                } else if constexpr (VPL == 8) {
+                    h2_t h0[4];
+                    decode8_h2(*(const uint32_t*)(vlo + kl * 4), hi_w, kl & 1, h0);
+#pragma unroll
+                    for (int b = 0; b < 4; ++b) {
+                        const uint32_t u0 = __builtin_bit_cast(uint32_t, h0[b]);
+                        *(uint16_t*)(vb + (kl * 8 + 2 * b) * VS + w * 2)     = (uint16_t)(u0 & 0xffffu);
+                        *(uint16_t*)(vb + (kl * 8 + 2 * b + 1) * VS + w * 2) = (uint16_t)(u0 >> 16);
+                    }
+                } else {
+                    static_assert(VPL == 4, "expected HD in {128, 256, 512}");
+                    const uint32_t vt0 = *(const uint32_t*)(vlo + (kl & ~1) * 2);
+                    const uint32_t lo16 = (kl & 1) ? (vt0 >> 16) : (vt0 & 0xffffu);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float vval = decode4_f32(lo16, hi_w, j);
+                        const uint16_t h16 = (uint16_t)(f16x2_exact(vval, 0.0f) & 0xffffu);
+                        *(uint16_t*)(vb + (kl * 4 + j) * VS + w * 2) = h16;
+                    }
                 }
             } else {
 #pragma unroll

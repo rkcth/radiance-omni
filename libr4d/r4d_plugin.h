@@ -143,10 +143,18 @@ int64_t r4d_rad_attn_decode_h128_scratch(const RadArgs*);
  * windowed prefill (the gqa6 leg's r4d_attn_prefill_kernel with WIN on). */
 int     r4d_rad_attn_prefill_h256_gqa2_i8  (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_prefill_h256_gqa2_i8_scratch(const RadArgs*);
+int     r4d_rad_attn_prefill_h256_gqa2_i4r (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_prefill_h256_gqa2_i4r_scratch(const RadArgs*);
+int     r4d_rad_attn_prefill_h256_gqa2_i6r (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_prefill_h256_gqa2_i6r_scratch(const RadArgs*);
 int     r4d_rad_attn_prefill_h256_gqa2_bf16 (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_prefill_h256_gqa2_scratch(const RadArgs*);
 int     r4d_rad_attn_decode_h256_gqa2_i8   (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h256_gqa2_i8_scratch(const RadArgs*);
+int     r4d_rad_attn_decode_h256_gqa2_i4r  (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_decode_h256_gqa2_i4r_scratch(const RadArgs*);
+int     r4d_rad_attn_decode_h256_gqa2_i6r  (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_decode_h256_gqa2_i6r_scratch(const RadArgs*);
 int     r4d_rad_attn_decode_h256_gqa2_bf16  (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h256_gqa2_scratch(const RadArgs*);
 /* Plain MHA at head_dim 256 (r4d_attn_paged_h256_gqa1.hip): 1 query per KV head, paged block
@@ -176,6 +184,10 @@ int     r4d_rad_attn_prefill_h128_gqa10w_bf16(const RadArgs*, RadStream);
  * head_dim 128 at gqa 8 as the gqa-4 kernel with two query groups a kv head (R4DArgs::kv_rep). */
 int     r4d_rad_attn_qrow_decode_h256_gqa2_i8   (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_qrow_decode_h256_gqa2_i8_scratch(const RadArgs*);
+int     r4d_rad_attn_qrow_decode_h256_gqa2_i4r  (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_qrow_decode_h256_gqa2_i4r_scratch(const RadArgs*);
+int     r4d_rad_attn_qrow_decode_h256_gqa2_i6r  (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_qrow_decode_h256_gqa2_i6r_scratch(const RadArgs*);
 int     r4d_rad_attn_qrow_decode_h256_gqa2_bf16  (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_qrow_decode_h256_gqa2_scratch(const RadArgs*);
 int     r4d_rad_attn_qrow_h128_gqa8_i8   (const RadArgs*, RadStream);
@@ -243,6 +255,8 @@ R4D_ATTN_ANCHOR_DECL(512, 8)
 /* attn_paged_qrow_tree (docs/OPS.md): the h256/gqa2 split-KV decode and the windowed kernels with a
  * tree verify's mask from operand 8, `spec_parent`. */
 int     r4d_rad_attn_qrow_tree_decode_h256_gqa2_i8 (const RadArgs*, RadStream);
+int     r4d_rad_attn_qrow_tree_decode_h256_gqa2_i4r(const RadArgs*, RadStream);
+int     r4d_rad_attn_qrow_tree_decode_h256_gqa2_i6r(const RadArgs*, RadStream);
 int     r4d_rad_attn_qrow_tree_decode_h256_gqa2_bf16(const RadArgs*, RadStream);
 #define R4D_WIN_TREE_DECL(HD, G)                                                                  \
     int r4d_rad_attn_window_tree_h##HD##_gqa##G##_bf16(const RadArgs*, RadStream);                \
@@ -380,10 +394,18 @@ int64_t r4d_rad_attn_decode_h128_gqa2_scratch(const RadArgs*);
  * (r4d_attn_paged_h128_gqa16.hip). */
 int     r4d_rad_attn_prefill_h128_gqa16_i8 (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_prefill_h128_gqa16_i8_scratch(const RadArgs*);
+int     r4d_rad_attn_prefill_h128_gqa16_i4r(const RadArgs*, RadStream);
+int64_t r4d_rad_attn_prefill_h128_gqa16_i4r_scratch(const RadArgs*);
+int     r4d_rad_attn_prefill_h128_gqa16_i6r(const RadArgs*, RadStream);
+int64_t r4d_rad_attn_prefill_h128_gqa16_i6r_scratch(const RadArgs*);
 int     r4d_rad_attn_prefill_h128_gqa16_bf16(const RadArgs*, RadStream);
 int64_t r4d_rad_attn_prefill_h128_gqa16_scratch(const RadArgs*);
 int     r4d_rad_attn_decode_h128_gqa16_i8 (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h128_gqa16_i8_scratch(const RadArgs*);
+int     r4d_rad_attn_decode_h128_gqa16_i4r(const RadArgs*, RadStream);
+int64_t r4d_rad_attn_decode_h128_gqa16_i4r_scratch(const RadArgs*);
+int     r4d_rad_attn_decode_h128_gqa16_i6r(const RadArgs*, RadStream);
+int64_t r4d_rad_attn_decode_h128_gqa16_i6r_scratch(const RadArgs*);
 int     r4d_rad_attn_decode_h128_gqa16_bf16 (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h128_gqa16_scratch(const RadArgs*);
 /* Twelve queries per KV head, head_dim 256 only: Qwen3.8-Flash-Next's QSA layers. Same body,
