@@ -99,6 +99,7 @@ struct Ml5Mtp {
                rad_op_declared(b, "mtp_ar_join_dual_norm_had_quant_i8g");
     }
     bool dh_mapped = false;
+    bool dh_ids_mapped = false;
     bool map_dh(RadBuilder* b) {
         if (dh_mapped) return true;
         if (!w.lm_ckpt || !*w.lm_ckpt) return false;
@@ -107,18 +108,93 @@ struct Ml5Mtp {
         dh_mapped = true;
         return true;
     }
-    bool can_fuse_ar_head(RadBuilder* b) {
-        if (!want_mtp_fuse() || !want_mtp_ar_fuse() ||
-            g.world != 2 || E != 3072 || g.max_seqs > 64 || !w.sout ||
-            !rad_op_declared(b, "mtp_ar_add2_rmsnorm_quant_i8") ||
-            !map_dh(b))
-            return false;
+    /* Detect whether the 2-bit MTP draft head can be used (full-vocab U2, or shortlisted /
+     * permuted U2 paired with `mtp.draft_vocab.ids` when `draft_ids_remap` is available). Shared
+     * by can_fuse_ar_head() and declare_head() so both always agree on whether q2 is active. */
+    bool detect_q2_head(RadBuilder* b, int64_t* out_shortlist = nullptr, bool warn = false) {
+        if (out_shortlist) *out_shortlist = 0;
+        if (!map_dh(b)) return false;
         const char* dhn = nm.f("draft_head.weight");
         RadEncoding e{};
         int64_t dh_shape[RAD_MAX_RANK] = {};
         uint32_t dh_rank = 0;
-        return rad_weight_encoding(b, dhn, &e, dh_shape, &dh_rank) == RAD_OK &&
-               e.n_planes > 0 && e.plane[0].dtype == RAD_U2;
+        if (rad_weight_encoding(b, dhn, &e, dh_shape, &dh_rank) != RAD_OK ||
+            e.n_planes == 0 || e.plane[0].dtype != RAD_U2)
+            return false;
+        if (dh_rank != 0 && (dh_rank != 2 || dh_shape[0] <= 0 || dh_shape[1] != E)) {
+            if (warn) {
+                std::fprintf(stderr, "radiance: nemochonk_ktq: MTP draft_head has unexpected "
+                                     "rank/shape (rank=%u, [%lld, %lld], need [*, %lld]); falling "
+                                     "back to trunk lm_head\n",
+                             dh_rank, (long long)dh_shape[0], (long long)dh_shape[1], (long long)E);
+            }
+            return false;
+        }
+        const char* idn = nm.f("draft_vocab.ids");
+        if (!dh_ids_mapped) {
+            if (map_copy(b, idn, idn) >= 0) dh_ids_mapped = true;
+        }
+        if (dh_ids_mapped) {
+            RadEncoding eid{};
+            int64_t id_shape[RAD_MAX_RANK] = {};
+            uint32_t id_rank = 0;
+            const int id_st = rad_weight_encoding(b, idn, &eid, id_shape, &id_rank);
+            if (id_st == RAD_OK) {
+                const bool ids_valid =
+                    eid.n_planes > 0 && eid.plane[0].dtype == RAD_I32 &&
+                    id_rank == 1 && id_shape[0] > 0 && id_shape[0] <= g.n_vocab_all &&
+                    dh_rank == 2 && dh_shape[0] == id_shape[0] && dh_shape[1] == E;
+                if (!ids_valid) {
+                    if (warn) {
+                        const uint32_t id_dt = eid.n_planes > 0 ? eid.plane[0].dtype : 0u;
+                        std::fprintf(stderr, "radiance: nemochonk_ktq: MTP draft_vocab.ids has "
+                                             "invalid dtype/shape (dtype=%s, rank=%u, len=%lld vs "
+                                             "draft_head [%lld, %lld]); falling back to trunk "
+                                             "lm_head\n",
+                                     rad_dtype_name(id_dt), id_rank, (long long)id_shape[0],
+                                     (long long)dh_shape[0], (long long)dh_shape[1]);
+                    }
+                    return false;
+                }
+                if (!rad_op_declared(b, "draft_ids_remap")) {
+                    if (warn) {
+                        std::fprintf(stderr, "radiance: nemochonk_ktq: remapped MTP draft head "
+                                             "(%lld rows) requires draft_ids_remap; falling back "
+                                             "to trunk lm_head\n",
+                                     (long long)id_shape[0]);
+                    }
+                    return false;
+                }
+                if (out_shortlist) *out_shortlist = id_shape[0];
+                return true;
+            }
+            if (id_st != RAD_E_NOTFOUND) {
+                if (warn) {
+                    std::fprintf(stderr, "radiance: nemochonk_ktq: failed to query MTP "
+                                         "draft_vocab.ids metadata (%s); falling back to trunk "
+                                         "lm_head\n",
+                                 rad_strerror(id_st));
+                }
+                return false;
+            }
+        }
+        if (dh_rank != 0 && dh_shape[0] != g.n_vocab_all) {
+            if (warn) {
+                std::fprintf(stderr, "radiance: nemochonk_ktq: MTP draft_head rows (%lld) != "
+                                     "vocab (%lld) without matching draft_vocab.ids; falling back "
+                                     "to trunk lm_head\n",
+                             (long long)dh_shape[0], (long long)g.n_vocab_all);
+            }
+            return false;
+        }
+        return true;
+    }
+    bool can_fuse_ar_head(RadBuilder* b) {
+        if (!want_mtp_fuse() || !want_mtp_ar_fuse() ||
+            g.world != 2 || E != 3072 || g.max_seqs > 64 || !w.sout ||
+            !rad_op_declared(b, "mtp_ar_add2_rmsnorm_quant_i8"))
+            return false;
+        return detect_q2_head(b);
     }
     rad_op op_add_norm = 0, op_final = 0, op_norm = 0, op_head = 0;
     rad_op op_ids_remap = 0, op_dtopk = 0, op_dgather = 0, op_dmerge = 0;
@@ -398,34 +474,13 @@ struct Ml5Mtp {
         /* Detect optional 2-bit MTP draft head (`mtp.draft_head.weight`, RAD_U2 + F16 scale +
          * U8 zero per 128). Supports both full-vocab (n_vocab_all rows) and optional baked-in
          * frequency shortlist (`mtp.draft_vocab.ids` I32 [N_short] + `mtp.draft_head.weight`
-         * [N_short, E]), remapped via `draft_ids_remap` before exact `logit_rerank_i8`. */
+         * [N_short, E]), remapped via `draft_ids_remap` before exact `logit_rerank_i8` (falling
+         * back to trunk lm_head if `draft_ids_remap` is not loaded). */
         q2 = false;
         shortlist_rows = 0;
         w_draft_ids = 0;
         op_ids_remap = 0;
-        if (map_dh(b)) {
-            const char* dhn = nm.f("draft_head.weight");
-            {
-                RadEncoding e{};
-                int64_t dh_shape[RAD_MAX_RANK] = {};
-                uint32_t dh_rank = 0;
-                if (rad_weight_encoding(b, dhn, &e, dh_shape, &dh_rank) == RAD_OK &&
-                    e.n_planes > 0 && e.plane[0].dtype == RAD_U2) {
-                    q2 = true;
-                    const char* idn = nm.f("draft_vocab.ids");
-                    if (map_copy(b, idn, idn) >= 0) {
-                        RadEncoding eid{};
-                        int64_t id_shape[RAD_MAX_RANK] = {};
-                        uint32_t id_rank = 0;
-                        if (rad_weight_encoding(b, idn, &eid, id_shape, &id_rank) == RAD_OK &&
-                            id_rank == 1 && id_shape[0] > 0 && id_shape[0] < g.n_vocab_all &&
-                            dh_rank == 2 && dh_shape[0] == id_shape[0]) {
-                            shortlist_rows = id_shape[0];
-                        }
-                    }
-                }
-            }
-        }
+        q2 = detect_q2_head(b, &shortlist_rows, /*warn=*/true);
 
         if (q2) {
             const int64_t total_rows = shortlist_rows > 0 ? shortlist_rows : g.n_vocab_all;
@@ -480,24 +535,17 @@ struct Ml5Mtp {
                                      head_sharded ? RAD_SHARD_ROW : RAD_SHARD_NONE,
                                      grp_layer(layer));
                 if (!w_draft_ids) return RAD_E_INVAL;
-                if (rad_op_declared(b, "draft_ids_remap")) {
-                    rad_op h = RAD_OP(b, "draft_ids_remap",
-                                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs),
-                                                 RAD_INT("R", kCoupleR),
-                                                 RAD_INT("N", hrows)),
-                                      RAD_WEIGHTS(w_draft_ids));
-                    if (!h) return RAD_E_INVAL;
-                    if (head_sharded)
-                        op_ids_remap = rw(b, h, { didx, dval }, { didx, dpairs });
-                    else
-                        op_ids_remap = rw(b, h, { didx }, { didx });
-                    if (!op_ids_remap) return RAD_E_INVAL;
-                } else if (rad_op_declared(b, "logit_rerank")) {
-                    std::fprintf(stderr, "radiance: nemochonk_ktq: shortlisted MTP container "
-                                         "(%lld rows) requires libr4d_nemochonk (draft_ids_remap)\n",
-                                 (long long)shortlist_rows);
-                    return RAD_E_UNSUPPORTED;
-                }
+                rad_op h = RAD_OP(b, "draft_ids_remap",
+                                  RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs),
+                                             RAD_INT("R", kCoupleR),
+                                             RAD_INT("N", hrows)),
+                                  RAD_WEIGHTS(w_draft_ids));
+                if (!h) return RAD_E_INVAL;
+                if (head_sharded)
+                    op_ids_remap = rw(b, h, { didx, dval }, { didx, dpairs });
+                else
+                    op_ids_remap = rw(b, h, { didx }, { didx });
+                if (!op_ids_remap) return RAD_E_INVAL;
             }
             const char* re_env = std::getenv("RADIANCE_MTP_RERANK");
             const bool parts_ok = (shortlist_rows == 0) ||

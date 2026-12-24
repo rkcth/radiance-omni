@@ -400,7 +400,8 @@ static int probe_trunk(RadBuilder* b, Model& m) {
     for (Layer& lay : m.layers) {
         if (lay.bl.ffn != '-') continue;
         const int j = lay.bl.ffn_at;
-        const char* dn = m.nm.f("blk.%d.ffn_down", j);
+        char dn[64];
+        std::snprintf(dn, sizeof dn, "blk.%d.ffn_down", j);
         RAD_ARCH_TRY(lay.dense.mlp.down.probe(b, m.nm, m.g, dn,
                                               { m.nm.ckpt("layers.%d.ffn.ffn.w2.weight", j) }));
         RadEncoding e{};
@@ -433,13 +434,16 @@ static int probe_trunk(RadBuilder* b, Model& m) {
         if (lay.bl.mixer != 'M') continue;
         const int i = lay.bl.mix;
         const char* pre = m.nm.ckpt("layers.%d.attention", i);
-        RAD_ARCH_TRY(lay.gdp.in.probe(b, m.nm, m.g, m.nm.f("blk.%d.gdp_in", i),
+        char gdp_in[64], gdp_out[64];
+        std::snprintf(gdp_in,  sizeof gdp_in,  "blk.%d.gdp_in",  i);
+        std::snprintf(gdp_out, sizeof gdp_out, "blk.%d.gdp_out", i);
+        RAD_ARCH_TRY(lay.gdp.in.probe(b, m.nm, m.g, gdp_in,
                                       { m.nm.ckpt("%s.wq.weight", pre),
                                         m.nm.ckpt("%s.wk.weight", pre),
                                         m.nm.ckpt("%s.wv.weight", pre),
                                         m.nm.ckpt("%s.wo_gate.weight", pre) }));
         if (lay.gdp.in.probed_i8) m.trunk_g8 = lay.gdp.in.probed_g8;
-        RAD_ARCH_TRY(lay.gdp.out.probe(b, m.nm, m.g, m.nm.f("blk.%d.gdp_out", i),
+        RAD_ARCH_TRY(lay.gdp.out.probe(b, m.nm, m.g, gdp_out,
                                        { m.nm.ckpt("%s.wo.weight", pre) }));
         if (lay.gdp.out.probed_i8) m.gdp_out_g8 = lay.gdp.out.probed_g8;
         break;
@@ -447,7 +451,9 @@ static int probe_trunk(RadBuilder* b, Model& m) {
     for (Layer& lay : m.layers) {
         if (lay.bl.ffn != '-') continue;
         const int j = lay.bl.ffn_at;
-        RAD_ARCH_TRY(lay.dense.mlp.up.probe(b, m.nm, m.g, m.nm.f("blk.%d.ffn_up", j),
+        char ffn_up[64];
+        std::snprintf(ffn_up, sizeof ffn_up, "blk.%d.ffn_up", j);
+        RAD_ARCH_TRY(lay.dense.mlp.up.probe(b, m.nm, m.g, ffn_up,
                                             { m.nm.ckpt("layers.%d.ffn.ffn.w1.weight", j) }));
         if (lay.dense.mlp.up.probed_i8) m.ffn_in_g8 = lay.dense.mlp.up.probed_g8;
         break;
@@ -457,15 +463,19 @@ static int probe_trunk(RadBuilder* b, Model& m) {
     for (Layer& lay : m.layers) {
         if (lay.bl.ffn != 'E') continue;
         const int j = lay.bl.ffn_at;
-        RAD_ARCH_TRY(lay.moe.fc2.probe(b, m.nm, m.g, m.nm.f("blk.%d.ffn_latent_out", j),
+        char fc2_stem[64], sh_up_stem[64], sh_dn_stem[64];
+        std::snprintf(fc2_stem,   sizeof fc2_stem,   "blk.%d.ffn_latent_out", j);
+        std::snprintf(sh_up_stem, sizeof sh_up_stem, "blk.%d.ffn_up_shexp",   j);
+        std::snprintf(sh_dn_stem, sizeof sh_dn_stem, "blk.%d.ffn_down_shexp", j);
+        RAD_ARCH_TRY(lay.moe.fc2.probe(b, m.nm, m.g, fc2_stem,
                                        { m.nm.ckpt("layers.%d.routed_expert_up_proj.weight", j) }));
         if (lay.moe.fc2.probed_i8) m.fc2_g8 = lay.moe.fc2.probed_g8;
         RAD_ARCH_TRY(lay.moe.shared.up.probe(
-            b, m.nm, m.g, m.nm.f("blk.%d.ffn_up_shexp", j),
+            b, m.nm, m.g, sh_up_stem,
             { m.nm.ckpt("layers.%d.shared_experts.w1.weight", j) }));
         if (lay.moe.shared.up.probed_i8) m.ffn_in_g8 = lay.moe.shared.up.probed_g8;
         RAD_ARCH_TRY(lay.moe.shared.down.probe(
-            b, m.nm, m.g, m.nm.f("blk.%d.ffn_down_shexp", j),
+            b, m.nm, m.g, sh_dn_stem,
             { m.nm.ckpt("layers.%d.shared_experts.w2.weight", j) }));
         if (lay.moe.shared.down.probed_i8) m.sff_g8 = lay.moe.shared.down.probed_g8;
         break;
@@ -641,7 +651,8 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     RAD_ARCH_TRY(m.mtp_sdsa.declare(b, m.mtp.nm, g, l, m.sdsa_wire,
                                     m.mtp.nm.ckpt("%s.attention", Ml5Mtp::kPre), &m.sdsa_caches,
                                     sc));
-    const char* sh_base = m.mtp.nm.f("blk.%d.ffn_up_shexp", l);
+    char sh_base[64];
+    std::snprintf(sh_base, sizeof sh_base, "blk.%d.ffn_up_shexp", l);
     RAD_ARCH_TRY(m.mtp_moe.shared.up.probe(
         b, m.mtp.nm, g, sh_base, { m.mtp.nm.ckpt("%s.shared_experts.w1.weight", Ml5Mtp::kPre) }));
     const bool need_mtp_ffn_x =
@@ -803,20 +814,24 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     for (Layer& lay : m.layers) {
         const Block& bl = lay.bl;
         const int i = bl.mix;
-        RAD_ARCH_TRY(lay.mix_read.declare_weights(b, nm, g, s.wr, i, nm.f("blk.%d.attn_read", i),
+        char attn_rd[64];
+        std::snprintf(attn_rd, sizeof attn_rd, "blk.%d.attn_read", i);
+        RAD_ARCH_TRY(lay.mix_read.declare_weights(b, nm, g, s.wr, i, attn_rd,
                                                   read_src(nm, i, "attention_connection",
                                                            "attention_norm")));
         if (bl.ffn == 'E') {
             WideRead::Src rs;
             rs.logit = nm.ckpt("layers.%d.shortcut_moe_reader.read_logit", i);
             rs.gain = nm.ckpt("layers.%d.shortcut_moe_pre_norm.weight", i);
-            RAD_ARCH_TRY(lay.route_read.declare_weights(b, nm, g, s.wr, i,
-                                                        nm.f("blk.%d.route_read", i), rs));
+            char route_rd[64];
+            std::snprintf(route_rd, sizeof route_rd, "blk.%d.route_read", i);
+            RAD_ARCH_TRY(lay.route_read.declare_weights(b, nm, g, s.wr, i, route_rd, rs));
         }
         if (bl.ffn) {
             const int j = bl.ffn_at;
-            RAD_ARCH_TRY(lay.ffn_read.declare_weights(b, nm, g, s.wr, j,
-                                                      nm.f("blk.%d.ffn_read", j),
+            char ffn_rd[64];
+            std::snprintf(ffn_rd, sizeof ffn_rd, "blk.%d.ffn_read", j);
+            RAD_ARCH_TRY(lay.ffn_read.declare_weights(b, nm, g, s.wr, j, ffn_rd,
                                                       read_src(nm, j, "ffn_connection",
                                                                "ffn_norm")));
         }
@@ -860,7 +875,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         const Block& bl = lay.bl;
         const int i = bl.mix;
         const bool use_read2 = (bl.ffn == 'E' && can_read2);
-        RAD_ARCH_TRY(lay.mix_read.declare(b, nm, g, s.wr, i, nm.f("blk.%d.attn_read", i),
+        char attn_rd[64], route_rd[64], attn_wr[64];
+        std::snprintf(attn_rd,  sizeof attn_rd,  "blk.%d.attn_read",  i);
+        std::snprintf(route_rd, sizeof route_rd, "blk.%d.route_read", i);
+        std::snprintf(attn_wr,  sizeof attn_wr,  "blk.%d.attn_write", i);
+        RAD_ARCH_TRY(lay.mix_read.declare(b, nm, g, s.wr, i, attn_rd,
                                           read_src(nm, i, "attention_connection",
                                                    "attention_norm"),
                                           m.S, m.rd, m.act, true, !use_read2));
@@ -868,7 +887,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             WideRead::Src rs;
             rs.logit = nm.ckpt("layers.%d.shortcut_moe_reader.read_logit", i);
             rs.gain = nm.ckpt("layers.%d.shortcut_moe_pre_norm.weight", i);
-            RAD_ARCH_TRY(lay.route_read.declare(b, nm, g, s.wr, i, nm.f("blk.%d.route_read", i),
+            RAD_ARCH_TRY(lay.route_read.declare(b, nm, g, s.wr, i, route_rd,
                                                 rs, m.S, m.rd, m.route, true, !use_read2));
             if (use_read2)
                 RAD_ARCH_TRY(lay.read2.declare(b, g, s.wr, m.S, lay.mix_read, lay.route_read,
@@ -888,7 +907,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (bl.ffn) {
             const int j = bl.ffn_at;
             if (bl.ffn == '-') {
-                const char* base = nm.f("blk.%d.ffn_up", j);
+                char base[64];
+                std::snprintf(base, sizeof base, "blk.%d.ffn_up", j);
                 if (!lay.dense.mlp.up.mapped) {
                     RAD_ARCH_TRY(lay.dense.mlp.up.probe(
                         b, nm, g, base, { nm.ckpt("layers.%d.ffn.ffn.w1.weight", j) }));
@@ -896,7 +916,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 need_ffn_x = linear_needs_bf16_x(b, lay.dense.mlp.up, m.ffn_act,
                                                  nm.f("%s.weight", base));
             } else {
-                const char* base = nm.f("blk.%d.ffn_up_shexp", j);
+                char base[64];
+                std::snprintf(base, sizeof base, "blk.%d.ffn_up_shexp", j);
                 if (!lay.moe.shared.up.mapped) {
                     RAD_ARCH_TRY(lay.moe.shared.up.probe(
                         b, nm, g, base, { nm.ckpt("layers.%d.shared_experts.w1.weight", j) }));
@@ -939,7 +960,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 mix_nr_p = &mix_nr;
             }
         }
-        RAD_ARCH_TRY(lay.mix_write.declare(b, nm, g, s.wr, i, nm.f("blk.%d.attn_write", i),
+        RAD_ARCH_TRY(lay.mix_write.declare(b, nm, g, s.wr, i, attn_wr,
                                            write_src(nm, i, "attention_connection"), m.y, 0,
                                            m.S, can_ar_write, mix_nr_p));
         if (lay.mix_write.fused_read_rows() > 0) {
@@ -958,7 +979,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                               ctx->cvec, m.b_cast_on, m.S, s.wr.streams));
         if (!bl.ffn) continue;
         const int j = bl.ffn_at;
-        RAD_ARCH_TRY(lay.ffn_read.declare(b, nm, g, s.wr, j, nm.f("blk.%d.ffn_read", j),
+        char ffn_rd[64], ffn_wr[64];
+        std::snprintf(ffn_rd, sizeof ffn_rd, "blk.%d.ffn_read",  j);
+        std::snprintf(ffn_wr, sizeof ffn_wr, "blk.%d.ffn_write", j);
+        RAD_ARCH_TRY(lay.ffn_read.declare(b, nm, g, s.wr, j, ffn_rd,
                                           read_src(nm, j, "ffn_connection", "ffn_norm"), m.S,
                                           m.rd, m.ffn_act, need_ffn_x, true));
         rad_buf u1 = m.y, u2 = 0;
@@ -1019,7 +1043,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             ffn_nr.readout_y = m.final_hidden;
             ffn_nr_p = &ffn_nr;
         }
-        RAD_ARCH_TRY(lay.ffn_write.declare(b, nm, g, s.wr, j, nm.f("blk.%d.ffn_write", j),
+        RAD_ARCH_TRY(lay.ffn_write.declare(b, nm, g, s.wr, j, ffn_wr,
                                            write_src(nm, j, "ffn_connection"), u1, u2, m.S,
                                            ffn_fuse_ar, ffn_nr_p, ffn_reduce_u2));
         if (lay.ffn_write.fused_read_rows() > 0) {

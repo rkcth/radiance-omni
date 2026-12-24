@@ -6,7 +6,10 @@
  *   3. GdpQ per-linear g8=128 vs g8=256 support (TP4 gdp_out K=384).
  *   4. Ml5Mtp draft_vocab_parts TP4 local rerank guard and opt-in eh_proj col-sharding.
  *   5. Mixed-trunk want_x1 and linear_needs_bf16_x guard.
- *   6. Auto-detected fc2 g8=128 col-sharding vs g8=256 replicated fallback. */
+ *   6. Auto-detected fc2 g8=128 col-sharding vs g8=256 replicated fallback.
+ *   7. Full nemochonk_ktq::declare() MTP-3 (n_spec=3) single-prefix mtp.blk.72.* tensor names,
+ *      shortlisted mtp.draft_vocab.ids (Keptn42 h406/h382) with & without draft_ids_remap,
+ *      and non-empty ctx.scope trunk naming. */
 #define RAD_ARCH_NO_EXPORTS 1
 #undef NDEBUG
 
@@ -1424,6 +1427,345 @@ void test_prefill_overlap_gating() {
     std::printf("  -> prefill overlap gating (default=0 zero concurrent; =1 dual-lane window + lint_step) OK\n");
 }
 
+void test_mtp_declare_single_prefix_and_shortlist() {
+    /* Exact 72-sublayer NemoChonk-Nano schedule (matching Keptn42 h406/h382 so MTP sits at layer 72). */
+    static const char* kPattern =
+        "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
+    assert(std::strlen(kPattern) == 72);
+
+    std::string sharing;
+    for (int i = 0; i < 72; ++i) {
+        if (i) sharing.push_back(',');
+        sharing += (kPattern[i] == '*') ? "full" : "off";
+    }
+
+    const std::vector<std::pair<std::string, std::string>> kvs = {
+        { "hybrid_layer_pattern", kPattern },
+        { "layer_naming_convention", "megatron" },
+        { "ffn_type", "squared_relu" },
+        { "squared_relu_tanh_clamp_scale", "16" },
+        { "tied_embeddings", "0" },
+        { "residual.wide_residual.num_residuals", "3" },
+        { "residual.wide_residual.wide_embedding", "0" },
+        { "residual.wide_residual.retention.max_forget", "0.1" },
+        { "gdp.n_qk_heads", "24" },
+        { "gdp.n_v_heads", "24" },
+        { "gdp.qk_head_dim", "128" },
+        { "gdp.v_head_dim", "64" },
+        { "gdp.conv_kernel_size", "4" },
+        { "gdp.num_householder", "3" },
+        { "gdp.output_gate", "mamba2" },
+        { "gdp.decay.activation", "softplus" },
+        { "nope", "nope" },
+        { "dsa.rope_head_dim", "0" },
+        { "dsa.n_heads", "4" },
+        { "dsa.head_dim", "128" },
+        { "dsa.topk", "2048" },
+        { "dsa.norm_eps", "1e-6" },
+        { "dsa.sharing", sharing },
+        { "moe.num_experts", "16" },
+        { "moe.num_experts_per_tok", "2" },
+        { "moe.expert_latent_dim", "768" },
+        { "moe.expert_hidden_dim", "512" },
+        { "moe.num_shared_experts", "1" },
+        { "moe.routed_scale", "3.16" },
+        { "moe.renorm_strategy", "NORMALIZED_SIGMOID" },
+        { "moe.router_bias_space", "score" },
+        { "moe.use_load_balancing_bias", "1" },
+        { "moe.expert_latent_rms_norm", "1" },
+        { "moe.shortcut_moe_pos1", "1" },
+        { "mtp.n_layers", "1" },
+        { "mtp.depth", "3" },
+        { "mtp.norm_strategy", "megatron" },
+        { "mtp.is_moe", "1" },
+        { "mtp.shortcut_moe", "1" },
+        { "mtp.nope", "nope" },
+        { "mtp.dsa.n_heads", "4" },
+        { "mtp.dsa.head_dim", "128" },
+        { "mtp.dsa.topk", "2048" },
+        { "mtp.dsa.rope_head_dim", "0" },
+        { "mtp.dsa.norm_eps", "1e-6" },
+    };
+    std::vector<const char*> kv_k, kv_v;
+    for (const auto& kv : kvs) {
+        kv_k.push_back(kv.first.c_str());
+        kv_v.push_back(kv.second.c_str());
+    }
+
+    RadModelMeta meta{};
+    meta.arch_id = "mistrallarge5";
+    meta.name = "nemochonk-ktq-h406-test";
+    meta.quant = "ktq";
+    meta.n_layers = 72;
+    meta.n_embd = 3072;
+    meta.n_head = 16;
+    meta.n_head_kv = 1;
+    meta.head_dim = 256;
+    meta.n_ff = 12288;
+    meta.n_vocab = 262144;
+    meta.n_ctx_train = 1048576;
+    meta.rms_eps = 1e-5f;
+    meta.rope_theta = 10000.0f;
+    meta.rope_scale = 1.0f;
+    meta.n_kv = (int)kvs.size();
+    meta.kv_key = kv_k.data();
+    meta.kv_val = kv_v.data();
+
+    RadEncoding id_enc{};
+    rad_enc_clear(&id_enc);
+    rad_enc_copy_str(id_enc.scheme, "plain");
+    rad_enc_add_plane(&id_enc, "codes", RAD_I32, 1, 1);
+
+    RadEncoding head_i8{};
+    rad_enc_clear(&head_i8);
+    rad_enc_copy_str(head_i8.scheme, "affine");
+    rad_enc_add_plane(&head_i8, "codes", RAD_I8, 1, 1);
+    rad_enc_add_plane(&head_i8, "scale", RAD_BF16, 1, 128);
+
+    auto populate_h406_encs = [&](RadBuilder& b, bool with_draft_ids) {
+        b.encs = {
+            { "mtp.eh_proj.weight", mk_iq8r(128) },
+            { "mtp.draft_head.weight", mk_u2_head() },
+            { "mtp.blk.72.attn_qkv.weight", mk_iq8r(128) },
+            { "mtp.blk.72.attn_idx_wq_b.weight", mk_iq8r(128) },
+            { "mtp.blk.72.attn_idx_wkw.weight", mk_bf16() },
+            { "mtp.blk.72.attn_output.weight", mk_iq8r(128) },
+            { "mtp.blk.72.ffn_latent_in.weight", mk_iq8r(128) },
+            { "mtp.blk.72.ffn_latent_out.weight", mk_iq8r(128) },
+            { "mtp.blk.72.ffn_up_shexp.weight", mk_iq8r(128) },
+            { "mtp.blk.72.ffn_down_shexp.weight", mk_iq8r(128) },
+            { "mtp.blk.72.ffn_up_exps.", mk_mxfp4() },
+            { "mtp.blk.72.ffn_down_exps.", mk_mxfp4() },
+            { "ffn_up_exps.", mk_mxfp4() },
+            { "ffn_down_exps.", mk_mxfp4() },
+            { "attn_idx_wkw.weight", mk_bf16() },
+            /* Specific trunk suffixes before "output.weight" (which is a substring of attn_output.weight). */
+            { "attn_output.weight", mk_iq8r(128) },
+            { "output.weight", head_i8 },
+            { "glm_router.weight", mk_bf16() },
+            { ".weight", mk_iq8r(128) },
+        };
+        b.shapes["mtp.draft_head.weight"] = { 98304, 3072 };
+        if (with_draft_ids) {
+            b.encs.insert(b.encs.begin(), { "mtp.draft_vocab.ids", id_enc });
+            b.shapes["mtp.draft_vocab.ids"] = { 98304 };
+        }
+    };
+
+    auto check_no_double_prefix = [&](const RadBuilder& b, const char* bad_prefix) {
+        const size_t n = std::strlen(bad_prefix);
+        const std::string allowed_router_prefix = std::string(bad_prefix) + "blk.";
+        auto is_upstream_glm_router = [&](const std::string& s) {
+            if (s.compare(0, allowed_router_prefix.size(), allowed_router_prefix) != 0)
+                return false;
+            return s.find(".glm_router.weight") != std::string::npos ||
+                   s.find(".glm_router.correction") != std::string::npos;
+        };
+        for (const auto& w : b.weights) {
+            if (w.name.compare(0, n, bad_prefix) == 0 && !is_upstream_glm_router(w.name)) {
+                std::fprintf(stderr, "unexpected double-prefixed weight: %s\n", w.name.c_str());
+                assert(false);
+            }
+        }
+        for (const auto& mp : b.maps) {
+            if (mp.declared.compare(0, n, bad_prefix) == 0 &&
+                !is_upstream_glm_router(mp.declared)) {
+                std::fprintf(stderr, "unexpected double-prefixed name map: %s\n",
+                             mp.declared.c_str());
+                assert(false);
+            }
+        }
+    };
+
+    /* 1) TP1 & TP2 with shortlisted MTP-3 + draft_ids_remap available (Keptn42 h406/h382). */
+    for (int world : { 1, 2 }) {
+        RadBuilder b{};
+        populate_h406_encs(b, /*with_draft_ids=*/true);
+        RadBuildCtx ctx{};
+        ctx.rank = 0;
+        ctx.world_size = world;
+        ctx.max_tok = 512;
+        ctx.max_seqs = 8;
+        ctx.max_ctx = 8192;
+        ctx.max_spec = 3;
+        ctx.kv_dtype = RAD_F8E4M3;
+
+        assert(nemochonk_ktq::declare(&b, &meta, &ctx) == RAD_OK);
+        const auto& m = *nemochonk_ktq::models[0];
+        assert(m.have_mtp);
+        assert(b.drafter.kind == RAD_DRAFT_SERIAL && b.drafter.depth == 3);
+        assert(m.mtp.q2 && m.mtp.shortlist_rows == 98304);
+        assert(m.mtp.op_ids_remap != 0 && m.mtp.dhead.op_drerank != 0);
+        assert((m.mtp.op_head_ar_fused != 0) == (world == 2));
+
+        for (const char* req : {
+                 "mtp.enorm.weight",
+                 "mtp.hnorm.weight",
+                 "mtp.output_norm.weight",
+                 "mtp.eh_proj.weight",
+                 "mtp.blk.72.attn_norm.weight",
+                 "mtp.blk.72.ffn_norm.weight",
+                 "mtp.blk.72.route_norm.weight",
+                 "mtp.blk.72.attn_qkv.weight",
+                 "mtp.blk.72.attn_idx_qnorm.weight",
+                 "mtp.blk.72.attn_idx_qnorm.bias",
+                 "mtp.blk.72.attn_idx_wq_b.weight",
+                 "mtp.blk.72.attn_idx_wkw.weight",
+                 "mtp.blk.72.attn_idx_knorm.weight",
+                 "mtp.blk.72.attn_idx_knorm.bias",
+                 "mtp.blk.72.attn_output.weight",
+                 "mtp.blk.72.ffn_latent_in.weight",
+                 "mtp.blk.72.ffn_latent_norm.weight",
+                 "mtp.blk.72.ffn_latent_out.weight",
+                 "mtp.blk.72.ffn_up_shexp.weight",
+                 "mtp.blk.72.ffn_down_shexp.weight",
+                 "mtp.blk.72.ffn_up_exps.0.weight",
+                 "mtp.blk.72.ffn_down_exps.0.weight",
+                 "mtp.draft_head.weight",
+                 "mtp.draft_head.scale",
+                 "mtp.draft_vocab.ids" }) {
+            if (!find_weight(b, req)) {
+                std::fprintf(stderr, "missing expected MTP weight: %s\n", req);
+                assert(false);
+            }
+        }
+        check_no_double_prefix(b, "mtp.mtp.");
+        nemochonk_ktq::models[0].reset();
+    }
+
+    /* 2) Shortlisted h406/h382 container WITHOUT draft_ids_remap (stock radiance-omni kernels):
+     * must cleanly fall back to trunk lm_head (q2=false) instead of failing boot or emitting raw
+     * shortlist indices, even if mtp_ar_add2_rmsnorm_quant_i8 is declared on TP2. */
+    for (int world : { 1, 2 }) {
+        RadBuilder b{};
+        populate_h406_encs(b, /*with_draft_ids=*/true);
+        b.undeclared.insert("draft_ids_remap");
+        RadBuildCtx ctx{};
+        ctx.rank = 0;
+        ctx.world_size = world;
+        ctx.max_tok = 512;
+        ctx.max_seqs = 8;
+        ctx.max_ctx = 8192;
+        ctx.max_spec = 3;
+        ctx.kv_dtype = RAD_F8E4M3;
+
+        assert(nemochonk_ktq::declare(&b, &meta, &ctx) == RAD_OK);
+        const auto& m = *nemochonk_ktq::models[0];
+        assert(m.have_mtp);
+        assert(b.drafter.kind == RAD_DRAFT_SERIAL && b.drafter.depth == 3);
+        assert(!m.mtp.q2 && m.mtp.shortlist_rows == 0);
+        assert(m.mtp.op_ids_remap == 0 && m.mtp.op_head_ar_fused == 0 && m.mtp.op_head != 0);
+        check_no_double_prefix(b, "mtp.mtp.");
+        nemochonk_ktq::models[0].reset();
+    }
+
+    /* 3) Malformed / mismatched draft_head or draft_vocab.ids shapes/dtypes (TP1 & TP2):
+     *    a) shortlisted rows without draft_vocab.ids,
+     *    b) full-vocab rows with wrong K (1536 != 3072),
+     *    c) non-rank-2 draft_head (rank 1),
+     *    d) shortlisted with draft_vocab.ids but wrong K (1536 != 3072),
+     *    e) valid draft_head [98304, 3072] with mismatched draft_vocab.ids length [65536],
+     *    f) valid draft_head [98304, 3072] with wrong draft_vocab.ids dtype (BF16 != I32),
+     *    g) valid full-vocab draft_head [262144, 3072] with unreadable draft_vocab.ids metadata
+     *       (rank > RAD_MAX_RANK -> RAD_E_SHAPE, non-RAD_E_NOTFOUND).
+     *    All must fail closed to trunk lm_head with op_head_ar_fused == 0. */
+    struct BadHeadCase {
+        std::vector<int64_t> dh_shape;
+        bool with_ids;
+        std::vector<int64_t> id_shape;
+        bool bad_id_dtype;
+    };
+    const std::vector<BadHeadCase> bad_cases = {
+        { { 98304, 3072 },  false, {},                           false },
+        { { 262144, 1536 }, false, {},                           false },
+        { { 262144 },       false, {},                           false },
+        { { 98304, 1536 },  true,  { 98304 },                    false },
+        { { 98304, 3072 },  true,  { 65536 },                    false },
+        { { 98304, 3072 },  true,  { 98304 },                    true  },
+        { { 262144, 3072 }, true,  { 1, 1, 1, 1, 1, 1, 1, 1, 1 }, false },
+    };
+    for (const auto& bc : bad_cases) {
+        for (int world : { 1, 2 }) {
+            RadBuilder b{};
+            populate_h406_encs(b, /*with_draft_ids=*/bc.with_ids);
+            b.shapes["mtp.draft_head.weight"] = bc.dh_shape;
+            if (bc.with_ids) {
+                b.shapes["mtp.draft_vocab.ids"] = bc.id_shape;
+                if (bc.bad_id_dtype) b.encs[0].second = mk_bf16();
+            }
+            RadBuildCtx ctx{};
+            ctx.rank = 0;
+            ctx.world_size = world;
+            ctx.max_tok = 512;
+            ctx.max_seqs = 8;
+            ctx.max_ctx = 8192;
+            ctx.max_spec = 3;
+            assert(nemochonk_ktq::declare(&b, &meta, &ctx) == RAD_OK);
+            const auto& m = *nemochonk_ktq::models[0];
+            assert(m.have_mtp && !m.mtp.q2 && m.mtp.shortlist_rows == 0 &&
+                   m.mtp.op_ids_remap == 0 && m.mtp.op_head_ar_fused == 0 && m.mtp.op_head != 0);
+            nemochonk_ktq::models[0].reset();
+        }
+    }
+
+    /* 3b) Full-vocab permuted draft_vocab.ids (len == n_vocab_all): uses remap when available,
+     * falls back cleanly to trunk lm_head when draft_ids_remap is unavailable. */
+    for (bool have_remap : { true, false }) {
+        RadBuilder b{};
+        populate_h406_encs(b, /*with_draft_ids=*/true);
+        b.shapes["mtp.draft_head.weight"] = { 262144, 3072 };
+        b.shapes["mtp.draft_vocab.ids"] = { 262144 };
+        if (!have_remap) b.undeclared.insert("draft_ids_remap");
+        RadBuildCtx ctx{};
+        ctx.rank = 0;
+        ctx.world_size = 2;
+        ctx.max_tok = 512;
+        ctx.max_seqs = 8;
+        ctx.max_ctx = 8192;
+        ctx.max_spec = 3;
+        assert(nemochonk_ktq::declare(&b, &meta, &ctx) == RAD_OK);
+        const auto& m = *nemochonk_ktq::models[0];
+        assert(m.have_mtp && m.mtp.q2 == have_remap);
+        assert(m.mtp.shortlist_rows == (have_remap ? 262144 : 0));
+        assert((m.mtp.op_ids_remap != 0) == have_remap);
+        assert((m.mtp.op_head_ar_fused != 0) == have_remap);
+        assert((m.mtp.op_head != 0) == !have_remap);
+        nemochonk_ktq::models[0].reset();
+    }
+
+    /* 4) Non-empty ctx.scope (TP1 & TP2): verify trunk weights (WideRead/WideWrite/GdpQ/Dense/
+     * MoE/SDSA) are single-prefixed under "alt.blk.*" and never double-prefixed under "alt.alt.". */
+    for (int world : { 1, 2 }) {
+        RadBuilder b{};
+        populate_h406_encs(b, /*with_draft_ids=*/true);
+        RadBuildCtx ctx{};
+        ctx.rank = 0;
+        ctx.world_size = world;
+        ctx.max_tok = 512;
+        ctx.max_seqs = 8;
+        ctx.max_ctx = 8192;
+        ctx.max_spec = 0;
+        ctx.scope = "alt";
+        assert(nemochonk_ktq::declare(&b, &meta, &ctx) == RAD_OK);
+        assert(find_weight(b, "alt.blk.0.gdp_in.weight") != nullptr);
+        assert(find_weight(b, "alt.blk.0.gdp_out.weight") != nullptr);
+        assert(find_weight(b, "alt.blk.1.ffn_up.weight") != nullptr);
+        assert(find_weight(b, "alt.blk.1.ffn_down.weight") != nullptr);
+        assert(find_weight(b, "alt.blk.5.attn_qkv.weight") != nullptr);
+        assert(find_weight(b, "alt.blk.5.attn_output.weight") != nullptr);
+        assert(find_weight(b, "alt.blk.5.ffn_latent_in.weight") != nullptr);
+        assert(find_weight(b, "alt.blk.5.ffn_latent_out.weight") != nullptr);
+        assert(find_weight(b, "alt.blk.5.ffn_up_shexp.weight") != nullptr);
+        assert(find_weight(b, "alt.blk.5.ffn_down_shexp.weight") != nullptr);
+        assert(find_weight(b, "alt.blk.0.attn_read.logit") != nullptr);
+        assert(find_weight(b, "alt.blk.0.attn_write.write_logit") != nullptr);
+        check_no_double_prefix(b, "alt.alt.");
+        nemochonk_ktq::models[0].reset();
+    }
+
+    std::printf("  -> nemochonk_ktq::declare MTP-3 single-prefix mtp.blk.72.* + shortlisted draft_vocab.ids + scoped trunk OK\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1439,6 +1781,7 @@ int main() {
     test_allg128_and_pack_ar3840();
     test_sdsa_tp2_row_shard();
     test_prefill_overlap_gating();
+    test_mtp_declare_single_prefix_and_shortlist();
     std::printf("nemochonk_ktq_test: ALL PASS\n");
     return 0;
 }
