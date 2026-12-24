@@ -15527,7 +15527,9 @@ int main(int argc, char** argv) {
                     static_cast<double>(freeb) / (1024.0 * 1024.0 * 1024.0),
                     static_cast<double>(totalb) / (1024.0 * 1024.0 * 1024.0));
         if (bw.open_fn && bw.open_fn() != RAD_OK) {
-            std::fprintf(stderr, "FAIL: libbw rad_plugin_open() refused GPU (sm_%d%d < sm_120?)\n", p.major, p.minor);
+            std::fprintf(stderr, "FAIL: libbw rad_plugin_open() refused GPU sm_%d%d (supported targets: %s)\n",
+                         p.major, p.minor,
+                         (bw.info && bw.info->build_target) ? bw.info->build_target : "unknown");
             return 1;
         }
         if (cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess) {

@@ -4419,6 +4419,459 @@ TEST(v320_tight_static_16gb_mm_max_patches_and_max_tok_guard) {
     }
 }
 
+TEST(v320_sm89_ada_headroom_guard_and_sm120_parity) {
+    /* Blueprint B:
+     * 1. Live free-VRAM headroom guard ((free_vram - static_weights) < 4.5 GiB) protects 24 GB
+     *    RTX 4090 on 21.9 GiB models (Gemma-4-31B) just like 16 GB RTX 4080/5070 Ti on 13.37 GiB.
+     * 2. Static overflow guard (static_weights > free_vram - 1.5 GiB) engages layer_offload,
+     *    auto --gpu-memory-mib = floor(free_vram_mib - 1536), and auto host_pool_mib on 8/12 GB
+     *    sm_89 cards and desktop RTX 4090 with display overhead.
+     * 3. Exact feature-flag parity between sm_89 and sm_120 at equal VRAM across models. */
+    constexpr int64_t kMiB = 1ll << 20;
+    constexpr int64_t kGiB = 1ll << 30;
+    const auto empty_env = map_env({});
+
+    auto make_cuda_ctx = [&](const char* arch, int64_t total_vram, int64_t free_vram,
+                             const char* model_arch, int64_t static_w, int64_t expert_w,
+                             int64_t vis_w, bool has_vis) {
+        omni::AutoPolicyContext ctx{};
+        ctx.gpu_arch                      = arch;
+        ctx.device_backend                = "cuda";
+        ctx.n_cards                       = 1;
+        ctx.tp                            = 1;
+        ctx.min_card_vram_bytes           = total_vram;
+        ctx.min_card_free_vram_bytes      = free_vram;
+        ctx.host_mem_avail_bytes          = 64LL * kGiB;
+        ctx.host_mem_usable_bytes         = 56LL * kGiB;
+        ctx.model_arch                    = model_arch;
+        ctx.model_head_dim                = 256;
+        ctx.model_gqa                     = 6;
+        ctx.model_n_ctx_train             = 262144;
+        ctx.static_weight_bytes_per_card  = static_w;
+        ctx.expert_weight_bytes_per_card  = expert_w;
+        ctx.vision_tower_bytes_per_card   = vis_w;
+        ctx.vision_tower_present          = has_vis ? 1 : 0;
+        ctx.static_weights_include_vision = true;
+        ctx.kv_bytes_per_tok_bf16         = 65536;
+        ctx.kv_fixed_bytes_per_seq        = 128LL * kMiB;
+        ctx.has_kv_i8_ops                 = true;
+        ctx.has_kv_i6r_ops                = true;
+        ctx.has_kv_i4r_ops                = true;
+        ctx.has_dflash2                   = true;
+        ctx.has_dflash_couple_ops         = true;
+        ctx.has_bw_pdl_kernel             = false;
+        ctx.has_bw_kv_raw8_kernel         = false;
+        ctx.container_kind                = "omni";
+        ctx.probe.draft_depth             = 7;
+        ctx.probe.enc_merge               = 4;
+        return ctx;
+    };
+
+    /* 1. Exact sm_89 vs sm_120 feature-flag parity at equal VRAM (16 GB, 24 GB, 32 GB). */
+    struct ParityCase {
+        int64_t total_gib, free_mib;
+        const char* arch;
+        int64_t static_mib, expert_mib, vis_mib;
+    };
+    const ParityCase cases[] = {
+        { 16, 15360, "qwen35",   13240,     0,  879 },
+        { 24, 24000, "gemma4",   22425,     0,  879 },
+        { 24, 23500, "qwen4exp",  4100, 16670,  879 },
+        { 32, 31200, "qwen35",   13240,     0,  879 },
+    };
+    for (const auto& tc : cases) {
+        const auto c89  = make_cuda_ctx("sm_89",  tc.total_gib * kGiB, tc.free_mib * kMiB,
+                                        tc.arch, tc.static_mib * kMiB, tc.expert_mib * kMiB,
+                                        tc.vis_mib * kMiB, tc.vis_mib > 0);
+        const auto c120 = make_cuda_ctx("sm_120", tc.total_gib * kGiB, tc.free_mib * kMiB,
+                                        tc.arch, tc.static_mib * kMiB, tc.expert_mib * kMiB,
+                                        tc.vis_mib * kMiB, tc.vis_mib > 0);
+        Config cfg89, cfg120;
+        REQUIRE_EQ(parse_cli({}, &cfg89), RAD_OK);
+        REQUIRE_EQ(parse_cli({}, &cfg120), RAD_OK);
+        omni::ResolvedDefaults rd89, rd120;
+        omni::resolve_auto_defaults(c89, &cfg89, &rd89, empty_env);
+        omni::resolve_auto_defaults(c120, &cfg120, &rd120, empty_env);
+
+        CHECK_EQ(cfg89.kv_cache_dtype,       cfg120.kv_cache_dtype);
+        CHECK_EQ(cfg89.max_tok,              cfg120.max_tok);
+        CHECK_EQ(cfg89.mm_max_patches,       cfg120.mm_max_patches);
+        CHECK_EQ(cfg89.max_seqs,             cfg120.max_seqs);
+        CHECK_EQ(cfg89.max_ctx,              cfg120.max_ctx);
+        CHECK_EQ(cfg89.tower_placement,      cfg120.tower_placement);
+        CHECK_EQ(cfg89.placement,            cfg120.placement);
+        CHECK_EQ(cfg89.gpu_headroom_mib,     cfg120.gpu_headroom_mib);
+        CHECK_EQ(cfg89.gpu_memory_mib,       cfg120.gpu_memory_mib);
+        CHECK_EQ(cfg89.host_pool_mib,        cfg120.host_pool_mib);
+        CHECK_EQ(cfg89.n_spec,               cfg120.n_spec);
+        CHECK_EQ(cfg89.draft_depth_adaptive, cfg120.draft_depth_adaptive);
+        CHECK_EQ(cfg89.draft_coupling,       cfg120.draft_coupling);
+        CHECK_EQ(cfg89.checkpoint_interval,  cfg120.checkpoint_interval);
+        CHECK_EQ(cfg89.prefix_exact,         cfg120.prefix_exact);
+        CHECK_EQ(cfg89.prefix_cache_mib,     cfg120.prefix_cache_mib);
+        CHECK_EQ(rd89.entries.size(),        rd120.entries.size());
+        for (const auto& e89 : rd89.entries) {
+            const auto* e120 = rd120.find(e89.key);
+            REQUIRE(e120 != nullptr);
+            CHECK_EQ(e89.value, e120->value);
+            CHECK_EQ(e89.source, e120->source);
+        }
+    }
+
+    /* 2. Headless 24 GB RTX 4090 (24.0 GiB free) + 21.9 GiB Gemma-4-31B (incl. 879 MiB vision):
+     *    vision offloads to RAM (reason must NOT mislabel as "16 GB VRAM tier") ->
+     *    on-card static=21.04 GiB, headroom = 2.96 GiB (< 4.5 GiB, >= 1.5 GiB):
+     *    triggers max_tok=256 & mm_max_patches=2048 WITHOUT engaging layer_offload! */
+    {
+        const auto ctx = make_cuda_ctx("sm_89", 24LL * kGiB, 24000LL * kMiB,
+                                       "gemma4", (int64_t)(21.9 * kGiB), 0, 879LL * kMiB, true);
+        Config c;
+        REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(ctx, &c, &rd, empty_env);
+        CHECK_EQ(c.tower_placement, TablePlacement::Ram);
+        REQUIRE(rd.find("vision-tower-placement") != nullptr);
+        CHECK(rd.find("vision-tower-placement")->reason.find("16 GB VRAM tier") == std::string::npos);
+        CHECK_EQ(c.max_tok, 256);
+        CHECK_EQ(c.mm_max_patches, 2048);
+        CHECK_EQ(c.placement, std::string("auto"));
+        CHECK_EQ(c.gpu_headroom_mib, omni::kBaseGpuHeadroomMiB);
+        CHECK_EQ(c.gpu_memory_mib, 0);
+        CHECK_EQ(c.host_pool_mib, 0);
+    }
+
+    /* 3. Desktop 24 GB RTX 4090 (22.0 GiB free, 2.0 GiB display overhead) + 21.9 GiB Gemma-4-31B
+     *    text-only (static > free - 1.5 GiB): engages layer_offload + gpu_headroom_mib = 1536
+     *    + host_pool_mib > 0 + max_tok=256, AND passes vram_budget_resolve() end-to-end with
+     *    zero already_held double-subtraction and sufficient host_pool_mib for the full spill! */
+    {
+        const int64_t free_mib = 22528; /* 22.0 GiB */
+        const int64_t sw_bytes = (int64_t)(21.9 * kGiB);
+        const auto ctx = make_cuda_ctx("sm_89", 24LL * kGiB, free_mib * kMiB,
+                                       "gemma4", sw_bytes, 0, 0, false);
+        Config c;
+        REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(ctx, &c, &rd, empty_env);
+        CHECK_EQ(c.placement, std::string("layer_offload"));
+        CHECK_EQ(c.gpu_headroom_mib, omni::kLiveLayerOffloadReserveMiB);
+        CHECK_EQ(c.gpu_memory_mib, 0);
+        CHECK(c.host_pool_mib >= 512);
+        CHECK_EQ(c.max_tok, 256);
+        REQUIRE(rd.find("placement") != nullptr);
+        CHECK_EQ(rd.find("placement")->source, omni::DefaultSource::AutoHw);
+        REQUIRE(rd.find("gpu-headroom-mib") != nullptr);
+        CHECK_EQ(rd.find("gpu-headroom-mib")->value, std::to_string(omni::kLiveLayerOffloadReserveMiB));
+
+        /* End-to-end vram_budget_resolve(): exact 1536 MiB headroom, zero double-subtraction,
+         * and auto host_pool_mib covers 100% of static weights spilled off the card! */
+        VramFacts f{};
+        f.capacity    = 24LL * kGiB;
+        f.free        = free_mib * kMiB;
+        f.arena       = 420LL * kMiB;
+        f.staging     = 128LL * kMiB;
+        f.n_queues    = 4;
+        f.queue_bytes = 36LL * kMiB;
+        f.statics     = sw_bytes;
+        f.kv_fixed    = 128LL * kMiB;
+        f.kv_one      = f.kv_fixed + c.max_ctx * 65536LL;
+        f.kv_ceiling  = f.kv_fixed + c.max_seqs * c.max_ctx * 65536LL;
+        f.lends       = true;
+        VramBudget vb{};
+        REQUIRE_EQ(vram_budget_resolve(c, { f }, &vb), RAD_OK);
+        CHECK_EQ(vb.headroom, omni::kLiveLayerOffloadReserveMiB * kMiB);
+        CHECK(vb.claimable > 0);
+        CHECK(vb.kv >= f.kv_one);
+        const int64_t spilled = f.statics - vb.statics;
+        CHECK(spilled > 0);
+        CHECK((c.host_pool_mib * kMiB) >= spilled);
+    }
+
+    /* 4. 8 GB RTX 4060 & 12 GB RTX 4070 sm_89 cards (plus heavily occupied 8 GB desktop with
+     *    3.5 GiB already held!) running 13.37 GiB Qwen3.8-27B: cleanly engage layer_offload,
+     *    gpu_headroom_mib=1536, host_pool_mib >= spilled, max_tok=256, mm_max_patches=2048,
+     *    and succeed end-to-end in vram_budget_resolve()! */
+    const std::pair<int64_t, int64_t> small_cards[] = {
+        { 8,  8 * 1024 - 512 },   /* 8 GB RTX 4060, 7.5 GiB free */
+        { 8,  4608           },   /* 8 GB RTX 4060 desktop, 4.5 GiB free (3.5 GiB already held!) */
+        { 12, 12 * 1024 - 512 },  /* 12 GB RTX 4070, 11.5 GiB free */
+    };
+    for (const auto& [total_gib, free_mib] : small_cards) {
+        const int64_t sw_total = (int64_t)(13.37 * kGiB);
+        const auto ctx = make_cuda_ctx("sm_89", total_gib * kGiB, free_mib * kMiB,
+                                       "qwen35", sw_total, 0, 879LL * kMiB, true);
+        Config c;
+        REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(ctx, &c, &rd, empty_env);
+        CHECK_EQ(c.placement, std::string("layer_offload"));
+        CHECK_EQ(c.gpu_headroom_mib, omni::kLiveLayerOffloadReserveMiB);
+        CHECK_EQ(c.gpu_memory_mib, 0);
+        CHECK(c.host_pool_mib >= 512);
+        CHECK_EQ(c.max_tok, 256);
+        CHECK_EQ(c.mm_max_patches, 2048);
+
+        VramFacts f{};
+        f.capacity    = total_gib * kGiB;
+        f.free        = free_mib * kMiB;
+        f.arena       = 420LL * kMiB;
+        f.staging     = 128LL * kMiB;
+        f.n_queues    = 4;
+        f.queue_bytes = 36LL * kMiB;
+        f.statics     = sw_total - 879LL * kMiB; /* vision offloaded to RAM */
+        f.kv_fixed    = 128LL * kMiB;
+        f.kv_one      = f.kv_fixed + c.max_ctx * (65536LL * 27 / 100);
+        f.kv_ceiling  = f.kv_fixed + c.max_seqs * c.max_ctx * (65536LL * 27 / 100);
+        f.lends       = true;
+        VramBudget vb{};
+        REQUIRE_EQ(vram_budget_resolve(c, { f }, &vb), RAD_OK);
+        CHECK_EQ(vb.headroom, omni::kLiveLayerOffloadReserveMiB * kMiB);
+        CHECK(vb.claimable > 0);
+        CHECK((c.host_pool_mib * kMiB) >= (f.statics - vb.statics));
+
+        /* Explicit --placement all_vram and --no-omni-defaults cleanly opt out. */
+        Config c_opt;
+        REQUIRE_EQ(parse_cli({ "--placement", "all_vram" }, &c_opt), RAD_OK);
+        omni::ResolvedDefaults rd_opt;
+        omni::resolve_auto_defaults(ctx, &c_opt, &rd_opt, empty_env);
+        CHECK_EQ(c_opt.placement, std::string("all_vram"));
+        CHECK_EQ(c_opt.gpu_headroom_mib, omni::kBaseGpuHeadroomMiB);
+        CHECK_EQ(c_opt.host_pool_mib, 0);
+
+        Config c_off;
+        REQUIRE_EQ(parse_cli({ "--no-omni-defaults" }, &c_off), RAD_OK);
+        omni::ResolvedDefaults rd_off;
+        omni::resolve_auto_defaults(ctx, &c_off, &rd_off, empty_env);
+        CHECK_EQ(c_off.placement, std::string("auto"));
+        CHECK_EQ(c_off.gpu_headroom_mib, omni::kBaseGpuHeadroomMiB);
+        CHECK_EQ(c_off.host_pool_mib, 0);
+    }
+
+    /* 5. MoE on 8 GB (Qwen4-35B-A3B: 4100 MiB non-expert static + 16670 MiB routed experts on
+     *    5500 MiB free VRAM): MUST NOT raise gpu_headroom_mib or set layer_offload (would starve
+     *    non-offloadable static weights), while still auto-sizing host_pool_mib for experts! */
+    {
+        const auto ctx = make_cuda_ctx("sm_89", 8LL * kGiB, 5500LL * kMiB,
+                                       "qwen4exp", 4100LL * kMiB, 16670LL * kMiB, 0, false);
+        Config c;
+        REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(ctx, &c, &rd, empty_env);
+        CHECK_EQ(c.placement, std::string("auto"));
+        CHECK_EQ(c.gpu_headroom_mib, omni::kBaseGpuHeadroomMiB);
+        CHECK_EQ(c.gpu_memory_mib, 0);
+        CHECK(c.host_pool_mib >= 1024);
+    }
+
+    /* 6. Forced --vision-tower-placement vram keeps tower in on-card static bytes and triggers
+     *    layer_offload + headroom=1536 when host RAM can pin a spill pool; when host RAM is too
+     *    low (2 GiB usable) and no spill destination exists, MUST NOT force layer_offload or
+     *    headroom=1536 (so the 13.37 GiB model still fits cleanly in 14.7 GiB VRAM!). */
+    {
+        /* 13.37 GiB static incl. 879 MiB vision, 14.7 GiB free -> if tower stayed in VRAM,
+         * headroom = 1.33 GiB < 1.5 GiB -> MUST trigger layer_offload + headroom=1536! */
+        const auto ctx = make_cuda_ctx("sm_89", 16LL * kGiB, (int64_t)(14.7 * kGiB),
+                                       "qwen35", (int64_t)(13.37 * kGiB), 0, 879LL * kMiB, true);
+        Config c_vram;
+        REQUIRE_EQ(parse_cli({ "--vision-tower-placement", "vram" }, &c_vram), RAD_OK);
+        omni::ResolvedDefaults rd_vram;
+        omni::resolve_auto_defaults(ctx, &c_vram, &rd_vram, empty_env);
+        CHECK_EQ(c_vram.tower_placement, TablePlacement::Vram);
+        CHECK_EQ(c_vram.placement, std::string("layer_offload"));
+        CHECK_EQ(c_vram.gpu_headroom_mib, omni::kLiveLayerOffloadReserveMiB);
+        CHECK(c_vram.host_pool_mib >= 512);
+
+        /* Low usable host RAM (2 GiB): auto-pin fails AND no spill destination exists ->
+         * MUST keep placement=auto & stock headroom=96 so vram_budget_resolve() fits in VRAM! */
+        auto ctx_lowram = ctx;
+        ctx_lowram.host_mem_avail_bytes  = 4LL * kGiB;
+        ctx_lowram.host_mem_usable_bytes = 2LL * kGiB;
+        Config c_lr;
+        REQUIRE_EQ(parse_cli({}, &c_lr), RAD_OK);
+        omni::ResolvedDefaults rd_lr;
+        omni::resolve_auto_defaults(ctx_lowram, &c_lr, &rd_lr, empty_env);
+        CHECK_EQ(c_lr.tower_placement, TablePlacement::Vram);
+        CHECK_EQ(c_lr.placement, std::string("auto"));
+        CHECK_EQ(c_lr.gpu_headroom_mib, omni::kBaseGpuHeadroomMiB);
+        CHECK_EQ(c_lr.host_pool_mib, 0);
+        VramFacts flr{};
+        flr.capacity    = 16LL * kGiB;
+        flr.free        = (int64_t)(14.7 * kGiB);
+        flr.arena       = 420LL * kMiB;
+        flr.staging     = 128LL * kMiB;
+        flr.n_queues    = 4;
+        flr.queue_bytes = 36LL * kMiB;
+        flr.statics     = (int64_t)(13.37 * kGiB);
+        flr.kv_fixed    = 128LL * kMiB;
+        flr.kv_one      = flr.kv_fixed + c_lr.max_ctx * (65536LL * 27 / 100);
+        flr.kv_ceiling  = flr.kv_fixed + c_lr.max_seqs * c_lr.max_ctx * (65536LL * 27 / 100);
+        flr.lends       = true;
+        VramBudget vblr{};
+        REQUIRE_EQ(vram_budget_resolve(c_lr, { flr }, &vblr), RAD_OK);
+        CHECK_EQ(vblr.statics, flr.statics);
+        CHECK(vblr.kv >= flr.kv_one);
+    }
+
+    /* 6b. Overhead + KV floor before raising --gpu-headroom-mib 1536: on a 4 GB card with only
+     *     2150 MiB free (OR 4.5 GiB free with user --max-num-batched-tokens 2048), keeping stock
+     *     96 MiB headroom prevents RAD_E_NOMEM in vram_budget_resolve()! */
+    {
+        const auto ctx_2150 = make_cuda_ctx("sm_89", 4LL * kGiB, 2150LL * kMiB,
+                                            "qwen35", (int64_t)(13.37 * kGiB), 0, 0, false);
+        Config c2150;
+        REQUIRE_EQ(parse_cli({}, &c2150), RAD_OK);
+        omni::ResolvedDefaults rd2150;
+        omni::resolve_auto_defaults(ctx_2150, &c2150, &rd2150, empty_env);
+        CHECK_EQ(c2150.placement, std::string("layer_offload"));
+        CHECK_EQ(c2150.gpu_headroom_mib, omni::kBaseGpuHeadroomMiB);
+        CHECK(!rd2150.advisories.empty());
+        VramFacts f2150{};
+        f2150.capacity    = 4LL * kGiB;
+        f2150.free        = 2150LL * kMiB;
+        f2150.arena       = 420LL * kMiB;
+        f2150.staging     = 128LL * kMiB;
+        f2150.n_queues    = 4;
+        f2150.queue_bytes = 36LL * kMiB;
+        f2150.statics     = (int64_t)(13.37 * kGiB);
+        f2150.kv_fixed    = 128LL * kMiB;
+        f2150.kv_one      = f2150.kv_fixed + c2150.max_ctx * (65536LL * 27 / 100);
+        f2150.kv_ceiling  = f2150.kv_fixed + c2150.max_seqs * c2150.max_ctx * (65536LL * 27 / 100);
+        f2150.lends       = true;
+        VramBudget vb2150{};
+        REQUIRE_EQ(vram_budget_resolve(c2150, { f2150 }, &vb2150), RAD_OK);
+        CHECK(vb2150.claimable > 0);
+        CHECK((c2150.host_pool_mib * kMiB) >= (f2150.statics - vb2150.statics));
+
+        const auto ctx_2048 = make_cuda_ctx("sm_89", 8LL * kGiB, 4608LL * kMiB,
+                                            "qwen35", (int64_t)(13.37 * kGiB), 0, 0, false);
+        Config c2048;
+        REQUIRE_EQ(parse_cli({ "--max-num-batched-tokens", "2048" }, &c2048), RAD_OK);
+        omni::ResolvedDefaults rd2048;
+        omni::resolve_auto_defaults(ctx_2048, &c2048, &rd2048, empty_env);
+        CHECK_EQ(c2048.gpu_headroom_mib, omni::kBaseGpuHeadroomMiB);
+    }
+
+    /* 6c. Explicit --gpu-memory-mib 8192 on a 24 GB card is visible to ALL live-headroom guards,
+     *     explicit --placement expert_tiered suppresses auto headroom, and explicit
+     *     --gpu-headroom-mib 4096 does NOT double-subtract into an inflated host_pool_mib! */
+    {
+        const auto ctx24 = make_cuda_ctx("sm_89", 24LL * kGiB, 23500LL * kMiB,
+                                         "qwen35", (int64_t)(13.37 * kGiB), 0, 879LL * kMiB, true);
+        Config cg;
+        REQUIRE_EQ(parse_cli({ "--gpu-memory-mib", "8192" }, &cg), RAD_OK);
+        omni::ResolvedDefaults rdg;
+        omni::resolve_auto_defaults(ctx24, &cg, &rdg, empty_env);
+        CHECK_EQ(cg.tower_placement, TablePlacement::Ram);
+        CHECK_EQ(cg.max_tok, 256);
+        CHECK_EQ(cg.mm_max_patches, 2048);
+        CHECK_EQ(cg.placement, std::string("layer_offload"));
+        CHECK_EQ(cg.gpu_headroom_mib, omni::kBaseGpuHeadroomMiB);
+        CHECK(cg.host_pool_mib >= 4096);
+
+        const auto ctx12 = make_cuda_ctx("sm_89", 12LL * kGiB, 11500LL * kMiB,
+                                         "qwen35", (int64_t)(13.37 * kGiB), 0, 0, false);
+        Config ce;
+        REQUIRE_EQ(parse_cli({ "--placement", "expert_tiered" }, &ce), RAD_OK);
+        omni::ResolvedDefaults rde;
+        omni::resolve_auto_defaults(ctx12, &ce, &rde, empty_env);
+        CHECK_EQ(ce.gpu_headroom_mib, omni::kBaseGpuHeadroomMiB);
+
+        /* Simulated Engine::declare() with user --gpu-headroom-mib 4096 (already subtracted from
+         * min_card_free_vram_bytes: 16384 - 4096 = 12288 MiB): host_pool_mib must NOT subtract
+         * 4096 MiB a second time! */
+        const auto ctx_uh = make_cuda_ctx("sm_89", 16LL * kGiB, 12288LL * kMiB,
+                                          "qwen35", (int64_t)(13.37 * kGiB), 0, 0, false);
+        Config cuh;
+        REQUIRE_EQ(parse_cli({ "--gpu-headroom-mib", "4096" }, &cuh), RAD_OK);
+        omni::ResolvedDefaults rduh;
+        omni::resolve_auto_defaults(ctx_uh, &cuh, &rduh, empty_env);
+        CHECK_EQ(cuh.gpu_headroom_mib, 4096);
+        CHECK(cuh.host_pool_mib >= 2048);
+        CHECK(cuh.host_pool_mib < 6144); /* would be ~7680+ MiB if 4096 MiB were double-subtracted! */
+
+        /* Explicit --host-pool-mib 0 opts out of RAM spilling -> MUST suppress layer_offload &
+         * 1536 MiB headroom reserve (and emit advisory when static > free); combining with
+         * --weights-disk-tier provides a spill destination so layer_offload + 1536 MiB engage! */
+        const auto ctx_hp0_fit = make_cuda_ctx("sm_89", 24LL * kGiB, 22528LL * kMiB,
+                                               "gemma4", (int64_t)(20.8 * kGiB), 0, 0, false);
+        Config chp0;
+        REQUIRE_EQ(parse_cli({ "--host-pool-mib", "0" }, &chp0), RAD_OK);
+        omni::ResolvedDefaults rdhp0;
+        omni::resolve_auto_defaults(ctx_hp0_fit, &chp0, &rdhp0, empty_env);
+        CHECK_EQ(chp0.placement, std::string("auto"));
+        CHECK_EQ(chp0.gpu_headroom_mib, omni::kBaseGpuHeadroomMiB);
+        CHECK_EQ(chp0.host_pool_mib, 0);
+
+        const auto ctx_hp0_over = make_cuda_ctx("sm_89", 12LL * kGiB, 11500LL * kMiB,
+                                                "qwen35", (int64_t)(13.37 * kGiB), 0, 0, false);
+        Config chp0_over;
+        REQUIRE_EQ(parse_cli({ "--host-pool-mib", "0" }, &chp0_over), RAD_OK);
+        omni::ResolvedDefaults rdhp0_over;
+        omni::resolve_auto_defaults(ctx_hp0_over, &chp0_over, &rdhp0_over, empty_env);
+        CHECK_EQ(chp0_over.placement, std::string("auto"));
+        CHECK_EQ(chp0_over.gpu_headroom_mib, omni::kBaseGpuHeadroomMiB);
+        CHECK(!rdhp0_over.advisories.empty());
+
+        Config chp0_disk;
+        REQUIRE_EQ(parse_cli({ "--host-pool-mib", "0", "--weights-disk-tier" }, &chp0_disk), RAD_OK);
+        omni::ResolvedDefaults rdhp0_disk;
+        omni::resolve_auto_defaults(ctx_hp0_over, &chp0_disk, &rdhp0_disk, empty_env);
+        CHECK_EQ(chp0_disk.placement, std::string("layer_offload"));
+        CHECK_EQ(chp0_disk.gpu_headroom_mib, omni::kLiveLayerOffloadReserveMiB);
+    }
+
+    /* 7. Double-resolve & tight -> roomy -> tight tier-switch idempotency:
+     *    zero ratcheting and zero stale placement / gpu_headroom_mib / host_pool_mib! */
+    {
+        const auto ctx_tight = make_cuda_ctx("sm_89", 12LL * kGiB, 11500LL * kMiB,
+                                             "qwen35", (int64_t)(13.37 * kGiB), 0, 879LL * kMiB, true);
+        const auto ctx_roomy = make_cuda_ctx("sm_89", 32LL * kGiB, 31200LL * kMiB,
+                                             "qwen35", (int64_t)(13.37 * kGiB), 0, 879LL * kMiB, true);
+        Config c;
+        REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
+        omni::ResolvedDefaults rd1, rd2, rd_roomy, rd3;
+        omni::resolve_auto_defaults(ctx_tight, &c, &rd1, empty_env);
+        const int64_t hp1 = c.host_pool_mib;
+        const int64_t hd1 = c.gpu_headroom_mib;
+        omni::resolve_auto_defaults(ctx_tight, &c, &rd2, empty_env);
+        CHECK_EQ(c.placement,        std::string("layer_offload"));
+        CHECK_EQ(c.gpu_headroom_mib, hd1);
+        CHECK_EQ(c.host_pool_mib,    hp1);
+        CHECK_EQ(rd1.entries.size(), rd2.entries.size());
+
+        /* Switch to roomy 32 GB card: reverts placement, gpu_headroom_mib, host_pool_mib, vision! */
+        omni::resolve_auto_defaults(ctx_roomy, &c, &rd_roomy, empty_env);
+        CHECK_EQ(c.placement,        std::string("auto"));
+        CHECK_EQ(c.gpu_headroom_mib, omni::kBaseGpuHeadroomMiB);
+        CHECK_EQ(c.host_pool_mib,    0);
+        CHECK_EQ(c.tower_placement,  TablePlacement::Vram);
+
+        /* Switch back to tight 12 GB card: matches rd1 identically! */
+        omni::resolve_auto_defaults(ctx_tight, &c, &rd3, empty_env);
+        CHECK_EQ(c.placement,        std::string("layer_offload"));
+        CHECK_EQ(c.gpu_headroom_mib, hd1);
+        CHECK_EQ(c.host_pool_mib,    hp1);
+        CHECK_EQ(c.tower_placement,  TablePlacement::Ram);
+    }
+
+    /* 8. Low-VRAM advisory stays silent under --no-omni-defaults & --deterministic. */
+    {
+        const auto ctx_tiny = make_cuda_ctx("sm_89", 4LL * kGiB, 1800LL * kMiB,
+                                            "qwen35", (int64_t)(13.37 * kGiB), 0, 0, false);
+        Config c_off;
+        REQUIRE_EQ(parse_cli({ "--no-omni-defaults" }, &c_off), RAD_OK);
+        omni::ResolvedDefaults rd_off;
+        omni::resolve_auto_defaults(ctx_tiny, &c_off, &rd_off, empty_env);
+        CHECK(rd_off.advisories.empty());
+
+        Config c_det;
+        REQUIRE_EQ(parse_cli({ "--deterministic" }, &c_det), RAD_OK);
+        omni::ResolvedDefaults rd_det;
+        omni::resolve_auto_defaults(ctx_tiny, &c_det, &rd_det, empty_env);
+        CHECK(rd_det.advisories.empty());
+    }
+}
+
 #else  /* !RAD_OMNI_ONLY: verify 100% stock upstream build cleanliness */
 
 TEST(stock_build_without_rad_omni_only_keeps_upstream_defaults) {

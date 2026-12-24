@@ -660,12 +660,170 @@ class TestDoctorProbes(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("< 570", out)
 
+        # Ada Lovelace (CC 8.9, e.g. RTX 4090) with driver >= 570 MUST PASS on NVIDIA backend!
         probe_ada = self._mint_rtx5070ti_probe(driver="570.124.04", cc="8.9")
         rc2, out2, _ = _run_cli(["doctor", "--json"], probe_ada)
         self.assertEqual(rc2, 0)
         ada_data = json.loads(out2)
-        self.assertEqual(ada_data["overall"], "WARN")
-        self.assertEqual(ada_data["backend"], "cpu")  # non-Blackwell falls back cleanly to CPU!
+        self.assertEqual(ada_data["overall"], "PASS")
+        self.assertEqual(ada_data["backend"], "nvidia")
+        self.assertTrue(ada_data["nvidia_gpus"][0]["is_ada"])
+        self.assertTrue(ada_data["nvidia_gpus"][0]["is_supported_cuda"])
+        self.assertIn("Ada sm_89 ready", json.dumps(ada_data["checks"]))
+
+        # Ada Lovelace with driver < 570 MUST fail with FIX!
+        probe_ada_old = self._mint_rtx5070ti_probe(driver="565.57.01", cc="8.9")
+        rc_old_ada, out_old_ada, _ = _run_cli(["doctor", "--brief"], probe_ada_old)
+        self.assertEqual(rc_old_ada, 1)
+        self.assertIn("< 570", out_old_ada)
+
+        # Ampere (CC 8.6, e.g. RTX 3090) falls back cleanly to CPU with WARN!
+        probe_ampere = self._mint_rtx5070ti_probe(driver="570.124.04", cc="8.6")
+        rc3, out3, _ = _run_cli(["doctor", "--json"], probe_ampere)
+        self.assertEqual(rc3, 0)
+        amp_data = json.loads(out3)
+        self.assertEqual(amp_data["overall"], "WARN")
+        self.assertEqual(amp_data["backend"], "cpu")
+
+    def test_nvidia_lspci_ada_vs_blackwell_and_heterogeneous_filter(self) -> None:
+        # Pre-driver lspci classification: Ada regex MUST precede numeric Blackwell series so
+        # "AD102GL [RTX 5000 Ada Generation]" is classified as Ada (not Blackwell "rtx 50"!).
+        lspci_out = "\n".join(
+            [
+                "01:00.0 VGA compatible controller [0300]: NVIDIA Corporation AD102 [GeForce RTX 4090] [10de:2684] (rev a1)",
+                "02:00.0 VGA compatible controller [0300]: NVIDIA Corporation AD102GL [RTX 5000 Ada Generation] [10de:26b2] (rev a1)",
+                "03:00.0 VGA compatible controller [0300]: NVIDIA Corporation AD104GL [L40G] [10de:27b8] (rev a1)",
+                "04:00.0 VGA compatible controller [0300]: NVIDIA Corporation Device [10de:2684] (rev a1)",
+                "05:00.0 VGA compatible controller [0300]: NVIDIA Corporation GB202GL [RTX PRO 6000 Blackwell] [10de:2bb1] (rev a1)",
+                "06:00.0 VGA compatible controller [0300]: NVIDIA Corporation Device [10de:2d04] (rev a1)",
+                "07:00.0 VGA compatible controller [0300]: NVIDIA Corporation Device [10de:2f04] (rev a1)",
+                "08:00.0 3D controller [0302]: NVIDIA Corporation GB100 [B200 Blackwell] [10de:2901] (rev a1)",
+                "09:00.0 3D controller [0302]: NVIDIA Corporation GB200 [Blackwell Superchip] [10de:2900] (rev a1)",
+                "0a:00.0 VGA compatible controller [0300]: NVIDIA Corporation GA102 [GeForce RTX 3090] [10de:2204] (rev a1)",
+            ]
+        )
+        probe_lspci = MockProbe(
+            cmd_outputs={
+                ("lspci", "-nn"): cli.CmdResult(0, lspci_out, ""),
+            },
+            binaries={"lspci"},
+        )
+        gpus, drv, saw_sup = cli.detect_nvidia_gpus(probe_lspci)
+        self.assertIsNone(drv)
+        self.assertTrue(saw_sup)
+        self.assertEqual(len(gpus), 10)
+        self.assertTrue(gpus[0]["is_ada"] and not gpus[0]["is_blackwell"] and gpus[0]["is_supported_cuda"])
+        self.assertTrue(gpus[1]["is_ada"] and not gpus[1]["is_blackwell"] and gpus[1]["is_supported_cuda"])
+        self.assertTrue(gpus[2]["is_ada"] and not gpus[2]["is_blackwell"] and gpus[2]["is_supported_cuda"])
+        self.assertTrue(gpus[3]["is_ada"] and not gpus[3]["is_blackwell"] and gpus[3]["is_supported_cuda"])
+        self.assertTrue(not gpus[4]["is_ada"] and gpus[4]["is_blackwell"] and gpus[4]["is_supported_cuda"])
+        # Raw 5060 Ti (2d04) & 5070 (2f04) PCI IDs detected as Blackwell sm_120
+        self.assertTrue(not gpus[5]["is_ada"] and gpus[5]["is_blackwell"] and gpus[5]["is_supported_cuda"])
+        self.assertTrue(not gpus[6]["is_ada"] and gpus[6]["is_blackwell"] and gpus[6]["is_supported_cuda"])
+        # Datacenter B200 & GB200 (sm_100) must NOT be misclassified as supported consumer sm_120!
+        self.assertTrue(not gpus[7]["is_ada"] and not gpus[7]["is_blackwell"] and not gpus[7]["is_supported_cuda"])
+        self.assertTrue(not gpus[8]["is_ada"] and not gpus[8]["is_blackwell"] and not gpus[8]["is_supported_cuda"])
+        self.assertTrue(not gpus[9]["is_ada"] and not gpus[9]["is_blackwell"] and not gpus[9]["is_supported_cuda"])
+
+        # Heterogeneous 3090 + 4090 in BOTH PCI orders: doctor reports only supported GPU count &
+        # VRAM, and dry-run injects CUDA_VISIBLE_DEVICES to the exact supported index + NVIDIA_DISABLE_REQUIRE=1!
+        for order_lines, expected_idx in (
+            (
+                "NVIDIA GeForce RTX 3090, 24576, 570.124.04, 8.6\n"
+                "NVIDIA GeForce RTX 4090, 24576, 570.124.04, 8.9\n",
+                "1",
+            ),
+            (
+                "NVIDIA GeForce RTX 4090, 24576, 570.124.04, 8.9\n"
+                "NVIDIA GeForce RTX 3090, 24576, 570.124.04, 8.6\n",
+                "0",
+            ),
+        ):
+            p_het = self._mint_rtx5070ti_probe(driver="570.124.04", cc="8.9")
+            p_het._cmds[
+                (
+                    "nvidia-smi",
+                    "--query-gpu=name,memory.total,driver_version,compute_cap",
+                    "--format=csv,noheader,nounits",
+                )
+            ] = cli.CmdResult(0, order_lines, "")
+            rc_d, out_d, _ = _run_cli(["doctor", "--json"], p_het)
+            self.assertEqual(rc_d, 0)
+            hd = json.loads(out_d)
+            self.assertEqual(hd["overall"], "PASS")
+            self.assertEqual(hd["backend"], "nvidia")
+            self.assertEqual(hd["gpu_count"], 1)
+            self.assertEqual(hd["supported_nvidia_indices"], [int(expected_idx)])
+
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+                rc_r, out_r, _ = _run_cli(["run", "qwen3.8-27b", "--dry-run"], p_het)
+                self.assertEqual(rc_r, 0)
+                self.assertIn(f"CUDA_VISIBLE_DEVICES={expected_idx}", out_r)
+                self.assertIn("CUDA_DEVICE_ORDER=PCI_BUS_ID", out_r)
+                self.assertIn("NVIDIA_DISABLE_REQUIRE=1", out_r)
+                self.assertIn("TP=1", out_r)
+
+            # Respect explicit user CUDA_VISIBLE_DEVICES (including empty "") without overwriting
+            with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "0,1"}, clear=False):
+                rc_u, out_u, _ = _run_cli(["run", "qwen3.8-27b", "--dry-run"], p_het)
+                self.assertEqual(rc_u, 0)
+                self.assertIn("CUDA_VISIBLE_DEVICES=0,1", out_u)
+            with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": ""}, clear=False):
+                rc_e, out_e, _ = _run_cli(["run", "qwen3.8-27b", "--dry-run"], p_het)
+                self.assertEqual(rc_e, 0)
+                self.assertIn("CUDA_VISIBLE_DEVICES=", out_e)
+                self.assertNotIn(f"CUDA_VISIBLE_DEVICES={expected_idx}", out_e)
+
+        # Experimental multi-GPU Ada (2x RTX 4090) MUST stay TP=1 unless explicit --tp 2 is given,
+        # and 2x RTX 5090 with CUDA_VISIBLE_DEVICES=0 MUST also stay TP=1 (not TP=2 on 1 visible GPU!).
+        p_2x4090 = self._mint_rtx5070ti_probe(driver="570.124.04", cc="8.9")
+        p_2x4090._cmds[
+            (
+                "nvidia-smi",
+                "--query-gpu=name,memory.total,driver_version,compute_cap",
+                "--format=csv,noheader,nounits",
+            )
+        ] = cli.CmdResult(
+            0,
+            "NVIDIA GeForce RTX 4090, 24576, 570.124.04, 8.9\n"
+            "NVIDIA GeForce RTX 4090, 24576, 570.124.04, 8.9\n",
+            "",
+        )
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+            rc_4090, out_4090, _ = _run_cli(["run", "nemochonk", "--dry-run"], p_2x4090)
+            self.assertEqual(rc_4090, 0)
+            self.assertIn("TP=1", out_4090)
+
+        p_2x5090 = self._mint_rtx5070ti_probe(driver="570.124.04", cc="12.0")
+        p_2x5090._cmds[
+            (
+                "nvidia-smi",
+                "--query-gpu=name,memory.total,driver_version,compute_cap",
+                "--format=csv,noheader,nounits",
+            )
+        ] = cli.CmdResult(
+            0,
+            "NVIDIA GeForce RTX 5090, 32607, 570.124.04, 12.0\n"
+            "NVIDIA GeForce RTX 5090, 32607, 570.124.04, 12.0\n",
+            "",
+        )
+        with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "0"}, clear=False):
+            rc_5090_1, out_5090_1, _ = _run_cli(["run", "nemochonk", "--dry-run"], p_2x5090)
+            self.assertEqual(rc_5090_1, 0)
+            self.assertIn("TP=1", out_5090_1)
+        # Duplicate indices ("0,0") and stop-at-negative ("0,-1,1") also expose only 1 GPU -> TP=1!
+        for cvd_one in ("0,0", "0,-1,1"):
+            with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": cvd_one}, clear=False):
+                rc_5090_d, out_5090_d, _ = _run_cli(["run", "nemochonk", "--dry-run"], p_2x5090)
+                self.assertEqual(rc_5090_d, 0)
+                self.assertIn("TP=1", out_5090_d)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+            rc_5090_2, out_5090_2, _ = _run_cli(["run", "nemochonk", "--dry-run"], p_2x5090)
+            self.assertEqual(rc_5090_2, 0)
+            self.assertIn("TP=2", out_5090_2)
 
     def test_ubuntu_dual_r9700_pass_and_both_cards_get_gfx1201(self) -> None:
         probe = self._ubuntu_2x_r9700_probe(kernel="6.12.10-generic", has_render=True, has_docker=True)
@@ -703,10 +861,12 @@ class TestListAndDryRun(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("variant: 16gb", out)
         self.assertIn("qwen3.8-27b-exl3-3.50bpw-16gb-v1.omni", out)
-        self.assertIn("ghcr.io/rkcth/radiance-omni:blackwell-v3.1.1", out)
+        self.assertIn("ghcr.io/rkcth/radiance-omni:cuda-v3.2.0", out)
         self.assertNotIn(":blackwell-latest", out)
         self.assertIn("--host 127.0.0.1", out)
         self.assertIn("--gpus all", out)
+        self.assertIn("NVIDIA_DISABLE_REQUIRE=1", out)
+        self.assertIn("CUDA_DEVICE_ORDER=PCI_BUS_ID", out)
         self.assertIn("--ulimit core=0:0", out)
         self.assertIn("--ulimit memlock=-1", out)
         self.assertIn("-e HSA_ENABLE_COREDUMP=0", out)

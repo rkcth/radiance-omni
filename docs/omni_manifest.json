@@ -1,11 +1,12 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-23",
+  "updated_at": "2026-12-24",
   "latest_engine_semver": "3.1.1",
   "latest_engine_tag": "v3.1.1",
   "container_abi": 1,
   "images": {
     "amd": "ghcr.io/rkcth/radiance-omni:v3.1.1",
+    "nvidia": "ghcr.io/rkcth/radiance-omni:cuda-v3.2.0",
     "nvidia_blackwell": "ghcr.io/rkcth/radiance-omni:blackwell-v3.1.1",
     "cpu": "ghcr.io/rkcth/radiance-omni:v3.1.1"
   },

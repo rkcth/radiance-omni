@@ -7,6 +7,13 @@
  */
 #include "bw_plugin.h"
 
+extern "C" __attribute__((weak)) const char* bw_build_target(void) {
+    return "host";
+}
+extern "C" __attribute__((weak)) int bw_arch_supported(int /*major*/, int /*minor*/) {
+    return 0;
+}
+
 #define BW_WEAK_STUB(fn) \
     extern "C" __attribute__((weak)) int fn(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 

@@ -1,12 +1,12 @@
-/* bw_plugin.h -- shared host/device declarations for libbw (NVIDIA Blackwell sm_120).
+/* bw_plugin.h -- shared host/device declarations for libbw (NVIDIA Ada sm_89 & Blackwell sm_120).
  *
  * Pure C/C++ header: includes only the Radiance ABI headers (never <cuda_runtime.h>), so the
  * plugin metadata, schema table (bw_rows.cpp), layout hooks (bw_iqr_layout.cpp), and operand
  * shape hooks (bw_shapes.cpp) compile cleanly with the host C++ compiler even without CUDA.
  *
- * Target hardware: NVIDIA Blackwell compute capability 12.0 (sm_120 / sm_120-virtual PTX),
- * supporting both workstation/server RTX PRO 6000 (96 GB, GB202) and consumer RTX 5070 Ti
- * (16 GB GDDR7, GB203) with dynamic VRAM/attribute discovery and zero >16 GB assumptions.
+ * Target hardware: NVIDIA Ada Lovelace (sm_89) & Blackwell (sm_120 / compute_120 PTX),
+ * supporting single-GPU RTX 40-series (4090/4080/4070 Ti Super), RTX 50-series (5060 Ti/5070 Ti/
+ * 5080/5090), and RTX PRO 6000 with dynamic VRAM/attribute discovery and zero >16 GB assumptions.
  */
 #ifndef RAD_BW_PLUGIN_H
 #define RAD_BW_PLUGIN_H
@@ -34,6 +34,10 @@ enum {
     BW_PRIO_RERANK_I8   = 52,
     BW_PRIO_ONLY        = 50,
 };
+
+/* Compile-time architecture capabilities (bw_arch_caps.cu / bw_stubs.cpp). */
+const char* bw_build_target(void);
+int         bw_arch_supported(int major, int minor);
 
 /* ================================================================== launch shims */
 /* Norms (bw_norm.cu) */

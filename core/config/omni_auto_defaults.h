@@ -44,7 +44,11 @@ constexpr int64_t kVram32GbTierMinBytes     = 28ll << 30;  /* >= 28 GiB/card => 
 constexpr int64_t kVram32GbTierMaxBytes     = 36ll << 30;  /* <= 36 GiB/card => 24-32 GB VRAM tier */
 constexpr int64_t kVram80GbTierMinBytes     = 80ll << 30;  /* >= 80 GiB/card => 96 GB+ VRAM tier (RTX PRO 6000 / H100) */
 constexpr int64_t kTightKvHeadroomBytes     =  6ll << 30;  /* < 6 GiB remaining after static weights on 32 GB tp=1 / 16 GB vision offload */
-constexpr int64_t kTightStatic16GbBytes     = 10ll << 30;  /* >= 10 GiB static weights/card on <= 18 GiB tier => tight-static 16 GB profile */
+constexpr int64_t kTightStatic16GbBytes     = 10ll << 30;  /* legacy constant retained for ABI/test clarity; superseded by kLiveTightHeadroomBytes */
+constexpr int64_t kLiveTightHeadroomBytes   =  9ll << 29;  /* 4.5 GiB live headroom: (free_vram - static_weights) < 4.5 GiB -> max_tok=256, mm_max_patches=2048 */
+constexpr int64_t kLiveLayerOffloadBytes    =  3ll << 29;  /* 1.5 GiB live headroom: static_weights > free_vram - 1.5 GiB -> auto layer_offload tiering */
+constexpr int64_t kBaseGpuHeadroomMiB       = 96;          /* stock default Config::gpu_headroom_mib */
+constexpr int64_t kLiveLayerOffloadReserveMiB = 1536;      /* 1.5 GiB live reserve via --gpu-headroom-mib when dense layer_offload engages */
 constexpr int64_t kMaxTok16GbCap            = 512;         /* shrinks activation arena ~7.5x (~4.35 GiB -> ~536 MiB) on 16 GB cards */
 constexpr int64_t kMaxTok16GbTightStaticCap = 256;         /* tight-static 16 GB (>= 10 GiB static): halves logits+GDN arena (~0.85 -> ~0.42 GiB) */
 constexpr int64_t kBaseMmMaxPatches         = 16384;       /* stock default --mm-max-patches when a vision tower is present */

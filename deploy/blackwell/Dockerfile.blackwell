@@ -1,9 +1,8 @@
-# Dockerfile.blackwell -- Native NVIDIA Blackwell (sm_120) CUDA build & test container for Radiance.
+# Dockerfile.blackwell -- Native NVIDIA Ada (sm_89) & Blackwell (sm_120) CUDA build & test container for Radiance.
 #
-# Targets BOTH:
-#   - NVIDIA RTX PRO 6000 (96 GB, GB202, sm_120) on Cloud Run / workstation
-#   - NVIDIA RTX 5070 Ti  (16 GB GDDR7, GB203, sm_120) consumer desktop
-# via CMAKE_CUDA_ARCHITECTURES="120;120-virtual" (native sm_120 SASS + forward-compatible PTX).
+# Targets Ada Lovelace (RTX 4090 / 4080 / 4070 Ti Super / L40S, sm_89) AND Blackwell
+# (RTX 5060 Ti / 5070 Ti / 5080 / 5090 / RTX PRO 6000, sm_120) via
+# CMAKE_CUDA_ARCHITECTURES="89-real;120-real;120-virtual" (driver >= 570).
 #
 # Build verification runs real nvcc 12.8 + cublasLt + schema sync + catalogue selftest during build.
 FROM nvidia/cuda:12.8.1-devel-ubuntu24.04 AS builder
@@ -36,7 +35,7 @@ RUN cmake -B /build -G Ninja \
       -DRAD_WITH_HIP=OFF \
       -DRAD_WITH_FFMPEG=OFF \
       -DRAD_BUILD_TESTS=ON \
-      -DCMAKE_CUDA_ARCHITECTURES="120;120-virtual" \
+      -DCMAKE_CUDA_ARCHITECTURES="89-real;120-real;120-virtual" \
  && cmake --build /build --target \
       radiance \
       rad-info \
@@ -78,15 +77,22 @@ RUN /src/tests/kernel_schema_sync.sh /build/bin/rad-schemas \
 FROM nvidia/cuda:12.8.1-runtime-ubuntu24.04
 
 # libcublas-12-8 (including libcublasLt) is already preinstalled in nvidia/cuda:12.8.1-runtime.
+# Purge cuda-compat-* and clear NVIDIA_REQUIRE_CUDA so GeForce RTX 40/50 hosts never hit Error 804.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       libomp5 \
       libgomp1 \
       libopenblas0 \
       ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+    && { apt-get purge -y --allow-change-held-packages 'cuda-compat-*' 2>/dev/null || true; } \
+    && rm -rf /usr/local/cuda*/compat /etc/ld.so.conf.d/*cuda-compat*.conf /var/lib/apt/lists/* \
+    && ldconfig
 
 ENV RADIANCE_HOME=/opt/radiance/share/radiance
-ENV PATH="/opt/radiance/bin:${PATH}"
+ENV PATH="/opt/radiance/bin:${PATH}" \
+    NVIDIA_REQUIRE_CUDA="" \
+    NVIDIA_DISABLE_REQUIRE=1 \
+    CUDA_DEVICE_ORDER=PCI_BUS_ID \
+    CUDA_MODULE_LOADING=LAZY
 
 WORKDIR /opt/radiance
 COPY --from=builder /build/bin/radiance /opt/radiance/bin/radiance

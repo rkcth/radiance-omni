@@ -2124,11 +2124,20 @@ int Engine::declare() {
                 if (vram_co_resident < 0) vram_co_resident = 0;
                 if (card_shared) vram_co_resident = 1;
                 const auto hit = cfg_.card_headroom_mib.find(dev);
+                const auto hgit = cfg_.given.find("--gpu-headroom-mib");
+                const bool headroom_is_omni_auto =
+                    (hgit != cfg_.given.end() && hgit->second.rfind("omni-auto", 0) == 0);
                 int64_t headroom_mib =
-                    (hit != cfg_.card_headroom_mib.end() ? hit->second : cfg_.gpu_headroom_mib);
-                /* Mirror vram_budget_resolve() so --gpu-memory-mib (e.g. --gpu-memory-mib 15360)
-                 * accurately bounds claimable VRAM in declare() before Fix 3 & Fix 4 run. */
-                if (cfg_.vram_claim <= 0 && cfg_.gpu_memory_mib > 0) {
+                    (hit != cfg_.card_headroom_mib.end()
+                         ? hit->second
+                         : (headroom_is_omni_auto ? 96 : cfg_.gpu_headroom_mib));
+                /* Mirror vram_budget_resolve() so user --gpu-memory-mib (e.g. --gpu-memory-mib 15360)
+                 * accurately bounds claimable VRAM in declare() before Fix 3 & Fix 4 run. Ignore
+                 * omni-auto-tagged values so re-declare passes stay idempotent. */
+                const auto gmit = cfg_.given.find("--gpu-memory-mib");
+                const bool gmem_is_omni_auto =
+                    (gmit != cfg_.given.end() && gmit->second.rfind("omni-auto", 0) == 0);
+                if (cfg_.vram_claim <= 0 && cfg_.gpu_memory_mib > 0 && !gmem_is_omni_auto) {
                     const int64_t cap_mib = dp.vram_bytes / kMiB;
                     if (cfg_.gpu_memory_mib <= cap_mib) {
                         headroom_mib = std::max<int64_t>(headroom_mib, cap_mib - cfg_.gpu_memory_mib);
@@ -2138,7 +2147,7 @@ int Engine::declare() {
                 int64_t claimable = std::max<int64_t>(0, live_free - headroom);
                 if (cfg_.vram_claim > 0 && claimable > cfg_.vram_claim)
                     claimable = cfg_.vram_claim;
-                if (cfg_.vram_claim <= 0 && cfg_.gpu_memory_mib > 0 &&
+                if (cfg_.vram_claim <= 0 && cfg_.gpu_memory_mib > 0 && !gmem_is_omni_auto &&
                     claimable > cfg_.gpu_memory_mib * kMiB)
                     claimable = cfg_.gpu_memory_mib * kMiB;
                 if (min_free_vram < 0 || claimable < min_free_vram)
@@ -5751,7 +5760,14 @@ int Engine::start() {
     if (plugins_st < 0) return plugins_st;
     if (!device_is_host()) {
         const size_t n_ranks = std::min<size_t>((size_t)std::max(cfg_.tp, 1), devs.size());
-        reg_->set_code_devices(std::vector<int>(devs.begin(), devs.begin() + (ptrdiff_t)n_ranks));
+        const std::vector<int> rank_devs(devs.begin(), devs.begin() + (ptrdiff_t)n_ranks);
+        reg_->set_code_devices(rank_devs);
+        std::string target_err;
+        const int target_st = reg_->validate_device_targets(rank_devs, &target_err);
+        if (target_st < 0) {
+            RAD_ERR("%s", target_err.c_str());
+            return target_st;
+        }
         const std::string key = rad_machine_key_for(devs[0]);
         const std::string rel = TuneCache::rel_path(key);
         const std::string tune = rad_home_file(cfg_.radiance_home, rel);

@@ -1,16 +1,29 @@
-# libbw -- NVIDIA Blackwell (sm_120) CUDA kernel plugin for Radiance.
+# libbw -- NVIDIA Ada Lovelace (sm_89) & Blackwell (sm_120) unified CUDA kernel plugin for Radiance.
 #
-# Targets BOTH workstation/server RTX PRO 6000 (96 GB, GB202) and consumer RTX 5070 Ti
-# (16 GB GDDR7, GB203) via CMAKE_CUDA_ARCHITECTURES="120;120-virtual" (native sm_120 SASS +
-# forward-compatible PTX).
+# Targets Ada Lovelace (RTX 4090 / 4080 / 4070 Ti Super / L40S, sm_89) AND Blackwell
+# (RTX 5060 Ti / 5070 Ti / 5080 / 5090 / RTX PRO 6000, sm_120) via deterministic
+# CMAKE_CUDA_ARCHITECTURES="89-real;120-real;120-virtual" (CMake >= 3.23) or "89;120".
+#
+# Note: If -DRAD_BW_ENABLE_SM120A_MXF4=1 is enabled, set
+# CMAKE_CUDA_ARCHITECTURES="89-real;120a-real;120-virtual" (never 120a-virtual, which nvcc
+# rejects for arch-accelerated MMA).
 #
 # Pure host declaration sources (bw_plugin.cpp, bw_rows.cpp, bw_shapes.cpp) compile without
 # CUDA so schema verification (`rad-schemas`, `ops_doc_check.sh`) works on CPU-only hosts too.
 if(NOT COMMAND rad_add_plugin)
   cmake_minimum_required(VERSION 3.21)
-  project(libbw LANGUAGES C CXX CUDA)
+  # Enable C/CXX first, call find_package(radiance) so RAD_CUDA_ARCHITECTURES / CMAKE_CUDA_ARCHITECTURES
+  # are inherited BEFORE enable_language(CUDA) can default CMAKE_CUDA_ARCHITECTURES to sm_52!
+  project(libbw LANGUAGES C CXX)
   find_package(radiance REQUIRED)
   rad_plugin_defaults()
+  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR NOT CMAKE_CUDA_ARCHITECTURES)
+    if(DEFINED RAD_CUDA_ARCHITECTURES AND RAD_CUDA_ARCHITECTURES)
+      set(CMAKE_CUDA_ARCHITECTURES "${RAD_CUDA_ARCHITECTURES}" CACHE STRING
+          "CUDA target architectures inherited from radiance SDK" FORCE)
+    endif()
+  endif()
+  enable_language(CUDA)
   set(RAD_CUDA_FOUND ON)
 endif()
 
@@ -41,6 +54,7 @@ set_source_files_properties(${BW_KTQ_ORACLE_SRCS} PROPERTIES
   COMPILE_OPTIONS "-std=c99;-ffp-contract=off;-fno-fast-math")
 
 set(BW_CUDA_SRCS
+  bw_arch_caps.cu
   bw_norm.cu
   bw_elem.cu
   bw_rope_kv.cu
@@ -74,14 +88,28 @@ if(RAD_CUDA_FOUND)
   find_package(CUDAToolkit REQUIRED)
   find_package(Threads REQUIRED)
 
-  # Default to sm_120 native SASS + sm_120 virtual PTX for RTX PRO 6000 & RTX 5070 Ti.
+  # Default to sm_89 + sm_120 native SASS + compute_120 virtual PTX (CMake >= 3.23) or 89;120.
   if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR NOT CMAKE_CUDA_ARCHITECTURES)
-    set(CMAKE_CUDA_ARCHITECTURES "120;120-virtual")
+    set(_bw_cmp0104 "")
+    if(POLICY CMP0104)
+      cmake_policy(GET CMP0104 _bw_cmp0104)
+    endif()
+    if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.23" AND _bw_cmp0104 STREQUAL "NEW")
+      set(CMAKE_CUDA_ARCHITECTURES "89-real;120-real;120-virtual")
+    else()
+      set(CMAKE_CUDA_ARCHITECTURES "89;120")
+    endif()
   endif()
+
+  # Pass a single boolean integer macro RAD_BW_HAS_SM120_PTX=1 ONLY when the resolved
+  # CMAKE_CUDA_ARCHITECTURES list embeds compute_120+ PTX (never "120-real" / "120a-real" alone).
+  rad_cuda_has_sm120_ptx(_bw_has_sm120_ptx "${CMAKE_CUDA_ARCHITECTURES}")
 
   add_library(libbw MODULE ${BW_HOST_SRCS} ${BW_CUDA_SRCS})
   target_link_libraries(libbw PRIVATE radiance::abi CUDA::cudart CUDA::cublasLt Threads::Threads)
-  target_compile_definitions(libbw PRIVATE RAD_HAVE_CUDA=1)
+  target_compile_definitions(libbw PRIVATE
+    RAD_HAVE_CUDA=1
+    RAD_BW_HAS_SM120_PTX=${_bw_has_sm120_ptx})
   target_include_directories(libbw PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../plugin/spechub ${BW_KTQ_INCLUDES})
   set_target_properties(libbw PROPERTIES
     PREFIX ""

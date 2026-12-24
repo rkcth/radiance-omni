@@ -15,6 +15,7 @@
 #include <climits>
 #include <cerrno>
 #include <cstdarg>
+#include <cstdlib>
 #include <cstring>
 
 namespace rad {
@@ -40,17 +41,171 @@ std::string stem_of(const std::string& path) {
 
 const char* or_empty(const char* s) { return s ? s : ""; }
 
+bool parse_cuda_arch_num(const char* s, size_t len, const char* prefix, int* out_num) {
+    const size_t plen = std::strlen(prefix);
+    if (!s || len <= plen || std::memcmp(s, prefix, plen) != 0) return false;
+    int v = 0;
+    for (size_t i = plen; i < len; ++i) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c < '0' || c > '9') return false;
+        if (v > 10000) return false;
+        v = v * 10 + (c - '0');
+    }
+    if (v < 10) return false;
+    *out_num = v;
+    return true;
+}
+
+}  /* namespace */
+
 /* Whether a plugin's declared build target list (separated by spaces, commas or semicolons)
- * names this device's architecture. */
+ * names this device's architecture (exact token match, or CUDA PTX forward-compat `compute_<N>`
+ * covering `sm_<M>` when M >= N). */
 bool target_covers(const std::string& declared, const char* arch) {
+    if (!arch || !arch[0]) return false;
+    int arch_sm = 0;
+    const bool arch_is_sm = parse_cuda_arch_num(arch, std::strlen(arch), "sm_", &arch_sm);
     for (size_t i = 0; i < declared.size(); ) {
         size_t e = declared.find_first_of(" ,;", i);
         if (e == std::string::npos) e = declared.size();
-        if (e > i && declared.compare(i, e - i, arch) == 0) return true;
+        if (e > i) {
+            if (declared.compare(i, e - i, arch) == 0) return true;
+            if (arch_is_sm) {
+                int ptx_sm = 0;
+                if (parse_cuda_arch_num(declared.data() + i, e - i, "compute_", &ptx_sm) &&
+                    arch_sm >= ptx_sm) {
+                    return true;
+                }
+            }
+        }
         i = e + 1;
     }
     return false;
 }
+
+bool target_is_cuda(const std::string& declared) {
+    for (size_t i = 0; i < declared.size(); ) {
+        size_t e = declared.find_first_of(" ,;", i);
+        if (e == std::string::npos) e = declared.size();
+        if (e > i) {
+            int num = 0;
+            if (parse_cuda_arch_num(declared.data() + i, e - i, "sm_", &num) ||
+                parse_cuda_arch_num(declared.data() + i, e - i, "compute_", &num)) {
+                return true;
+            }
+        }
+        i = e + 1;
+    }
+    return false;
+}
+
+namespace {
+
+bool target_is_gpu(const std::string& declared) {
+    if (target_is_cuda(declared)) return true;
+    for (size_t i = 0; i < declared.size(); ) {
+        size_t e = declared.find_first_of(" ,;", i);
+        if (e == std::string::npos) e = declared.size();
+        if (e > i + 3 && std::memcmp(declared.data() + i, "gfx", 3) == 0) return true;
+        i = e + 1;
+    }
+    return false;
+}
+
+}  /* namespace */
+
+int validate_cuda_device_targets(const std::vector<Plugin>& plugins,
+                                 const std::deque<KernelRow>& rows,
+                                 const std::vector<int>& selected_devices,
+                                 int total_devices,
+                                 const DevicePropsProbe& props_fn,
+                                 std::string* err_out,
+                                 const char* current_cvd) {
+    if (selected_devices.empty() || !props_fn) return RAD_OK;
+
+    /* Collect loaded non-reference CUDA device kernel plugins (ignoring HIP gfx* / host plugins
+     * on dual-backend builds so cross-vendor plugins never trigger false failures). */
+    std::vector<const Plugin*> cuda_plugins;
+    for (const Plugin& p : plugins) {
+        if (p.kind != RAD_PLUGIN_KERNEL || p.reference) continue;
+        if (!target_is_cuda(p.build_target)) continue;
+        bool has_device_rows = false;
+        for (const KernelRow& r : rows) {
+            if (r.plugin == p.name && r.info && r.info->domain == RAD_DOMAIN_DEVICE) {
+                has_device_rows = true;
+                break;
+            }
+        }
+        if (has_device_rows) cuda_plugins.push_back(&p);
+    }
+    if (cuda_plugins.empty()) return RAD_OK;
+
+    auto any_plugin_covers = [&](const char* arch) -> bool {
+        for (const Plugin* p : cuda_plugins) {
+            if (target_covers(p->build_target, arch)) return true;
+        }
+        return false;
+    };
+
+    const bool cvd_remapped = (current_cvd != nullptr && current_cvd[0] != '\0');
+    for (int dev : selected_devices) {
+        RadDeviceProps dp{};
+        if (!props_fn(dev, &dp) || !dp.arch[0]) continue;
+        if (std::strncmp(dp.arch, "sm_", 3) != 0) continue;
+        if (any_plugin_covers(dp.arch)) continue;
+
+        std::string plugin_names;
+        std::string targets_union;
+        for (const Plugin* p : cuda_plugins) {
+            if (!plugin_names.empty()) plugin_names += ", ";
+            plugin_names += p->name;
+            if (!targets_union.empty()) targets_union += "; ";
+            targets_union += p->build_target;
+        }
+
+        std::string supported_desc;
+        std::string supported_csv;
+        for (int j = 0; j < total_devices; ++j) {
+            RadDeviceProps sp{};
+            if (!props_fn(j, &sp) || !sp.arch[0]) continue;
+            if (std::strncmp(sp.arch, "sm_", 3) != 0) continue;
+            if (!any_plugin_covers(sp.arch)) continue;
+            if (!supported_desc.empty()) supported_desc += ", ";
+            supported_desc += fmt("%d (%s, %s)", j, sp.name[0] ? sp.name : "unknown", sp.arch);
+            if (!supported_csv.empty()) supported_csv += ",";
+            supported_csv += std::to_string(j);
+        }
+
+        std::string msg;
+        if (!supported_csv.empty() && !cvd_remapped) {
+            msg = fmt("device %d (%s, %s) is unsupported by %s (built for: %s); "
+                      "supported devices: [%s]. Re-run with CUDA_VISIBLE_DEVICES=%s",
+                      dev, dp.name[0] ? dp.name : "unknown", dp.arch, plugin_names.c_str(),
+                      targets_union.c_str(), supported_desc.c_str(), supported_csv.c_str());
+        } else if (!supported_desc.empty()) {
+            msg = fmt("visible device %d (%s, %s) is unsupported by %s (built for: %s); "
+                      "supported visible devices: [%s]. Adjust CUDA_VISIBLE_DEVICES "
+                      "(currently '%s') to select only supported GPU(s) (by host PCI index or GPU UUID)",
+                      dev, dp.name[0] ? dp.name : "unknown", dp.arch, plugin_names.c_str(),
+                      targets_union.c_str(), supported_desc.c_str(), current_cvd);
+        } else if (cvd_remapped) {
+            msg = fmt("visible device %d (%s, %s) is unsupported by %s (built for: %s); "
+                      "no supported visible CUDA devices found (CUDA_VISIBLE_DEVICES='%s')",
+                      dev, dp.name[0] ? dp.name : "unknown", dp.arch, plugin_names.c_str(),
+                      targets_union.c_str(), current_cvd);
+        } else {
+            msg = fmt("device %d (%s, %s) is unsupported by %s (built for: %s); "
+                      "no supported CUDA devices found on this host",
+                      dev, dp.name[0] ? dp.name : "unknown", dp.arch, plugin_names.c_str(),
+                      targets_union.c_str());
+        }
+        if (err_out) *err_out = msg;
+        return RAD_E_UNSUPPORTED;
+    }
+    return RAD_OK;
+}
+
+namespace {
 
 /* Two schemas for one op are the same when every positional slot means the same thing: parameter
  * keys, types, requiredness (what the selector matches on) and roles (the core reads the first
@@ -694,8 +849,32 @@ void Registry::index_rows_() {
 bool Registry::probe_plugin_device_(const Plugin& p, int device, std::string* why) const {
     if (device < 0 || p.kind != RAD_PLUGIN_KERNEL) return true;
     if (set_->code_probe) return set_->code_probe(p, device, why);
-    if (p.code_to <= p.code_from) return true;
+    if (p.code_to <= p.code_from) {
+        if (!p.reference && target_is_gpu(p.build_target)) {
+            RadDeviceProps dp{};
+            if (device >= 0 && device < rad_dev_count() && rad_dev_props(device, &dp) == RAD_OK &&
+                (std::strncmp(dp.arch, "sm_", 3) == 0 || std::strncmp(dp.arch, "gfx", 3) == 0) &&
+                !target_covers(p.build_target, dp.arch)) {
+                if (why)
+                    *why = fmt("built for [%s], device %d reports %s",
+                               p.build_target.c_str(), device, dp.arch);
+                return false;
+            }
+        }
+        return true;
+    }
     return rad::dev_code_runs(p.code_from, p.code_to, device, why) != 0;
+}
+
+int Registry::validate_device_targets(const std::vector<int>& selected_devices,
+                                      std::string* err_out) const {
+    const int total = rad_dev_count();
+    return validate_cuda_device_targets(
+        set_->plugins, set_->rows, selected_devices, total,
+        [total](int dev, RadDeviceProps* out) {
+            return dev >= 0 && dev < total && rad_dev_props(dev, out) == RAD_OK;
+        },
+        err_out, std::getenv("CUDA_VISIBLE_DEVICES"));
 }
 
 void Registry::rebuild_device_filter_(bool log_absent) {

@@ -27,9 +27,9 @@ on:
         type: string
         default: 'gfx1201;gfx12-generic;gfx11-generic;gfx1151'
       cuda_architectures:
-        description: 'NVIDIA Blackwell CMAKE_CUDA_ARCHITECTURES (120 emits sm_120 SASS + compute_120 PTX)'
+        description: 'NVIDIA CUDA CMAKE_CUDA_ARCHITECTURES (default: Ada sm_89 + Blackwell sm_120 + compute_120 PTX)'
         type: string
-        default: '120'
+        default: '89-real;120-real;120-virtual'
       run_tests:
         description: 'Run host ctest suite during image build'
         type: boolean
@@ -168,7 +168,7 @@ jobs:
           } >> "${GITHUB_STEP_SUMMARY}"
 
   build-blackwell:
-    name: Build & Push NVIDIA Blackwell (sm_120)
+    name: Build & Push NVIDIA CUDA (Ada sm_89 + Blackwell sm_120)
     runs-on: ubuntu-latest
     timeout-minutes: 240
     if: >-
@@ -224,12 +224,13 @@ jobs:
           fi
           CUDA_ARCHES="${{ inputs.cuda_architectures }}"
           if [[ -z "${CUDA_ARCHES}" ]]; then
-            CUDA_ARCHES="120"
+            CUDA_ARCHES="89-real;120-real;120-virtual"
           fi
+          CUDA_CACHE_SCOPE=$(printf '%s' "${CUDA_ARCHES}" | tr -cs 'A-Za-z0-9_-' '-' | sed 's/^-//; s/-$//')
           VERSION="${RAW_TAG#v}"
-          TAGS="${IMAGE_LOWER}:blackwell-${RAW_TAG}"
+          TAGS="${IMAGE_LOWER}:cuda-${RAW_TAG}"$'\n'"${IMAGE_LOWER}:blackwell-${RAW_TAG}"
           if [[ "${PUSH_LATEST}" == "true" ]]; then
-            TAGS="${TAGS}"$'\n'"${IMAGE_LOWER}:blackwell-latest"
+            TAGS="${TAGS}"$'\n'"${IMAGE_LOWER}:cuda-latest"$'\n'"${IMAGE_LOWER}:blackwell-latest"
           fi
           {
             echo "image=${IMAGE_LOWER}"
@@ -238,11 +239,12 @@ jobs:
             echo "raw_tag=${RAW_TAG}"
             echo "run_tests=${RUN_TESTS}"
             echo "cuda_architectures=${CUDA_ARCHES}"
+            echo "cuda_cache_scope=${CUDA_CACHE_SCOPE}"
             echo "tags<<EOF"
             echo "${TAGS}"
             echo "EOF"
           } >> "${GITHUB_OUTPUT}"
-          echo "Resolved Blackwell tags (RUN_TESTS=${RUN_TESTS}, CUDA_ARCHITECTURES=${CUDA_ARCHES}):"
+          echo "Resolved NVIDIA CUDA tags (RUN_TESTS=${RUN_TESTS}, CUDA_ARCHITECTURES=${CUDA_ARCHES}):"
           echo "${TAGS}"
 
       - name: Set up Docker Buildx
@@ -255,7 +257,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GHCR_TOKEN || secrets.GITHUB_TOKEN }}
 
-      - name: Build and push NVIDIA Blackwell sm_120 image
+      - name: Build and push NVIDIA Ada + Blackwell unified CUDA image
         id: build
         uses: docker/build-push-action@v6
         with:
@@ -274,15 +276,15 @@ jobs:
             TEST_EXCLUDE=^(avx_check|util_test|documents_test|engine_e2e_test|convert_test|clef_decision_test|laya_decision_test|readout_decision_test|spark25_convert_test|modernbert_e2e_test|.*_emu_.*)$
             VERSION=${{ steps.meta.outputs.version }}
             REVISION=${{ steps.meta.outputs.revision }}
-          cache-from: type=gha,scope=blackwell-sm120
-          cache-to: type=gha,mode=min,scope=blackwell-sm120
+          cache-from: type=gha,scope=cuda-${{ steps.meta.outputs.cuda_cache_scope }}
+          cache-to: type=gha,mode=min,scope=cuda-${{ steps.meta.outputs.cuda_cache_scope }}
 
       - name: Write build summary
         run: |
           {
-            echo "### NVIDIA Blackwell (sm_120) Image Published"
+            echo "### NVIDIA CUDA (Ada sm_89 + Blackwell sm_120) Unified Image Published"
             echo ""
-            echo "- **Tags:** \`${{ steps.meta.outputs.image }}:blackwell-${{ steps.meta.outputs.raw_tag }}\`"
+            echo "- **Tags (single OCI digest):** \`${{ steps.meta.outputs.image }}:cuda-${{ steps.meta.outputs.raw_tag }}\`, \`${{ steps.meta.outputs.image }}:blackwell-${{ steps.meta.outputs.raw_tag }}\`"
             echo "- **Digest:** \`${{ steps.build.outputs.digest }}\`"
             echo "- **CUDA Architectures:** \`${{ steps.meta.outputs.cuda_architectures }}\`"
           } >> "${GITHUB_STEP_SUMMARY}"

@@ -4,10 +4,13 @@
  *
  * Hardware coverage:
  *   - Dynamically queries cudaGetDeviceProperties, cudaDeviceGetAttribute, and cudaMemGetInfo.
- *   - Zero >16 GB VRAM assumptions and zero NVLink-required paths: supports BOTH workstation /
- *     server Blackwell RTX PRO 6000 (96 GB, GB202, sm_120) and consumer Blackwell RTX 5070 Ti
- *     (16 GB GDDR7, GB203, sm_120) cleanly under TP=1 + expert_tiered host-pool / dynamic KV
- *     budgeting as well as multi-GPU P2P topologies where supported by the driver.
+ *   - Zero >16 GB VRAM assumptions and zero NVLink-required paths: supports NVIDIA Ada Lovelace
+ *     (RTX 4090/4080/4070 Ti Super/L40S, sm_89) AND Blackwell (RTX 5060 Ti/5070 Ti/5080/5090,
+ *     RTX PRO 6000, sm_120) cleanly under TP=1 + expert_tiered host-pool / dynamic KV budgeting
+ *     as well as multi-GPU P2P topologies where supported by the driver.
+ *   - Startup-time per-device architecture enforcement (d_cards_claim) rejects unsupported GPUs
+ *     (e.g. RTX 3090 sm_86 on heterogeneous hosts) before weight allocation with actionable
+ *     CUDA_VISIBLE_DEVICES guidance.
  *   - Implements per-stretch CUDA Graph recording, replay, and node-level diffing (`tape_*`)
  *     via `core/device/cuda_tape.h` over `cudaStreamBeginCapture` / `cudaStreamEndCapture` /
  *     `cudaGraphInstantiateWithFlags` / `cudaGraphLaunch` / `cudaGraphGetNodes`.
@@ -47,6 +50,9 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+extern "C" int         rad_cuda_core_arch_supported(int major, int minor);
+extern "C" const char* rad_cuda_core_targets(void);
 
 namespace rad {
 namespace {
@@ -130,7 +136,7 @@ int d_props(int device, RadDeviceProps* out) {
 
     std::snprintf(out->name, sizeof out->name, "%.*s",
                   static_cast<int>(sizeof out->name) - 1, p.name);
-    /* Canonical SM architecture string matched against kernel plugin build_target ("sm_120"). */
+    /* Canonical SM architecture string matched against kernel plugin build_target ("sm_89 sm_120"). */
     std::snprintf(out->arch, sizeof out->arch, "sm_%d%d", p.major, p.minor);
 
     out->device_id       = device;
@@ -241,6 +247,95 @@ int d_dma_lane(int device, char* out, int cap) {
         engines = 1;
     }
     std::snprintf(out, static_cast<size_t>(cap), "CUDA async copy engine(s): %d", engines);
+    return RAD_OK;
+}
+
+/* Startup-time per-device architecture enforcement: validate every claimed CUDA device against
+ * the architectures actually compiled into rad_core (advance.cu / wtab.cu) BEFORE weight
+ * allocation or CUDA Graph capture. */
+int d_cards_claim(const int* cards, int n, int on) {
+    if (!on || !cards || n <= 0) return RAD_OK;
+    const int total = d_count();
+    for (int i = 0; i < n; ++i) {
+        const int dev = cards[i];
+        int major = 0, minor = 0;
+        CUDA_TRY(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
+        CUDA_TRY(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
+        if (rad_cuda_core_arch_supported(major, minor) != 0) continue;
+
+        cudaDeviceProp bad_p {};
+        const char* bad_name = "unknown";
+        if (cudaGetDeviceProperties(&bad_p, dev) == cudaSuccess) bad_name = bad_p.name;
+        else (void)cudaGetLastError();
+
+        std::string supported_desc;
+        std::string supported_csv;
+        std::string supported_uuids;
+        const char* cvd = std::getenv("CUDA_VISIBLE_DEVICES");
+        const bool cvd_remapped = (cvd != nullptr && cvd[0] != '\0');
+        for (int j = 0; j < total; ++j) {
+            int jm = 0, jn = 0;
+            if (cudaDeviceGetAttribute(&jm, cudaDevAttrComputeCapabilityMajor, j) == cudaSuccess &&
+                cudaDeviceGetAttribute(&jn, cudaDevAttrComputeCapabilityMinor, j) == cudaSuccess &&
+                rad_cuda_core_arch_supported(jm, jn) != 0) {
+                cudaDeviceProp sp {};
+                const char* sname = "unknown";
+                bool have_sp = (cudaGetDeviceProperties(&sp, j) == cudaSuccess);
+                if (have_sp) sname = sp.name;
+                else (void)cudaGetLastError();
+                if (!supported_desc.empty()) supported_desc += ", ";
+                supported_desc += fmt("%d (%s, sm_%d%d)", j, sname, jm, jn);
+                if (!supported_csv.empty()) supported_csv += ",";
+                supported_csv += std::to_string(j);
+                if (have_sp) {
+                    const unsigned char* u = reinterpret_cast<const unsigned char*>(sp.uuid.bytes);
+                    char ubuf[64];
+                    std::snprintf(ubuf, sizeof ubuf,
+                                  "GPU-%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                                  u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7],
+                                  u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
+                    if (!supported_uuids.empty()) supported_uuids += ",";
+                    supported_uuids += ubuf;
+                }
+            } else {
+                (void)cudaGetLastError();
+            }
+        }
+        if (!supported_csv.empty() && !cvd_remapped) {
+            device_set_error(
+                "device %d (%s, sm_%d%d) is unsupported by core CUDA kernels (built for: %s); "
+                "supported devices: [%s]. Re-run with CUDA_VISIBLE_DEVICES=%s",
+                dev, bad_name, major, minor, rad_cuda_core_targets(),
+                supported_desc.c_str(), supported_csv.c_str());
+        } else if (!supported_desc.empty()) {
+            if (!supported_uuids.empty()) {
+                device_set_error(
+                    "visible device %d (%s, sm_%d%d) is unsupported by core CUDA kernels (built for: %s); "
+                    "supported visible devices: [%s]. Adjust CUDA_VISIBLE_DEVICES (currently '%s'), "
+                    "e.g. CUDA_VISIBLE_DEVICES=%s",
+                    dev, bad_name, major, minor, rad_cuda_core_targets(),
+                    supported_desc.c_str(), cvd, supported_uuids.c_str());
+            } else {
+                device_set_error(
+                    "visible device %d (%s, sm_%d%d) is unsupported by core CUDA kernels (built for: %s); "
+                    "supported visible devices: [%s]. Adjust CUDA_VISIBLE_DEVICES (currently '%s') "
+                    "to select only supported GPU(s)",
+                    dev, bad_name, major, minor, rad_cuda_core_targets(),
+                    supported_desc.c_str(), cvd);
+            }
+        } else if (cvd_remapped) {
+            device_set_error(
+                "visible device %d (%s, sm_%d%d) is unsupported by core CUDA kernels (built for: %s); "
+                "no supported visible CUDA devices found (CUDA_VISIBLE_DEVICES='%s')",
+                dev, bad_name, major, minor, rad_cuda_core_targets(), cvd);
+        } else {
+            device_set_error(
+                "device %d (%s, sm_%d%d) is unsupported by core CUDA kernels (built for: %s); "
+                "no supported CUDA devices found on this host",
+                dev, bad_name, major, minor, rad_cuda_core_targets());
+        }
+        return RAD_E_UNSUPPORTED;
+    }
     return RAD_OK;
 }
 
@@ -1753,6 +1848,7 @@ const DeviceBackend g_cuda = {
     .runtime_version     = d_runtime_version,
     .dma_lane            = d_dma_lane,
     .vmem_commit_units   = d_vmem_commit_units,
+    .cards_claim         = d_cards_claim,
     .memcpy_2d_cvt_async = d_memcpy_2d_cvt_async,
     .tape_set_stream     = d_tape_set_stream,
     .tape_cut            = d_tape_cut,

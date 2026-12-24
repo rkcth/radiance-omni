@@ -215,6 +215,26 @@ function(rad_hipify tgt)
   rad_hip_repeatable(${tgt})
 endfunction()
 
+# Determine whether a CMake CUDA_ARCHITECTURES list embeds forward-compatible compute_120 PTX
+# (exact bare "120", "120-virtual", or CMake's "all" / "all-major" specifically on CUDA 12.8/12.9
+# where 120 is the highest supported major; never "120-real" / "120a-real" alone, and never higher
+# architectures like "121" / "121-virtual" / "130" whose PTX cannot JIT on sm_120!).
+function(rad_cuda_has_sm120_ptx out_var arches)
+  set(_has 0)
+  foreach(_a IN LISTS arches)
+    string(STRIP "${_a}" _a)
+    if(_a STREQUAL "120" OR _a STREQUAL "120-virtual")
+      set(_has 1)
+    elseif((_a STREQUAL "all" OR _a STREQUAL "all-major") AND
+           DEFINED CMAKE_CUDA_COMPILER_VERSION AND
+           CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.8" AND
+           CMAKE_CUDA_COMPILER_VERSION VERSION_LESS "13.0")
+      set(_has 1)
+    endif()
+  endforeach()
+  set(${out_var} "${_has}" PARENT_SCOPE)
+endfunction()
+
 # Set a target's CUDA architectures and deterministic device flags. --fmad=false --ftz=false
 # --prec-div=true --prec-sqrt=true mirror rad_hipify's -ffp-contract=off so device quantisers and
 # kernels match host IEEE-754 rounding bit for bit.
@@ -224,13 +244,27 @@ function(rad_cudafy tgt)
   endif()
   set(_rad_cuda_arches "${CMAKE_CUDA_ARCHITECTURES}")
   if(NOT _rad_cuda_arches)
-    set(_rad_cuda_arches "120;120-virtual")
+    if(DEFINED RAD_CUDA_ARCHITECTURES AND RAD_CUDA_ARCHITECTURES)
+      set(_rad_cuda_arches "${RAD_CUDA_ARCHITECTURES}")
+    else()
+      set(_rad_cmp0104 "")
+      if(POLICY CMP0104)
+        cmake_policy(GET CMP0104 _rad_cmp0104)
+      endif()
+      if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.23" AND _rad_cmp0104 STREQUAL "NEW")
+        set(_rad_cuda_arches "89-real;120-real;120-virtual")
+      else()
+        set(_rad_cuda_arches "89;120")
+      endif()
+    endif()
   endif()
+  rad_cuda_has_sm120_ptx(_rad_has_sm120_ptx "${_rad_cuda_arches}")
   set_target_properties(${tgt} PROPERTIES
     CUDA_STANDARD 17
     CUDA_STANDARD_REQUIRED ON
     CUDA_ARCHITECTURES "${_rad_cuda_arches}"
     CUDA_SEPARABLE_COMPILATION OFF)
+  target_compile_definitions(${tgt} PRIVATE RAD_CUDA_HAS_SM120_PTX=${_rad_has_sm120_ptx})
   target_compile_options(${tgt} PRIVATE
     $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Debug>>:-O0;-g>
     $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<NOT:$<CONFIG:Debug>>>:-O3>

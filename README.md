@@ -56,7 +56,7 @@ All Radiance Omni `.omni` bundles are **single-file, self-verifying containers**
 ### Platform & Mode Notes
 
 - **AMD RDNA4 / RDNA3 / Strix Halo:** Use `ghcr.io/rkcth/radiance-omni:v3.1.1` (or `:latest`). Automatically selects verified `i6r` / `i4r` (on tight `16 GB` VRAM) / `i8` / `fp8` KV cache per model.
-- **NVIDIA Blackwell (`sm_120` — RTX 5060 Ti / 5070 Ti / 5080 / 5090 / RTX PRO 6000):** Use `ghcr.io/rkcth/radiance-omni:blackwell-v3.1.1` (or `:blackwell-latest`). Verified on real 16 GB Blackwell desktop silicon; where a profile uses RDNA4 Hadamard-rotated `i6r`/`i4r` KV (such as `Qwen3.8-27B 3.50 bpw`), Blackwell automatically falls back cleanly to verified `i8` KV with zero config changes.
+- **NVIDIA Ada (`sm_89` — single-GPU RTX 4090 / 4080 / 4070 Ti Super, driver `>= 570`; multi-GPU `2× 4090` Experimental) & Blackwell (`sm_120` — RTX 5060 Ti / 5070 Ti / 5080 / 5090 / RTX PRO 6000):** Unified `sm_89` + `sm_120` CUDA container (`:cuda-*` / `:blackwell-*` tags share one OCI digest; GeForce `cuda-compat` purged). Verified on real 16 GB Blackwell desktop silicon; Ada `sm_89` shares the same kernels (including Hadamard-rotated `i6r`/`i4r` KV) and live free-VRAM headroom defaults.
 - **Built-In Per-Request Profiles (`auto`, `auto_uncensored`, `prose_en`, `prose_de`):** The 3 `v3.1.1` repacked `.omni` bundles (`Muse-Glimmer-1.5-30B`, `NemoChonk-Nano-95B-A7B`, `Qwen3.8-27B 16 GB EXL3`) embed all **4 profiles** (`auto` default, `auto_uncensored`, `prose_en`, `prose_de`); `Qwen4-35B-A3B`, `Qwen3.8-27B 32 GB IQ8R`, and `Qwen3.8-Flash-Next` ship with `auto` + `auto_uncensored`. Switch per request via `"control_vector": "<name>"` (or `"control_vector": false` for unsteered) with zero server restart.
 
 ---

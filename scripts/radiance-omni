@@ -32,7 +32,7 @@ import urllib.parse
 import urllib.request
 import zlib
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 CLI_VERSION = "3.1.1"
 PINNED_ENGINE_SEMVER = "3.1.1"
@@ -43,7 +43,7 @@ DEFAULT_MANIFEST_URL = (
     "https://raw.githubusercontent.com/rkcth/radiance-omni/main/docs/omni_manifest.json"
 )
 DEFAULT_IMAGE_AMD = f"ghcr.io/rkcth/radiance-omni:{PINNED_ENGINE_TAG}"
-DEFAULT_IMAGE_NVIDIA = f"ghcr.io/rkcth/radiance-omni:blackwell-{PINNED_ENGINE_TAG}"
+DEFAULT_IMAGE_NVIDIA = "ghcr.io/rkcth/radiance-omni:cuda-v3.2.0"
 DEFAULT_IMAGE_CPU = f"ghcr.io/rkcth/radiance-omni:{PINNED_ENGINE_TAG}"
 
 OMNI_MAGIC = b"OMNI\x00\x00\x00\x01"
@@ -67,12 +67,13 @@ SAFE_HOST_RE = re.compile(r"^(?:\[[0-9A-Fa-f:%]+\]|[A-Za-z0-9][A-Za-z0-9._:%-]*)
 # Exact embedded copy of docs/omni_manifest.json (verified identical by tests).
 EMBEDDED_MANIFEST: Dict[str, Any] = {
     "schema_version": 1,
-    "updated_at": "2026-12-23",
+    "updated_at": "2026-12-24",
     "latest_engine_semver": "3.1.1",
     "latest_engine_tag": "v3.1.1",
     "container_abi": 1,
     "images": {
         "amd": "ghcr.io/rkcth/radiance-omni:v3.1.1",
+        "nvidia": "ghcr.io/rkcth/radiance-omni:cuda-v3.2.0",
         "nvidia_blackwell": "ghcr.io/rkcth/radiance-omni:blackwell-v3.1.1",
         "cpu": "ghcr.io/rkcth/radiance-omni:v3.1.1",
     },
@@ -761,11 +762,25 @@ def detect_ram_gib(probe: SystemProbe) -> Optional[float]:
     return None
 
 
+# Pre-driver lspci classification regexes (check Ada BEFORE numeric Blackwell series so
+# e.g. "AD102GL [RTX 5000 Ada Generation]" never matches "rtx 50"! Match only consumer/workstation
+# Blackwell dies GB202/203/205/206/207 & PCI IDs 2b/2c/2d/2f, explicitly excluding datacenter
+# GB100/GB200/B100/B200 sm_100 which libbw rejects).
+ADA_LSPCI_RE = re.compile(
+    r"\bada\b|\bad10[23467][a-z0-9]*\b|\brtx\s+40[56789]0\b|\bl40[a-z]?\b|\bl20\b|\bl4\b|10de:26[89ab][0-9a-f]|10de:2[78][0-9a-f]{2}",
+    re.IGNORECASE,
+)
+BLACKWELL_LSPCI_RE = re.compile(
+    r"\bgb20[23567][a-z0-9]*\b|\brtx\s+pro\b|\brtx\s+50[56789]0\b|10de:2[bcdf][0-9a-f]{2}",
+    re.IGNORECASE,
+)
+
+
 def detect_nvidia_gpus(probe: SystemProbe) -> Tuple[List[Dict[str, Any]], Optional[str], bool]:
-    """Return (gpus, driver_version, lspci_saw_blackwell_without_driver)."""
+    """Return (gpus, driver_version, lspci_saw_supported_without_driver)."""
     gpus: List[Dict[str, Any]] = []
     driver_version: Optional[str] = None
-    saw_blackwell_no_driver = False
+    saw_supported_no_driver = False
 
     if probe.which("nvidia-smi"):
         res = probe.run_cmd(
@@ -777,6 +792,7 @@ def detect_nvidia_gpus(probe: SystemProbe) -> Tuple[List[Dict[str, Any]], Option
             timeout=5.0,
         )
         if res.returncode == 0 and res.stdout.strip():
+            idx = 0
             for line in res.stdout.strip().splitlines():
                 parts = [p.strip() for p in line.split(",")]
                 if len(parts) < 4:
@@ -791,40 +807,54 @@ def detect_nvidia_gpus(probe: SystemProbe) -> Tuple[List[Dict[str, Any]], Option
                 except ValueError:
                     cc_val = 0.0
                 driver_version = driver_version or drv
+                is_ada = abs(cc_val - 8.9) < 1e-6
+                is_bw = cc_val >= 12.0
                 gpus.append(
                     {
+                        "index": idx,
                         "vendor": "nvidia",
                         "name": name,
                         "vram_gib": round(vram_mib / 1024.0, 1),
                         "vram_mib": vram_mib,
                         "driver_version": drv,
                         "compute_cap": cc_s,
-                        "is_blackwell": cc_val >= 12.0,
+                        "is_ada": is_ada,
+                        "is_blackwell": is_bw,
+                        "is_supported_cuda": is_ada or is_bw,
                     }
                 )
+                idx += 1
 
     if not gpus and probe.which("lspci"):
         res = probe.run_cmd(["lspci", "-nn"], timeout=5.0)
         if res.returncode == 0:
+            idx = 0
             for line in res.stdout.splitlines():
                 low = line.lower()
                 if "nvidia" in low and ("vga" in low or "3d" in low or "display" in low):
-                    is_bw = bool(re.search(r"10de:2[bc][0-9a-f]{2}|rtx 50|gb20\d|blackwell", low))
-                    if is_bw:
-                        saw_blackwell_no_driver = True
+                    # Check Ada BEFORE numeric series to avoid "RTX 5000 Ada" -> "rtx 50" mismatch.
+                    is_ada = bool(ADA_LSPCI_RE.search(low))
+                    is_bw = (not is_ada) and bool(BLACKWELL_LSPCI_RE.search(low))
+                    is_sup = is_ada or is_bw
+                    if is_sup:
+                        saw_supported_no_driver = True
                     gpus.append(
                         {
+                            "index": idx,
                             "vendor": "nvidia",
                             "name": line.split(":", 2)[-1].strip(),
                             "vram_gib": 0.0,
                             "vram_mib": 0,
                             "driver_version": None,
                             "compute_cap": None,
+                            "is_ada": is_ada,
                             "is_blackwell": is_bw,
+                            "is_supported_cuda": is_sup,
                         }
                     )
+                    idx += 1
 
-    return gpus, driver_version, saw_blackwell_no_driver
+    return gpus, driver_version, saw_supported_no_driver
 
 
 def _is_rdna4_pci(dev_id: str) -> bool:
@@ -1057,8 +1087,10 @@ def run_doctor_probe(probe: SystemProbe, models_dir: Path, *, check_registry: bo
     has_nvidia = len(nv_gpus) > 0
     has_rdna4 = any(g.get("is_rdna4") for g in amd_gpus)
 
-    # Select primary recommended backend (non-Blackwell NVIDIA falls back cleanly to CPU!)
-    if has_nvidia and any(g.get("is_blackwell") for g in nv_gpus):
+    # Select primary recommended backend (unsupported NVIDIA arches fall back cleanly to CPU!)
+    supported_nv_gpus = [g for g in nv_gpus if g.get("is_supported_cuda")]
+    unsupported_nv_gpus = [g for g in nv_gpus if not g.get("is_supported_cuda")]
+    if has_nvidia and supported_nv_gpus:
         backend = "nvidia"
     elif has_amd:
         backend = "amd"
@@ -1100,19 +1132,21 @@ def run_doctor_probe(probe: SystemProbe, models_dir: Path, *, check_registry: bo
             m = re.match(r"^(\d+)", nv_driver)
             if m:
                 drv_major = int(m.group(1))
+        has_ada = any(g.get("is_ada") for g in nv_gpus)
         has_blackwell = any(g.get("is_blackwell") for g in nv_gpus)
-        if saw_bw_no_drv or (not nv_driver and has_blackwell):
+        has_supported_cuda = bool(supported_nv_gpus)
+        if saw_bw_no_drv or (not nv_driver and has_supported_cuda):
             fix_drv = (
                 "Open Linux Mint Driver Manager -> select nvidia-driver-570-open (or newer) -> reboot."
                 if family == "mint"
                 else "Install NVIDIA open-kernel driver 570+ (e.g. nvidia-driver-570-open) and reboot."
             )
             add_check("gpu_nvidia", "FIX", f"NVIDIA GPU detected ({gpu_desc}) but nvidia-smi/driver is unavailable", fix_drv)
-        elif not has_blackwell:
+        elif not has_supported_cuda:
             add_check(
                 "gpu_nvidia",
                 "WARN",
-                f"{gpu_desc} — driver {nv_driver or 'unknown'}, compute capability < 12.0 (Blackwell sm_120 required for GPU image; CPU fallback active)",
+                f"{gpu_desc} — driver {nv_driver or 'unknown'}, unsupported compute capability (Ada sm_89 or Blackwell sm_120 required for GPU image; CPU fallback active)",
             )
         elif drv_major < 570:
             fix_drv = (
@@ -1120,12 +1154,27 @@ def run_doctor_probe(probe: SystemProbe, models_dir: Path, *, check_registry: bo
                 if family == "mint"
                 else "Upgrade NVIDIA driver to >= 570 (open-kernel driver) and reboot."
             )
-            add_check("gpu_nvidia", "FIX", f"{gpu_desc} — driver {nv_driver} (< 570 required for Blackwell)", fix_drv)
+            add_check(
+                "gpu_nvidia",
+                "FIX",
+                f"{gpu_desc} — driver {nv_driver} (< 570 required for CUDA 12.8 Ada/Blackwell)",
+                fix_drv,
+            )
         else:
-            add_check("gpu_nvidia", "PASS", f"{gpu_desc} — NVIDIA driver {nv_driver} (Blackwell sm_120 ready)")
+            if has_ada and has_blackwell:
+                arch_label = "Ada sm_89 + Blackwell sm_120 ready"
+            elif has_ada:
+                arch_label = "Ada sm_89 ready"
+            else:
+                arch_label = "Blackwell sm_120 ready"
+            extra = ""
+            if unsupported_nv_gpus:
+                sup_csv = ",".join(str(g.get("index", 0)) for g in supported_nv_gpus)
+                extra = f"; heterogeneous host — auto-filtering CUDA_VISIBLE_DEVICES={sup_csv}"
+            add_check("gpu_nvidia", "PASS", f"{gpu_desc} — NVIDIA driver {nv_driver} ({arch_label}{extra})")
 
-        # NVIDIA Container Toolkit check only required when running Blackwell GPU backend
-        if has_blackwell:
+        # NVIDIA Container Toolkit check only required when running supported Ada/Blackwell GPU backend
+        if has_supported_cuda:
             # Detect broken Linux Mint apt list referencing Mint's VERSION_CODENAME (e.g. wilma/xia/virginia)
             if family == "mint":
                 mint_codenames = {
@@ -1355,10 +1404,11 @@ def run_doctor_probe(probe: SystemProbe, models_dir: Path, *, check_registry: bo
     statuses = [c["status"] for c in checks]
     overall = "FIX" if "FIX" in statuses else ("WARN" if "WARN" in statuses else "PASS")
 
-    active_gpus = nv_gpus if backend == "nvidia" else (amd_gpus if backend == "amd" else [])
+    active_gpus = supported_nv_gpus if backend == "nvidia" else (amd_gpus if backend == "amd" else [])
     gpu_count = len(active_gpus)
     per_gpu_vram_gib = max((g.get("vram_gib", 0.0) for g in active_gpus), default=0.0)
     total_vram_gib = round(sum(g.get("vram_gib", 0.0) for g in active_gpus), 1)
+    supported_nvidia_indices = [int(g.get("index", i)) for i, g in enumerate(supported_nv_gpus)]
 
     return {
         "cli_version": CLI_VERSION,
@@ -1379,6 +1429,7 @@ def run_doctor_probe(probe: SystemProbe, models_dir: Path, *, check_registry: bo
         "per_gpu_vram_gib": per_gpu_vram_gib,
         "total_vram_gib": total_vram_gib,
         "nvidia_gpus": nv_gpus,
+        "supported_nvidia_indices": supported_nvidia_indices,
         "amd_gpus": amd_gpus,
         "amd_gfx_targets": gfx_targets,
         "models_dir": str(models_dir),
@@ -1830,6 +1881,7 @@ def evaluate_updates(
         "engine_update_available": engine_update,
         "pull_commands": {
             "amd": f"docker pull {images.get('amd', f'ghcr.io/rkcth/radiance-omni:{latest_tag}')}",
+            "nvidia": f"docker pull {images.get('nvidia', f'ghcr.io/rkcth/radiance-omni:cuda-{latest_tag}')}",
             "nvidia_blackwell": f"docker pull {images.get('nvidia_blackwell', f'ghcr.io/rkcth/radiance-omni:blackwell-{latest_tag}')}",
         },
         "compatible_updates": compatible_updates,
@@ -1882,7 +1934,7 @@ def cmd_update(args: argparse.Namespace, probe: SystemProbe) -> int:
         )
         print("  Note: Docker does NOT auto-pull `:latest` or pinned tags. Upgrade with:")
         print(f"    AMD / CPU:        {res['pull_commands']['amd']}")
-        print(f"    NVIDIA Blackwell: {res['pull_commands']['nvidia_blackwell']}")
+        print(f"    NVIDIA CUDA:      {res['pull_commands'].get('nvidia', res['pull_commands']['nvidia_blackwell'])}")
     else:
         print(f"[ENGINE] Up to date (v{res['local_engine_semver']}).")
 
@@ -2320,6 +2372,7 @@ def build_docker_run_command(
     container_name: str,
     detach: bool,
     host: str = "127.0.0.1",
+    cuda_visible_devices: Optional[str] = None,
 ) -> List[str]:
     """Construct the hardened docker run command with all mandatory safety & GPU flags."""
     validate_safe_image_ref(image)
@@ -2379,7 +2432,11 @@ def build_docker_run_command(
             ]
         )
     elif backend == "nvidia":
-        cmd.extend(["--gpus", "all"])
+        # Always enforce PCI_BUS_ID ordering so CUDA_VISIBLE_DEVICES integer indices match
+        # nvidia-smi NVML / PCI Bus ID enumeration 1:1 on heterogeneous rigs (e.g. 3090 + 4090).
+        cmd.extend(["--gpus", "all", "-e", "NVIDIA_DISABLE_REQUIRE=1", "-e", "CUDA_DEVICE_ORDER=PCI_BUS_ID"])
+        if cuda_visible_devices is not None:
+            cmd.extend(["-e", f"CUDA_VISIBLE_DEVICES={cuda_visible_devices}"])
 
     cmd.extend(["-v", f"{host_dir}:/models:ro"])
 
@@ -2408,7 +2465,7 @@ def build_docker_run_command(
         proxy_cmd_str = " ".join(shlex.quote(a) for a in proxy_args)
         missing_tools_msg = (
             "radiance-omni: error: --with-tools requires python3 and radiance-omni-proxy inside the container "
-            f"(included in :blackwell-v3.1.1; slim AMD :v3.1.1 omits python3 — from a built source checkout "
+            f"(included in :cuda-v3.2.0 / :blackwell-v3.1.1; slim AMD :v3.1.1 omits python3 — from a built source checkout "
             f"with cos_exec_cli and unpacked coproc_kb, run: python3 tools/radiance-omni-proxy "
             f"--upstream http://{upstream_host}:{port} --port {tools_port} --mode omni_5)."
         )
@@ -2440,19 +2497,75 @@ def _resolve_backend_and_image(
         return backend, image_arg
     images = manifest.get("images") or {}
     if backend == "nvidia":
-        return backend, str(images.get("nvidia_blackwell", DEFAULT_IMAGE_NVIDIA))
+        return backend, str(images.get("nvidia") or DEFAULT_IMAGE_NVIDIA)
     if backend == "amd":
         return backend, str(images.get("amd", DEFAULT_IMAGE_AMD))
     return "cpu", str(images.get("cpu", DEFAULT_IMAGE_CPU))
 
 
-def _resolve_tp(tp_arg: Optional[int], resolved: Dict[str, Any], hw: Dict[str, Any], backend: str) -> int:
+def _effective_nvidia_gpus(
+    hw: Dict[str, Any], cuda_visible_devices: Optional[str]
+) -> List[Dict[str, Any]]:
+    """Return the effective visible supported NVIDIA GPU subset after CUDA_VISIBLE_DEVICES.
+
+    Mirrors CUDA Runtime's CUDA_VISIBLE_DEVICES parser: deduplicates repeated device tokens and
+    stops enumeration at the first invalid or negative token (e.g. "0,-1,1" exposes only GPU 0).
+    """
+    nv_gpus = hw.get("nvidia_gpus") or []
+    if cuda_visible_devices is None:
+        return [g for g in nv_gpus if g.get("is_supported_cuda")]
+    raw = cuda_visible_devices.strip()
+    if not raw or raw.lower() in ("none", "void", "-1"):
+        return []
+    by_idx = {int(g.get("index", i)): g for i, g in enumerate(nv_gpus)}
+    seen: Set[str] = set()
+    selected: List[Dict[str, Any]] = []
+    for tok in [t.strip() for t in raw.split(",") if t.strip()]:
+        if tok.isdigit():
+            idx = int(tok)
+            if idx not in by_idx:
+                break
+            key = f"idx:{idx}"
+            if key in seen:
+                continue
+            seen.add(key)
+            g = by_idx[idx]
+            if g.get("is_supported_cuda"):
+                selected.append(g)
+        elif tok.startswith(("GPU-", "MIG-")):
+            if tok in seen:
+                continue
+            seen.add(tok)
+            # UUID/MIG filter: treat as opaque visible card (conservative: do not assume Blackwell).
+            selected.append({"is_supported_cuda": True, "is_blackwell": False, "vram_gib": 0.0})
+        else:
+            # Negative or invalid token (e.g. "-1"): CUDA stops parsing remaining devices.
+            break
+    return selected
+
+
+def _resolve_tp(
+    tp_arg: Optional[int],
+    resolved: Dict[str, Any],
+    hw: Dict[str, Any],
+    backend: str,
+    cuda_visible_devices: Optional[str] = None,
+) -> int:
     if tp_arg is not None:
         return int(tp_arg)
     gpu_count = int(hw.get("gpu_count", 0))
     per_vram = float(hw.get("per_gpu_vram_gib", 0.0))
-    if backend == "nvidia" and not all(g.get("is_blackwell") for g in (hw.get("nvidia_gpus") or [])):
-        return 1
+    if backend == "nvidia":
+        vis_nv = _effective_nvidia_gpus(hw, cuda_visible_devices)
+        # Multi-GPU Ada (2x 4090) and mixed Ada+Blackwell topologies are Experimental until live
+        # verified: only auto-enable TP=2 when >= 2 effective visible GPUs are verified Blackwell.
+        bw_vis = [g for g in vis_nv if g.get("is_blackwell")]
+        if len(bw_vis) < 2 or len(bw_vis) != len(vis_nv):
+            return 1
+        gpu_count = len(bw_vis)
+        vrams = [float(g.get("vram_gib", 0.0)) for g in bw_vis if float(g.get("vram_gib", 0.0)) > 0]
+        if vrams:
+            per_vram = min(vrams)
     mid = resolved.get("model_id")
     # Auto-enable TP=2 for large MoEs on multi-GPU rigs:
     # - qwen3.8-flash-next (113 GiB): any >=2 GPUs with >=24 GiB/card (including 2x 32 GB and 2x 96 GB)
@@ -2571,11 +2684,29 @@ def cmd_run(args: argparse.Namespace, probe: SystemProbe) -> int:
         return 2
 
     backend, image = _resolve_backend_and_image(args.backend, args.image, hw, manifest)
-    tp = _resolve_tp(args.tp, resolved, hw, backend)
     port = int(args.port)
     tools_port = int(args.tools_port) if args.tools_port is not None else (port + 1)
     container_name = args.name or f"radiance-omni-{port}"
     host = str(getattr(args, "host", "127.0.0.1"))
+
+    # On heterogeneous NVIDIA hosts (e.g. RTX 3090 + RTX 4090), auto-filter CUDA_VISIBLE_DEVICES
+    # to supported Ada/Blackwell indices unless the user explicitly set CUDA_VISIBLE_DEVICES
+    # (including explicit empty "" to hide GPUs).
+    cuda_visible_devices: Optional[str] = None
+    auto_filtered_cuda = False
+    if backend == "nvidia":
+        nv_gpus = hw.get("nvidia_gpus") or []
+        supported_indices = [
+            int(g.get("index", i)) for i, g in enumerate(nv_gpus) if g.get("is_supported_cuda")
+        ]
+        user_cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+        if user_cvd is not None:
+            cuda_visible_devices = user_cvd.strip()
+        elif supported_indices and len(supported_indices) < len(nv_gpus):
+            cuda_visible_devices = ",".join(str(i) for i in supported_indices)
+            auto_filtered_cuda = True
+
+    tp = _resolve_tp(args.tp, resolved, hw, backend, cuda_visible_devices=cuda_visible_devices)
 
     model_path = Path(resolved["local_path"])
     try:
@@ -2590,10 +2721,18 @@ def cmd_run(args: argparse.Namespace, probe: SystemProbe) -> int:
             container_name=container_name,
             detach=bool(args.detach),
             host=host,
+            cuda_visible_devices=cuda_visible_devices,
         )
     except ValueError as exc:
         print(f"radiance-omni run: error: {exc}", file=sys.stderr)
         return 2
+
+    if auto_filtered_cuda and not args.dry_run:
+        print(
+            f"[radiance-omni] Heterogeneous NVIDIA host detected: auto-selecting supported GPU(s) "
+            f"via CUDA_VISIBLE_DEVICES={cuda_visible_devices}",
+            file=sys.stderr,
+        )
 
     if args.dry_run:
         print("Radiance Omni Dry-Run Plan")
@@ -2759,7 +2898,7 @@ def cmd_run(args: argparse.Namespace, probe: SystemProbe) -> int:
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="radiance-omni",
-        description="Zero-friction Linux CLI for Radiance Omni (.omni models, AMD ROCm & NVIDIA Blackwell).",
+        description="Zero-friction Linux CLI for Radiance Omni (.omni models, AMD ROCm & NVIDIA Ada/Blackwell CUDA).",
     )
     ap.add_argument("--version", action="version", version=f"radiance-omni {CLI_VERSION} (pinned engine v{PINNED_ENGINE_SEMVER})")
     sub = ap.add_subparsers(dest="command")

@@ -156,7 +156,9 @@ if(RAD_HIP_FOUND)
 endif()
 
 if(RAD_CUDA_FOUND)
+  rad_cuda_has_sm120_ptx(_rad_core_has_sm120_ptx "${CMAKE_CUDA_ARCHITECTURES}")
   target_compile_definitions(rad_core PUBLIC RAD_HAVE_CUDA=1)
+  target_compile_definitions(rad_core PRIVATE RAD_CUDA_HAS_SM120_PTX=${_rad_core_has_sm120_ptx})
   target_link_libraries(rad_core PUBLIC CUDA::cudart)
   target_sources(rad_core PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/sched/advance.cu
