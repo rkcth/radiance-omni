@@ -24,6 +24,24 @@ const char* kv_test_status_name(KvTestStatus s) {
     return "untested-safe-bf16";
 }
 
+uint32_t detect_policy_backend(const std::string& gpu_arch, const std::string& device_backend) {
+    if (gpu_arch.rfind("gfx12", 0) == 0) return kBackendR4d;
+    if (gpu_arch.rfind("sm_12", 0) == 0) return kBackendBw;
+    (void)device_backend;
+    return kBackendNone;
+}
+
+std::string verified_backends_name(uint32_t mask) {
+    if (mask == kBackendNone) return "none";
+    std::string out;
+    if (mask & kBackendR4d) out += "r4d";
+    if (mask & kBackendBw) {
+        if (!out.empty()) out += ",";
+        out += "bw";
+    }
+    return out.empty() ? "none" : out;
+}
+
 namespace {
 
 std::string to_lower_trimmed(const std::string& raw) {
@@ -108,12 +126,12 @@ std::vector<std::string> tokenize_model_name(const std::string& raw) {
 
 const std::vector<ModelDefaultProfile>& model_default_profiles() {
     static const std::vector<ModelDefaultProfile> kProfiles = {
-        /* 1a. Qwen3.8-Flash-Next (`qwen4exp` with per-rank gqa in {3, 6, 12}: TP=1/2 -> 12,
-         *     TP=4 -> 6, TP=8 -> 3 where kv_i6r_requires_h256_gqa6_12 cleanly falls back to i8):
-         *     - Empirically verified rotated i6r KV cache (falls back cleanly to i8 -> bf16 on
-         *       backends without i6r kernels, e.g. Blackwell libbw): i6r beat i8 on fidelity
-         *       (1K KL 0.0129 vs 0.0210), 98.1% Top-1, 12/12 RULER, 19/20 exact Dev20 parity,
-         *       +2.10 GiB MoE VRAM freed.
+        /* 1a. Qwen3.8-Flash-Next (`qwen4exp` narrowed to verified per-rank gqa in {6, 12}:
+         *     TP=1/2 -> 12, TP=4 -> 6; TP=8 gqa=3 falls through to VerifiedI8):
+         *     - Empirically verified rotated i6r KV cache on AMD RDNA4 (`kBackendR4d` only;
+         *       `kBackendBw` stays off until live Blackwell rad-kld + NIAH certification passes):
+         *       i6r beat i8 on fidelity (1K KL 0.0129 vs 0.0210), 98.1% Top-1, 12/12 RULER,
+         *       19/20 exact Dev20 parity, +2.10 GiB MoE VRAM freed.
          *     - Official Qwen4/Qwen3.8 coding default: T=0.6, top_p=0.95, top_k=20, pres_pen=0.0. */
         ModelDefaultProfile{
             "qwen3.8-flash-next",
@@ -127,9 +145,12 @@ const std::vector<ModelDefaultProfile>& model_default_profiles() {
             "Qwen3.8-Flash-Next official coding default (T=0.6, top_p=0.95, top_k=20, presence_penalty=0.0)",
             ModelDraftPolicy::Qwen4Auto,
             "DFlash2 -> d=7 adaptive (draft-depth-load=off); Serial MTP -> d=2 + suffix:6",
-            { 3, 6, 12 },
+            { 12, 6, 3 },
             /*allow_tight_vram_i4r=*/false,
             /*kv_i6r_requires_h256_gqa6_12=*/true,
+            /*verified_head_dims=*/{ 256 },
+            /*verified_i6r_backends=*/kBackendR4d,
+            /*verified_i4r_backends=*/kBackendNone,
         },
 
         /* 1b. Qwen4-35B-A3B (`qwen4exp` with gqa=8/4 or unspecified):
@@ -142,8 +163,8 @@ const std::vector<ModelDefaultProfile>& model_default_profiles() {
         ModelDefaultProfile{
             "qwen4-35b-a3b",
             "Qwen4-35B-A3B",
-            { "qwen4exp" },
-            { "qwen4", "qwen4exp" },
+            { "qwen4exp", "qwen4moe", "qwen4" },
+            { "qwen4", "qwen4exp", "qwen4moe" },
             std::string("i8"),
             KvTestStatus::VerifiedI8,
             "+0.000056 nats (+0.27% True-BF16 KL on Superquant RCO-4.3), 36/36 (100%) 256K NIAH, 2.09M KV on 2x R9700",
@@ -187,19 +208,18 @@ const std::vector<ModelDefaultProfile>& model_default_profiles() {
             "",
         },
 
-        /* 4a. Qwen3.5 / Qwen3.8 Dense (`qwen35`):
-         *     - Empirically verified rotated i6r KV + tight-VRAM i4r upgrade on Qwen3.8-27B
-         *       (head_dim=256, gqa=6): i6r 100.0% Top-1 @ 32K (KL=0.000963), 27/30 tie vs bf16,
-         *       +9.5% 64K speed; i4r tight-VRAM 98.3% Top-1, 0 RULER retrieval errors, 64K-168K
-         *       ctx on 16 GB. Gated strictly on head_dim==256 && (gqa==6 || gqa==12) + backend
-         *       kernel support, cleanly falling back to i8 -> bf16 on Blackwell libbw or other
-         *       qwen35 geometries.
+        /* 4a. Qwen3.8-27B (`qwen35` narrowed to gqa={6}, head_dim={256}):
+         *     - Empirically verified rotated i6r KV + tight-VRAM i4r upgrade on AMD RDNA4
+         *       (`kBackendR4d` only; `kBackendBw` stays off until live Blackwell certification
+         *       passes): i6r 100.0% Top-1 @ 32K (KL=0.000963), 27/30 tie vs bf16, +9.5% 64K
+         *       speed; i4r tight-VRAM (<6 GiB headroom on 16 GB or 32 GB tp=1) 98.3% Top-1,
+         *       0 RULER retrieval errors, 64K-168K ctx on 16 GB.
          *     - Official Qwen3.5/3.8 coding default: temperature=0.6, top_p=0.95, top_k=20. */
         ModelDefaultProfile{
-            "qwen35",
-            "Qwen3.5/3.8",
+            "qwen3.8-27b",
+            "Qwen3.8-27B",
             { "qwen35" },
-            { "qwen35", "qwen38" },
+            { "qwen3827b", "qwen3527b" },
             std::string("i6r"),
             KvTestStatus::VerifiedI6r,
             "Qwen3.8-27B 3.50 bpw verified: i6r 100.0% Top-1 @ 32K (KL=0.000963), 27/30 tie vs bf16, +9.5% 64K speed; i4r tight-VRAM 98.3% Top-1, 0 RULER errors, 64K-168K ctx on 16 GB",
@@ -207,12 +227,39 @@ const std::vector<ModelDefaultProfile>& model_default_profiles() {
             "Qwen3.5/3.8 official coding default (T=0.6, top_p=0.95, top_k=20)",
             ModelDraftPolicy::None,
             "",
-            {},
+            { 6 },
             /*allow_tight_vram_i4r=*/true,
             /*kv_i6r_requires_h256_gqa6_12=*/true,
+            /*verified_head_dims=*/{ 256 },
+            /*verified_i6r_backends=*/kBackendR4d,
+            /*verified_i4r_backends=*/kBackendR4d,
         },
 
-        /* 4b. Qwen3.5 MoE (`qwen35moe`, e.g. Qwen3.5-35B-A3B):
+        /* 4b. Generic Qwen3.5 / Qwen3.8 Dense (`qwen35`, non-27B geometries such as 0.8B/2B/4B/9B):
+         *     - Stays strictly on VerifiedI8 (`allow_tight_vram_i4r=false`), never auto-promoting
+         *       smaller unverified dense models to rotated i6r/i4r.
+         *     - Official Qwen3.5/3.8 coding default: temperature=0.6, top_p=0.95, top_k=20. */
+        ModelDefaultProfile{
+            "qwen35",
+            "Qwen3.5/3.8",
+            { "qwen35" },
+            { "qwen35", "qwen38" },
+            std::string("i8"),
+            KvTestStatus::VerifiedI8,
+            "Generic Qwen3.5/3.8 dense geometry -- stays on verified i8 KV (i6r/i4r narrowed to qwen3.8-27b gqa=6 hd=256)",
+            ModelSamplingDefaults{ 0.6f, 0.95f, 20, std::nullopt, std::nullopt },
+            "Qwen3.5/3.8 official coding default (T=0.6, top_p=0.95, top_k=20)",
+            ModelDraftPolicy::None,
+            "",
+            {},
+            /*allow_tight_vram_i4r=*/false,
+            /*kv_i6r_requires_h256_gqa6_12=*/false,
+            /*verified_head_dims=*/{},
+            /*verified_i6r_backends=*/kBackendNone,
+            /*verified_i4r_backends=*/kBackendNone,
+        },
+
+        /* 4c. Qwen3.5 MoE (`qwen35moe`, e.g. Qwen3.5-35B-A3B):
          *     - Untested on True-BF16 KLD matrix -> stays safe lossless bf16 (never auto-promotes
          *       lossy i8/i6r/i4r on unverified MoE weights).
          *     - Official Qwen3.5 coding default: temperature=0.6, top_p=0.95, top_k=20. */

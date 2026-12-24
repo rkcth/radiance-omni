@@ -722,13 +722,22 @@ TEST(qwen4exp_without_qsa_uses_dense_block_16) {
         CHECK_EQ(rm.mtp.attn.kv_block, 4LL);
     }
 
-    /* Unsupported gqa (e.g. 16Q/8KV -> gqa=2) must be refused for i4r and i6r. */
-    const RadModelMeta meta_bad_gqa = mv.build("qwen4exp", /*n_layer=*/4, 2048, 16, 8, 256, 512);
+    /* Invalid non-power-of-2 head_dim (192) must be refused for i4r and i6r; generic gqa=2
+     * declares cleanly with default block_size=16 when non-QSA. */
+    const RadModelMeta meta_bad_hd = mv.build("qwen4exp", /*n_layer=*/4, 2048, 16, 2, 192, 512);
     for (uint32_t kdt : { (uint32_t)RAD_I4R, (uint32_t)RAD_I6R }) {
         RadBuilder rb;
         RadBuildCtx rctx = make_ctx(0, 1, 0);
         rctx.kv_dtype = kdt;
-        CHECK_EQ(qwen4exp_ktq::declare(&rb, &meta_bad_gqa, &rctx), RAD_E_UNSUPPORTED);
+        CHECK_EQ(qwen4exp_ktq::declare(&rb, &meta_bad_hd, &rctx), RAD_E_UNSUPPORTED);
+    }
+    const RadModelMeta meta_gqa2 = mv.build("qwen4exp", /*n_layer=*/4, 2048, 16, 8, 256, 512);
+    for (uint32_t kdt : { (uint32_t)RAD_I4R, (uint32_t)RAD_I6R }) {
+        RadBuilder rb;
+        RadBuildCtx rctx = make_ctx(0, 1, 0);
+        rctx.kv_dtype = kdt;
+        REQUIRE_EQ(qwen4exp_ktq::declare(&rb, &meta_gqa2, &rctx), RAD_OK);
+        CHECK_EQ(qwen4exp_ktq::g_model[0].layers[3].attn.kv_block, (int64_t)rad::arch::RAD_KV_BLOCK);
     }
 }
 

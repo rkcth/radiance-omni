@@ -257,6 +257,20 @@ R4D_WIN_TREE_DECL(512, 1) R4D_WIN_TREE_DECL(512, 2) R4D_WIN_TREE_DECL(512, 4) R4
     int r4d_rad_attn_window_ahead_h##HD##_gqa##G##_i8 (const RadArgs*, RadStream);
 R4D_WIN_AHEAD_DECL(256, 1) R4D_WIN_AHEAD_DECL(256, 2) R4D_WIN_AHEAD_DECL(256, 4) R4D_WIN_AHEAD_DECL(256, 8)
 #undef R4D_WIN_AHEAD_DECL
+/* Rotated i4r/i6r windowed attention (attn_paged, attn_paged_qrow, attn_paged_qrow_tree,
+ * attn_paged_ahead, attn_paged_qrow_ahead) across flagship geometries. */
+#define R4D_WIN_ROT_DECL(HD, G)                                                                   \
+    int r4d_rad_attn_window_h##HD##_gqa##G##_i4r(const RadArgs*, RadStream);                      \
+    int r4d_rad_attn_window_h##HD##_gqa##G##_i6r(const RadArgs*, RadStream);                      \
+    int r4d_rad_attn_window_ahead_h##HD##_gqa##G##_i4r(const RadArgs*, RadStream);                \
+    int r4d_rad_attn_window_ahead_h##HD##_gqa##G##_i6r(const RadArgs*, RadStream);                \
+    int r4d_rad_attn_window_tree_h##HD##_gqa##G##_i4r(const RadArgs*, RadStream);                 \
+    int r4d_rad_attn_window_tree_h##HD##_gqa##G##_i6r(const RadArgs*, RadStream);
+R4D_WIN_ROT_DECL(128, 4) R4D_WIN_ROT_DECL(128, 8) R4D_WIN_ROT_DECL(128, 16)
+R4D_WIN_ROT_DECL(256, 2) R4D_WIN_ROT_DECL(256, 4) R4D_WIN_ROT_DECL(256, 6) R4D_WIN_ROT_DECL(256, 8)
+R4D_WIN_ROT_DECL(512, 1) R4D_WIN_ROT_DECL(512, 2) R4D_WIN_ROT_DECL(512, 4) R4D_WIN_ROT_DECL(512, 8)
+R4D_WIN_ROT_DECL(512, 16)
+#undef R4D_WIN_ROT_DECL
 /* attn_paged_tree at h256/gqa6 (dense q) on the split-KV decode kernel, up to 16 rows a sequence. */
 int     r4d_rad_attn_tree_decode_h256_i8  (const RadArgs*, RadStream);
 int     r4d_rad_attn_tree_decode_h256_bf16(const RadArgs*, RadStream);
@@ -676,6 +690,7 @@ int  r4d_rad_ar_mhc_post_4rank(const RadArgs*, RadStream);
 int r4d_rad_qk_norm_rope_gate     (const RadArgs*, RadStream);
 int r4d_rad_qk_norm_rope_gate_kv_store(const RadArgs*, RadStream);
 int r4d_rad_qk_norm_rope_gate_kv_store_streamed(const RadArgs*, RadStream);
+int r4d_rad_qkv_norm_rope_kv_store_i4r(const RadArgs*, RadStream);
 int r4d_rad_rope_table            (const RadArgs*, RadStream);
 
 /* -- the int8 GEMMs, the activation quantisers and the device sampler --

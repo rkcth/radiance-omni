@@ -30,6 +30,7 @@
 #include "format/table_copy.h"
 #include "format/table_share.h"
 #include "rad_plugin.h"
+#include "rad_kv_i4r.h"
 #include "mem/vram_budget.h"
 #include "kvstream/bringup.h"
 #include "kvstream/plan.h"
@@ -2235,11 +2236,22 @@ int Engine::declare() {
             meta_.head_dim > 0 ? meta_.head_dim
                                : (meta_.n_head > 0 ? meta_.n_embd / meta_.n_head : 0);
         actx.model_gqa = rad::omni::effective_model_gqa(meta_.n_head, meta_.n_head_kv, actx.tp);
-        /* Probe backend KV kernel support without polluting the selection table (`record=false`). */
+        /* Probe backend KV kernel support across EVERY active KV group without polluting the
+         * selection table (`record=false`). Checks per-rank TP-replicated gqa, metadata block_size,
+         * exact store ops (incl. streamed & fused RoPE+KV stores), and all attention boundaries
+         * (q_len in {1, 8, 16, 128}, qrow, tree/qrow_tree, lse, sink). */
         {
+            auto meta_text_geti = [&](const char* key, int64_t def) -> int64_t {
+                const std::string tk = std::string("text_config.") + key;
+                const int64_t v = rad_meta_geti(&meta_, tk.c_str(), INT64_MIN);
+                if (v != INT64_MIN) return v;
+                return rad_meta_geti(&meta_, key, def);
+            };
+            const std::string arch_ratio_key = actx.model_arch + ".indexer_compress_ratio";
             const int64_t qsa_ratio = rad_meta_geti(
-                &meta_, "qwen4exp.indexer_compress_ratio",
-                rad_meta_geti(&meta_, "indexer_compress_ratio", 0));
+                &meta_, arch_ratio_key.c_str(),
+                rad_meta_geti(&meta_, "qwen4exp.indexer_compress_ratio",
+                              rad_meta_geti(&meta_, "indexer_compress_ratio", 0)));
             const int64_t dflash_chain =
                 rad_meta_geti(&meta_, "draft.dflash_config.block_size", 8) - 1;
             const int64_t eff_n_spec_probe =
@@ -2247,48 +2259,266 @@ int Engine::declare() {
                                    : (arch_probe_.draft_depth > 0 ? arch_probe_.draft_depth : 0);
             const bool tree_want =
                 (arch_probe_.tree_pays != 0) && (eff_n_spec_probe > dflash_chain);
+            const bool need_streamed =
+                (arch_probe_.kv_stream_ok != 0) &&
+                (cfg_.kv_resident > 0 || cfg_.kv_host_tokens > 0);
+            const bool draft_head_off = (cfg_.spec_ngram > 0 || cfg_.grammar_jump_only);
+            const char* draft_mt = rad_meta_gets(&meta_, "draft.model_type", "");
+            const char* draft_ar = rad_meta_gets(&meta_, "draft.architectures", "");
+            const bool have_dfly2_meta =
+                (draft_mt && std::strcmp(draft_mt, "q4_dfly2_kv") == 0) ||
+                (draft_ar && std::strstr(draft_ar, "Q4DFly2DraftModel") != nullptr);
+            const bool want_dfly2_lse =
+                (eff_n_spec_probe > 0 && !draft_head_off && have_dfly2_meta);
+            const bool want_sink = (meta_text_geti("attention_sink", 0) > 0);
+            const int64_t sliding_win = meta_text_geti("sliding_window", 0);
+            const int64_t global_hd   = meta_text_geti("global_head_dim", 0);
+            const int64_t global_nkv  = meta_text_geti("num_global_key_value_heads", 0);
+            const char* bidir_mode =
+                rad_meta_gets(&meta_, "text_config.use_bidirectional_attention",
+                              rad_meta_gets(&meta_, "use_bidirectional_attention", ""));
+            const bool gemma4_bidir_vision =
+                (bidir_mode && std::strcmp(bidir_mode, "vision") == 0);
+            const char* g4_ltypes =
+                rad_meta_gets(&meta_, "text_config.layer_types",
+                              rad_meta_gets(&meta_, "layer_types", ""));
+            const int64_t g4_full_interval = meta_text_geti("full_attention_interval", 6);
 
-            auto has_kv_dtype_ops = [&](const char* kv_dt, int domain, bool require_bs4) -> bool {
-                if (!reg_) return false;
-                const int64_t hd = actx.model_head_dim > 0 ? actx.model_head_dim : 128;
-                const int64_t gq = actx.model_gqa > 0 ? actx.model_gqa : 1;
-                Geometry gs;
-                gs.set_i("block_size", require_bs4 ? 4 : 16);
-                gs.set_i("head_dim", hd);
-                gs.set_s("kv_dtype", kv_dt);
-                if (!reg_->select("kv_store", gs, domain, nullptr, /*record=*/false)) return false;
+            struct KvProbeGroup {
+                const char* name;
+                int64_t     head_dim;
+                int64_t     gqa;
+                int64_t     window;
+                int64_t     block_size;
+                bool        want_qrow;
+                bool        want_tree;
+                bool        want_qrow_tree;
+                bool        want_lse;
+                bool        want_sink;
+                bool        want_noncausal;
+                bool        want_ahead;
+                bool        want_qrow_ahead;
+            };
 
-                Geometry gd;
-                gd.set_i("window", 0);
-                gd.set_i("head_dim", hd);
-                gd.set_i("gqa", gq);
-                gd.set_i("causal", 1);
-                gd.set_i("q_len", 1);
-                gd.set_s("q_dtype", "bf16");
-                gd.set_s("kv_dtype", kv_dt);
-                if (require_bs4) gd.set_i("block_size", 4);
-                if (!reg_->select("attn_paged", gd, domain, nullptr, /*record=*/false)) return false;
-
-                if (tree_want &&
-                    !reg_->select("attn_paged_tree", gd, domain, nullptr, /*record=*/false))
+            auto has_kv_dtype_ops_all = [&](const char* kv_dt, int domain,
+                                            std::string* fail_reason) -> bool {
+                if (fail_reason) fail_reason->clear();
+                if (!reg_) {
+                    if (fail_reason) *fail_reason = "kernel registry unavailable";
                     return false;
+                }
+                const bool is_rot =
+                    (std::strcmp(kv_dt, "i4r") == 0 || std::strcmp(kv_dt, "i6r") == 0);
+                const bool dev_dom = (domain == RAD_DOMAIN_DEVICE);
+                const int64_t hd0 = actx.model_head_dim > 0 ? actx.model_head_dim : 128;
+                const int64_t gq0 = actx.model_gqa > 0 ? actx.model_gqa : 1;
 
-                Geometry gp = gd;
-                gp.set_i("q_len", 128);
-                if (!reg_->select("attn_paged", gp, domain, nullptr, /*record=*/false)) return false;
+                std::vector<KvProbeGroup> groups;
+                if (actx.model_arch == "gemma4") {
+                    const int64_t ghd = global_hd > 0 ? global_hd : hd0;
+                    const int64_t gnkv_all = global_nkv > 0 ? global_nkv : meta_.n_head_kv;
+                    const int64_t ggq =
+                        rad::omni::effective_model_gqa(meta_.n_head, gnkv_all, actx.tp);
+                    const bool qrow = dev_dom && has_device_op("attn_paged_qrow");
+                    const bool ahead =
+                        gemma4_bidir_vision && dev_dom && has_device_op("attn_paged_ahead");
+                    const bool qrow_ahead =
+                        gemma4_bidir_vision && qrow && dev_dom &&
+                        has_device_op("attn_paged_qrow_ahead");
+                    bool has_sliding = true, has_global = true;
+                    if (g4_ltypes && g4_ltypes[0] != '\0') {
+                        has_sliding = (std::strstr(g4_ltypes, "sliding") != nullptr);
+                        has_global  = (std::strstr(g4_ltypes, "full") != nullptr);
+                    } else if (meta_.n_layers > 0 && g4_full_interval > 0) {
+                        has_sliding = (g4_full_interval > 1);
+                        has_global  = (meta_.n_layers >= g4_full_interval);
+                    }
+                    if (!has_sliding && !has_global) { has_sliding = true; has_global = true; }
+                    if (has_sliding) {
+                        groups.push_back(KvProbeGroup{
+                            "kv_sliding", hd0, gq0, sliding_win > 0 ? sliding_win : 1024, 16,
+                            qrow, tree_want, true, false, false, gemma4_bidir_vision, ahead,
+                            qrow_ahead });
+                    }
+                    if (has_global) {
+                        groups.push_back(KvProbeGroup{
+                            "kv_global", ghd, ggq > 0 ? ggq : 1, 0, 16,
+                            qrow, tree_want, true, false, false, false, false, false });
+                    }
+                } else if (actx.model_arch == "museglimmer" ||
+                           actx.model_arch == "museglimmer_ktq") {
+                    groups.push_back(KvProbeGroup{
+                        "kv_sliding", hd0, gq0, sliding_win > 0 ? sliding_win : 2048, 16,
+                        false, tree_want, true, false, false, false, false, false });
+                    groups.push_back(KvProbeGroup{
+                        "kv_full", hd0, gq0, 0, 16,
+                        false, tree_want, true, false, false, false, false, false });
+                } else {
+                    const bool is_qwen_arch =
+                        (actx.model_arch == "qwen35" || actx.model_arch == "qwen35moe" ||
+                         actx.model_arch == "qwen4exp" || actx.model_arch == "qwen4moe" ||
+                         actx.model_arch == "qwen4");
+                    const bool is_qwen_rot_bs4 =
+                        is_rot && is_qwen_arch && hd0 == 256 &&
+                        (gq0 == 4 || gq0 == 6 || gq0 == 8 || gq0 == 12);
+                    const int64_t bs = (qsa_ratio > 0) ? qsa_ratio : (is_qwen_rot_bs4 ? 4 : 16);
+                    /* Mirror arch/qwen4exp_fp8/qwen4exp_fp8.cpp: DFly2 only loads when the
+                     * active backend declares all DFly2 ops and KV is not streamed. */
+                    const bool dfly2_ops_declared =
+                        dev_dom &&
+                        has_device_op("attn_paged_lse") &&
+                        has_device_op("dfly2_init_block") &&
+                        has_device_op("dfly2_intra_merge") &&
+                        has_device_op("dfly2_block_gated_attn");
+                    const bool want_lse =
+                        want_dfly2_lse && (cfg_.kv_resident <= 0) && dfly2_ops_declared;
+                    groups.push_back(KvProbeGroup{
+                        "kv_full", hd0, gq0, sliding_win > 0 ? sliding_win : 0, bs,
+                        false, tree_want, false, want_lse, want_sink, false, false, false });
+                }
+
+                auto set_fail = [&](const KvProbeGroup& g, const char* op, int64_t qlen) {
+                    if (!fail_reason) return;
+                    std::string s = std::string("missing op '") + op + "' (group=" + g.name +
+                                    ", hd=" + std::to_string(g.head_dim) +
+                                    ", gqa=" + std::to_string(g.gqa) +
+                                    ", bs=" + std::to_string(g.block_size);
+                    if (g.window > 0) s += ", win=" + std::to_string(g.window);
+                    if (qlen > 0) s += ", q_len=" + std::to_string(qlen);
+                    s += std::string(", kv=") + kv_dt + ")";
+                    *fail_reason = std::move(s);
+                };
+
+                static constexpr int64_t kQLenBounds[] = { 1, 8, 16, 128 };
+                for (const KvProbeGroup& g : groups) {
+                    if (is_rot && !rad_kv_i4r_hd_ok(g.head_dim)) {
+                        if (fail_reason) {
+                            *fail_reason = std::string("group '") + g.name + "' head_dim=" +
+                                           std::to_string(g.head_dim) +
+                                           " unsupported for rotated " + kv_dt;
+                        }
+                        return false;
+                    }
+                    Geometry gs;
+                    gs.set_i("block_size", g.block_size);
+                    gs.set_i("head_dim", g.head_dim);
+                    gs.set_s("kv_dtype", kv_dt);
+                    if (!reg_->select("kv_store", gs, domain, nullptr, /*record=*/false)) {
+                        set_fail(g, "kv_store", 0);
+                        return false;
+                    }
+                    if (need_streamed &&
+                        !reg_->select("kv_store_streamed", gs, domain, nullptr, /*record=*/false)) {
+                        set_fail(g, "kv_store_streamed", 0);
+                        return false;
+                    }
+
+                    Geometry ga;
+                    ga.set_i("window", g.window);
+                    ga.set_i("head_dim", g.head_dim);
+                    ga.set_i("gqa", g.gqa);
+                    ga.set_i("causal", 1);
+                    ga.set_i("block_size", g.block_size);
+                    ga.set_s("q_dtype", "bf16");
+                    ga.set_s("kv_dtype", kv_dt);
+
+                    for (int64_t ql : kQLenBounds) {
+                        ga.set_i("q_len", ql);
+                        if (!reg_->select("attn_paged", ga, domain, nullptr, /*record=*/false)) {
+                            set_fail(g, "attn_paged", ql);
+                            return false;
+                        }
+                        if (g.want_qrow &&
+                            !reg_->select("attn_paged_qrow", ga, domain, nullptr,
+                                          /*record=*/false)) {
+                            set_fail(g, "attn_paged_qrow", ql);
+                            return false;
+                        }
+                        if (g.want_sink &&
+                            !reg_->select("attn_paged_sink", ga, domain, nullptr,
+                                          /*record=*/false)) {
+                            set_fail(g, "attn_paged_sink", ql);
+                            return false;
+                        }
+                    }
+                    if (g.want_noncausal) {
+                        Geometry gnc = ga;
+                        gnc.set_i("causal", 0);
+                        for (int64_t ql : { (int64_t)1, (int64_t)128 }) {
+                            gnc.set_i("q_len", ql);
+                            if (!reg_->select("attn_paged", gnc, domain, nullptr, /*record=*/false)) {
+                                set_fail(g, "attn_paged(causal=0)", ql);
+                                return false;
+                            }
+                            if (g.want_qrow &&
+                                !reg_->select("attn_paged_qrow", gnc, domain, nullptr,
+                                              /*record=*/false)) {
+                                set_fail(g, "attn_paged_qrow(causal=0)", ql);
+                                return false;
+                            }
+                        }
+                    }
+                    if ((g.want_ahead || g.want_qrow_ahead) && g.window > 0) {
+                        Geometry gah = ga;
+                        gah.set_i("causal", 0);
+                        for (int64_t ql : { (int64_t)1, (int64_t)128 }) {
+                            gah.set_i("q_len", ql);
+                            if (g.want_ahead &&
+                                !reg_->select("attn_paged_ahead", gah, domain, nullptr,
+                                              /*record=*/false)) {
+                                set_fail(g, "attn_paged_ahead", ql);
+                                return false;
+                            }
+                            if (g.want_qrow_ahead &&
+                                !reg_->select("attn_paged_qrow_ahead", gah, domain, nullptr,
+                                              /*record=*/false)) {
+                                set_fail(g, "attn_paged_qrow_ahead", ql);
+                                return false;
+                            }
+                        }
+                    }
+                    if (g.want_tree) {
+                        for (int64_t ql : { (int64_t)1, (int64_t)8 }) {
+                            ga.set_i("q_len", ql);
+                            const bool ok_t = g.want_qrow_tree
+                                ? (reg_->select("attn_paged_qrow_tree", ga, domain, nullptr,
+                                                /*record=*/false) != nullptr ||
+                                   reg_->select("attn_paged_tree", ga, domain, nullptr,
+                                                /*record=*/false) != nullptr)
+                                : (reg_->select("attn_paged_tree", ga, domain, nullptr,
+                                                /*record=*/false) != nullptr);
+                            if (!ok_t) {
+                                set_fail(g, g.want_qrow_tree ? "attn_paged_qrow_tree/tree"
+                                                             : "attn_paged_tree", ql);
+                                return false;
+                            }
+                        }
+                    }
+                    if (g.want_lse) {
+                        Geometry glse = ga;
+                        glse.set_i("causal", 0);
+                        glse.set_i("window", 0);
+                        for (int64_t ql : { (int64_t)1, (int64_t)8 }) {
+                            glse.set_i("q_len", ql);
+                            if (!reg_->select("attn_paged_lse", glse, domain, nullptr,
+                                              /*record=*/false)) {
+                                set_fail(g, "attn_paged_lse", ql);
+                                return false;
+                            }
+                        }
+                    }
+                }
                 return true;
             };
+
             const int kv_i8_dom =
                 (reg_ && reg_->no_device_code()) ? RAD_DOMAIN_HOST : RAD_DOMAIN_DEVICE;
-            actx.has_kv_i8_ops = has_kv_dtype_ops("i8", kv_i8_dom, /*require_bs4=*/(qsa_ratio == 4));
-            const bool rot_meta_ok =
-                actx.model_head_dim == 256 &&
-                (actx.model_gqa == 6 || actx.model_gqa == 12) &&
-                (qsa_ratio <= 0 || qsa_ratio == 4);
+            actx.has_kv_i8_ops =
+                has_kv_dtype_ops_all("i8", kv_i8_dom, &actx.kv_i8_probe_fail_reason);
             actx.has_kv_i6r_ops =
-                rot_meta_ok && has_kv_dtype_ops("i6r", RAD_DOMAIN_DEVICE, /*require_bs4=*/true);
+                has_kv_dtype_ops_all("i6r", RAD_DOMAIN_DEVICE, &actx.kv_i6r_probe_fail_reason);
             actx.has_kv_i4r_ops =
-                rot_meta_ok && has_kv_dtype_ops("i4r", RAD_DOMAIN_DEVICE, /*require_bs4=*/true);
+                has_kv_dtype_ops_all("i4r", RAD_DOMAIN_DEVICE, &actx.kv_i4r_probe_fail_reason);
         }
         /* Estimate resident static (non-expert) GPU weights, routed MoE expert weights, active
          * unsharded encoder tower bytes, and RAM-placed embedding bytes per card (excluding

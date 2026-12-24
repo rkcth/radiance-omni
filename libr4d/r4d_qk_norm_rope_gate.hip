@@ -80,6 +80,7 @@ enum { QK_KV_I4R = 9, QK_KV_STREAMED_I4R = 10, QK_KV_I6R = 11, QK_KV_STREAMED_I6
 template <int HD, int KV>
 __device__ __forceinline__ void r4d_qk_norm_rope_gate_body(R4D_QK_NORM_ROPE_GATE_PARAMS) {
   constexpr int THR = 256;
+  constexpr int STRIDE_N = (HD + THR - 1) / THR;  // 1 for HD <= 256, 2 for HD == 512
   __shared__ float lds[THR / 32];
   const int tok = blockIdx.x, h = blockIdx.y;
   const int t = threadIdx.x;
@@ -106,27 +107,31 @@ __device__ __forceinline__ void r4d_qk_norm_rope_gate_body(R4D_QK_NORM_ROPE_GATE
   };
 
   // Everything the rotation reads is loaded before the reduction, so it is in flight during the
-  // sum of squares: this lane's element and gain, its partner's, and its cos and sin. Indices are
-  // clamped instead of guarding the loads (a lane past the head reads its last element; a lane past
-  // the rotary range reads its own element and table column 0, which exists since rot >= 2), and
-  // the values are used only where the guards below allow.
-  const int tc = t < HD ? t : HD - 1;
-  const bool rl = t < rot, first = t < half;
-  const int pt = rl ? (first ? t + half : t - half) : tc;
-  const int ci = rl ? (first ? t : t - half) : 0;
+  // sum of squares: this lane's element and gain, its partner's, and its cos and sin.
   // The table row is clamped: a padded row (negative) or a position past the table's height has no
   // row rope_table wrote, and must not read outside the plane.
   const size_t co = (size_t)(p < 0 ? 0 : (p < cs_rows ? p : cs_rows - 1)) * rot;
-  const float vt = __bfloat162float(in[tc]), gt = gain(tc);
-  const float vp = __bfloat162float(in[pt]), gp = gain(pt);
-  const float c = cs_f32 ? csf[co + ci] : __bfloat162float(csb[co + ci]);
-  const float s = cs_f32 ? csf[co + half + ci] : __bfloat162float(csb[co + half + ci]);
-
+  float vt[STRIDE_N], gt[STRIDE_N], vp[STRIDE_N], gp[STRIDE_N], cv[STRIDE_N], sv[STRIDE_N];
+  bool rl[STRIDE_N], first[STRIDE_N];
   float ss = 0.0f;
-  if (t < HD) ss = vt * vt;
+#pragma unroll
+  for (int k = 0; k < STRIDE_N; ++k) {
+    const int ti = t + k * THR;
+    const int tc = ti < HD ? ti : HD - 1;
+    rl[k] = ti < rot;
+    first[k] = ti < half;
+    const int pt = rl[k] ? (first[k] ? ti + half : ti - half) : tc;
+    const int ci = rl[k] ? (first[k] ? ti : ti - half) : 0;
+    vt[k] = __bfloat162float(in[tc]);
+    gt[k] = gain(tc);
+    vp[k] = __bfloat162float(in[pt]);
+    gp[k] = gain(pt);
+    cv[k] = cs_f32 ? csf[co + ci] : __bfloat162float(csb[co + ci]);
+    sv[k] = cs_f32 ? csf[co + half + ci] : __bfloat162float(csb[co + half + ci]);
+    if (ti < HD) ss += vt[k] * vt[k];
+  }
   // rmsnorm_bf16's block_sum, transcribed: the wave butterfly, then the wave partials summed in
-  // ascending order. Any other order breaks the bit-equality above. The barrier orders only the LDS
-  // partials, so the loads above stay in flight across it.
+  // ascending order. Any other order breaks the bit-equality above.
   ss = r4d_wave_sum(ss);
   if ((t & 31) == 0) lds[t >> 5] = ss;
   lds_barrier();
@@ -135,45 +140,43 @@ __device__ __forceinline__ void r4d_qk_norm_rope_gate_body(R4D_QK_NORM_ROPE_GATE
   for (int wv = 0; wv < THR / 32; ++wv) sum += lds[wv];
   const float inv = rsqrtf(sum / (float)HD + eps);
 
-  float res = 0.0f;
-  if (t < HD) {
-    res = normed(vt, gt, inv);
-    if (rl) {
-      const float xp = normed(vp, gp, inv);
-      res = first ? (res * c - xp * s) : (xp * s + res * c);
+  float res[STRIDE_N];
+#pragma unroll
+  for (int k = 0; k < STRIDE_N; ++k) {
+    const int ti = t + k * THR;
+    res[k] = 0.0f;
+    if (ti < HD) {
+      res[k] = normed(vt[k], gt[k], inv);
+      if (rl[k]) {
+        const float xp = normed(vp[k], gp[k], inv);
+        res[k] = first[k] ? (res[k] * cv[k] - xp * sv[k]) : (xp * sv[k] + res[k] * cv[k]);
+      }
     }
   }
   // Every lane must read its input before any lane writes back: the engine rotates `k` in place,
   // and a lane's partner is a memory read, so without this barrier it may already be overwritten.
-  // The failure is a ~1% scatter of wrong elements that looks like rounding; r4d_selftest's
-  // byte-equality row catches it.
   __syncthreads();
-  if (t < HD) {
-    out[t] = __float2bfloat16(res);
-    // `gate_out` is optional: a caller that reads the gate straight from the interleaved projection
-    // passes none.
-    if (!isk && GO) GO[((size_t)tok * nq + lh) * HD + t] = in[HD + t];
+#pragma unroll
+  for (int k = 0; k < STRIDE_N; ++k) {
+    const int ti = t + k * THR;
+    if (ti < HD) {
+      out[ti] = __float2bfloat16(res[k]);
+      // `gate_out` is optional: a caller that reads the gate straight from the interleaved projection
+      // passes none.
+      if (!isk && GO) GO[((size_t)tok * nq + lh) * HD + ti] = in[HD + ti];
+    }
   }
-  // The cache write kv_store would make next, from the same bytes: the rotated k as just stored
-  // and the v row as the projection left it. Layout [n_blocks, kv_heads, block_size, row], k then
-  // v; a negative or out-of-range slot stores nothing.
-  //
-  // A streamed group's cache is the ring and its truth is the host mirror: the token goes to the
-  // mirror's block row always and to the ring slot only where the residency map says the block is
-  // resident, exactly as kv_store_streamed writes it (libref/ref_attn.cpp states why the test
-  // belongs in the writer). The block id bounds the mirror, the map bounds the ring, and a slot
-  // names a ring block only through `res`.
   if constexpr (KV == QK_KV_I4R || KV == QK_KV_STREAMED_I4R || KV == QK_KV_I6R ||
                 KV == QK_KV_STREAMED_I6R) {
-    // The rotated int4 / int6 caches (kv_store_i4r's bytes): the head's k as stored and its v staged
-    // in LDS, then wave 0 rotates and quantises K and wave 1 V, each holding the whole head HD / 32
-    // values a lane (r4d_kv_i4r.h, store_head). `isk` is uniform over the block, so every thread of
-    // a k head's block meets the barrier.
     if (isk) {
       __shared__ float s_y[2][HD];
-      if (t < HD) {
-        s_y[0][t] = __bfloat162float(__float2bfloat16(res));
-        s_y[1][t] = __bfloat162float(kvs.v[(size_t)tok * kvs.v_pitch + (size_t)lh * HD + t]);
+#pragma unroll
+      for (int k = 0; k < STRIDE_N; ++k) {
+        const int ti = t + k * THR;
+        if (ti < HD) {
+          s_y[0][ti] = __bfloat162float(__float2bfloat16(res[k]));
+          s_y[1][ti] = __bfloat162float(kvs.v[(size_t)tok * kvs.v_pitch + (size_t)lh * HD + ti]);
+        }
       }
       __syncthreads();
       const int wv = t >> 5, lane = t & 31;
@@ -260,7 +263,7 @@ static int qk_body(const RadArgs* args, RadStream stream, const QkKvStore& kvs) 
   // The row count is the operand's; which operand carries it depends on the form.
   const long long M = qg ? qg->shape[0] : k->shape[0];
   if (M < 1) return R4D_NO(RAD_E_SHAPE);
-  if (hd != 64 && hd != 128 && hd != 256) return R4D_NO(RAD_E_SHAPE);   // the compiled set
+  if (hd != 64 && hd != 128 && hd != 256 && hd != 512) return R4D_NO(RAD_E_SHAPE);   // the compiled set
   if (rot < 2 || (rot & 1) || rot > hd) return R4D_NO(RAD_E_SHAPE);
   const long long cs_rows = r4d_numel(cs) / rot;
   if (cs_rows < 1 || r4d_numel(cs) % rot) return R4D_NO(RAD_E_SHAPE);
@@ -292,7 +295,8 @@ static int qk_body(const RadArgs* args, RadStream stream, const QkKvStore& kvs) 
   switch (hd) {
     case 64:  R4D_QKG_L(64); break;
     case 128: R4D_QKG_L(128); break;
-    default:  R4D_QKG_L(256); break;
+    case 256: R4D_QKG_L(256); break;
+    default:  R4D_QKG_L(512); break;
   }
 #undef R4D_QKG_L
 #undef R4D_QKG_E

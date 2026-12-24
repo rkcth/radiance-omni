@@ -790,6 +790,16 @@ R4D_WIN_C(cAnchorH512G2Bf16, 512, 2, "bf16", 1) R4D_WIN_C(cAnchorH512G2I8, 512, 
 R4D_WIN_C(cAnchorH512G4Bf16, 512, 4, "bf16", 1) R4D_WIN_C(cAnchorH512G4I8, 512, 4, "i8", 1)
 R4D_WIN_C(cAnchorH512G8Bf16, 512, 8, "bf16", 1) R4D_WIN_C(cAnchorH512G8I8, 512, 8, "i8", 1)
 R4D_WIN_C(cWinH512G16Bf16, 512, 16, "bf16", 0) R4D_WIN_C(cWinH512G16I8, 512, 16, "i8", 0)
+/* Rotated i4r/i6r windowed constraints across flagship geometries (WMIN=0 at h256 gqa=4/8 too
+ * because the bs=16 rotated path serves both full and windowed layers). */
+#define R4D_WIN_ROT_C(HD, GQ)                                                                     \
+    R4D_WIN_C(cWinH##HD##G##GQ##I4r, HD, GQ, "i4r", 0)                                            \
+    R4D_WIN_C(cWinH##HD##G##GQ##I6r, HD, GQ, "i6r", 0)
+R4D_WIN_ROT_C(128, 4) R4D_WIN_ROT_C(128, 8) R4D_WIN_ROT_C(128, 16)
+R4D_WIN_ROT_C(256, 2) R4D_WIN_ROT_C(256, 4) R4D_WIN_ROT_C(256, 6) R4D_WIN_ROT_C(256, 8)
+R4D_WIN_ROT_C(512, 1) R4D_WIN_ROT_C(512, 2) R4D_WIN_ROT_C(512, 4) R4D_WIN_ROT_C(512, 8)
+R4D_WIN_ROT_C(512, 16)
+#undef R4D_WIN_ROT_C
 #undef R4D_WIN_C
 #define R4D_REL_C(NAME, G, KV, ...)                                                                \
     static const RadConstraint NAME[] = {                                                          \
@@ -818,6 +828,15 @@ R4D_WIN_AHEAD_C(cWinAheadH256G1Bf16, 256, 1, "bf16") R4D_WIN_AHEAD_C(cWinAheadH2
 R4D_WIN_AHEAD_C(cWinAheadH256G2Bf16, 256, 2, "bf16") R4D_WIN_AHEAD_C(cWinAheadH256G2I8, 256, 2, "i8")
 R4D_WIN_AHEAD_C(cWinAheadH256G4Bf16, 256, 4, "bf16") R4D_WIN_AHEAD_C(cWinAheadH256G4I8, 256, 4, "i8")
 R4D_WIN_AHEAD_C(cWinAheadH256G8Bf16, 256, 8, "bf16") R4D_WIN_AHEAD_C(cWinAheadH256G8I8, 256, 8, "i8")
+#define R4D_WIN_AHEAD_ROT_C(HD, GQ)                                                               \
+    R4D_WIN_AHEAD_C(cWinAheadH##HD##G##GQ##I4r, HD, GQ, "i4r")                                    \
+    R4D_WIN_AHEAD_C(cWinAheadH##HD##G##GQ##I6r, HD, GQ, "i6r")
+R4D_WIN_AHEAD_ROT_C(128, 4) R4D_WIN_AHEAD_ROT_C(128, 8) R4D_WIN_AHEAD_ROT_C(128, 16)
+R4D_WIN_AHEAD_ROT_C(256, 2) R4D_WIN_AHEAD_ROT_C(256, 4) R4D_WIN_AHEAD_ROT_C(256, 6)
+R4D_WIN_AHEAD_ROT_C(256, 8)
+R4D_WIN_AHEAD_ROT_C(512, 1) R4D_WIN_AHEAD_ROT_C(512, 2) R4D_WIN_AHEAD_ROT_C(512, 4)
+R4D_WIN_AHEAD_ROT_C(512, 8) R4D_WIN_AHEAD_ROT_C(512, 16)
+#undef R4D_WIN_AHEAD_ROT_C
 #undef R4D_WIN_AHEAD_C
 /* Twelve queries per KV head, head_dim 256 (r4d_attn_paged_h256_gqa12.hip): Qwen3.8-Flash-Next's
  * QSA layers, 24 query heads over 2. `q_len <= 5` is the same `q_len * gqa <= 64` bound, tighter
@@ -2049,6 +2068,14 @@ static const RadConstraint cQkvNormRopeKvH128Bf16[] = {
     C_EQ("head_dim", 128), C_IN("dtype", "bf16"),
     C_GE("block_size", 1), C_IN("kv_dtype", "bf16"),
 };
+static const RadConstraint cQkvNormRopeKvI4r[] = {
+    C_IN("head_dim", "128 256 512"), C_IN("dtype", "bf16"),
+    C_GE("block_size", 1), C_IN("kv_dtype", "i4r"),
+};
+static const RadConstraint cQkvNormRopeKvI6r[] = {
+    C_IN("head_dim", "128 256 512"), C_IN("dtype", "bf16"),
+    C_GE("block_size", 1), C_IN("kv_dtype", "i6r"),
+};
 /* x is the message, pushed as 16B words, and the row is staged in LDS for the fragment store. */
 static const RadConstraint cArRmsNormQuantI8[] = {
     C_DIV("n", 16), C_LE("n", 30720), C_IN("dtype", "bf16"), C_EQ("world_size", 2), C_P2P,
@@ -2095,9 +2122,6 @@ static const RadConstraint cArLnHadQuantI8[] = {
     C_EQ("world_size", 2),
     C_P2P,
 };
-static const RadConstraint cQkNormRopeGate[] = {
-    C_IN("q_dtype", "bf16"), C_LE("head_dim", 256), C_DIV("head_dim", 32),
-};
 static const RadConstraint cQkNormRopeGateKvStreamedI8[] = {
     C_IN("q_dtype", "bf16"), C_LE("head_dim", 256), C_DIV("head_dim", 32),
     C_GE("block_size", 1), C_IN("kv_dtype", "i8"),
@@ -2106,13 +2130,13 @@ static const RadConstraint cQkNormRopeGateKvStreamedBf16[] = {
     C_IN("q_dtype", "bf16"), C_LE("head_dim", 256), C_DIV("head_dim", 32),
     C_GE("block_size", 1), C_IN("kv_dtype", "bf16"),
 };
-/* The rotated int4 and int6 caches: a head is one wave's, so head_dim 64, 128 or 256. */
+/* The rotated int4 and int6 caches: a head is one wave's, so head_dim 64, 128, 256 or 512. */
 static const RadConstraint cQkNormRopeGateKvI4r[] = {
-    C_IN("q_dtype", "bf16"), C_LE("head_dim", 256), C_DIV("head_dim", 64),
+    C_IN("q_dtype", "bf16"), C_LE("head_dim", 512), C_IN("head_dim", "64 128 256 512"),
     C_GE("block_size", 1), C_IN("kv_dtype", "i4r"),
 };
 static const RadConstraint cQkNormRopeGateKvI6r[] = {
-    C_IN("q_dtype", "bf16"), C_LE("head_dim", 256), C_DIV("head_dim", 64),
+    C_IN("q_dtype", "bf16"), C_LE("head_dim", 512), C_IN("head_dim", "64 128 256 512"),
     C_GE("block_size", 1), C_IN("kv_dtype", "i6r"),
 };
 static const RadConstraint cRopeTable[] = {
@@ -2485,12 +2509,12 @@ static const RadConstraint cKvStoreStreamedI8[] = { C_GE("block_size", 1), C_DIV
                                                     C_IN("kv_dtype", "i8") };
 /* The same store into a bf16 cache: the mirror and the ring are the value itself, as kv_store_bf16
  * writes it. */
-/* The rotated int4 cache, plain and streamed: two waves a (token, head), a head one wave's, so head_dim
- * 64, 128 or 256 (the kernel refuses 192). */
-static const RadConstraint cKvStoreI4r[] = { C_GE("block_size", 1), C_DIV("head_dim", 64),
-                                             C_LE("head_dim", 256), C_IN("kv_dtype", "i4r") };
-static const RadConstraint cKvStoreI6r[] = { C_GE("block_size", 1), C_DIV("head_dim", 64),
-                                             C_LE("head_dim", 256), C_IN("kv_dtype", "i6r") };
+/* The rotated int4 / int6 caches, plain and streamed: two waves a (token, head), a head one
+ * wave's, so head_dim 64, 128, 256 or 512 (WHT-512). */
+static const RadConstraint cKvStoreI4r[] = { C_GE("block_size", 1), C_IN("head_dim", "64 128 256 512"),
+                                             C_LE("head_dim", 512), C_IN("kv_dtype", "i4r") };
+static const RadConstraint cKvStoreI6r[] = { C_GE("block_size", 1), C_IN("head_dim", "64 128 256 512"),
+                                             C_LE("head_dim", 512), C_IN("kv_dtype", "i6r") };
 /* The int8 cache: a workgroup is one head's dims, one a lane. */
 static const RadConstraint cRopeRow[]   = { C_GE("head_dim", 1),
                                             C_IN("mode", "neox mrope gptj imrope axial imrope_gptj") };
@@ -3189,13 +3213,13 @@ ROW_DEV_NOTUNE("kv_store_fp8", "kv_store", "attn",
 
 ROW_DEV_NOTUNE("kv_store_i4r", "kv_store", "attn",
     "rotate and quantise k and v into a paged rotated-int4 cache, two waves a token and head",
-    "cache exactly [n_blocks, kv_heads, block_size, head_dim+4]; head_dim 64, 128 or 256; a negative or out-of-range slot stores nothing",
+    "cache exactly [n_blocks, kv_heads, block_size, head_dim+4]; head_dim 64, 128, 256 or 512; a negative or out-of-range slot stores nothing",
     "bf16 k / v, K and V rotated (signed Hadamard) to 4-bit midrise codes with one f16 scale each per token and head (abi/rad_kv_i4r.h, rad_kv_i4r_quant's bytes), i32 slot mapping",
     R4D_PRIO_ONLY, cKvStoreI4r, r4d_rad_kv_store_i4r, nullptr, nullptr, nullptr, nullptr),
 
 ROW_DEV_NOTUNE("kv_store_i6r", "kv_store", "attn",
     "rotate and quantise k and v into a paged rotated-int6 cache, two waves a token and head",
-    "cache exactly [n_blocks, kv_heads, block_size, 1.5*head_dim+4]; head_dim 64, 128 or 256; a negative or out-of-range slot stores nothing",
+    "cache exactly [n_blocks, kv_heads, block_size, 1.5*head_dim+4]; head_dim 64, 128, 256 or 512; a negative or out-of-range slot stores nothing",
     "bf16 k / v, K and V rotated (signed Hadamard) to 6-bit midrise codes with one f16 scale each per token and head (abi/rad_kv_i4r.h, rad_kvr_quant's bytes), i32 slot mapping",
     R4D_PRIO_ONLY, cKvStoreI6r, r4d_rad_kv_store_i4r, nullptr, nullptr, nullptr, nullptr),
 
@@ -3210,15 +3234,28 @@ ROW_DEV_NOTUNE("kv_store_streamed_fp8", "kv_store_streamed", "attn",
 
 ROW_DEV_NOTUNE("kv_store_streamed_i4r", "kv_store_streamed", "attn",
     D_21,
-    "cache exactly [slots, kv_heads, block_size, head_dim+4], mirror [blocks, the same row pitch]; head_dim 64, 128 or 256; a negative slot stores nothing",
+    "cache exactly [slots, kv_heads, block_size, head_dim+4], mirror [blocks, the same row pitch]; head_dim 64, 128, 256 or 512; a negative slot stores nothing",
     "bf16 k / v, rotated-int4 mirror and ring (kv_store_i4r's bytes), i32 slot mapping and residency map",
     R4D_PRIO_ONLY, cKvStoreI4r, r4d_rad_kv_store_streamed, nullptr, nullptr, nullptr, nullptr),
 
 ROW_DEV_NOTUNE("kv_store_streamed_i6r", "kv_store_streamed", "attn",
     D_21,
-    "cache exactly [slots, kv_heads, block_size, 1.5*head_dim+4], mirror [blocks, the same row pitch]; head_dim 64, 128 or 256; a negative slot stores nothing",
+    "cache exactly [slots, kv_heads, block_size, 1.5*head_dim+4], mirror [blocks, the same row pitch]; head_dim 64, 128, 256 or 512; a negative slot stores nothing",
     "bf16 k / v, rotated-int6 mirror and ring (kv_store_i6r's bytes), i32 slot mapping and residency map",
     R4D_PRIO_ONLY, cKvStoreI6r, r4d_rad_kv_store_streamed, nullptr, nullptr, nullptr, nullptr),
+
+/* Gemma 4 fused Q/K/V norm + RoPE + rotated i4r/i6r KV store (head_dim 128, 256 or 512). */
+ROW_DEV_NOTUNE("qkv_norm_rope_kv_store_i4r", "qkv_norm_rope_kv_store", "attn",
+    "per-head q/k/v rmsnorm, neox rotary, and kv_store into a rotated-int4 paged cache in one launch",
+    "head_dim 128, 256 or 512; bf16 q/k/v; cache [n_blocks, kv_heads, block_size, head_dim+4]",
+    "bf16 in/out, rotated-int4 paged KV cache (kv_store_i4r's bytes), i32 slot mapping",
+    R4D_PRIO_ONLY, cQkvNormRopeKvI4r, r4d_rad_qkv_norm_rope_kv_store_i4r, nullptr, nullptr, nullptr, nullptr),
+
+ROW_DEV_NOTUNE("qkv_norm_rope_kv_store_i6r", "qkv_norm_rope_kv_store", "attn",
+    "per-head q/k/v rmsnorm, neox rotary, and kv_store into a rotated-int6 paged cache in one launch",
+    "head_dim 128, 256 or 512; bf16 q/k/v; cache [n_blocks, kv_heads, block_size, 1.5*head_dim+4]",
+    "bf16 in/out, rotated-int6 paged KV cache (kv_store_i6r's bytes), i32 slot mapping",
+    R4D_PRIO_ONLY, cQkvNormRopeKvI6r, r4d_rad_qkv_norm_rope_kv_store_i4r, nullptr, nullptr, nullptr, nullptr),
 
 /* The same store into a bf16 cache: the mirror and the ring hold the values themselves, as
  * kv_store_bf16 writes them. */
@@ -3571,6 +3608,37 @@ ROW_DEV_NOTUNE("attn_window_h128_gqa10_i8kv", "attn_paged", "attn",
 R4D_WIN_PAIR(256, 1) R4D_WIN_PAIR(256, 2) R4D_WIN_PAIR(256, 4) R4D_WIN_PAIR(256, 8)
 R4D_WIN_PAIR(512, 1) R4D_WIN_PAIR(512, 2) R4D_WIN_PAIR(512, 4) R4D_WIN_PAIR(512, 8)
 R4D_WIN_PAIR(512, 16)
+/* Rotated i4r/i6r windowed rows (attn_paged + attn_paged_qrow) across flagship geometries.
+ * Like R4D_ROT_ATTN_ROWS, opd_shape is nullptr because the packed i4r/i6r row width is
+ * rad_kvr_row_bytes(hd, bits) rather than 2*hd. */
+#define R4D_WIN_ROT_ROW(HD, G, KVN, KVS, C, KVDOC)                                                \
+{ "attn_window_h" #HD "_gqa" #G "_" #KVN, "attn_paged", "attn",                                   \
+  "paged attention, any window, causal or not; split-KV with a merge where tiles are few",        \
+  "head_dim " #HD ", " #G " queries per kv head, paged block 16, any q_len, varlen",              \
+  "bf16 query, " KVDOC " kv cache, bf16 out, f32 partials",                                       \
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ATTN_WINDOW,                                                        \
+  ROW(C), NOTUNE,                                                                                 \
+  nullptr, nullptr, r4d_rad_attn_window_h##HD##_gqa##G##_##KVS,                                   \
+  r4d_rad_attn_window_h##HD##_scratch,                                                            \
+  nullptr, nullptr, nullptr },                                                                    \
+{ "attn_qrow_h" #HD "_gqa" #G "_" #KVN, "attn_paged_qrow", "attn",                                \
+  "paged attention reading q at its own row pitch, any window, causal or not",                    \
+  "head_dim " #HD ", " #G " queries per kv head, paged block 16, any q_len, varlen",              \
+  "bf16 query (any row pitch), " KVDOC " kv cache, bf16 out, f32 partials",                       \
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,                                                               \
+  ROW(C), NOTUNE,                                                                                 \
+  nullptr, nullptr, r4d_rad_attn_window_h##HD##_gqa##G##_##KVS,                                   \
+  r4d_rad_attn_window_h##HD##_scratch,                                                            \
+  nullptr, nullptr, nullptr },
+#define R4D_WIN_ROT_PAIR(HD, GQ)                                                                  \
+    R4D_WIN_ROT_ROW(HD, GQ, i4rkv, i4r, cWinH##HD##G##GQ##I4r, "rotated-int4 (signed Hadamard, 4-bit midrise + f16 scales)") \
+    R4D_WIN_ROT_ROW(HD, GQ, i6rkv, i6r, cWinH##HD##G##GQ##I6r, "rotated-int6 (signed Hadamard, 6-bit midrise + f16 scales)")
+R4D_WIN_ROT_PAIR(128, 4) R4D_WIN_ROT_PAIR(128, 8) R4D_WIN_ROT_PAIR(128, 16)
+R4D_WIN_ROT_PAIR(256, 2) R4D_WIN_ROT_PAIR(256, 4) R4D_WIN_ROT_PAIR(256, 6) R4D_WIN_ROT_PAIR(256, 8)
+R4D_WIN_ROT_PAIR(512, 1) R4D_WIN_ROT_PAIR(512, 2) R4D_WIN_ROT_PAIR(512, 4) R4D_WIN_ROT_PAIR(512, 8)
+R4D_WIN_ROT_PAIR(512, 16)
+#undef R4D_WIN_ROT_PAIR
+#undef R4D_WIN_ROT_ROW
 #undef R4D_WIN_PAIR
 #undef R4D_WIN_ROW
 /* attn_paged_sink: the windowed kernels with the sink folded in (LiLiCorr's drafter, h128 at gqa 16
@@ -3667,6 +3735,15 @@ R4D_ANCHOR_PAIR(512, 1) R4D_ANCHOR_PAIR(512, 2) R4D_ANCHOR_PAIR(512, 4) R4D_ANCH
     R4D_WIN_AHEAD_ROW(HD, GQ, i8kv, i8, cWinAheadH##HD##G##GQ##I8, "int8 (an f16 scale of K and of V per token and head)")
 R4D_WIN_AHEAD_PAIR(256, 1) R4D_WIN_AHEAD_PAIR(256, 2) R4D_WIN_AHEAD_PAIR(256, 4)
 R4D_WIN_AHEAD_PAIR(256, 8)
+#define R4D_WIN_AHEAD_ROT_PAIR(HD, GQ)                                                            \
+    R4D_WIN_AHEAD_ROW(HD, GQ, i4rkv, i4r, cWinAheadH##HD##G##GQ##I4r, "rotated-int4")             \
+    R4D_WIN_AHEAD_ROW(HD, GQ, i6rkv, i6r, cWinAheadH##HD##G##GQ##I6r, "rotated-int6")
+R4D_WIN_AHEAD_ROT_PAIR(128, 4) R4D_WIN_AHEAD_ROT_PAIR(128, 8) R4D_WIN_AHEAD_ROT_PAIR(128, 16)
+R4D_WIN_AHEAD_ROT_PAIR(256, 2) R4D_WIN_AHEAD_ROT_PAIR(256, 4) R4D_WIN_AHEAD_ROT_PAIR(256, 6)
+R4D_WIN_AHEAD_ROT_PAIR(256, 8)
+R4D_WIN_AHEAD_ROT_PAIR(512, 1) R4D_WIN_AHEAD_ROT_PAIR(512, 2) R4D_WIN_AHEAD_ROT_PAIR(512, 4)
+R4D_WIN_AHEAD_ROT_PAIR(512, 8) R4D_WIN_AHEAD_ROT_PAIR(512, 16)
+#undef R4D_WIN_AHEAD_ROT_PAIR
 #undef R4D_WIN_AHEAD_PAIR
 #undef R4D_WIN_AHEAD_ROW
 
@@ -3688,6 +3765,15 @@ R4D_WIN_AHEAD_PAIR(256, 8)
 R4D_WIN_TREE_PAIR(256, 1) R4D_WIN_TREE_PAIR(256, 2) R4D_WIN_TREE_PAIR(256, 4)
 R4D_WIN_TREE_PAIR(256, 8) R4D_WIN_TREE_PAIR(512, 1) R4D_WIN_TREE_PAIR(512, 2)
 R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
+#define R4D_WIN_TREE_ROT_PAIR(HD, GQ)                                                             \
+    R4D_WIN_TREE_ROW(HD, GQ, i4rkv, i4r, cWinH##HD##G##GQ##I4r, "rotated-int4")                   \
+    R4D_WIN_TREE_ROW(HD, GQ, i6rkv, i6r, cWinH##HD##G##GQ##I6r, "rotated-int6")
+R4D_WIN_TREE_ROT_PAIR(128, 4) R4D_WIN_TREE_ROT_PAIR(128, 8) R4D_WIN_TREE_ROT_PAIR(128, 16)
+R4D_WIN_TREE_ROT_PAIR(256, 2) R4D_WIN_TREE_ROT_PAIR(256, 4) R4D_WIN_TREE_ROT_PAIR(256, 6)
+R4D_WIN_TREE_ROT_PAIR(256, 8)
+R4D_WIN_TREE_ROT_PAIR(512, 1) R4D_WIN_TREE_ROT_PAIR(512, 2) R4D_WIN_TREE_ROT_PAIR(512, 4)
+R4D_WIN_TREE_ROT_PAIR(512, 8) R4D_WIN_TREE_ROT_PAIR(512, 16)
+#undef R4D_WIN_TREE_ROT_PAIR
 #undef R4D_WIN_TREE_PAIR
 #undef R4D_WIN_TREE_ROW
 
@@ -5474,7 +5560,7 @@ ROW_DEV("ar_gather_hc_write_4rank", "ar_gather_hc_write", "norm",
 #define R4D_ROT_QK_ROWS(tag, Tag, W)                                                              \
 { "qk_norm_rope_gate_kv_store_" #tag, "qk_norm_rope_gate_kv_store", "attn",                      \
   "qk_norm_rope_gate, and kv_store into a rotated-int" W " paged cache from the same launch",     \
-  "qk_norm_rope_gate's shapes, head_dim 64, 128 or 256; cache exactly [n_blocks, kv_heads, "      \
+  "qk_norm_rope_gate's shapes, head_dim 64, 128, 256 or 512; cache exactly [n_blocks, kv_heads, " \
   "block_size, the " #tag " row], one slot a row; a negative or out-of-range slot stores nothing", \
   "bf16 in and out, " W "-bit K and V rotated with f16 scales, i32 slot mapping; kv_store_" #tag  \
   "'s bytes",                                                                                    \
@@ -5485,7 +5571,7 @@ ROW_DEV("ar_gather_hc_write_4rank", "ar_gather_hc_write", "norm",
 { "qk_norm_rope_gate_kv_store_streamed_" #tag, "qk_norm_rope_gate_kv_store_streamed", "attn",    \
   "qk_norm_rope_gate, and kv_store_streamed (host mirror always, resident ring slot too) from "   \
   "the same launch",                                                                             \
-  "qk_norm_rope_gate's shapes, head_dim 64, 128 or 256; cache exactly [slots, kv_heads, "         \
+  "qk_norm_rope_gate's shapes, head_dim 64, 128, 256 or 512; cache exactly [slots, kv_heads, "    \
   "block_size, the " #tag " row], mirror [blocks, the same row pitch], one slot a row; a "        \
   "negative slot stores nothing",                                                                \
   "bf16 in and out, rotated-int" W " mirror and ring (kv_store_" #tag "'s bytes), i32 slot "      \
@@ -6387,6 +6473,7 @@ extern "C" int rad_kernel_chain(int i) {
     static const char* const kChained[] = {
         "gemm_w4a8_nt_m64", "qkv_norm_rope_bf16",
         "qkv_norm_rope_kv_store_i8", "qkv_norm_rope_kv_store_bf16",
+        "qkv_norm_rope_kv_store_i4r", "qkv_norm_rope_kv_store_i6r",
         /* the split-KV decode and its merge (r4d_decode_launch_win); their prefill kernel stays
          * plain, and the backend chains only the kernels named r4dchain* */
         "attn_decode_h256_gqa2_i8", "attn_decode_h256_gqa2_bf16kv",
@@ -6412,11 +6499,17 @@ extern "C" int rad_kernel_chain(int i) {
         /* the 31B's full layers: the windowed attention and its merge (r4d_attn_paged_window.hip,
          * at decode heights) and the int8 quantiser before o_proj; h512 at every TP's gqa */
         "attn_qrow_h512_gqa2_i8kv", "attn_qrow_h512_gqa2_bf16kv",
+        "attn_qrow_h512_gqa2_i4rkv", "attn_qrow_h512_gqa2_i6rkv",
         "attn_qrow_h512_gqa4_i8kv", "attn_qrow_h512_gqa4_bf16kv",
+        "attn_qrow_h512_gqa4_i4rkv", "attn_qrow_h512_gqa4_i6rkv",
         "attn_qrow_h512_gqa8_i8kv", "attn_qrow_h512_gqa8_bf16kv",
+        "attn_qrow_h512_gqa8_i4rkv", "attn_qrow_h512_gqa8_i6rkv",
         "attn_qrow_tree_h512_gqa2_i8kv", "attn_qrow_tree_h512_gqa2_bf16kv",
+        "attn_qrow_tree_h512_gqa2_i4rkv", "attn_qrow_tree_h512_gqa2_i6rkv",
         "attn_qrow_tree_h512_gqa4_i8kv", "attn_qrow_tree_h512_gqa4_bf16kv",
+        "attn_qrow_tree_h512_gqa4_i4rkv", "attn_qrow_tree_h512_gqa4_i6rkv",
         "attn_qrow_tree_h512_gqa8_i8kv", "attn_qrow_tree_h512_gqa8_bf16kv",
+        "attn_qrow_tree_h512_gqa8_i4rkv", "attn_qrow_tree_h512_gqa8_i6rkv",
         "quant_act_i8g",
         /* DFlash2's query and context passes: the narrow fp8 GEMMs (the gated gate_up among
          * them), the activation quantiser, the norms, the conv projection, the opening

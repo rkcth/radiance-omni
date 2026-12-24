@@ -827,8 +827,8 @@ extern "C" int r4d_rad_kv_store_streamed(const RadArgs* a, RadStream stream) {
 }
 
 /* The rotated int4 / int6 store, plain and streamed (abi/rad_kv_i4r.h): the cache's last extent is a
- * token's row of rad_kvr_row_bytes (head_dim + 4, 1.5 head_dim + 4); head_dim 64, 128 or 256. Two
- * waves a (token, head). The streamed form takes the residency map and the host mirror as
+ * token's row of rad_kvr_row_bytes (head_dim + 4, 1.5 head_dim + 4); head_dim 64, 128, 256 or 512.
+ * Two waves a (token, head). The streamed form takes the residency map and the host mirror as
  * kv_store_streamed_i8 does. */
 static int kv_store_i4r_launch(const RadArgs* a, RadStream stream, bool streamed) {
     const RadTensor* kvt = r4d_opt(a, KS_CACHE);
@@ -837,7 +837,8 @@ static int kv_store_i4r_launch(const RadArgs* a, RadStream stream, bool streamed
     KvStoreGeom g{};
     const int rc = kv_store_geom(a, &g, 4 * bits, 4);   /* head_dim * bits / 4 + 4 */
     if (rc != RAD_OK) return rc;
-    if (g.head_dim != 64 && g.head_dim != 128 && g.head_dim != 256) return R4D_NO(RAD_E_SHAPE);
+    if (g.head_dim != 64 && g.head_dim != 128 && g.head_dim != 256 && g.head_dim != 512)
+        return R4D_NO(RAD_E_SHAPE);
     const RadTensor* res  = streamed ? r4d_opt(a, 4) : nullptr;
     const RadTensor* host = streamed ? r4d_opt(a, 5) : nullptr;
     long long blocks = g.n_blocks;
@@ -870,8 +871,10 @@ static int kv_store_i4r_launch(const RadArgs* a, RadStream stream, bool streamed
 #define R4D_KVR_HD(HD)                                                                           \
     (streamed ? R4D_KVR_E(kv_store_i4r_kernel, HD, 1)                                            \
               : chain ? R4D_KVR_E(r4dchain_kv_store_i4r, HD, 0) : R4D_KVR_E(kv_store_i4r_kernel, HD, 0))
-    const int erc = g.head_dim == 64 ? R4D_KVR_HD(64) : g.head_dim == 128 ? R4D_KVR_HD(128)
-                                                                         : R4D_KVR_HD(256);
+    const int erc = g.head_dim == 64  ? R4D_KVR_HD(64)
+                  : g.head_dim == 128 ? R4D_KVR_HD(128)
+                  : g.head_dim == 256 ? R4D_KVR_HD(256)
+                                      : R4D_KVR_HD(512);
 #undef R4D_KVR_HD
 #undef R4D_KVR_E2
 #undef R4D_KVR_E

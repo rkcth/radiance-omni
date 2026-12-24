@@ -457,7 +457,7 @@ int Gemma4Attn::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const
      * since its block_size comes off the resolved attention kernel (rad_kv_block_size), and
      * issued in place of op_qnr and op_kv. */
     if (op_qnr && rad_op_declared(b, "qkv_norm_rope_kv_store")) {
-        op_qnr_kv = RAD_OP(b, "qkv_norm_rope_kv_store",
+        const rad_op cand = RAD_OP_OPT(b, "qkv_norm_rope_kv_store",
                       RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_dim", cls.head_dim),
                                  RAD_INT("n_head", cls.n_head), RAD_INT("n_head_kv", cls.n_head_kv),
                                  RAD_F64("theta", cls.theta), RAD_F64("eps", g.eps),
@@ -469,7 +469,7 @@ int Gemma4Attn::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const
                                  RAD_INT("block_size", rad_kv_block_size(b, kv)),
                                  RAD_STR("kv_dtype", g.kv_dtype)),
                       RAD_WEIGHTS(w_qn, w_kn));
-        if (op_qnr_kv) op_qnr_kv = qnr_rw(op_qnr_kv);
+        if (cand && rad_op_resolved(b, cand)) op_qnr_kv = qnr_rw(cand);
     }
     /* On a fused layer with the one-op prologue, k and v are stored from the row (kv_store takes
      * them at their own pitches); a k_eq_v class's v is its own buffer either way. Not declared
@@ -1490,7 +1490,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.cg.n_head_kv_all = kv_g_all;
 
     /* ---- the two KV groups. */
-    const uint32_t kvdt = rad_kv_cache_dtype(ctx, RAD_BF16);
+    const uint32_t kvdt = rad_kv_cache_dtype_i4r(ctx, RAD_BF16);
+    if (kvdt == RAD_DT_INVALID) return RAD_E_UNSUPPORTED;
+    if ((kvdt == RAD_I4R || kvdt == RAD_I6R) &&
+        (!rad_kv_i4r_hd_ok(g.head_dim) || !rad_kv_i4r_hd_ok(head_g))) {
+        fprintf(stderr, "radiance: gemma4: --kv-cache-dtype %s requires power-of-2 "
+                        "head_dim in [32, %d] (got sliding=%lld, global=%lld)\n",
+                rad_dtype_name(kvdt), RAD_KV_I4R_MAX_HD, (long long)g.head_dim, (long long)head_g);
+        return RAD_E_UNSUPPORTED;
+    }
     RadKVGroupDecl sd{};
     sd.kind = RAD_KV_WINDOW;  sd.dtype = kvdt;  sd.window = sliding_win;
     sd.n_head_kv = g.n_head_kv;  sd.head_dim = g.head_dim;

@@ -394,7 +394,7 @@ inline int AttnGatedKTQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int
     const bool rope_neox = !std::strcmp(mode, "neox") || !std::strcmp(mode, "mrope") || g.rope_mc;
     if (w.cos_sin && rope_neox && ktq_fuse_on(KTQ_FUSE_QK) && rad_op_declared(b, "qk_norm_rope_gate_kv_store")) {
         const int64_t rows = ktq_qk_rows(g);
-        const rad_op o = RAD_OP(b, "qk_norm_rope_gate_kv_store",
+        const rad_op o = RAD_OP_OPT(b, "qk_norm_rope_gate_kv_store",
                                 RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("head_dim", g.head_dim),
                                            RAD_INT("n_head", g.n_head), RAD_INT("n_head_kv", g.n_head_kv),
                                            RAD_INT("rot", n_rot), RAD_STR("q_dtype", g.dtype), RAD_F64("eps", g.eps),

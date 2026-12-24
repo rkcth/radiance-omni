@@ -12,6 +12,7 @@
 #define RAD_ARCH_H
 
 #include "rad_builder.h"
+#include "rad_kv_i4r.h"
 #include "rad_device.h"
 #include "rad_runtime.h"
 #include "rad_yarn.h"

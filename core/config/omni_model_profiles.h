@@ -53,7 +53,17 @@ enum class KvTestStatus : uint8_t {
     VerifiedI4rTight    = 5,  /* "verified-i4r-tight"    -- empirically verified tight-VRAM rotated i4r upgrade (fallback i6r -> i8 -> bf16) */
 };
 
+/* Per-backend empirical certification bitmask for rotated KV auto-promotion (v3.2.0).
+ * Never infer NVIDIA Blackwell (libbw) end-to-end quality from an AMD RDNA4 (libr4d) certificate:
+ * kBackendBw is set ONLY after live sm_120 rad-kld + disjoint synthetic NIAH certification passes. */
+constexpr uint32_t kBackendNone = 0u;
+constexpr uint32_t kBackendR4d  = 1u << 0;  /* AMD RDNA4 (gfx12xx / libr4d) */
+constexpr uint32_t kBackendBw   = 1u << 1;  /* NVIDIA Blackwell (sm_120 / libbw) */
+constexpr uint32_t kBackendAll  = kBackendR4d | kBackendBw;
+
 const char* kv_test_status_name(KvTestStatus s);
+uint32_t    detect_policy_backend(const std::string& gpu_arch, const std::string& device_backend);
+std::string verified_backends_name(uint32_t mask);
 
 struct ModelSamplingDefaults {
     std::optional<float> temperature;
@@ -93,10 +103,13 @@ struct ModelDefaultProfile {
     ModelDraftPolicy           draft_policy = ModelDraftPolicy::None;
     std::string                draft_evidence;
 
-    /* Optional geometry specialization & VRAM-tiered rotated KV guards (OMNI-ONLY v3.1.0). */
-    std::vector<int64_t>       match_gqa;                      /* non-empty => match only when effective per-rank GQA is listed (e.g. {6, 12} for Flash-Next) */
-    bool                       allow_tight_vram_i4r = false;   /* true => promote VerifiedI6r -> i4r on <=18 GiB cards or 32 GB tp=1 cards with <6 GiB post-weight KV headroom */
+    /* Optional geometry specialization & VRAM-tiered rotated KV guards (OMNI-ONLY v3.1.0 / v3.2.0). */
+    std::vector<int64_t>       match_gqa;                      /* non-empty => match only when effective per-rank GQA is listed (e.g. {6, 12} for Flash-Next, {6} for Qwen3.8-27B) */
+    bool                       allow_tight_vram_i4r = false;   /* true => promote VerifiedI6r -> i4r on <=18 GiB or 32 GB tp=1 cards with <6 GiB post-weight KV headroom */
     bool                       kv_i6r_requires_h256_gqa6_12 = false; /* true => i6r/i4r gated on exact head_dim==256 && (gqa==6 || gqa==12), falling back to i8 -> bf16 */
+    std::vector<int64_t>       verified_head_dims;             /* non-empty => rotated KV verified only for listed head_dims (e.g. {256}) */
+    uint32_t                   verified_i6r_backends = kBackendNone; /* per-backend KLD+NIAH cert bitmask for auto i6r */
+    uint32_t                   verified_i4r_backends = kBackendNone; /* per-backend KLD+NIAH cert bitmask for tight-VRAM auto i4r */
 };
 
 /* Static read-only registry of all known Wave-2 per-model profiles. */

@@ -560,14 +560,21 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
     RadKVGroupDecl fd{};
     fd.kind      = RAD_KV_FULL;
     fd.dtype     = rad_kv_cache_dtype_i4r(ctx, RAD_BF16);
-    if ((fd.dtype == RAD_I4R || fd.dtype == RAD_I6R) &&
-        (g.head_dim != 256 || (g.gqa() != 6 && g.gqa() != 12))) {
-        fprintf(stderr, "radiance: --kv-cache-dtype %s: the rotated cache's attention rows are at "
-                        "head_dim 256 with six or twelve queries a KV head, this model's are %lld "
-                        "and %lld; i8 is the 8-bit cache\n",
-                fd.dtype == RAD_I6R ? "i6r" : "i4r", (long long)g.head_dim, (long long)g.gqa());
+    if (fd.dtype == RAD_DT_INVALID) return RAD_E_UNSUPPORTED;
+    const bool rotated_kv = (fd.dtype == RAD_I4R || fd.dtype == RAD_I6R);
+    if (rotated_kv && !rad_kv_i4r_hd_ok(g.head_dim)) {
+        fprintf(stderr, "radiance: --kv-cache-dtype %s requires power-of-2 head_dim in [32, %d] "
+                        "(got %lld); i8 is the 8-bit cache\n",
+                rad_dtype_name(fd.dtype), RAD_KV_I4R_MAX_HD, (long long)g.head_dim);
         return RAD_E_UNSUPPORTED;
     }
+    /* Keep 4-token pages on rotated h256 gqa in {4, 6, 8, 12} (fast bs=4 path); other geometries
+     * use default 16-token pages (generic windowed rotated rows). Shared across BF16 trunk,
+     * quantized trunk, and MTP head because all bind to m.kv_full. */
+    const int64_t gqa_full = g.gqa();
+    const int64_t full_kv_block =
+        (rotated_kv && g.head_dim == 256 &&
+         (gqa_full == 4 || gqa_full == 6 || gqa_full == 8 || gqa_full == 12)) ? 4 : 0;
     fd.n_head_kv = g.n_head_kv;
     fd.head_dim  = g.head_dim;
     m.kv_full = rad_decl_kv_group(b, nm.f("kv_attn"), &fd);
@@ -1046,7 +1053,7 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
             as.q_norm = nm.ckpt("%s.%lld.self_attn.q_norm.weight",    pre, (long long)l);
             as.k_norm = nm.ckpt("%s.%lld.self_attn.k_norm.weight",    pre, (long long)l);
             as.o      = nm.ckpt("%s.%lld.self_attn.o_proj.weight",    pre, (long long)l);
-            if (ctx->kv_dtype == RAD_I4R || ctx->kv_dtype == RAD_I6R) lay.attn.kv_block = 4;
+            if (full_kv_block > 0) lay.attn.kv_block = full_kv_block;
             RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_full));
             RAD_ARCH_TRY(lay.attn.declare(b, nm, g, (int)l, m.kv_full, m.n_rot, aw, as,
                                           mix_fold, !fold_ar, mix_fold ? kArAny : kArNone,
@@ -1316,8 +1323,7 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
             as.q_norm = nm.ckpt("%s.%lld.self_attn.q_norm.weight",    pre, (long long)l);
             as.k_norm = nm.ckpt("%s.%lld.self_attn.k_norm.weight",    pre, (long long)l);
             as.o      = nm.ckpt("%s.%lld.self_attn.o_proj.weight",    pre, (long long)l);
-            /* The rotated caches' rows are 4-token pages (the KV groups above). */
-            if (ctx->kv_dtype == RAD_I4R || ctx->kv_dtype == RAD_I6R) lay.attn.kv_block = 4;
+            if (full_kv_block > 0) lay.attn.kv_block = full_kv_block;
             RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_full));
             RAD_ARCH_TRY(lay.attn.declare(b, nm, g, (int)l, m.kv_full, m.n_rot, aw, as,
                                           f.mix_fold, false, f.mix_ar_in, f.mix_ar_out));
@@ -1561,8 +1567,8 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
          * so a draft round writes its K and V at the slot of the trunk's token for that position.
          * A rejected draft is then overwritten rather than rolled back (rad_block_mtp_q.h). */
         RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)m.n_main, m.kv_full));
-        /* The MTP head shares the trunk's group, so its pages too. */
-        if (ctx->kv_dtype == RAD_I4R || ctx->kv_dtype == RAD_I6R) m.mtp.attn.kv_block = 4;
+        /* The MTP head shares the trunk's group, so its pages use the exact same full_kv_block. */
+        if (full_kv_block > 0) m.mtp.attn.kv_block = full_kv_block;
         m.mtp.media = m.media;
         RAD_ARCH_TRY(m.mtp.declare(b, nm, g, (int)m.n_main, m.kv_full, m.n_rot, m.w_tok,
                                    m.w_lm_head, final_wadd, tw, ts));
