@@ -132,6 +132,11 @@ function(rad_add_plugin name kind)
   set_target_properties(${name} PROPERTIES
     PREFIX "" OUTPUT_NAME "${name}"
     LIBRARY_OUTPUT_DIRECTORY ${RAD_PLUGIN_OUT}/${kind})
+  if(DEFINED RAD_PLUGIN_INSTALL_RPATH AND NOT "${RAD_PLUGIN_INSTALL_RPATH}" STREQUAL "")
+    set_target_properties(${name} PROPERTIES
+      BUILD_WITH_INSTALL_RPATH ON
+      INSTALL_RPATH "${RAD_PLUGIN_INSTALL_RPATH}")
+  endif()
   if(RAD_HIP_FOUND AND P_HIP_SOURCES)
     rad_hipify(${name} ${P_GPU_TARGETS})
   endif()

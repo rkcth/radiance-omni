@@ -18,11 +18,7 @@ namespace rad {
  * tree. */
 std::string rad_home() {
     if (const char* e = std::getenv("RADIANCE_HOME")) if (*e) return e;
-#ifdef RAD_DEFAULT_HOME
-    return RAD_DEFAULT_HOME;
-#else
-    return ".";
-#endif
+    return default_radiance_home();
 }
 
 std::vector<std::string> rad_split_list(const std::string& s) { return rad_split_kernel_list(s); }

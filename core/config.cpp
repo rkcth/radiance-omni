@@ -27,10 +27,33 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <set>
 #include <sys/stat.h>
+#include <unistd.h>
 
 namespace rad {
+
+std::string default_radiance_home() {
+    char buf[4096];
+    const ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n > 0) {
+        buf[n] = '\0';
+        std::error_code ec;
+        const std::filesystem::path cand =
+            (std::filesystem::path(buf).parent_path() / ".." / "share" / "radiance").lexically_normal();
+        if (std::filesystem::is_directory(cand / "kernels", ec) ||
+            std::filesystem::is_directory(cand / "architectures", ec) ||
+            std::filesystem::is_regular_file(cand / "omni_manifest.json", ec)) {
+            return cand.string();
+        }
+    }
+#ifdef RAD_DEFAULT_HOME
+    return RAD_DEFAULT_HOME;
+#else
+    return ".";
+#endif
+}
 
 using Flag = ConfigFlag;
 
@@ -2264,7 +2287,7 @@ int config_parse(int argc, char** argv, Config* c) {
     if (c->radiance_home.empty()) {
         const char* h = getenv("RADIANCE_HOME");
         const bool set = h && *h;
-        c->radiance_home = set ? h : RAD_DEFAULT_HOME;
+        c->radiance_home = set ? std::string(h) : default_radiance_home();
         if (set) c->given["--radiance-home"] = "environment (RADIANCE_HOME)";
     }
     if (c->kernel_hierarchy.empty()) {

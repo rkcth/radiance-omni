@@ -22,11 +22,13 @@ import math
 import os
 import pwd
 import re
+import resource
 import shlex
 import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -55,6 +57,7 @@ OMNI_SEC_FLAG_TOMBSTONE = 1 << 2
 DOWNLOAD_DISK_MARGIN_BYTES = 512 * 1024 * 1024
 
 SAFE_OMNI_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.omni$")
+SAFE_PATCH_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.omnipatch$")
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 RDNA4_PCI_RE = re.compile(r"^(?:0x)?75[59][0-9a-f]$", re.IGNORECASE)
 STRICT_SEMVER_RE = re.compile(r"^[vV]?\d+\.\d+\.\d+(?:-[A-Za-z0-9._-]+)?(?:\+[A-Za-z0-9._-]+)?$")
@@ -103,6 +106,7 @@ EMBEDDED_MANIFEST: Dict[str, Any] = {
                     "min_ram_gb": 16,
                     "default_tp": 1,
                     "available_on_hf": True,
+                    "patches": [],
                 }
             },
         },
@@ -133,6 +137,7 @@ EMBEDDED_MANIFEST: Dict[str, Any] = {
                     "min_ram_gb": 64,
                     "default_tp": 1,
                     "available_on_hf": True,
+                    "patches": [],
                 }
             },
         },
@@ -162,6 +167,7 @@ EMBEDDED_MANIFEST: Dict[str, Any] = {
                     "min_ram_gb": 16,
                     "default_tp": 1,
                     "available_on_hf": True,
+                    "patches": [],
                 },
                 "32gb": {
                     "label": "IQ8R + DFlash2 (32 GB)",
@@ -180,6 +186,7 @@ EMBEDDED_MANIFEST: Dict[str, Any] = {
                     "min_ram_gb": 32,
                     "default_tp": 1,
                     "available_on_hf": True,
+                    "patches": [],
                 },
             },
         },
@@ -208,6 +215,7 @@ EMBEDDED_MANIFEST: Dict[str, Any] = {
                     "min_ram_gb": 16,
                     "default_tp": 1,
                     "available_on_hf": True,
+                    "patches": [],
                 },
                 "fp8ple": {
                     "label": "SuperQuant RCO4.3 FP8-PLE (16 GB / compact disk)",
@@ -226,6 +234,7 @@ EMBEDDED_MANIFEST: Dict[str, Any] = {
                     "min_ram_gb": 32,
                     "default_tp": 1,
                     "available_on_hf": True,
+                    "patches": [],
                 },
             },
         },
@@ -254,6 +263,7 @@ EMBEDDED_MANIFEST: Dict[str, Any] = {
                     "min_ram_gb": 128,
                     "default_tp": 2,
                     "available_on_hf": True,
+                    "patches": [],
                 }
             },
         },
@@ -283,6 +293,7 @@ EMBEDDED_MANIFEST: Dict[str, Any] = {
                     "default_tp": 1,
                     "available_on_hf": False,
                     "status": "upcoming_v3.2.0",
+                    "patches": [],
                 }
             },
         },
@@ -317,6 +328,15 @@ class SystemProbe:
     def path_access(self, path: str, mode: int) -> bool:
         return os.access(path, mode)
 
+    def realpath(self, path: str) -> str:
+        return os.path.realpath(path)
+
+    def stdin_isatty(self) -> bool:
+        try:
+            return sys.stdin.isatty()
+        except Exception:
+            return False
+
     def list_dir(self, path: str) -> List[str]:
         try:
             return sorted(os.listdir(path))
@@ -332,7 +352,14 @@ class SystemProbe:
     def which(self, binary: str) -> Optional[str]:
         return shutil.which(binary)
 
-    def run_cmd(self, argv: Sequence[str], timeout: float = 5.0) -> CmdResult:
+    def run_cmd(
+        self,
+        argv: Sequence[str],
+        timeout: float = 5.0,
+        *,
+        env: Optional[Dict[str, str]] = None,
+        preexec_fn: Any = None,
+    ) -> CmdResult:
         try:
             proc = subprocess.run(
                 list(argv),
@@ -340,6 +367,8 @@ class SystemProbe:
                 stderr=subprocess.PIPE,
                 text=True,
                 timeout=timeout,
+                env=env,
+                preexec_fn=preexec_fn,
                 check=False,
             )
             return CmdResult(proc.returncode, proc.stdout, proc.stderr)
@@ -349,6 +378,12 @@ class SystemProbe:
             return CmdResult(124, "", "command timed out")
         except OSError as exc:
             return CmdResult(1, "", str(exc))
+
+    def current_egid(self) -> int:
+        try:
+            return os.getegid()
+        except AttributeError:
+            return 1000
 
     def current_user(self) -> str:
         try:
@@ -399,7 +434,14 @@ class SystemProbe:
         except OSError:
             return None
 
-    def fetch_url(self, url: str, timeout: float = 3.0) -> bytes:
+    def fetch_url(
+        self,
+        url: str,
+        timeout: float = 3.0,
+        *,
+        max_bytes: int = 2 * 1024 * 1024,
+        accept: str = "application/json",
+    ) -> bytes:
         def _check_url_allowed(u: str) -> None:
             p = urllib.parse.urlparse(u)
             if p.scheme == "https":
@@ -420,12 +462,15 @@ class SystemProbe:
             url,
             headers={
                 "User-Agent": f"radiance-omni-cli/{CLI_VERSION}",
-                "Accept": "application/json",
+                "Accept": accept,
             },
         )
         with opener.open(req, timeout=timeout) as resp:
             _check_url_allowed(resp.geturl())
-            return resp.read(2 * 1024 * 1024)
+            data = resp.read(max_bytes + 1)
+            if len(data) > max_bytes:
+                raise ValueError(f"Response from {url!r} exceeded safety limit ({max_bytes} bytes)")
+            return data
 
     def check_ghcr_tag(self, repo: str, tag: str, timeout: float = 3.0) -> str:
         """Anonymous zero-telemetry OCI manifest HEAD check against ghcr.io.
@@ -506,6 +551,17 @@ def validate_safe_omni_filename(filename: Any) -> str:
         raise ValueError(f"Unsafe .omni filename (path traversal rejected): {filename!r}")
     if not SAFE_OMNI_FILENAME_RE.fullmatch(filename):
         raise ValueError(f"Invalid .omni filename: {filename!r}")
+    return filename
+
+
+def validate_safe_patch_filename(filename: Any) -> str:
+    """Ensure filename is a strict basename ending in .omnipatch with zero path traversal."""
+    if not isinstance(filename, str):
+        raise ValueError("Invalid .omnipatch filename (must be a string)")
+    if "/" in filename or "\\" in filename or ".." in filename or "\x00" in filename:
+        raise ValueError(f"Unsafe .omnipatch filename (path traversal rejected): {filename!r}")
+    if not SAFE_PATCH_FILENAME_RE.fullmatch(filename):
+        raise ValueError(f"Invalid .omnipatch filename: {filename!r}")
     return filename
 
 
@@ -682,6 +738,43 @@ def validate_manifest(data: Any) -> Dict[str, Any]:
                 nv = vdata.get(num_field)
                 if nv is not None and (not _is_strict_number(nv) or nv < 0):
                     raise ValueError(f"Manifest variant '{mid}/{vkey}' has invalid {num_field}")
+            if "patches" in vdata:
+                patches = vdata["patches"]
+                if not isinstance(patches, list):
+                    raise ValueError(f"Manifest variant '{mid}/{vkey}' patches must be a list")
+                for pidx, pentry in enumerate(patches):
+                    if not isinstance(pentry, dict):
+                        raise ValueError(f"Manifest variant '{mid}/{vkey}' patches[{pidx}] must be an object")
+                    validate_safe_patch_filename(pentry.get("filename"))
+                    purl = pentry.get("url")
+                    if not isinstance(purl, str) or not purl.startswith("https://"):
+                        raise ValueError(f"Manifest variant '{mid}/{vkey}' patches[{pidx}] has non-HTTPS URL")
+                    psha = pentry.get("sha256")
+                    if not isinstance(psha, str) or not SHA256_HEX_RE.fullmatch(psha.lower()):
+                        raise ValueError(f"Manifest variant '{mid}/{vkey}' patches[{pidx}] has invalid sha256")
+                    psz = pentry.get("size_bytes")
+                    if not _is_strict_int(psz) or psz <= 0 or psz > (64 * 1024 * 1024):
+                        raise ValueError(f"Manifest variant '{mid}/{vkey}' patches[{pidx}] has invalid size_bytes")
+                    for vf in ("from_artifact_version", "to_artifact_version", "container_abi"):
+                        if vf in pentry and (not _is_strict_int(pentry[vf]) or pentry[vf] < 1):
+                            raise ValueError(f"Manifest variant '{mid}/{vkey}' patches[{pidx}] has invalid {vf}")
+                    for hf in ("from_dir_sha256", "to_dir_sha256"):
+                        if hf in pentry and pentry[hf] is not None:
+                            if not isinstance(pentry[hf], str) or not SHA256_HEX_RE.fullmatch(pentry[hf].lower()):
+                                raise ValueError(f"Manifest variant '{mid}/{vkey}' patches[{pidx}] has invalid {hf}")
+                    if "min_engine_semver" in pentry:
+                        validate_strict_semver(pentry["min_engine_semver"], f"{mid}/{vkey}.patches[{pidx}].min_engine_semver")
+    if "native_bundles" in data and data["native_bundles"] is not None:
+        nb = data["native_bundles"]
+        if not isinstance(nb, dict):
+            raise ValueError("Manifest native_bundles must be an object")
+        for bkey, bval in nb.items():
+            if not isinstance(bkey, str) or not isinstance(bval, dict):
+                raise ValueError(f"Manifest native_bundles['{bkey}'] must be an object")
+            if "url" in bval and (not isinstance(bval["url"], str) or not bval["url"].startswith("https://")):
+                raise ValueError(f"Manifest native_bundles['{bkey}'] has non-HTTPS url")
+            if "sha256" in bval and (not isinstance(bval["sha256"], str) or not SHA256_HEX_RE.fullmatch(bval["sha256"].lower())):
+                raise ValueError(f"Manifest native_bundles['{bkey}'] has invalid sha256")
     return data
 
 
@@ -726,6 +819,147 @@ def iter_manifest_variants(manifest: Dict[str, Any]) -> List[Tuple[Dict[str, Any
         for vkey, vdata in variants.items():
             out.append((model, vkey, vdata))
     return out
+
+
+# ---------------------------------------------------------------------------
+# Native zero-Docker bundle discovery & execution helpers
+# ---------------------------------------------------------------------------
+
+
+def _discover_native_engine(probe: SystemProbe) -> Optional[Dict[str, Any]]:
+    """Discover an installed relocatable native Radiance Omni bundle (via os.path.realpath)."""
+    candidates: List[Path] = []
+    try:
+        self_real = Path(probe.realpath(__file__))
+        candidates.append(self_real.parent / "radiance")
+    except Exception:
+        pass
+    xdg_data = (os.environ.get("XDG_DATA_HOME") or "").strip()
+    data_root = Path(xdg_data).expanduser() if xdg_data else (Path.home() / ".local" / "share")
+    candidates.append(data_root / "radiance-omni" / "current" / "bin" / "radiance")
+    candidates.append(Path("/opt/radiance-omni/bin/radiance"))
+
+    seen: set[str] = set()
+    for cand in candidates:
+        cand_s = str(cand)
+        if not probe.path_exists(cand_s):
+            continue
+        real_rad = Path(probe.realpath(cand_s))
+        real_s = str(real_rad)
+        if real_s in seen:
+            continue
+        seen.add(real_s)
+        prefix = real_rad.parent.parent
+        kdir = prefix / "share" / "radiance" / "kernels"
+        has_cuda = probe.path_exists(str(kdir / "libbw.so"))
+        has_rocm = probe.path_exists(str(kdir / "libr4d.so")) or probe.path_exists(str(kdir / "libr3d.so"))
+        if not (has_cuda or has_rocm):
+            continue
+        cvec = real_rad.parent / "omni-cvec"
+        return {
+            "radiance": real_rad,
+            "omni_cvec": cvec if probe.path_exists(str(cvec)) else None,
+            "prefix": prefix,
+            "backend": "nvidia" if has_cuda else "amd",
+        }
+    return None
+
+
+def _build_native_env(
+    bin_path: Optional[Any] = None,
+    keep_ld_library_path: bool = False,
+) -> Dict[str, str]:
+    """Construct hardened environment for native zero-Docker radiance / omni-cvec launch."""
+    env = dict(os.environ)
+    env["HSA_ENABLE_COREDUMP"] = "0"
+    env["GPU_MAX_ALLOC_PERCENT"] = "100"
+    env["GPU_MAX_HEAP_SIZE"] = "100"
+    if not keep_ld_library_path:
+        env.pop("LD_LIBRARY_PATH", None)
+    if bin_path is not None and not env.get("AMDGPU_IDS_PATH"):
+        try:
+            prefix = Path(os.path.realpath(str(bin_path))).parent.parent
+            ids_file = prefix / "share" / "libdrm" / "amdgpu.ids"
+            if ids_file.is_file():
+                env["AMDGPU_IDS_PATH"] = str(ids_file)
+        except OSError:
+            pass
+    return env
+
+
+def _apply_amd_uaccess_wrap(cmd: List[str], probe: SystemProbe, *, dry_run: bool = False) -> List[str]:
+    """Probe /dev/kfd and /dev/dri/renderD* uaccess-first; use `sg render -c shlex.join(cmd)` ONLY if needed & TTY."""
+    if probe.current_euid() == 0:
+        return cmd
+    kfd_ok = probe.path_access("/dev/kfd", os.R_OK | os.W_OK)
+    render_nodes = [
+        f"/dev/dri/{e}" for e in probe.list_dir("/dev/dri") if re.fullmatch(r"renderD\d+", e)
+    ]
+    dri_ok = True if not render_nodes else any(
+        probe.path_access(node, os.R_OK | os.W_OK) for node in render_nodes
+    )
+    if kfd_ok and dri_ok:
+        return cmd
+    conf_groups = set(probe.configured_groups())
+    if "render" in conf_groups and probe.stdin_isatty():
+        return ["sg", "render", "-c", shlex.join(cmd)]
+    if dry_run:
+        return cmd
+    raise RuntimeError(
+        "/dev/kfd or /dev/dri/renderD* is not readable/writable by the current user session. "
+        "Fix with: sudo usermod -aG render,video \"$USER\" && newgrp render (or log out and back in)."
+    )
+
+
+def build_native_run_command(
+    radiance_bin: Path,
+    model_path: Path,
+    backend: str,
+    port: int,
+    tp: int,
+    with_tools: bool,
+    host: str,
+    probe: SystemProbe,
+    *,
+    dry_run: bool = False,
+) -> List[str]:
+    """Construct DirectOmni native launch command with safe AMD uaccess-first /dev/kfd wrapping."""
+    if not (1 <= port <= 65535):
+        raise ValueError(f"--port must be in [1, 65535], got {port}")
+    if not (1 <= tp <= 16):
+        raise ValueError(f"--tp must be in [1, 16], got {tp}")
+    if not host or not SAFE_HOST_RE.fullmatch(host) or host.startswith("-"):
+        raise ValueError(f"Invalid --host value: {host!r}")
+
+    cmd: List[str] = [
+        str(radiance_bin),
+        str(model_path.expanduser().resolve()),
+        "--host",
+        host,
+        "--port",
+        str(port),
+    ]
+    if tp > 1:
+        cmd.extend(["--tp", str(tp)])
+    if with_tools:
+        cmd.extend(["--omni-tools", "omni_5"])
+
+    if backend == "amd":
+        cmd = _apply_amd_uaccess_wrap(cmd, probe, dry_run=dry_run)
+    return cmd
+
+
+def _native_preexec_limits() -> None:
+    try:
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    except (ValueError, OSError):
+        pass
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_MEMLOCK)
+        if hard > soft:
+            resource.setrlimit(resource.RLIMIT_MEMLOCK, (hard, hard))
+    except (ValueError, OSError):
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -1260,7 +1494,21 @@ def run_doctor_probe(probe: SystemProbe, models_dir: Path, *, check_registry: bo
             "No AMD or NVIDIA GPU detected — CPU fallback mode (libavx/libref) will be used",
         )
 
-    # 4. Docker availability & group membership
+    # 4. Native bundle discovery + Docker availability & group membership
+    native_eng = _discover_native_engine(probe)
+    if native_eng is not None:
+        add_check(
+            "native_runtime",
+            "PASS",
+            f"Native zero-Docker bundle detected ({native_eng['backend']}): {native_eng['radiance']}",
+        )
+        # When native runtime is present, downgrade Docker/nvidia-container-toolkit FIXes to INFO
+        for c in checks:
+            if c["name"] == "nvidia_container_toolkit" and c["status"] == "FIX":
+                c["status"] = "INFO"
+                c["message"] = f"{c['message']} (optional: native zero-Docker runtime active)"
+                c["fix"] = None
+
     sess_groups = set(probe.session_groups())
     conf_groups = set(probe.configured_groups())
     is_root = probe.current_euid() == 0
@@ -1268,32 +1516,35 @@ def run_doctor_probe(probe: SystemProbe, models_dir: Path, *, check_registry: bo
     if not docker_bin:
         add_check(
             "docker",
-            "FIX",
-            "Docker CLI not found",
-            _docker_install_fix(family, need_amd_groups=has_amd),
+            "INFO" if native_eng is not None else "FIX",
+            "Docker CLI not found" + (" (optional: native zero-Docker runtime active)" if native_eng is not None else ""),
+            None if native_eng is not None else _docker_install_fix(family, need_amd_groups=has_amd),
         )
     elif docker_reachable:
         add_check("docker", "PASS", f"Docker daemon reachable (v{docker_version})")
     elif not is_root and "docker" not in conf_groups:
         add_check(
             "docker",
-            "FIX",
-            "Docker is installed, but user is not in the 'docker' group",
-            "sudo usermod -aG docker \"$USER\" && newgrp docker  # (or run: sg docker -c 'radiance-omni doctor')",
+            "INFO" if native_eng is not None else "FIX",
+            "Docker is installed, but user is not in the 'docker' group"
+            + (" (optional: native runtime active)" if native_eng is not None else ""),
+            None if native_eng is not None else "sudo usermod -aG docker \"$USER\" && newgrp docker  # (or run: sg docker -c 'radiance-omni doctor')",
         )
     elif not is_root and "docker" not in sess_groups:
         add_check(
             "docker",
-            "FIX",
-            "User is in 'docker' group, but current shell session needs refresh",
-            "newgrp docker  # (or: sg docker -c 'radiance-omni doctor', or log out and back in)",
+            "INFO" if native_eng is not None else "FIX",
+            "User is in 'docker' group, but current shell session needs refresh"
+            + (" (optional: native runtime active)" if native_eng is not None else ""),
+            None if native_eng is not None else "newgrp docker  # (or: sg docker -c 'radiance-omni doctor', or log out and back in)",
         )
     else:
         add_check(
             "docker",
-            "FIX",
-            f"Docker daemon not reachable ({docker_err or 'daemon unavailable'})",
-            "sudo systemctl enable --now docker",
+            "INFO" if native_eng is not None else "FIX",
+            f"Docker daemon not reachable ({docker_err or 'daemon unavailable'})"
+            + (" (optional: native runtime active)" if native_eng is not None else ""),
+            None if native_eng is not None else "sudo systemctl enable --now docker",
         )
 
     # 5. Pinned GHCR container image pull readiness (only when explicitly requested by `doctor`, never in `list`/`dry-run`)
@@ -1383,6 +1634,12 @@ def run_doctor_probe(probe: SystemProbe, models_dir: Path, *, check_registry: bo
         "amd_gfx_targets": gfx_targets,
         "models_dir": str(models_dir),
         "free_disk_bytes": free_bytes,
+        "native_engine": {
+            "radiance": str(native_eng["radiance"]),
+            "omni_cvec": str(native_eng["omni_cvec"]) if native_eng.get("omni_cvec") else None,
+            "prefix": str(native_eng["prefix"]),
+            "backend": native_eng["backend"],
+        } if native_eng is not None else None,
         "checks": checks,
     }
 
@@ -1798,14 +2055,18 @@ def evaluate_updates(
             "model_id": model["id"],
             "variant": vkey,
             "local_file": opath.name,
+            "local_path": str(opath),
+            "local_directory_sha256": local_info.get("directory_sha256"),
             "local_artifact_semver": local_info["artifact_semver"],
             "local_artifact_version": local_info["artifact_version"],
             "remote_file": remote_var["filename"],
             "remote_artifact_semver": remote_var["artifact_semver"],
             "remote_artifact_version": remote_var["artifact_version"],
             "remote_sha256": remote_var["sha256"],
+            "remote_directory_sha256": remote_var.get("directory_sha256"),
             "min_engine_semver": min_eng,
             "required_container_abi": req_abi,
+            "patches": list(remote_var.get("patches") or []),
         }
         if eng_ok and abi_ok:
             compatible_updates.append(entry)
@@ -1838,6 +2099,367 @@ def evaluate_updates(
     }
 
 
+def _select_matching_patch(
+    upd: Dict[str, Any], local_engine_semver: str, local_container_abi: int
+) -> Optional[Dict[str, Any]]:
+    local_dir_sha = (upd.get("local_directory_sha256") or "").lower()
+    local_av = int(upd.get("local_artifact_version") or 0)
+    remote_dir_sha = (upd.get("remote_directory_sha256") or "").lower()
+    remote_av = int(upd.get("remote_artifact_version") or 0)
+
+    for p in upd.get("patches") or []:
+        if not isinstance(p, dict):
+            continue
+        p_abi = int(p.get("container_abi", local_container_abi))
+        if p_abi != local_container_abi:
+            continue
+        p_min = str(p.get("min_engine_semver") or upd.get("min_engine_semver") or "0.0.0")
+        if parse_semver(local_engine_semver) < parse_semver(p_min):
+            continue
+
+        # Bind SOURCE identity.
+        from_dir = (p.get("from_dir_sha256") or "").lower()
+        if from_dir:
+            if not local_dir_sha or from_dir != local_dir_sha:
+                continue
+        elif int(p.get("from_artifact_version") or 0) != local_av:
+            continue
+
+        # Bind TARGET identity so stale/different-target patches can never be selected.
+        to_dir = (p.get("to_dir_sha256") or "").lower()
+        to_av = int(p.get("to_artifact_version") or 0)
+        if not to_dir and to_av <= 0:
+            continue
+        if to_dir and remote_dir_sha and to_dir != remote_dir_sha:
+            continue
+        if to_av > 0 and remote_av > 0 and to_av != remote_av:
+            continue
+        if not to_dir and remote_dir_sha and to_av != remote_av:
+            continue
+        return p
+    return None
+
+
+def _fetch_patch_bytes(probe: SystemProbe, url: str, max_bytes: int) -> bytes:
+    try:
+        return probe.fetch_url(
+            url,
+            timeout=60.0,
+            max_bytes=max_bytes,
+            accept="application/octet-stream",
+        )
+    except TypeError:
+        # Backwards compatibility with minimal test mock SystemProbe.fetch_url(url, timeout=...)
+        data = probe.fetch_url(url, timeout=60.0)
+        if len(data) > max_bytes:
+            raise ValueError(f"Patch exceeded maximum allowed size ({max_bytes} bytes)")
+        return data
+
+
+def _run_probe_cmd_hardened(
+    probe: SystemProbe,
+    cmd: Sequence[str],
+    timeout: float,
+    env: Optional[Dict[str, str]] = None,
+    preexec_fn: Any = None,
+) -> CmdResult:
+    try:
+        return probe.run_cmd(cmd, timeout=timeout, env=env, preexec_fn=preexec_fn)
+    except TypeError:
+        return probe.run_cmd(cmd, timeout=timeout)
+
+
+def apply_delta_updates(
+    res: Dict[str, Any],
+    args: argparse.Namespace,
+    probe: SystemProbe,
+    models_dir: Path,
+) -> int:
+    """Download matching < 1 MB .omnipatch delta(s), verify SHA-256, and apply via omni-cvec patch."""
+    json_mode = bool(getattr(args, "json", False))
+    summary: Dict[str, Any] = {
+        "applied": [],
+        "skipped": [],
+        "errors": [],
+    }
+
+    def _emit_and_return(code: int) -> int:
+        if json_mode:
+            print(json.dumps(summary, indent=2))
+        return code
+
+    if res["offline"]:
+        msg = f"offline / manifest unreachable ({res['error']})"
+        summary["errors"].append(msg)
+        if not json_mode:
+            print(f"radiance-omni update --apply: error: {msg}.", file=sys.stderr)
+        return _emit_and_return(1)
+
+    target_filter = (getattr(args, "model_id", None) or "").strip().lower()
+    updates = list(res.get("compatible_updates") or [])
+    if target_filter:
+        updates = [u for u in updates if str(u.get("model_id", "")).lower() == target_filter]
+        if not updates:
+            if not json_mode:
+                print(f"No compatible updates pending for '{target_filter}'.")
+            return _emit_and_return(0)
+
+    if not updates:
+        if not json_mode:
+            print("All installed .omni models are up to date (nothing to apply).")
+        return _emit_and_return(0)
+
+    native_eng = _discover_native_engine(probe)
+    runtime_pref = getattr(args, "runtime", "auto")
+    cvec_bin: Optional[Path] = None
+    if runtime_pref != "docker":
+        if native_eng and native_eng.get("omni_cvec"):
+            cvec_bin = Path(native_eng["omni_cvec"])
+        elif probe.which("omni-cvec"):
+            cvec_bin = Path(str(probe.which("omni-cvec")))
+    if runtime_pref == "native" and cvec_bin is None:
+        msg = "--runtime native requested but omni-cvec was not found"
+        summary["errors"].append(msg)
+        if not json_mode:
+            print(f"radiance-omni update --apply: error: {msg}.", file=sys.stderr)
+        return _emit_and_return(1)
+
+    images = (load_local_manifest().get("images") or {})
+    docker_image = str(images.get("cpu", DEFAULT_IMAGE_CPU))
+    dry_run = bool(getattr(args, "dry_run", False))
+    force = bool(getattr(args, "force", False))
+    fast_weights = bool(getattr(args, "fast_weights_check", False))
+
+    for upd in updates:
+        patch = _select_matching_patch(upd, res["local_engine_semver"], res["local_container_abi"])
+        if patch is None:
+            summary["skipped"].append(
+                {
+                    "model_id": upd["model_id"],
+                    "variant": upd["variant"],
+                    "reason": "no_matching_patch",
+                }
+            )
+            if not json_mode:
+                print(
+                    f"[SKIP] {upd['model_id']} ({upd['variant']}): no matching .omnipatch delta in manifest; "
+                    f"refresh with `radiance-omni run {upd['model_id']} --variant {upd['variant']} --refresh`."
+                )
+            continue
+
+        local_path = Path(upd.get("local_path") or (models_dir / upd["local_file"])).resolve()
+        remote_fname = validate_safe_omni_filename(upd["remote_file"])
+        target_out_path = _safe_target_in_models_dir(models_dir, remote_fname)
+        renaming = target_out_path != local_path
+        if renaming and target_out_path.exists() and not force:
+            msg = f"refusing to clobber existing '{target_out_path.name}' (pass --force to overwrite)"
+            summary["errors"].append(msg)
+            if not json_mode:
+                print(f"radiance-omni update --apply: error: {msg}.", file=sys.stderr)
+            return _emit_and_return(1)
+
+        patch_name = validate_safe_patch_filename(patch["filename"])
+        patch_url = str(patch["url"])
+        patch_sha = str(patch["sha256"]).lower()
+        patch_size = int(patch["size_bytes"])
+
+        if dry_run:
+            runner = str(cvec_bin) if cvec_bin else f"docker ({docker_image})"
+            summary["applied"].append(
+                {
+                    "model_id": upd["model_id"],
+                    "variant": upd["variant"],
+                    "dry_run": True,
+                    "patch": patch_name,
+                    "patch_bytes": patch_size,
+                    "source": str(local_path),
+                    "target": str(target_out_path),
+                    "runner": runner,
+                }
+            )
+            if not json_mode:
+                print(
+                    f"[DRY-RUN] Would apply {patch_name} ({patch_size} B) to {local_path.name} "
+                    f"-> {target_out_path.name} via {runner}"
+                )
+            continue
+
+        # Stream-bounded download of .omnipatch (hard capped at 64 MiB) + exact size & SHA-256 check.
+        try:
+            raw_patch = _fetch_patch_bytes(probe, patch_url, max_bytes=64 * 1024 * 1024)
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError) as exc:
+            msg = f"failed to download {patch_name}: {exc}"
+            summary["errors"].append(msg)
+            if not json_mode:
+                print(f"radiance-omni update --apply: error: {msg}", file=sys.stderr)
+            return _emit_and_return(1)
+
+        if len(raw_patch) != patch_size:
+            msg = f"{patch_name} size mismatch (expected {patch_size} B, got {len(raw_patch)} B)"
+            summary["errors"].append(msg)
+            if not json_mode:
+                print(f"radiance-omni update --apply: error: {msg}.", file=sys.stderr)
+            return _emit_and_return(1)
+        actual_psha = hashlib.sha256(raw_patch).hexdigest().lower()
+        if actual_psha != patch_sha:
+            msg = f"{patch_name} SHA-256 mismatch (expected {patch_sha}, got {actual_psha})"
+            summary["errors"].append(msg)
+            if not json_mode:
+                print(f"radiance-omni update --apply: error: {msg}.", file=sys.stderr)
+            return _emit_and_return(1)
+
+        with tempfile.TemporaryDirectory(prefix="radiance-omnipatch-", dir=str(local_path.parent)) as tdir:
+            patch_file = Path(tdir) / patch_name
+            patch_file.write_bytes(raw_patch)
+
+            if cvec_bin is not None:
+                cmd: List[str] = [str(cvec_bin), "patch", str(local_path), str(patch_file), "--json"]
+                if renaming:
+                    cmd.extend(["-o", str(target_out_path)])
+                if force:
+                    cmd.append("--force")
+                if fast_weights:
+                    cmd.append("--fast-weights-check")
+                proc = _run_probe_cmd_hardened(
+                    probe,
+                    cmd,
+                    timeout=600.0,
+                    env=_build_native_env(cvec_bin),
+                    preexec_fn=_native_preexec_limits,
+                )
+            else:
+                if not probe.which("docker"):
+                    msg = "neither native omni-cvec nor docker is available"
+                    summary["errors"].append(msg)
+                    if not json_mode:
+                        print(f"radiance-omni update --apply: error: {msg}.", file=sys.stderr)
+                    return _emit_and_return(1)
+                uid = probe.current_euid()
+                gid = probe.current_egid() if hasattr(probe, "current_egid") else os.getegid()
+                same_dir = local_path.parent == target_out_path.parent
+                rel_patch = f"/models/{Path(tdir).name}/{patch_name}"
+                cmd = [
+                    "docker", "run", "--rm",
+                    "--network", "none",
+                    "--user", f"{uid}:{gid}",
+                    "--ulimit", "core=0:0",
+                    "-e", "HSA_ENABLE_COREDUMP=0",
+                    "-v", f"{local_path.parent}:/models",
+                ]
+                if not same_dir:
+                    cmd.extend(["-v", f"{target_out_path.parent}:/out_models"])
+                cmd.extend([
+                    "--entrypoint", "omni-cvec",
+                    docker_image,
+                    "patch", f"/models/{local_path.name}", rel_patch, "--json",
+                ])
+                if renaming:
+                    out_in_ctr = f"/models/{target_out_path.name}" if same_dir else f"/out_models/{target_out_path.name}"
+                    cmd.extend(["-o", out_in_ctr])
+                if force:
+                    cmd.append("--force")
+                if fast_weights:
+                    cmd.append("--fast-weights-check")
+                proc = probe.run_cmd(cmd, timeout=600.0)
+
+            if proc.returncode != 0:
+                msg = f"omni-cvec patch failed (exit {proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}"
+                summary["errors"].append(msg)
+                if not json_mode:
+                    print(f"radiance-omni update --apply: error: {msg}", file=sys.stderr)
+                return _emit_and_return(1)
+
+            # Strictly verify output exists AND its JSON-reported hashes match manifest expectations.
+            if not target_out_path.is_file():
+                msg = f"omni-cvec exited 0 but expected output '{target_out_path}' does not exist"
+                summary["errors"].append(msg)
+                if not json_mode:
+                    print(f"radiance-omni update --apply: error: {msg}", file=sys.stderr)
+                return _emit_and_return(1)
+
+            # Fail closed: require valid JSON with ok=true AND verified manifest-matching hashes!
+            try:
+                pdata = json.loads(proc.stdout)
+            except json.JSONDecodeError as exc:
+                msg = f"omni-cvec patch returned invalid JSON output: {exc}"
+                summary["errors"].append(msg)
+                if not json_mode:
+                    print(f"radiance-omni update --apply: error: {msg}", file=sys.stderr)
+                return _emit_and_return(1)
+
+            if not isinstance(pdata, dict) or pdata.get("ok") is not True:
+                msg = "omni-cvec patch JSON response missing ok=true"
+                summary["errors"].append(msg)
+                if not json_mode:
+                    print(f"radiance-omni update --apply: error: {msg}", file=sys.stderr)
+                return _emit_and_return(1)
+
+            wsha_raw = str(pdata.get("final_whole_file_sha256") or "").lower()
+            dsha_raw = str(pdata.get("final_directory_sha256") or "").lower()
+            verified_whole_sha: Optional[str] = wsha_raw if SHA256_HEX_RE.fullmatch(wsha_raw) else None
+            verified_dir_sha: Optional[str] = dsha_raw if SHA256_HEX_RE.fullmatch(dsha_raw) else None
+            already_patched = bool(pdata.get("already_patched", False))
+
+            expected_rem_sha = (upd.get("remote_sha256") or "").lower()
+            expected_rem_dir = (upd.get("remote_directory_sha256") or "").lower()
+            if expected_rem_dir:
+                if verified_dir_sha != expected_rem_dir:
+                    msg = (
+                        f"patched artifact directory SHA-256 mismatch for {target_out_path.name} "
+                        f"(expected {expected_rem_dir}, got {verified_dir_sha or 'missing'})"
+                    )
+                    summary["errors"].append(msg)
+                    if not json_mode:
+                        print(f"radiance-omni update --apply: error: {msg}", file=sys.stderr)
+                    return _emit_and_return(1)
+            if expected_rem_sha and not fast_weights and not already_patched:
+                if verified_whole_sha != expected_rem_sha:
+                    msg = (
+                        f"patched artifact whole-file SHA-256 mismatch for {target_out_path.name} "
+                        f"(expected {expected_rem_sha}, got {verified_whole_sha or 'missing'})"
+                    )
+                    summary["errors"].append(msg)
+                    if not json_mode:
+                        print(f"radiance-omni update --apply: error: {msg}", file=sys.stderr)
+                    return _emit_and_return(1)
+            elif expected_rem_sha and verified_whole_sha and verified_whole_sha != expected_rem_sha:
+                msg = (
+                    f"patched artifact whole-file SHA-256 mismatch for {target_out_path.name} "
+                    f"(expected {expected_rem_sha}, got {verified_whole_sha})"
+                )
+                summary["errors"].append(msg)
+                if not json_mode:
+                    print(f"radiance-omni update --apply: error: {msg}", file=sys.stderr)
+                return _emit_and_return(1)
+
+            if verified_whole_sha:
+                _write_sidecar_sha256(target_out_path, verified_whole_sha)
+
+        summary["applied"].append(
+            {
+                "model_id": upd["model_id"],
+                "variant": upd["variant"],
+                "dry_run": False,
+                "patch": patch_name,
+                "patch_bytes": patch_size,
+                "source": str(local_path),
+                "target": str(target_out_path),
+                "artifact_semver": upd["remote_artifact_semver"],
+                "artifact_version": upd["remote_artifact_version"],
+                "final_whole_file_sha256": verified_whole_sha,
+            }
+        )
+        if not json_mode:
+            print(
+                f"[APPLIED] {upd['model_id']} ({upd['variant']}): {local_path.name} -> {target_out_path.name} "
+                f"(v{upd['remote_artifact_semver']} r{upd['remote_artifact_version']}, delta {patch_size} B)"
+            )
+            if renaming:
+                print(f"  Tip: once verified, reclaim the older file with: rm -f {shlex.quote(str(local_path))}")
+
+    return _emit_and_return(0)
+
+
 def cmd_update(args: argparse.Namespace, probe: SystemProbe) -> int:
     mdir = default_models_dir(getattr(args, "models_dir", None))
     res = evaluate_updates(
@@ -1847,8 +2469,11 @@ def cmd_update(args: argparse.Namespace, probe: SystemProbe) -> int:
         local_engine_semver=args.engine_version,
         local_container_abi=args.container_abi,
         timeout=3.0,
-        save_cache=bool(getattr(args, "refresh", False)),
+        save_cache=bool(getattr(args, "refresh", False) or getattr(args, "apply", False)),
     )
+
+    if getattr(args, "apply", False):
+        return apply_delta_updates(res, args, probe, mdir)
 
     if args.json:
         print(json.dumps(res, indent=2))
@@ -2506,11 +3131,13 @@ def _check_hardware_fit(resolved: Dict[str, Any], hw: Dict[str, Any], backend: s
     return None
 
 
-def _check_preflight_readiness(hw: Dict[str, Any], backend: str) -> Optional[str]:
-    """Block expensive downloads when critical Docker/GPU prerequisites are in FIX state."""
-    blocking_names = {"docker"}
+def _check_preflight_readiness(hw: Dict[str, Any], backend: str, native_active: bool = False) -> Optional[str]:
+    """Block expensive downloads when critical runtime/GPU prerequisites are in FIX state."""
+    blocking_names = set() if native_active else {"docker"}
     if backend == "nvidia":
-        blocking_names.update({"gpu_nvidia", "nvidia_container_toolkit"})
+        blocking_names.add("gpu_nvidia")
+        if not native_active:
+            blocking_names.add("nvidia_container_toolkit")
     elif backend == "amd":
         blocking_names.update({"kernel", "amd_kfd"})
 
@@ -2576,22 +3203,80 @@ def cmd_run(args: argparse.Namespace, probe: SystemProbe) -> int:
     tools_port = int(args.tools_port) if args.tools_port is not None else (port + 1)
     container_name = args.name or f"radiance-omni-{port}"
     host = str(getattr(args, "host", "127.0.0.1"))
+    runtime_pref = str(getattr(args, "runtime", "auto"))
+
+    native_eng = _discover_native_engine(probe)
+    use_native = False
+    if runtime_pref == "native":
+        if native_eng is None:
+            print(
+                "radiance-omni run: error: --runtime native requested, but no native Radiance Omni "
+                "installation was found (install via `install.sh --native` or `.deb`).",
+                file=sys.stderr,
+            )
+            return 1
+        if backend != native_eng["backend"]:
+            print(
+                f"radiance-omni run: error: --runtime native bundle backend is '{native_eng['backend']}', "
+                f"which does not match requested/detected backend '{backend}'.",
+                file=sys.stderr,
+            )
+            return 2
+        use_native = True
+    elif (
+        runtime_pref == "auto"
+        and native_eng is not None
+        and not getattr(args, "image", None)
+        and native_eng["backend"] == backend
+    ):
+        use_native = True
+
+    if use_native and bool(args.detach):
+        print(
+            "radiance-omni run: error: --detach is only supported with --runtime docker "
+            "(for native background execution, use systemd or pass --runtime docker --detach).",
+            file=sys.stderr,
+        )
+        return 2
+    if use_native and args.tools_port is not None:
+        print(
+            "radiance-omni run: error: --tools-port is only used with --runtime docker "
+            "(native --with-tools serves tools directly on --port).",
+            file=sys.stderr,
+        )
+        return 2
 
     model_path = Path(resolved["local_path"])
+    native_cmd: Optional[List[str]] = None
+    docker_cmd: Optional[List[str]] = None
     try:
-        docker_cmd = build_docker_run_command(
-            model_path=model_path,
-            backend=backend,
-            image=image,
-            port=port,
-            tools_port=tools_port,
-            tp=tp,
-            with_tools=bool(args.with_tools),
-            container_name=container_name,
-            detach=bool(args.detach),
-            host=host,
-        )
-    except ValueError as exc:
+        if use_native:
+            assert native_eng is not None
+            native_cmd = build_native_run_command(
+                radiance_bin=Path(native_eng["radiance"]),
+                model_path=model_path,
+                backend=backend,
+                port=port,
+                tp=tp,
+                with_tools=bool(args.with_tools),
+                host=host,
+                probe=probe,
+                dry_run=bool(args.dry_run),
+            )
+        else:
+            docker_cmd = build_docker_run_command(
+                model_path=model_path,
+                backend=backend,
+                image=image,
+                port=port,
+                tools_port=tools_port,
+                tp=tp,
+                with_tools=bool(args.with_tools),
+                container_name=container_name,
+                detach=bool(args.detach),
+                host=host,
+            )
+    except (ValueError, RuntimeError) as exc:
         print(f"radiance-omni run: error: {exc}", file=sys.stderr)
         return 2
 
@@ -2611,23 +3296,36 @@ def cmd_run(args: argparse.Namespace, probe: SystemProbe) -> int:
             print(f"  SHA-256:      {resolved['sha256']} (mandatory verification enabled)")
         elif resolved["source"] != "local":
             print("  SHA-256:      none (requires --sha256 <64-hex> or --allow-unverified on real run)")
+        print(f"  Runtime:      {'native (zero-Docker)' if use_native else 'docker'}")
         print(f"  Backend:      {backend} (TP={tp})")
-        print(f"  Image:        {image} (pinned release tag)")
+        if use_native:
+            assert native_eng is not None
+            print(f"  Binary:       {native_eng['radiance']}")
+        else:
+            print(f"  Image:        {image} (pinned release tag)")
         print(f"  Engine URL:   http://{host}:{port}/v1  (WebUI: http://{host}:{port})")
         if args.with_tools:
-            print(f"  Tools Proxy:  http://{host}:{tools_port}/v1  (mode=omni_5, hats-tools-neutral=off)")
+            if use_native:
+                print(f"  Native Tools: http://{host}:{port}/v1  (in-runtime --omni-tools omni_5, hats-tools-neutral=off)")
+            else:
+                print(f"  Tools Proxy:  http://{host}:{tools_port}/v1  (mode=omni_5, hats-tools-neutral=off)")
         fit_err = _check_hardware_fit(resolved, hw, backend, tp=tp)
         if fit_err:
             print(f"  Warning:      {fit_err}")
         print("\nResolved command:")
-        if not args.no_pull:
-            print(f"  docker pull {shlex.quote(image)}")
-        print("  " + " ".join(shlex.quote(tok) for tok in docker_cmd))
+        if use_native:
+            assert native_cmd is not None
+            print("  " + shlex.join(native_cmd))
+        else:
+            assert docker_cmd is not None
+            if not args.no_pull:
+                print(f"  docker pull {shlex.quote(image)}")
+            print("  " + " ".join(shlex.quote(tok) for tok in docker_cmd))
         return 0
 
     # Pre-download readiness & hardware-fit gates (avoid multi-GiB download before failing!)
     if not getattr(args, "force", False):
-        preflight_err = _check_preflight_readiness(hw, backend)
+        preflight_err = _check_preflight_readiness(hw, backend, native_active=use_native)
         if preflight_err:
             print(f"radiance-omni run: error: {preflight_err}", file=sys.stderr)
             return 1
@@ -2657,6 +3355,54 @@ def cmd_run(args: argparse.Namespace, probe: SystemProbe) -> int:
                         )
         except Exception:
             pass
+
+    if use_native:
+        assert native_eng is not None
+        native_env = _build_native_env(
+            native_eng["radiance"],
+            keep_ld_library_path=bool(getattr(args, "keep_ld_library_path", False)),
+        )
+        if bool(args.with_tools):
+            hprobe = _run_probe_cmd_hardened(
+                probe,
+                [str(native_eng["radiance"]), "--help"],
+                timeout=5.0,
+                env=native_env,
+                preexec_fn=_native_preexec_limits,
+            )
+            if "--omni-tools" not in (hprobe.stdout + hprobe.stderr):
+                print(
+                    "radiance-omni run: error: installed native `radiance` binary does not support "
+                    "`--omni-tools` yet (upgrade to a build with in-runtime omni_5 support, or run "
+                    "without `--with-tools`).",
+                    file=sys.stderr,
+                )
+                return 1
+        try:
+            ready_path = ensure_model_downloaded(
+                resolved,
+                probe,
+                mdir,
+                allow_unverified=bool(getattr(args, "allow_unverified", False)),
+                refresh=bool(getattr(args, "refresh", False)),
+            )
+            native_cmd = build_native_run_command(
+                radiance_bin=Path(native_eng["radiance"]),
+                model_path=ready_path,
+                backend=backend,
+                port=port,
+                tp=tp,
+                with_tools=bool(args.with_tools),
+                host=host,
+                probe=probe,
+                dry_run=False,
+            )
+        except (ValueError, FileNotFoundError, RuntimeError, OSError) as exc:
+            print(f"radiance-omni run: error: {exc}", file=sys.stderr)
+            return 1
+
+        print(f"Starting native Radiance Omni on http://{host}:{port} ...", flush=True)
+        return int(subprocess.call(native_cmd, env=native_env, preexec_fn=_native_preexec_limits))
 
     if not probe.which("docker"):
         print("radiance-omni run: error: docker not found. Run `radiance-omni doctor` for install steps.", file=sys.stderr)
@@ -2788,6 +3534,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--no-pull", action="store_true", help="Skip `docker pull` before launching.")
     p_run.add_argument("--models-dir", default=None, help="Directory for cached .omni models (default: ~/.cache/radiance-omni/models).")
     p_run.add_argument("--backend", choices=("auto", "amd", "nvidia", "cpu"), default="auto", help="Override detected GPU backend.")
+    p_run.add_argument("--runtime", choices=("auto", "native", "docker"), default="auto", help="Execution runtime: auto-prefer native install, force native, or force docker.")
+    p_run.add_argument("--keep-ld-library-path", action="store_true", help=argparse.SUPPRESS)
     p_run.add_argument("--image", default=None, help="Override pinned GHCR container image.")
     p_run.add_argument("--name", default=None, help="Docker container name (default: radiance-omni-<port>).")
     p_run.add_argument("-d", "--detach", action="store_true", help="Run container in detached background mode.")
@@ -2799,8 +3547,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--manifest-url", default=DEFAULT_MANIFEST_URL, help=argparse.SUPPRESS)
 
     # update
-    p_upd = sub.add_parser("update", help="Check for compatible .omni and engine updates (zero telemetry).")
+    p_upd = sub.add_parser("update", help="Check for or apply compatible < 1 MB .omnipatch updates (zero telemetry).")
+    p_upd.add_argument("model_id", nargs="?", default=None, help="Optional model id filter for --apply.")
     p_upd.add_argument("--check", action="store_true", default=True, help="Check for updates without modifying models.")
+    p_upd.add_argument("--apply", action="store_true", help="Download and apply matching < 1 MB .omnipatch delta updates via omni-cvec patch.")
+    p_upd.add_argument("--dry-run", action="store_true", help="Show planned .omnipatch delta operations without modifying disk.")
+    p_upd.add_argument("--force", action="store_true", help="Allow overwriting target file when filename changes during --apply.")
+    p_upd.add_argument("--fast-weights-check", action="store_true", help="Allow verified sidecar fast-path in omni-cvec patch.")
+    p_upd.add_argument("--runtime", choices=("auto", "native", "docker"), default="auto", help="Runtime for omni-cvec patch during --apply.")
     p_upd.add_argument("--refresh", action="store_true", help="Update the local cached omni_manifest.json when compatible.")
     p_upd.add_argument("--quiet", action="store_true", help="Stay 100%% silent unless a strictly compatible .omni update exists.")
     p_upd.add_argument("--json", action="store_true", help="Output update status as JSON.")

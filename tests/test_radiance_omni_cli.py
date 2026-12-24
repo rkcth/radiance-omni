@@ -13,6 +13,8 @@ import importlib.util
 import io
 import json
 import os
+import shlex
+import shutil
 import socketserver
 import struct
 import subprocess
@@ -23,7 +25,7 @@ import unittest
 import zlib
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -64,6 +66,9 @@ class MockProbe(cli.SystemProbe):
         euid: int = 1000,
         disk_free_bytes: int = 200 * 1024 ** 3,
         ghcr_tag_state: str = "available",
+        realpath_map: Optional[Dict[str, str]] = None,
+        is_tty: bool = False,
+        fetched_urls: Optional[Dict[str, bytes]] = None,
     ) -> None:
         self._files = files or {}
         self._dirs = dirs or {}
@@ -77,6 +82,10 @@ class MockProbe(cli.SystemProbe):
         self._euid = euid
         self._disk_free = disk_free_bytes
         self._ghcr_tag_state = ghcr_tag_state
+        self._realpath_map = realpath_map or {}
+        self._is_tty = is_tty
+        self._fetched_urls = fetched_urls or {}
+        self.recorded_cmds: List[List[str]] = []
 
     def read_text(self, path: str) -> Optional[str]:
         return self._files.get(path)
@@ -86,6 +95,17 @@ class MockProbe(cli.SystemProbe):
 
     def path_access(self, path: str, mode: int) -> bool:
         return path in self._rw
+
+    def realpath(self, path: str) -> str:
+        return self._realpath_map.get(path, path)
+
+    def stdin_isatty(self) -> bool:
+        return self._is_tty
+
+    def fetch_url(self, url: str, timeout: float = 3.0) -> bytes:
+        if url in self._fetched_urls:
+            return self._fetched_urls[url]
+        return super().fetch_url(url, timeout=timeout)
 
     def list_dir(self, path: str) -> List[str]:
         return list(self._dirs.get(path, []))
@@ -97,11 +117,14 @@ class MockProbe(cli.SystemProbe):
         return f"/usr/bin/{binary}" if binary in self._bins else None
 
     def run_cmd(self, argv: Sequence[str], timeout: float = 5.0) -> Any:
+        self.recorded_cmds.append(list(argv))
         key = tuple(argv)
         if key in self._cmds:
-            return self._cmds[key]
+            val = self._cmds[key]
+            return val(argv) if callable(val) else val
         if argv and argv[0] in self._cmds:
-            return self._cmds[argv[0]]
+            val = self._cmds[argv[0]]
+            return val(argv) if callable(val) else val
         return cli.CmdResult(1, "", f"unexpected cmd: {argv}")
 
     def current_euid(self) -> int:
@@ -1200,6 +1223,456 @@ class TestInstallScript(unittest.TestCase):
                 )
                 self.assertNotEqual(res.returncode, 0, msg=f"args={extra_args}")
                 self.assertIn(expected_err, res.stderr, msg=f"args={extra_args}")
+
+
+class TestNativeRuntimeAndDeltaPatch(unittest.TestCase):
+    """Tests for Pillar 1 (native zero-Docker runtime + install.sh) and Pillar 2 (patches[] + update --apply)."""
+
+    def test_manifest_patches_and_native_bundles_validation(self) -> None:
+        m = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+        # Additive-safe patches[] present on every variant
+        for model in m["models"]:
+            for vkey, vdata in model["variants"].items():
+                self.assertIn("patches", vdata, msg=f"{model['id']}/{vkey} missing patches[]")
+                self.assertIsInstance(vdata["patches"], list)
+
+        # Valid patch entry + native_bundles accepted
+        m_copy = json.loads(json.dumps(m))
+        m_copy["native_bundles"] = {
+            "cuda12": {
+                "url": "https://github.com/rkcth/radiance-omni/releases/download/v3.2.0/radiance-omni-v3.2.0-linux-x86_64-cuda12.tar.zst",
+                "sha256": "a" * 64,
+            }
+        }
+        m_copy["models"][0]["variants"]["32gb"]["patches"] = [
+            {
+                "filename": "muse-v1-to-v2.omnipatch",
+                "url": "https://huggingface.co/rkcth/Muse-Glimmer-1.5-30B-Radiance-Omni/resolve/main/muse-v1-to-v2.omnipatch",
+                "size_bytes": 420000,
+                "sha256": "b" * 64,
+                "from_artifact_version": 1,
+                "to_artifact_version": 2,
+                "from_dir_sha256": "c" * 64,
+                "to_dir_sha256": "d" * 64,
+                "min_engine_semver": "3.2.0",
+                "container_abi": 1,
+            }
+        ]
+        cli.validate_manifest(m_copy)
+
+        # Reject path traversal in patch filename, non-HTTPS URL, and >64 MiB patch size
+        bad_name = json.loads(json.dumps(m_copy))
+        bad_name["models"][0]["variants"]["32gb"]["patches"][0]["filename"] = "../evil.omnipatch"
+        with self.assertRaises(ValueError):
+            cli.validate_manifest(bad_name)
+
+        bad_url = json.loads(json.dumps(m_copy))
+        bad_url["models"][0]["variants"]["32gb"]["patches"][0]["url"] = "http://example.com/a.omnipatch"
+        with self.assertRaises(ValueError):
+            cli.validate_manifest(bad_url)
+
+        bad_size = json.loads(json.dumps(m_copy))
+        bad_size["models"][0]["variants"]["32gb"]["patches"][0]["size_bytes"] = 65 * 1024 * 1024
+        with self.assertRaises(ValueError):
+            cli.validate_manifest(bad_size)
+
+    def test_native_discovery_realpath_and_doctor_downgrades_docker_to_info(self) -> None:
+        probe = MockProbe(
+            files={
+                "/etc/os-release": 'ID=ubuntu\nPRETTY_NAME="Ubuntu 22.04.5 LTS"\nVERSION_CODENAME=jammy\n',
+                "/proc/meminfo": "MemTotal:       67108864 kB\n",
+            },
+            existing_paths={
+                "/opt/radiance-omni/bin/radiance",
+                "/opt/radiance-omni/bin/omni-cvec",
+                "/opt/radiance-omni/share/radiance/kernels/libbw.so",
+            },
+            binaries={"nvidia-smi"},  # NO docker and NO nvidia-ctk!
+            cmd_outputs={
+                "nvidia-smi": cli.CmdResult(0, "NVIDIA GeForce RTX 5090, 32768, 570.124, 12.0\n"),
+            },
+        )
+        eng = cli._discover_native_engine(probe)
+        self.assertIsNotNone(eng)
+        assert eng is not None
+        self.assertEqual(eng["backend"], "nvidia")
+        self.assertEqual(str(eng["radiance"]), "/opt/radiance-omni/bin/radiance")
+
+        with tempfile.TemporaryDirectory() as td:
+            rep = cli.run_doctor_probe(probe, Path(td), check_registry=False)
+            checks = {c["name"]: c for c in rep["checks"]}
+            self.assertEqual(checks["native_runtime"]["status"], "PASS")
+            self.assertEqual(checks["docker"]["status"], "INFO")
+            self.assertEqual(checks["nvidia_container_toolkit"]["status"], "INFO")
+            self.assertEqual(rep["overall"], "PASS")
+
+            # Dry-run auto-prefers native runtime without requiring Docker!
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli.main(["run", "muse", "--dry-run", "--with-tools", "--models-dir", td], probe=probe)
+            self.assertEqual(rc, 0)
+            out = buf.getvalue()
+            self.assertIn("native (zero-Docker)", out)
+            self.assertIn("/opt/radiance-omni/bin/radiance", out)
+            self.assertIn("--omni-tools omni_5", out)
+
+            # Explicit --runtime docker overrides native auto-preference
+            buf_d = io.StringIO()
+            with redirect_stdout(buf_d):
+                rc_d = cli.main(["run", "muse", "--dry-run", "--runtime", "docker", "--models-dir", td], probe=probe)
+            self.assertEqual(rc_d, 0)
+            self.assertIn("docker run", buf_d.getvalue())
+
+            # Backend mismatch: --backend cpu does NOT auto-select an nvidia native bundle
+            buf_cpu = io.StringIO()
+            with redirect_stdout(buf_cpu):
+                rc_cpu = cli.main(["run", "muse", "--dry-run", "--backend", "cpu", "--models-dir", td], probe=probe)
+            self.assertEqual(rc_cpu, 0)
+            self.assertIn("docker run", buf_cpu.getvalue())
+
+            # --detach in native mode fails cleanly with exit 2
+            err_det = io.StringIO()
+            with redirect_stderr(err_det):
+                rc_det = cli.main(["run", "muse", "--dry-run", "--detach", "--models-dir", td], probe=probe)
+            self.assertEqual(rc_det, 2)
+            self.assertIn("--detach is only supported", err_det.getvalue())
+
+    def test_amd_uaccess_first_vs_sg_render_shlex_join(self) -> None:
+        rad_bin = Path("/opt/radiance-omni/bin/radiance")
+        model = Path("/tmp/model with spaces'quote.omni")
+
+        # 1. uaccess already grants /dev/kfd rw -> direct exec, ZERO sg wrapper!
+        p_uaccess = MockProbe(rw_paths={"/dev/kfd"}, configured_groups=["users"], is_tty=False)
+        cmd = cli.build_native_run_command(rad_bin, model, "amd", 8000, 1, True, "127.0.0.1", p_uaccess)
+        self.assertEqual(cmd[0], str(rad_bin))
+        self.assertIn("--omni-tools", cmd)
+
+        # 2. /dev/kfd EACCES + render in configured_groups + TTY -> sg render -c shlex.join(cmd)
+        p_sg = MockProbe(rw_paths=set(), configured_groups=["render", "video"], is_tty=True)
+        cmd_sg = cli.build_native_run_command(rad_bin, model, "amd", 8000, 1, False, "127.0.0.1", p_sg)
+        self.assertEqual(cmd_sg[:3], ["sg", "render", "-c"])
+        # Confirm shell-safe quoting preserved the spaces and single quote without injection
+        parsed = shlex.split(cmd_sg[3])
+        self.assertEqual(parsed[0], str(rad_bin))
+        self.assertEqual(parsed[1], str(model.resolve()))
+
+        # 3. /dev/kfd EACCES + non-TTY -> fail cleanly without hanging!
+        p_notty = MockProbe(rw_paths=set(), configured_groups=["render"], is_tty=False)
+        with self.assertRaises(RuntimeError):
+            cli.build_native_run_command(rad_bin, model, "amd", 8000, 1, False, "127.0.0.1", p_notty)
+
+    def test_update_apply_native_and_docker_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mdir = Path(td)
+            # Build a minimal valid synthetic local .omni v1 container
+            local_omni = mdir / "muse-glimmer-1.5-30b-ktq-m500-tp1-v1.omni"
+            man_bytes = json.dumps({
+                "format": "omni",
+                "artifact_version": 1,
+                "artifact_semver": "3.1.0",
+                "model_name": "Muse",
+            }).encode("utf-8")
+            man_off = 4096
+            man_pad = 4096
+            man_sha = hashlib.sha256(man_bytes).digest()
+            sec_entry = struct.pack(
+                "<II48sIIQQQQ32s",
+                cli.OMNI_SEC_MANIFEST,
+                1,
+                b"manifest".ljust(48, b"\x00"),
+                1,
+                0,
+                man_off,
+                len(man_bytes),
+                man_pad,
+                1,
+                man_sha,
+            )
+            dir_off = man_off + man_pad
+            ftr_prefix = struct.pack("<8sHHIQII", cli.OMNI_FOOTER_MAGIC, 1, 0, 1, dir_off, 128, 1)
+            dir_sha = hashlib.sha256(ftr_prefix + sec_entry).digest()
+            footer = ftr_prefix + dir_sha
+            footer_off = dir_off + 128
+            hdr_prefix = struct.pack("<8sHHIIIQQQQ", cli.OMNI_MAGIC, 1, 0, 1, 0, 4096, 1766500000, 0, 0, footer_off)
+            hdr_crc = zlib.crc32(hdr_prefix) & 0xFFFFFFFF
+            hdr = hdr_prefix + struct.pack("<II", hdr_crc, 0)
+            blob = bytearray(footer_off + 64)
+            blob[0:64] = hdr
+            blob[man_off : man_off + len(man_bytes)] = man_bytes
+            blob[dir_off : dir_off + 128] = sec_entry
+            blob[footer_off : footer_off + 64] = footer
+            local_omni.write_bytes(bytes(blob))
+
+            patch_bytes = b"OMNIPTC1_SYNTHETIC_PATCH_PAYLOAD"
+            patch_sha = hashlib.sha256(patch_bytes).hexdigest()
+            patch_url = "https://huggingface.co/rkcth/Muse/resolve/main/muse-v1-to-v2.omnipatch"
+            manifest_url = "https://raw.githubusercontent.com/rkcth/radiance-omni/main/docs/omni_manifest.json"
+            new_whole_sha = "e" * 64
+
+            remote_manifest = json.loads(json.dumps(cli.EMBEDDED_MANIFEST))
+            remote_manifest["latest_engine_semver"] = "3.2.0"
+            v32 = remote_manifest["models"][0]["variants"]["32gb"]
+            v32["artifact_version"] = 2
+            v32["artifact_semver"] = "3.2.0"
+            v32["min_engine_semver"] = "3.1.0"
+            v32["sha256"] = new_whole_sha
+            v32["directory_sha256"] = "f" * 64
+            v32["patches"] = [
+                {
+                    "filename": "muse-v1-to-v2.omnipatch",
+                    "url": patch_url,
+                    "size_bytes": len(patch_bytes),
+                    "sha256": patch_sha,
+                    "from_artifact_version": 1,
+                    "to_artifact_version": 2,
+                    "from_dir_sha256": dir_sha.hex(),
+                    "to_dir_sha256": "f" * 64,
+                    "min_engine_semver": "3.1.0",
+                    "container_abi": 1,
+                }
+            ]
+
+            # 1. Native omni-cvec patch --json path + sidecar write + --json output
+            cvec_json = json.dumps({
+                "ok": True,
+                "final_whole_file_sha256": new_whole_sha,
+                "final_directory_sha256": "f" * 64,
+            })
+            probe_native = MockProbe(
+                existing_paths={
+                    "/opt/radiance-omni/bin/radiance",
+                    "/opt/radiance-omni/bin/omni-cvec",
+                    "/opt/radiance-omni/share/radiance/kernels/libbw.so",
+                },
+                fetched_urls={
+                    manifest_url: json.dumps(remote_manifest).encode("utf-8"),
+                    patch_url: patch_bytes,
+                },
+                cmd_outputs={
+                    "/opt/radiance-omni/bin/omni-cvec": cli.CmdResult(0, cvec_json, ""),
+                },
+            )
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli.main(
+                    ["update", "--apply", "--json", "muse", "--manifest-url", manifest_url, "--models-dir", str(mdir)],
+                    probe=probe_native,
+                )
+            self.assertEqual(rc, 0)
+            jout = json.loads(buf.getvalue())
+            self.assertEqual(len(jout["applied"]), 1)
+            self.assertEqual(jout["applied"][0]["final_whole_file_sha256"], new_whole_sha)
+            # Sidecar written directly from omni-cvec patch JSON without re-hashing
+            self.assertEqual(cli._read_verified_sidecar_sha256(local_omni), new_whole_sha)
+            # Clear sidecar so step 2 sees v1 as pending again
+            cli._sidecar_path(local_omni).unlink()
+
+            # 2. Docker fallback includes mandatory --network none --user uid:gid --ulimit core=0:0 -e HSA_ENABLE_COREDUMP=0
+            probe_docker = MockProbe(
+                binaries={"docker"},
+                fetched_urls={
+                    manifest_url: json.dumps(remote_manifest).encode("utf-8"),
+                    patch_url: patch_bytes,
+                },
+                cmd_outputs={
+                    "docker": cli.CmdResult(0, cvec_json, ""),
+                },
+            )
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                rc2 = cli.main(
+                    ["update", "--apply", "muse", "--runtime", "docker",
+                     "--manifest-url", manifest_url, "--models-dir", str(mdir)],
+                    probe=probe_docker,
+                )
+            self.assertEqual(rc2, 0)
+            docker_calls = [c for c in probe_docker.recorded_cmds if c and c[0] == "docker"]
+            self.assertEqual(len(docker_calls), 1)
+            dcmd = docker_calls[0]
+            self.assertIn("--network", dcmd)
+            self.assertIn("none", dcmd)
+            self.assertIn("--user", dcmd)
+            self.assertIn("--ulimit", dcmd)
+            self.assertIn("core=0:0", dcmd)
+            self.assertIn("HSA_ENABLE_COREDUMP=0", dcmd)
+            self.assertIn("omni-cvec", dcmd)
+
+            # 3. Mismatched patched whole-file SHA-256 fails closed!
+            cli._sidecar_path(local_omni).unlink()
+            bad_cvec_json = json.dumps({
+                "ok": True,
+                "final_whole_file_sha256": "1" * 64,
+                "final_directory_sha256": "f" * 64,
+            })
+            probe_bad = MockProbe(
+                existing_paths={
+                    "/opt/radiance-omni/bin/radiance",
+                    "/opt/radiance-omni/bin/omni-cvec",
+                    "/opt/radiance-omni/share/radiance/kernels/libbw.so",
+                },
+                fetched_urls={
+                    manifest_url: json.dumps(remote_manifest).encode("utf-8"),
+                    patch_url: patch_bytes,
+                },
+                cmd_outputs={
+                    "/opt/radiance-omni/bin/omni-cvec": cli.CmdResult(0, bad_cvec_json, ""),
+                },
+            )
+            err_bad = io.StringIO()
+            with redirect_stderr(err_bad):
+                rc_bad = cli.main(
+                    ["update", "--apply", "muse", "--manifest-url", manifest_url, "--models-dir", str(mdir)],
+                    probe=probe_bad,
+                )
+            self.assertEqual(rc_bad, 1)
+            self.assertIn("whole-file SHA-256 mismatch", err_bad.getvalue())
+
+            # 4. Non-JSON / empty stdout from omni-cvec fails CLOSED (never reported as applied)!
+            probe_empty = MockProbe(
+                existing_paths={
+                    "/opt/radiance-omni/bin/radiance",
+                    "/opt/radiance-omni/bin/omni-cvec",
+                    "/opt/radiance-omni/share/radiance/kernels/libbw.so",
+                },
+                fetched_urls={
+                    manifest_url: json.dumps(remote_manifest).encode("utf-8"),
+                    patch_url: patch_bytes,
+                },
+                cmd_outputs={
+                    "/opt/radiance-omni/bin/omni-cvec": cli.CmdResult(0, "", ""),
+                },
+            )
+            err_empty = io.StringIO()
+            with redirect_stderr(err_empty):
+                rc_empty = cli.main(
+                    ["update", "--apply", "muse", "--manifest-url", manifest_url, "--models-dir", str(mdir)],
+                    probe=probe_empty,
+                )
+            self.assertEqual(rc_empty, 1)
+            self.assertIn("invalid JSON", err_empty.getvalue())
+
+    def test_install_sh_native_tarball_atomic_swap_ownership_and_rollback(self) -> None:
+        if not shutil.which("zstd"):
+            self.skipTest("zstd not installed on host")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = root / "bin"
+            data_dir = root / "share" / "radiance-omni"
+
+            def make_fake_tarball(ver: str) -> Tuple[Path, str]:
+                stage = root / f"stage_{ver}"
+                top = stage / f"radiance-omni-v{ver}-cuda12"
+                (top / "bin").mkdir(parents=True, exist_ok=True)
+                for b in ("radiance", "rad-info", "cos_exec_cli", "omni-cvec"):
+                    p = top / "bin" / b
+                    p.write_text(f"#!/bin/sh\necho {b}-{ver}\n", encoding="utf-8")
+                    p.chmod(0o755)
+                (top / "bin" / "radiance-omni").write_text("#!/usr/bin/env python3\nprint('ok')\n", encoding="utf-8")
+                (top / "bin" / "radiance-omni").chmod(0o755)
+                out_tar = root / f"radiance-omni-v{ver}-linux-x86_64-cuda12.tar.zst"
+                subprocess.run(
+                    ["tar", "-C", str(stage), "-I", "zstd -1", "-cf", str(out_tar), top.name],
+                    check=True,
+                )
+                sha = hashlib.sha256(out_tar.read_bytes()).hexdigest()
+                return out_tar, sha
+
+            tar1, sha1 = make_fake_tarball("3.2.0")
+            tar2, sha2 = make_fake_tarball("3.2.1")
+
+            # Ownership protection: pre-existing user regular binary in bin_dir must NOT be clobbered,
+            # and preflight rejection must leave data_dir/current untouched!
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            user_bin = bin_dir / "radiance"
+            user_bin.write_text("#!/bin/sh\necho user-owned\n", encoding="utf-8")
+            user_bin.chmod(0o755)
+
+            res_block = subprocess.run(
+                [
+                    "sh", str(INSTALL_SH), "--tarball", str(tar1), "--sha256", sha1,
+                    "--bin-dir", str(bin_dir), "--data-dir", str(data_dir), "--no-doctor",
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(res_block.returncode, 0)
+            self.assertIn("refusing to overwrite", res_block.stderr)
+            self.assertFalse((data_dir / "current").exists())
+
+            # Remote custom HTTPS tarball without --sha256 is rejected fail-closed!
+            res_unver = subprocess.run(
+                [
+                    "sh", str(INSTALL_SH), "--tarball", "https://example.com/custom.tar.zst",
+                    "--bin-dir", str(bin_dir), "--data-dir", str(data_dir), "--no-doctor",
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(res_unver.returncode, 0)
+            self.assertIn("unverified remote tarball", res_unver.stderr)
+
+            # Remove user radiance file, place a prior managed CLI radiance-omni -> native upgrade succeeds seamlessly!
+            user_bin.unlink()
+            (bin_dir / "radiance-omni").write_text("#!/usr/bin/env python3\n# OMNI-ONLY — DO NOT UPSTREAM\n", encoding="utf-8")
+            (bin_dir / "radiance-omni").chmod(0o755)
+            res1 = subprocess.run(
+                [
+                    "sh", str(INSTALL_SH), "--tarball", str(tar1), "--sha256", sha1,
+                    "--bin-dir", str(bin_dir), "--data-dir", str(data_dir), "--no-doctor",
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res1.returncode, 0, msg=res1.stderr)
+            self.assertEqual(os.readlink(data_dir / "current"), "v3.2.0-cuda12")
+            self.assertTrue((bin_dir / "radiance").is_symlink())
+            self.assertTrue((bin_dir / "radiance-omni").is_symlink())
+            self.assertTrue((bin_dir / "omni-cvec").is_symlink())
+            self.assertTrue((data_dir / ".radiance-omni-managed").is_file())
+
+            # Upgrade to v3.2.1 -> records previous symlink & swaps current atomically
+            # Pre-existing manual backup dir inside DATA_DIR containing bin/radiance MUST NEVER be deleted!
+            manual_backup = data_dir / "manual-backup"
+            (manual_backup / "bin").mkdir(parents=True, exist_ok=True)
+            (manual_backup / "bin" / "radiance").write_text("#!/bin/sh\necho backup\n", encoding="utf-8")
+            (manual_backup / "bin" / "radiance").chmod(0o755)
+            res2 = subprocess.run(
+                [
+                    "sh", str(INSTALL_SH), "--tarball", str(tar2), "--sha256", sha2,
+                    "--bin-dir", str(bin_dir), "--data-dir", str(data_dir), "--no-doctor",
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res2.returncode, 0, msg=res2.stderr)
+            self.assertEqual(os.readlink(data_dir / "current"), "v3.2.1-cuda12")
+            self.assertEqual(os.readlink(data_dir / "previous"), "v3.2.0-cuda12")
+            self.assertTrue((manual_backup / "bin" / "radiance").is_file())
+
+            # --rollback atomically switches current back to v3.2.0-cuda12
+            res_rb = subprocess.run(
+                ["sh", str(INSTALL_SH), "--rollback", "--bin-dir", str(bin_dir), "--data-dir", str(data_dir)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res_rb.returncode, 0, msg=res_rb.stderr)
+            self.assertEqual(os.readlink(data_dir / "current"), "v3.2.0-cuda12")
+
+            # --uninstall removes ONLY installer-owned generations, preserving manual-backup!
+            res_un_managed = subprocess.run(
+                ["sh", str(INSTALL_SH), "--uninstall", "--bin-dir", str(bin_dir), "--data-dir", str(data_dir)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res_un_managed.returncode, 0, msg=res_un_managed.stderr)
+            self.assertFalse((data_dir / "v3.2.0-cuda12").exists())
+            self.assertFalse((data_dir / "v3.2.1-cuda12").exists())
+            self.assertTrue((manual_backup / "bin" / "radiance").is_file())
+
+            # --uninstall NEVER deletes an unmarked arbitrary user --data-dir!
+            unmarked = root / "precious_user_dir"
+            unmarked.mkdir()
+            (unmarked / "keep.txt").write_text("do not delete\n", encoding="utf-8")
+            res_safe = subprocess.run(
+                ["sh", str(INSTALL_SH), "--uninstall", "--bin-dir", str(bin_dir), "--data-dir", str(unmarked)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res_safe.returncode, 0, msg=res_safe.stderr)
+            self.assertTrue((unmarked / "keep.txt").is_file())
 
 
 if __name__ == "__main__":

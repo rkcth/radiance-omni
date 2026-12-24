@@ -2294,6 +2294,9 @@ struct Config {
 namespace rad {
 int  config_parse(int argc, char** argv, Config* c);
 void config_usage(const char* argv0);
+/* Relocatable default $RADIANCE_HOME: probes `<exe_dir>/../share/radiance` via /proc/self/exe
+ * before falling back to compile-time RAD_DEFAULT_HOME. */
+std::string default_radiance_home();
 
 /* One entry of the option table: the flag with its dashes, the argument's placeholder (null for a
  * switch) and the help text. The YAML loader (fleet/config.h) reads the table for its key names,
