@@ -3687,7 +3687,8 @@ bool is_co_resident_vram(const AutoPolicyContext& ctx) {
  * Dynamically adapts from live available VRAM + usable System RAM (never hardcoded to a
  * filename or fixed hardware tier), scaling cleanly whether running solo on 16 GB / 32 GB /
  * 2x 32 GB OR co-resident with a secondary model under the multi-model Fleet broker:
- *   - checkpoint-interval: 512 (4x finer linear-state snapshot granularity than stock 2048)
+ *   - checkpoint-interval: kept at stock 2048 (avoids clamping prefill chunks below max_tok;
+ *     msg-boundary-ckpt already pins exact chat turn boundaries at zero prefill cost)
  *   - prefix-resume: nearest (resumes from deepest snapshot instead of cold-chunk grid)
  *   - msg-boundary-ckpt: on (pins checkpoints at chat message boundaries for multi-turn branching)
  *   - checkpoint-draft-window: on when a block drafter (DFlash2) is active and usable RAM >= 8 GiB
@@ -3729,45 +3730,29 @@ void resolve_kv_prefix_defaults(const AutoPolicyContext& ctx,
             : 0;
     const bool co_resident = ctx.fleet_managed || is_co_resident_vram(ctx);
 
-    /* 1. checkpoint-interval (base: 2048 -> omni: 512) */
+    /* 1. checkpoint-interval: keep stock 2048 (never clamp below max_tok=2048!
+     *    Lowering checkpoint-interval to 512 clamps prefill chunks from 2048 -> 512 across all
+     *    models (-20% to -25% prefill throughput from 4x smaller GEMM batches & 4x more state
+     *    snapshots), whereas msg-boundary-ckpt already snapshots every exact turn boundary. */
     {
         constexpr int64_t kBaseInterval = 2048;
-        constexpr int64_t kOmniInterval = 512;
         const bool user_set = has_user_flag(*cfg, "--checkpoint-interval");
         ResolvedDefault e;
-        e.key          = "checkpoint-interval";
-        e.base_value   = std::to_string(kBaseInterval);
-        e.opt_out_hint = "--checkpoint-interval 2048";
+        e.key               = "checkpoint-interval";
+        e.base_value        = std::to_string(kBaseInterval);
+        e.opt_out_hint      = "--checkpoint-interval <N>";
+        e.value             = std::to_string(cfg->checkpoint_interval);
+        e.changed_from_base = (cfg->checkpoint_interval != kBaseInterval);
         if (user_set) {
-            e.value = std::to_string(cfg->checkpoint_interval);
-            if (policy_active && cfg->checkpoint_interval == kOmniInterval) {
-                e.source = DefaultSource::LegacyOptinIgnored;
-                e.reason = "matches Omni multi-turn checkpoint-interval default (512)";
-            } else if (policy_active && cfg->checkpoint_interval == kBaseInterval) {
-                e.source = DefaultSource::OptOut;
-                e.reason = "explicitly kept stock checkpoint-interval (2048)";
-            } else {
-                e.source = DefaultSource::UserOverride;
-                e.reason = "explicit user checkpoint-interval";
-            }
-            e.changed_from_base = (cfg->checkpoint_interval != kBaseInterval);
-        } else if (policy_active) {
-            cfg->checkpoint_interval = kOmniInterval;
-            cfg->given["--checkpoint-interval"] = "omni-auto (kv-prefix)";
-            e.value             = std::to_string(kOmniInterval);
-            e.source            = DefaultSource::DefaultOn;
-            e.reason            = "finer 512-token linear-state snapshot grid for fast multi-turn KV resume";
-            e.changed_from_base = true;
-        } else if (master_disabled && !mode_blocks) {
-            e.value             = std::to_string(cfg->checkpoint_interval);
-            e.source            = DefaultSource::OptOut;
-            e.reason            = "reverted to stock 2048 via --no-omni-defaults";
-            e.changed_from_base = false;
+            e.source = DefaultSource::UserOverride;
+            e.reason = (cfg->checkpoint_interval == kBaseInterval)
+                ? "explicitly set stock checkpoint-interval (2048)"
+                : "explicit user checkpoint-interval";
         } else {
-            e.value             = std::to_string(cfg->checkpoint_interval);
-            e.source            = DefaultSource::BaseDefault;
-            e.reason            = "kept stock 2048 for current execution mode";
-            e.changed_from_base = false;
+            e.source = DefaultSource::BaseDefault;
+            e.reason = policy_active
+                ? "kept stock 2048 so prefill runs at full 2048-token chunks (msg-boundary-ckpt pins exact turn boundaries)"
+                : "kept stock 2048 for current execution mode";
         }
         out->entries.push_back(std::move(e));
     }

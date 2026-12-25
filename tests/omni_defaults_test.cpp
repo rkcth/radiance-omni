@@ -2031,15 +2031,25 @@ TEST(wave3_kv_prefix_cache_and_hw_ngram_auto_defaults) {
         omni::ResolvedDefaults rd;
         omni::resolve_auto_defaults(ctx, &c, &rd, empty_env);
 
-        CHECK_EQ(c.checkpoint_interval, 512);
+        CHECK_EQ(c.checkpoint_interval, 2048);
         CHECK(!c.prefix_exact);
         CHECK(c.msg_boundary_ckpt);
         CHECK(c.checkpoint_draft_window);
         CHECK_EQ(c.prefix_cache_mib, 4096);
 
         REQUIRE(rd.find("checkpoint-interval") != nullptr);
-        CHECK_EQ(rd.find("checkpoint-interval")->value, std::string("512"));
-        CHECK_EQ(rd.find("checkpoint-interval")->source, omni::DefaultSource::DefaultOn);
+        CHECK_EQ(rd.find("checkpoint-interval")->value, std::string("2048"));
+        CHECK_EQ(rd.find("checkpoint-interval")->source, omni::DefaultSource::BaseDefault);
+        CHECK(!rd.find("checkpoint-interval")->changed_from_base);
+        CHECK_EQ(c.given.count("--checkpoint-interval"), (size_t)0);
+
+        /* Double-resolve idempotency on the same Config (no mutation or phantom provenance). */
+        omni::ResolvedDefaults rd2;
+        omni::resolve_auto_defaults(ctx, &c, &rd2, empty_env);
+        CHECK_EQ(c.checkpoint_interval, 2048);
+        CHECK_EQ(c.given.count("--checkpoint-interval"), (size_t)0);
+        CHECK_EQ(rd2.entries.size(), rd.entries.size());
+        CHECK_EQ(rd2.find("checkpoint-interval")->source, omni::DefaultSource::BaseDefault);
 
         REQUIRE(rd.find("prefix-resume") != nullptr);
         CHECK_EQ(rd.find("prefix-resume")->value, std::string("nearest"));
@@ -2105,11 +2115,33 @@ TEST(wave3_kv_prefix_cache_and_hw_ngram_auto_defaults) {
         CHECK(!c.msg_boundary_ckpt);
         CHECK(!c.checkpoint_draft_window);
         CHECK_EQ(c.prefix_cache_mib, 0);
-        CHECK_EQ(rd.find("checkpoint-interval")->source, omni::DefaultSource::OptOut);
+        CHECK_EQ(rd.find("checkpoint-interval")->source, omni::DefaultSource::UserOverride);
+        CHECK(!rd.find("checkpoint-interval")->changed_from_base);
         CHECK_EQ(rd.find("prefix-resume")->source, omni::DefaultSource::OptOut);
         CHECK_EQ(rd.find("msg-boundary-ckpt")->source, omni::DefaultSource::OptOut);
         CHECK_EQ(rd.find("checkpoint-draft-window")->source, omni::DefaultSource::OptOut);
         CHECK_EQ(rd.find("prefix-cache-mib")->source, omni::DefaultSource::OptOut);
+
+        /* Explicit non-default --checkpoint-interval 512 still honored as UserOverride. */
+        Config c_ovr;
+        REQUIRE_EQ(parse_cli({ "--checkpoint-interval", "512" }, &c_ovr), RAD_OK);
+        omni::ResolvedDefaults rd_ovr;
+        omni::resolve_auto_defaults(ctx, &c_ovr, &rd_ovr, empty_env);
+        CHECK_EQ(c_ovr.checkpoint_interval, 512);
+        REQUIRE(rd_ovr.find("checkpoint-interval") != nullptr);
+        CHECK_EQ(rd_ovr.find("checkpoint-interval")->value, std::string("512"));
+        CHECK_EQ(rd_ovr.find("checkpoint-interval")->source, omni::DefaultSource::UserOverride);
+        CHECK(rd_ovr.find("checkpoint-interval")->changed_from_base);
+
+        /* Explicit --checkpoint-interval 0 disables periodic checkpoints & checkpoint-draft-window. */
+        Config c_zero;
+        REQUIRE_EQ(parse_cli({ "--checkpoint-interval", "0" }, &c_zero), RAD_OK);
+        omni::ResolvedDefaults rd_zero;
+        omni::resolve_auto_defaults(ctx, &c_zero, &rd_zero, empty_env);
+        CHECK_EQ(c_zero.checkpoint_interval, 0);
+        CHECK(!c_zero.checkpoint_draft_window);
+        CHECK_EQ(rd_zero.find("checkpoint-interval")->source, omni::DefaultSource::UserOverride);
+        CHECK(rd_zero.find("checkpoint-interval")->changed_from_base);
     }
 
     /* 4. --no-omni-defaults & --deterministic revert all Wave-3 KV prefix defaults cleanly */
@@ -2122,6 +2154,9 @@ TEST(wave3_kv_prefix_cache_and_hw_ngram_auto_defaults) {
         omni::resolve_auto_defaults(ctx, &c, &rd, empty_env);
 
         CHECK_EQ(c.checkpoint_interval, 2048);
+        REQUIRE(rd.find("checkpoint-interval") != nullptr);
+        CHECK_EQ(rd.find("checkpoint-interval")->source, omni::DefaultSource::BaseDefault);
+        CHECK(!rd.find("checkpoint-interval")->changed_from_base);
         CHECK(c.prefix_exact);
         CHECK(!c.msg_boundary_ckpt);
         CHECK(!c.checkpoint_draft_window);
