@@ -181,7 +181,10 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
 
     /* [wq; wk; wv; wo_gate] as one GEMM over the same input (sec.2 "Fusions": vLLM's wqkv_gate).
      * Four row parts, so a rank owns its heads' slice of each. */
-    RAD_ARCH_TRY(in.declare(b, nm, g, nm.f("blk.%d.gdp_in", l), cfg.in_dim(), g.n_embd,
+    char in_stem[64], out_stem[64];
+    std::snprintf(in_stem,  sizeof in_stem,  "blk.%d.gdp_in",  l);
+    std::snprintf(out_stem, sizeof out_stem, "blk.%d.gdp_out", l);
+    RAD_ARCH_TRY(in.declare(b, nm, g, in_stem, cfg.in_dim(), g.n_embd,
                             RAD_SHARD_ROW, grp, { s.wq, s.wk, s.wv, s.wo_gate }, w.h, w.in, 0,
                             { qd, kd, vd, zd }));
     op_ab = rw(b, RAD_OP(b, "gemm_nt",
@@ -227,8 +230,7 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                             RAD_WEIGHTS(w_a_log, w_dt_bias)),
                   { w.qkv, w.ab }, { w.core });
 
-    const char* on = nm.f("blk.%d.gdp_out", l);
-    if (!out.mapped) RAD_ARCH_TRY(out.probe(b, nm, g, on, { s.wo }));
+    if (!out.mapped) RAD_ARCH_TRY(out.probe(b, nm, g, out_stem, { s.wo }));
 
     /* Support per-linear int8 scale groups (128 or 256) so TP4 gdp_out (K/rank=384) can run
      * IQ8R group=128 natively while the rest of the trunk stays group=256. */
@@ -312,7 +314,7 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
             if (!op_update_fused22) return RAD_E_INVAL;
         }
     }
-    RAD_ARCH_TRY(out.declare(b, nm, g, on, g.n_embd, zd, RAD_SHARD_COL, grp, { s.wo }, w.o,
+    RAD_ARCH_TRY(out.declare(b, nm, g, out_stem, g.n_embd, zd, RAD_SHARD_COL, grp, { s.wo }, w.o,
                              w.out));
     if (own_reduce && g.world > 1) {
         op_ar = decl_all_reduce(b, g, w.out);
