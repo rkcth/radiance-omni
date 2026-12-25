@@ -1384,14 +1384,32 @@ TEST(omni_r1_review_regressions) {
             }
         }
 
-        /* 9. [Round-2 P1] Negative max_tokens (-1 unlimited sentinel) accepted; tool_choice+function_call 400 */
+        /* 9. [Round-2 P1 + RC1 Round-3 P1] Negative max_tokens (-1 unlimited sentinel) bypasses
+         * --default-max-tokens on BOTH Round 0 and Round 1+ synthesis; tool_choice+function_call 400 */
         {
-            sched.scripted_replies = { "unlimited ok" };
-            sched.scripted_finishes = { Finish::Stop };
-            HttpResponse r_neg = srv.router().call(
+            ScriptedScheduler usched;
+            Deps ud;
+            ud.sched = &usched; ud.tok = &tok; ud.chat = &tmpl; ud.omni_tools = runtime;
+            ServerOptions uo;
+            uo.model_id = "test-model"; uo.max_seqs = 4; uo.max_ctx = 8192;
+            uo.default_max_tokens = 256;
+            Server usrv(ud, uo);
+
+            usched.scripted_replies = {
+                "<think>calc</think>\nMCALL:omni_math|{\"expr\":\"2^10\"}",
+                "The answer is 1024."
+            };
+            usched.scripted_finishes = { Finish::Stop, Finish::Stop };
+            HttpResponse r_neg = usrv.router().call(
                 "POST", "/v1/chat/completions",
-                R"({"model":"test-model","max_tokens":-1,"messages":[{"role":"user","content":"hi"}]})");
+                R"({"model":"test-model","max_tokens":-1,"messages":[{"role":"user","content":"2^10?"}]})");
             CHECK_EQ(r_neg.status, 200);
+            REQUIRE_EQ(usched.submitted_reqs.size(), (size_t)2);
+            CHECK(usched.submitted_reqs[0].max_tokens > 256);
+            CHECK(usched.submitted_reqs[1].max_tokens > 256);
+            usched.join_all();
+            usrv.retire();
+            usched.check_reaped();
 
             HttpResponse r_col = srv.router().call(
                 "POST", "/v1/chat/completions",

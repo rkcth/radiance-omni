@@ -294,7 +294,8 @@ struct OmniLoopState {
     json                             transcript;             /* grows with assistant + tool rounds */
     size_t                           initial_transcript_len = 0;
     OmniRouting                      routing;
-    std::optional<int64_t>           total_max_tokens;       /* std::nullopt when caller omitted */
+    std::optional<int64_t>           total_max_tokens;       /* std::nullopt when caller omitted or -1 */
+    bool                             unlimited_max_tokens = false; /* true when caller passed explicit negative sentinel (-1) */
     std::optional<int64_t>           orig_thinking_budget;   /* clamped per round on Round 1+ */
     int64_t                          reserve_floor = 0;      /* 0 when total_max_tokens is nullopt */
     /* Pinned Round-0 CAST route/hash so synthetic rescue/tool rounds never clobber domain route */

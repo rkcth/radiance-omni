@@ -385,6 +385,7 @@ HttpResponse Server::serve_chat_json(
     st->echo_json = echo_json;
     st->tool_namespace = tool_namespace;
     st->total_max_tokens = parsed_total_max_tokens;
+    st->unlimited_max_tokens = parsed_unlimited_sentinel;
     if (st->total_max_tokens.has_value()) {
         st->reserve_floor = compute_omni_reserve_floor(*st->total_max_tokens);
     }
@@ -595,7 +596,8 @@ HttpResponse Server::serve_omni_tool_loop(const HttpRequest& req,
                     else rj.erase("min_tokens");
                 }
             } else {
-                rj.erase("max_tokens");
+                if (st->unlimited_max_tokens) rj["max_tokens"] = -1;
+                else rj.erase("max_tokens");
                 if (rj.contains("min_tokens") && rj["min_tokens"].is_number_integer()) {
                     const int64_t orig_min = rj["min_tokens"].get<int64_t>();
                     const int64_t rem_min = std::max<int64_t>(0, orig_min - st->cum_completion_tokens);
@@ -627,7 +629,7 @@ HttpResponse Server::serve_omni_tool_loop(const HttpRequest& req,
                 const int64_t np = (int64_t)out_req->prompts[0].tokens.size();
                 const int64_t want = (cur_max_tokens > 0)
                                          ? cur_max_tokens
-                                         : (lim_.default_max_tokens > 0
+                                         : ((!st->unlimited_max_tokens && lim_.default_max_tokens > 0)
                                                 ? lim_.default_max_tokens
                                                 : std::min<int64_t>(out_req->max_tokens, 4096));
                 if (np + want >= (int64_t)(0.85 * (double)opt_.max_ctx)) return true;
