@@ -64,6 +64,8 @@ constexpr int64_t kMaxCtx24GbCap            = 65536;       /* (18, 28) GiB/card 
 constexpr int64_t kMaxCtx32GbCap            = 131072;      /* [28, 80) GiB/card */
 constexpr int64_t kMaxCtx80GbCap            = 262144;      /* >= 80 GiB/card (96 GB RTX PRO 6000 / H100) */
 constexpr int64_t kMaxCtxStepFloor          = 8192;        /* step-down floor (clamped to model_n_ctx_train) */
+constexpr int64_t kPleNgramDefaultBytes     = 40ll << 30;  /* conservative 40 GiB fallback when PLE n-gram table size is unprobed */
+constexpr int64_t kPleNgramRamHeadroomBytes = 24ll << 30;  /* host RAM headroom required above PLE n-gram table to keep RAM placement */
 
 enum class DefaultSource : uint8_t {
     BaseDefault        = 0,  /* "base-default"         -- stock base default */
@@ -148,6 +150,7 @@ struct AutoPolicyContext {
     int          vision_tower_present         = -1; /* -1 => infer from vision_tower_bytes_per_card > 0; 0 => no active vision encoder (text-only/audio-only/no decoder); 1 => active vision encoder */
     bool         static_weights_include_vision = true; /* true when static_weight_bytes_per_card includes vision_tower_bytes_per_card */
     int64_t      embed_bytes_per_card         = 0;  /* estimated RAM-placed token embedding bytes per card (0 => VRAM / tied / none) */
+    int64_t      ple_ngram_bytes              = 0;  /* exact probed unsharded PLE n-gram table bytes from container/checkpoint (0 => conservative 40 GiB fallback) */
     int64_t      kv_bytes_per_tok_bf16        = 0;  /* estimated per-card paged KV bytes/tok at bf16 (scaled by resolved kv_cache_dtype; 0 => unknown) */
     int64_t      kv_fixed_bytes_per_seq       = 0;  /* estimated per-card fixed linear/conv state bytes per seq (0 => none/unknown) */
     int64_t      kv_window_bytes_per_seq_bf16 = 0;  /* estimated per-card sliding-window KV bytes per seq at bf16 (scaled by resolved kv_cache_dtype; 0 => none) */

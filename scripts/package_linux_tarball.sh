@@ -132,7 +132,7 @@ cp "${REPO_ROOT}/LICENSE" "${REPO_ROOT}/NOTICE" "${PREFIX}/share/doc/" 2>/dev/nu
 # 5. Discover complete recursive ldd closure across all ELFs (+ backend dlopen targets).
 is_host_allowlisted() {
   case "$1" in
-    ld-linux-x86-64.so.2|libc.so.6|libm.so.6|libpthread.so.0|libdl.so.2|librt.so.1|libresolv.so.2|libutil.so.1|libcuda.so.1)
+    ld-linux-x86-64.so.2|ld-linux-aarch64.so.1|libc.so.6|libm.so.6|libpthread.so.0|libdl.so.2|librt.so.1|libresolv.so.2|libutil.so.1|libcuda.so.1)
       return 0 ;;
     *)
       return 1 ;;
@@ -169,6 +169,9 @@ cp "$SEED_LIST" "$QUEUE"
 SEARCH_PATH="${FFMPEG_DIR}/lib"
 [ -d "${ROCM_DIR}/lib" ] && SEARCH_PATH="${SEARCH_PATH}:${ROCM_DIR}/lib"
 [ -d "${CUDA_LIB_DIR}" ] && SEARCH_PATH="${SEARCH_PATH}:${CUDA_LIB_DIR}"
+for ob_dir in /usr/lib/*/openblas-pthread /usr/lib/*/openblas-openmp /usr/lib/*/openblas-serial; do
+  [ -d "$ob_dir" ] && SEARCH_PATH="${SEARCH_PATH}:${ob_dir}"
+done
 
 LDD_OUT="${WORK_DIR}/ldd_item.txt"
 while [ -s "$QUEUE" ]; do
@@ -234,6 +237,19 @@ elif [ "$BACKEND" = "rocm" ]; then
   cp -L "$COMGR" "${PREFIX}/lib/$(basename "$COMGR")"
 fi
 
+# Verify libquant.so's OpenBLAS runtime dependency is bundled when linked with RAD_LQ_LAPACK.
+if [ -f "${PREFIX}/share/radiance/quantizers/libquant.so" ]; then
+  dyn_quant="$(readelf -d "${PREFIX}/share/radiance/quantizers/libquant.so" 2>/dev/null || true)"
+  case "$dyn_quant" in
+    *"(NEEDED)"*"[libopenblas.so.0]"*)
+      if [ ! -f "${PREFIX}/lib/libopenblas.so.0" ]; then
+        printf 'package_linux_tarball: libquant.so requires libopenblas.so.0 but it was not bundled in %s/lib\n' "$PREFIX" >&2
+        exit 1
+      fi
+      ;;
+  esac
+fi
+
 # Generate third-party license closure for every bundled .so if docker/licenses.sh is usable.
 if [ -x "${REPO_ROOT}/docker/licenses.sh" ] && command -v dpkg-query >/dev/null 2>&1; then
   BUNDLED_PATHS="$(tr '\n' ' ' < "$SEEN_LIBS")"
@@ -269,6 +285,76 @@ for f in "${PREFIX}/share/radiance/"*/*.so; do
   [ -f "$f" ] || continue
   patchelf --set-rpath '$ORIGIN/../../../lib' "$f"
 done
+
+# Verify complete self-contained ldd resolution across bin/, lib/, and share/radiance/
+# (including share/radiance/quantizers/libquant.so -> libopenblas.so.0) with empty
+# LD_LIBRARY_PATH after RUNPATH rewriting. Filter to dynamically-linked ELFs (DT_NEEDED)
+# so non-dynamic ELFs (e.g. .hsaco/.co device objects) are skipped, and reject any
+# non-allowlisted dependency that resolves to a host path outside ${PREFIX}/lib.
+PREFIX_LIB_REAL="$(readlink -f "${PREFIX}/lib")"
+VERIFY_LIST="${WORK_DIR}/verify_elfs.txt"
+find "${PREFIX}/bin" "${PREFIX}/lib" "${PREFIX}/share/radiance" -type f > "$VERIFY_LIST"
+while IFS= read -r f; do
+  dyn_hdr="$(readelf -d "$f" 2>/dev/null || true)"
+  case "$dyn_hdr" in
+    *"(NEEDED)"*) ;;
+    *) continue ;;
+  esac
+  if ! env -u LD_LIBRARY_PATH ldd "$f" > "$LDD_OUT" 2>&1; then
+    printf 'package_linux_tarball: post-patchelf ldd failed on %s:\n' "$f" >&2
+    cat "$LDD_OUT" >&2
+    exit 1
+  fi
+  while IFS= read -r line; do
+    case "$line" in
+      *"not found"*)
+        miss="$(printf '%s' "$line" | awk '{print $1}')"
+        if [ "$BACKEND" = "cuda12" ] && [ "$miss" = "libcuda.so.1" ]; then
+          continue
+        fi
+        printf 'package_linux_tarball: post-patchelf unresolved dependency in %s: %s\n' "$f" "$line" >&2
+        exit 1
+        ;;
+      *" => /"*)
+        soname="$(printf '%s' "$line" | awk '{print $1}')"
+        libpath="$(printf '%s' "$line" | awk '{print $3}')"
+        base="$(basename "$soname")"
+        if is_host_allowlisted "$base"; then
+          continue
+        fi
+        real_lib="$(readlink -f "$libpath" 2>/dev/null || printf '%s' "$libpath")"
+        case "$real_lib" in
+          "${PREFIX_LIB_REAL}/"*) ;;
+          *)
+            printf 'package_linux_tarball: post-patchelf host leak in %s: %s -> %s (expected under %s)\n' \
+              "$f" "$soname" "$real_lib" "$PREFIX_LIB_REAL" >&2
+            exit 1
+            ;;
+        esac
+        ;;
+      *)
+        first="$(printf '%s' "$line" | awk '{print $1}')"
+        case "$first" in
+          /*)
+            base="$(basename "$first")"
+            if is_host_allowlisted "$base"; then
+              continue
+            fi
+            real_lib="$(readlink -f "$first" 2>/dev/null || printf '%s' "$first")"
+            case "$real_lib" in
+              "${PREFIX_LIB_REAL}/"*) ;;
+              *)
+                printf 'package_linux_tarball: post-patchelf absolute host dependency in %s: %s -> %s (expected under %s)\n' \
+                  "$f" "$first" "$real_lib" "$PREFIX_LIB_REAL" >&2
+                exit 1
+                ;;
+            esac
+            ;;
+        esac
+        ;;
+    esac
+  done < "$LDD_OUT"
+done < "$VERIFY_LIST"
 
 # 7. Normalize permissions & emit TARBALL_META.json.
 chmod -R u+rwX,go+rX,go-w "$PREFIX"

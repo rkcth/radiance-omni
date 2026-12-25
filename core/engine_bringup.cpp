@@ -2635,11 +2635,14 @@ int Engine::declare() {
                        starts_with_s(wname, "token_embd.") ||
                        std::strstr(wname, "embed_tokens") != nullptr;
             };
+            auto is_ngram_weight = [&](const char* wname) -> bool {
+                if (!wname || !*wname) return false;
+                return std::strstr(wname, "ngram") != nullptr ||
+                       std::strstr(wname, "per_layer_embd") != nullptr;
+            };
             auto is_offcard_weight = [&](const char* wname) -> bool {
                 if (!wname || !*wname) return false;
-                if (cfg_.ngram_placement != TablePlacement::Vram &&
-                    (std::strstr(wname, "ngram") != nullptr ||
-                     std::strstr(wname, "per_layer_embd") != nullptr))
+                if (cfg_.ngram_placement != TablePlacement::Vram && is_ngram_weight(wname))
                     return true;
                 if (!media_enabled_vision && is_vision_only_weight(wname))
                     return true;
@@ -2660,6 +2663,7 @@ int Engine::declare() {
             uint64_t expert_sharded_w = 0;
             uint64_t vision_unsharded_w = 0;
             uint64_t embed_sharded_w = 0;
+            uint64_t ple_ngram_w = 0;
             bool have_w = false;
             auto add_sat = [](uint64_t& dst, uint64_t b) {
                 if (UINT64_MAX - dst < b) dst = UINT64_MAX;
@@ -2686,7 +2690,8 @@ int Engine::declare() {
                     for (int64_t i = 0; i < file_->entry_count(); ++i) {
                         const RadFileEntry& ent = file_->entry(i);
                         const char* nm = file_->str(ent.name);
-                        if (!is_offcard_weight(nm) && side_->find(nm) != nullptr)
+                        if ((!is_offcard_weight(nm) || is_ngram_weight(nm)) &&
+                            side_->find(nm) != nullptr)
                             overridden_file_off.insert(ent.offset);
                     }
                 }
@@ -2695,11 +2700,14 @@ int Engine::declare() {
                     for (int64_t i = 0; i < file_->entry_count(); ++i) {
                         const RadFileEntry& ent = file_->entry(i);
                         const char* nm = file_->str(ent.name);
-                        if (is_offcard_weight(nm)) continue;
+                        const bool is_ng = is_ngram_weight(nm);
+                        if (!is_ng && is_offcard_weight(nm)) continue;
                         if (side_ && (side_->find(nm) != nullptr ||
                                       overridden_file_off.count(ent.offset) > 0))
                             continue;
                         if (!seen_file_off.insert(ent.offset).second) continue;
+                        if (is_ng) add_sat(ple_ngram_w, ent.bytes);
+                        if (is_offcard_weight(nm)) continue;
                         classify_and_add(nm, ent.bytes, ent.expert >= 0);
                     }
                 }
@@ -2708,8 +2716,11 @@ int Engine::declare() {
                     for (int64_t i = 0; i < side_->entry_count(); ++i) {
                         const RadFileEntry& ent = side_->entry(i);
                         const char* nm = side_->str(ent.name);
-                        if (is_offcard_weight(nm)) continue;
+                        const bool is_ng = is_ngram_weight(nm);
+                        if (!is_ng && is_offcard_weight(nm)) continue;
                         if (!seen_side_off.insert(ent.offset).second) continue;
+                        if (is_ng) add_sat(ple_ngram_w, ent.bytes);
+                        if (is_offcard_weight(nm)) continue;
                         classify_and_add(nm, ent.bytes, ent.expert >= 0);
                     }
                 }
@@ -2717,15 +2728,19 @@ int Engine::declare() {
                 have_w = true;
                 std::unordered_set<const void*> seen_ckpt_ptrs;
                 for (const SrcTensor& t : ckpt_->tensors()) {
-                    if (is_offcard_weight(t.name.c_str())) continue;
+                    const bool is_ng = is_ngram_weight(t.name.c_str());
+                    if (!is_ng && is_offcard_weight(t.name.c_str())) continue;
                     if (t.data && !seen_ckpt_ptrs.insert(t.data).second) continue;
-                    if (t.bytes > 0)
-                        classify_and_add(t.name.c_str(), (uint64_t)t.bytes,
-                                         is_ckpt_expert_weight(t.name.c_str()));
+                    if (t.bytes > 0) {
+                        if (is_ng) add_sat(ple_ngram_w, (uint64_t)t.bytes);
+                        if (!is_offcard_weight(t.name.c_str()))
+                            classify_and_add(t.name.c_str(), (uint64_t)t.bytes,
+                                             is_ckpt_expert_weight(t.name.c_str()));
+                    }
                 }
             }
             if (have_w && (static_sharded_w > 0 || expert_sharded_w > 0 ||
-                           vision_unsharded_w > 0 || embed_sharded_w > 0)) {
+                           vision_unsharded_w > 0 || embed_sharded_w > 0 || ple_ngram_w > 0)) {
                 const uint64_t tp_u = (uint64_t)std::max(1, actx.tp);
                 /* Encoder towers are NOT sharded across TP ranks (resolve_table_placement). */
                 uint64_t static_per_card = static_sharded_w / tp_u;
@@ -2735,6 +2750,7 @@ int Engine::declare() {
                 actx.vision_tower_bytes_per_card  = media_disabled ? 0 : clamp_i64(vision_unsharded_w);
                 actx.static_weights_include_vision = !tower_in_ram;
                 actx.embed_bytes_per_card         = clamp_i64(embed_sharded_w / tp_u);
+                actx.ple_ngram_bytes              = clamp_i64(ple_ngram_w);
             }
         }
 
@@ -6029,10 +6045,17 @@ int Engine::start() {
     /* Overlap ~220 ms offline KB snapshot indexing with vocab/plugin/GPU weight loading for BOTH
      * explicit (`omni_5`, `omni_4_nolua`) and `--omni-tools auto` when the model profile defaults
      * to an active mode (e.g. Qwen4-35B-A3B -> `omni_5`). */
+    const char* cvec_cap_env = std::getenv("RADIANCE_CVEC_CAPTURE_FILE");
+    const bool cvec_capture_preload = (cvec_cap_env && cvec_cap_env[0] != '\0');
     if (!cfg_.omni_no_kb && !omni_kb_load_fut_.valid() &&
         !cfg_.kld() && !cfg_.calib() && !cfg_.diagnose_mode() && !cfg_.autodiagnose_mode() &&
-        !cfg_.debug_graph) {
+        !cfg_.debug_graph && !cvec_capture_preload) {
         std::string preload_mode = cfg_.omni_tools_mode;
+        if (preload_mode == "off" && cfg_.omni_defaults &&
+            cfg_.given.find("--omni-tools") == cfg_.given.end() &&
+            !cfg_.deterministic) {
+            preload_mode = "auto";
+        }
         if (preload_mode == "auto") {
             if (const rad::omni::ModelDefaultProfile* prof = rad::omni::match_model_profile(
                     meta_.arch_id ? meta_.arch_id : "", meta_.name ? meta_.name : "",

@@ -1428,8 +1428,9 @@ int Engine::run_server() {
 
 #ifdef RAD_OMNI_ONLY
     /* OMNI-ONLY — DO NOT UPSTREAM: Native C++ in-runtime `omni_5` tool loop runtime.
-     * Bare `radiance <model>` defaults strictly to `off`. `--omni-tools auto` resolves per-model
-     * via `ModelDefaultProfile::omni_tools_default` (`qwen4-35b-a3b -> omni_5`). */
+     * With `--omni-defaults` active (default), resolve_auto_defaults() sets `--omni-tools auto`
+     * which resolves per-model via `ModelDefaultProfile::omni_tools_default` (`qwen4-35b-a3b -> omni_5`,
+     * other profiles -> `off`). `--omni-tools off` or `--no-omni-defaults` cleanly opts out. */
     if (!embedding_ && !gen_) {
         server::OmniToolsConfig otc;
         (void)server::parse_omni_tools_mode(cfg_.omni_tools_mode, &otc.mode);

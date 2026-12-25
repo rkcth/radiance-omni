@@ -3329,44 +3329,88 @@ void resolve_kernel_and_hw_defaults(const ModelDefaultProfile* profile,
         out->entries.push_back(std::move(e));
     }
 
-    /* 15. Native C++ In-Runtime `omni_5` Tool Loop (--omni-tools off|auto|omni_5|omni_4_nolua) */
-    {
-        const bool user_given = has_user_flag(cfg, "--omni-tools");
-        ResolvedDefault e;
-        e.key          = "omni-tools";
-        e.base_value   = "off";
-        e.opt_out_hint = "--omni-tools off";
+    /* 15. Native C++ In-Runtime `omni_5` Tool Loop (--omni-tools off|auto|omni_5|omni_4_nolua)
+     *     Recorded in resolve_omni_tools_policy() below so cfg->omni_tools_mode defaults to
+     *     "auto" whenever --omni-defaults is active (activating omni_5 out-of-the-box on verified
+     *     tool profiles like qwen4-35b-a3b while other profiles stay off and --omni-tools off /
+     *     --no-omni-defaults cleanly opt out). */
+}
 
-        if (cfg.omni_tools_mode == "auto") {
-            const ModelDefaultProfile* prof = profile
-                ? profile
-                : match_model_profile(ctx.model_arch, ctx.model_name, ctx.model_gqa);
-            const std::string resolved_mode =
-                (prof && !prof->omni_tools_default.empty()) ? prof->omni_tools_default : "off";
-            e.value             = resolved_mode;
-            e.source            = (resolved_mode != "off") ? DefaultSource::AutoModel : DefaultSource::UserOverride;
-            e.reason            = (resolved_mode != "off")
-                                      ? ("--omni-tools auto resolved via profile '" + prof->profile_id + "'")
-                                      : "--omni-tools auto resolved to off for this model profile";
-            e.changed_from_base = (resolved_mode != "off");
-        } else if (cfg.omni_tools_mode != "off") {
-            e.value             = cfg.omni_tools_mode;
-            e.source            = DefaultSource::UserOverride;
-            e.reason            = "explicit native C++ in-runtime omni_* tool loop enabled on main server port";
-            e.changed_from_base = true;
-        } else if (user_given) {
-            e.value             = "off";
-            e.source            = DefaultSource::OptOut;
-            e.reason            = "explicitly disabled (--omni-tools off)";
-            e.changed_from_base = false;
+void resolve_omni_tools_policy(const ModelDefaultProfile* profile,
+                               const AutoPolicyContext& ctx,
+                               bool master_disabled,
+                               bool cvec_capture,
+                               Config* cfg,
+                               ResolvedDefaults* out) {
+    const bool user_given = has_user_flag(*cfg, "--omni-tools");
+    const bool mode_blocks =
+        cfg->deterministic || cfg->kld() || cfg->calib() || cvec_capture;
+    const ModelDefaultProfile* prof = profile
+        ? profile
+        : match_model_profile(ctx.model_arch, ctx.model_name, ctx.model_gqa);
+    const std::string prof_default =
+        (prof && !prof->omni_tools_default.empty()) ? prof->omni_tools_default : "off";
+
+    /* Ensure idempotent double-resolve when toggling master_disabled / mode_blocks. */
+    if (!user_given) {
+        if (!master_disabled && !mode_blocks) {
+            cfg->omni_tools_mode = "auto";
+            cfg->given["--omni-tools"] = "omni-auto";
         } else {
-            e.value             = "off";
-            e.source            = DefaultSource::BaseDefault;
-            e.reason            = "off by default on bare radiance (pass --omni-tools omni_5 or --omni-tools auto)";
-            e.changed_from_base = false;
+            cfg->omni_tools_mode = "off";
+            if (cfg->given.count("--omni-tools") &&
+                cfg->given.at("--omni-tools").rfind("omni-auto", 0) == 0) {
+                cfg->given.erase("--omni-tools");
+            }
         }
-        out->entries.push_back(std::move(e));
     }
+
+    ResolvedDefault e;
+    e.key          = "omni-tools";
+    e.base_value   = "off";
+    e.opt_out_hint = "--omni-tools off";
+
+    if (cfg->omni_tools_mode == "auto") {
+        e.value = prof_default;
+        if (user_given) {
+            if (!master_disabled && !mode_blocks && prof_default != "off") {
+                e.source = DefaultSource::LegacyOptinIgnored;
+                e.reason = "--omni-tools auto matches Omni default for profile '" + prof->profile_id + "'";
+            } else {
+                e.source = (prof_default != "off") ? DefaultSource::AutoModel : DefaultSource::UserOverride;
+                e.reason = (prof_default != "off")
+                               ? ("--omni-tools auto resolved via profile '" + prof->profile_id + "'")
+                               : "--omni-tools auto resolved to off for this model profile";
+            }
+        } else {
+            e.source = (prof_default != "off") ? DefaultSource::AutoModel : DefaultSource::BaseDefault;
+            e.reason = (prof_default != "off")
+                           ? ("--omni-tools auto (Omni default) resolved via profile '" + prof->profile_id + "'")
+                           : "--omni-tools auto (Omni default) resolved to off for this model profile";
+        }
+        e.changed_from_base = (prof_default != "off");
+    } else if (cfg->omni_tools_mode != "off") {
+        e.value             = cfg->omni_tools_mode;
+        e.source            = DefaultSource::UserOverride;
+        e.reason            = "explicit native C++ in-runtime omni_* tool loop enabled on main server port";
+        e.changed_from_base = true;
+    } else if (user_given) {
+        e.value             = "off";
+        e.source            = DefaultSource::OptOut;
+        e.reason            = "explicitly disabled (--omni-tools off)";
+        e.changed_from_base = false;
+    } else if (master_disabled) {
+        e.value             = "off";
+        e.source            = DefaultSource::OptOut;
+        e.reason            = "disabled via --no-omni-defaults";
+        e.changed_from_base = false;
+    } else {
+        e.value             = "off";
+        e.source            = DefaultSource::BaseDefault;
+        e.reason            = "disabled in deterministic/KLD/calib/capture mode";
+        e.changed_from_base = false;
+    }
+    out->entries.push_back(std::move(e));
 }
 
 /* ---- Strict No-Lossy-Defaults & Trade-Off Guardrails (Bucket D — NEVER Auto-Enabled!) ----
@@ -3665,13 +3709,20 @@ void resolve_kv_prefix_defaults(const AutoPolicyContext& ctx,
     const bool host_pool_is_omni =
         cfg->given.count("--host-pool-mib") &&
         cfg->given.at("--host-pool-mib").rfind("omni-auto", 0) == 0;
+    const int64_t ple_ram_pin =
+        (ctx.model_arch == "qwen4exp" &&
+         cfg->ngram_placement != TablePlacement::Disk &&
+         cfg->ngram_placement != TablePlacement::Vram)
+            ? ((ctx.ple_ngram_bytes > 0) ? ctx.ple_ngram_bytes : kPleNgramDefaultBytes)
+            : 0;
     const __int128 extra_pins =
         ((cfg->embedding_placement == TablePlacement::Ram && ctx.embed_bytes_per_card > 0)
              ? (__int128)ctx.embed_bytes_per_card * tp_eff : (__int128)0) +
         ((cfg->tower_placement == TablePlacement::Ram && ctx.vision_tower_bytes_per_card > 0)
              ? (__int128)ctx.vision_tower_bytes_per_card * tp_eff : (__int128)0) +
         ((host_pool_is_omni && cfg->host_pool_mib > 0)
-             ? ((__int128)cfg->host_pool_mib << 20) * tp_eff : (__int128)0);
+             ? ((__int128)cfg->host_pool_mib << 20) * tp_eff : (__int128)0) +
+        (__int128)ple_ram_pin;
     const int64_t usable_ram =
         (raw_usable_ram > 0 && (__int128)raw_usable_ram > extra_pins)
             ? (int64_t)((__int128)raw_usable_ram - extra_pins)
@@ -3917,15 +3968,17 @@ void resolve_kv_prefix_defaults(const AutoPolicyContext& ctx,
     }
 }
 
-/* ---- Wave-3 Rule: Lossless BF16 PLE N-Gram Table Disk Placement (qwen4exp) ----
+/* ---- Wave-3 Rule: RAM-Aware PLE N-Gram Table Placement (qwen4exp) ----
  * OMNI-ONLY — DO NOT UPSTREAM (Omni-Only: true (do not upstream))
- * Quantizing the Qwen4 PLE n-gram table degrades quality, so we keep lossless BF16 PLE.
- * Pinning the 40-47.7 GiB PLE table in host RAM adds ~90s cold-start load time and burns
- * 40-48 GiB System RAM with near-zero speed benefit on NVMe SSDs (only helpful on slow HDDs).
- * Defaulting qwen4exp to TablePlacement::Disk uses 0 B GPU VRAM, 0 B pinned host RAM, boots
- * in seconds, and preserves lossless BF16 PLE across all hardware tiers (16 GB, 32 GB, 2x32 GB,
- * co-resident, and 64-96 GB+). Users on slow HDDs/SATA SSDs or wanting VRAM residency can
- * explicitly pass --ngram-placement ram / vram / auto (or --no-omni-defaults). */
+ * Forcing --ngram-placement disk unconditionally on 64 GB+ RAM hosts costs -24.2% prefill
+ * throughput (12,059 -> 9,138 tok/s on 8K-64K BetterBench prefill) due to random NVMe reads.
+ * Compare usable host RAM (after embeddings, vision towers, and omni-auto host_pool_mib) against
+ * ple_ngram_bytes + 24 GiB headroom (conservative 40 GiB default when ple_ngram_bytes is unprobed):
+ *   - usable_ram >= ple_bytes + 24 GiB (e.g. 19.1 GiB FP8 PLE on 64 GB+ RAM, or 38.1 GiB BF16
+ *     PLE on 96 GB+ RAM): keep TablePlacement::Auto (RAM placement -> full 12,000+ tok/s prefill).
+ *   - usable_ram <  ple_bytes + 24 GiB (tight RAM: 32-48 GB hosts, or 38 GiB BF16 PLE on 64 GB):
+ *     set TablePlacement::Disk (0 B VRAM, 0 B pinned RAM, zero OOM/swap).
+ * Explicit --ngram-placement disk|ram|vram|auto always wins. */
 void resolve_ngram_placement(const AutoPolicyContext& ctx,
                              bool master_disabled,
                              Config* cfg,
@@ -3944,17 +3997,59 @@ void resolve_ngram_placement(const AutoPolicyContext& ctx,
         return "auto";
     };
 
+    const int64_t raw_usable_ram = effective_host_ram_bytes(ctx);
+    const int64_t tp_eff = std::max<int64_t>(1, ctx.tp);
+    const bool host_pool_is_omni =
+        cfg->given.count("--host-pool-mib") &&
+        cfg->given.at("--host-pool-mib").rfind("omni-auto", 0) == 0;
+    const __int128 extra_pins =
+        ((cfg->embedding_placement == TablePlacement::Ram && ctx.embed_bytes_per_card > 0)
+             ? (__int128)ctx.embed_bytes_per_card * tp_eff : (__int128)0) +
+        ((cfg->tower_placement == TablePlacement::Ram && ctx.vision_tower_bytes_per_card > 0)
+             ? (__int128)ctx.vision_tower_bytes_per_card * tp_eff : (__int128)0) +
+        ((host_pool_is_omni && cfg->host_pool_mib > 0)
+             ? ((__int128)cfg->host_pool_mib << 20) * tp_eff : (__int128)0);
+    const int64_t usable_ram =
+        (raw_usable_ram > 0 && (__int128)raw_usable_ram > extra_pins)
+            ? (int64_t)((__int128)raw_usable_ram - extra_pins)
+            : 0;
+    const int64_t ple_bytes =
+        (ctx.ple_ngram_bytes > 0) ? ctx.ple_ngram_bytes : kPleNgramDefaultBytes;
+    const bool enough_ram_for_ple =
+        (usable_ram > 0 &&
+         ple_bytes <= INT64_MAX - kPleNgramRamHeadroomBytes &&
+         usable_ram >= ple_bytes + kPleNgramRamHeadroomBytes);
+    const bool want_disk = !master_disabled && eligible && !enough_ram_for_ple;
+
+    /* Ensure idempotent double-resolve when RAM/master_disabled changes. */
+    if (!user_set) {
+        if (want_disk) {
+            cfg->ngram_placement = TablePlacement::Disk;
+            cfg->given["--ngram-placement"] = "omni-auto (ple-disk)";
+        } else if (cfg->given.count("--ngram-placement") &&
+                   cfg->given.at("--ngram-placement").rfind("omni-auto", 0) == 0) {
+            cfg->ngram_placement = TablePlacement::Auto;
+            cfg->given.erase("--ngram-placement");
+        }
+    }
+
+    auto fmt_gib = [](int64_t b) -> std::string {
+        char buf[32];
+        std::snprintf(buf, sizeof buf, "%.1f GiB", (double)b / (double)(1ll << 30));
+        return std::string(buf);
+    };
+
     ResolvedDefault e;
     e.key          = "ngram-placement";
     e.base_value   = "auto";
-    e.opt_out_hint = "--ngram-placement auto";
+    e.opt_out_hint = want_disk ? "--ngram-placement auto" : "--ngram-placement disk";
     if (user_set) {
         e.value = name_of(cfg->ngram_placement);
-        if (!master_disabled && eligible &&
+        if (want_disk &&
             cfg->ngram_placement == TablePlacement::Disk && cfg->ngram_disk_dir.empty()) {
             e.source = DefaultSource::LegacyOptinIgnored;
-            e.reason = "matches qwen4exp lossless BF16 PLE disk default (0 B VRAM, 0 B pinned RAM, instant boot)";
-        } else if (!master_disabled && eligible && cfg->ngram_placement == TablePlacement::Auto) {
+            e.reason = "matches qwen4exp tight-RAM PLE disk default (0 B VRAM, 0 B pinned RAM)";
+        } else if (want_disk && cfg->ngram_placement == TablePlacement::Auto) {
             e.source = DefaultSource::OptOut;
             e.reason = "explicitly reverted to stock --ngram-placement auto";
         } else {
@@ -3962,13 +4057,21 @@ void resolve_ngram_placement(const AutoPolicyContext& ctx,
             e.reason = "explicit user --ngram-placement";
         }
         e.changed_from_base = (cfg->ngram_placement != TablePlacement::Auto);
-    } else if (!master_disabled && eligible) {
-        cfg->ngram_placement = TablePlacement::Disk;
-        cfg->given["--ngram-placement"] = "omni-auto (ple-disk)";
+    } else if (want_disk) {
         e.value             = "disk";
         e.source            = DefaultSource::AutoModel;
-        e.reason            = "keeps lossless BF16 PLE n-gram table on disk (0 B VRAM, 0 B pinned RAM, instant boot; pass --ngram-placement ram on slow HDDs)";
+        e.reason            = (raw_usable_ram <= 0)
+            ? ("unknown host RAM (need >= " + fmt_gib(ple_bytes) +
+               " PLE + 24.0 GiB headroom) -> keeps PLE n-gram table on disk (0 B VRAM, 0 B pinned RAM; pass --ngram-placement auto|ram to override)")
+            : ("tight host RAM (" + fmt_gib(usable_ram) + " usable < " +
+               fmt_gib(ple_bytes) + " PLE + 24.0 GiB headroom) -> keeps PLE n-gram table on disk (0 B VRAM, 0 B pinned RAM; pass --ngram-placement auto|ram to override)");
         e.changed_from_base = true;
+    } else if (!master_disabled && eligible) {
+        e.value             = "auto";
+        e.source            = DefaultSource::AutoHw;
+        e.reason            = "ample host RAM (" + fmt_gib(usable_ram) + " usable >= " +
+                              fmt_gib(ple_bytes) + " PLE + 24.0 GiB headroom) -> keeps RAM placement for full prefill speed (pass --ngram-placement disk for 0 B RAM)";
+        e.changed_from_base = false;
     } else {
         e.value             = name_of(cfg->ngram_placement);
         e.source            = master_disabled ? DefaultSource::OptOut : DefaultSource::BaseDefault;
@@ -4063,10 +4166,11 @@ void resolve_auto_defaults(const AutoPolicyContext& ctx,
                           cfg, out);
     resolve_qwen4_serial_mtp(profile, out->ctx, out->master_disabled, cvec_capture, cfg, out);
     resolve_qwen4_dflash2(profile, out->ctx, out->master_disabled, cvec_capture, cfg, out);
-    resolve_kv_prefix_defaults(out->ctx, out->master_disabled, cvec_capture, cfg, out);
     resolve_ngram_placement(out->ctx, out->master_disabled, cfg, out);
+    resolve_kv_prefix_defaults(out->ctx, out->master_disabled, cvec_capture, cfg, out);
     resolve_model_sampling(profile, out->ctx, out->master_disabled, *cfg, out);
     resolve_kernel_and_hw_defaults(profile, out->ctx, *cfg, cvec_capture, env_fn, out);
+    resolve_omni_tools_policy(profile, out->ctx, out->master_disabled, cvec_capture, cfg, out);
     resolve_lossy_and_optin_guardrails(out->ctx, *cfg, env_fn, out);
 
     out->model_profile.kv_cache_dtype = cfg->kv_cache_dtype.empty() ? "bf16" : cfg->kv_cache_dtype;

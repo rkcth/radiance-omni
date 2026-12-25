@@ -789,7 +789,7 @@ static const Flag g_flags[] = {
     { "--hats-tools-neutral",  "MODE", "off (default) | on | auto -- strictly opt-in: neutralize HATS task steering\n"
     "                                    on requests with non-empty client tools unless a named control_vector\n"
     "                                    is given (OMNI-ONLY; default/auto is off; preserves auto_refusal)" },
-    { "--omni-tools",          "MODE", "off (default) | auto | omni_5 | omni_4_nolua -- native C++ in-runtime\n"
+    { "--omni-tools",          "MODE", "auto (default with --omni-defaults) | off | omni_5 | omni_4_nolua -- native C++ in-runtime\n"
     "                                    offline omni_* tool loop (OMNI-ONLY; aliases: on, omni_5_scoped_v3)" },
     { "--omni-kb-path",        "DIR",  "override offline coproc_kb/ directory for --omni-tools (OMNI-ONLY)" },
     { "--omni-skillpacks-dir", "DIR",  "override offline skillpacks/ directory for --omni-tools (OMNI-ONLY)" },

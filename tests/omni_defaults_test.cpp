@@ -2021,10 +2021,11 @@ TEST(wave3_kv_prefix_cache_and_hw_ngram_auto_defaults) {
     EnvGuard eg("RADIANCE_OMNI_DEFAULTS");
     eg.unset();
     const auto empty_env = map_env({});
-    /* 1. Multi-turn KV prefix-cache defaults activate cleanly on >= 48 GiB host RAM + DFlash2 */
+    /* 1. Multi-turn KV prefix-cache defaults activate cleanly on ample host RAM + DFlash2
+     *    (96 GiB host leaves 96 - 40 = 56 GiB >= 48 GiB even with RAM-resident qwen4exp PLE -> 4096 MiB) */
     {
         omni::AutoPolicyContext ctx = make_qwen4_df2_ctx();
-        ctx.host_mem_avail_bytes = 64ll << 30;
+        ctx.host_mem_avail_bytes = 96ll << 30;
         Config c;
         REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
         omni::ResolvedDefaults rd;
@@ -2057,9 +2058,23 @@ TEST(wave3_kv_prefix_cache_and_hw_ngram_auto_defaults) {
         CHECK_EQ(rd.find("prefix-cache-mib")->source, omni::DefaultSource::AutoHw);
     }
 
-    /* 2. Hardware-aware solo prefix-cache-mib tiering: 48G -> 4096, 24G -> 2048, 16G -> 1024, 10G -> 512, 8G -> 0 */
+    /* 2. Hardware-aware solo prefix-cache-mib tiering: 48G -> 4096, 24G -> 2048, 16G -> 1024, 12G -> 512, 8G -> 0 */
     for (const auto& [ram_gib, want_mib] : std::vector<std::pair<int64_t, int64_t>>{
              { 64, 4096 }, { 48, 4096 }, { 32, 2048 }, { 24, 2048 }, { 16, 1024 }, { 12, 512 }, { 8, 0 } }) {
+        omni::AutoPolicyContext ctx = make_qwen4_df2_ctx();
+        ctx.model_arch = "qwen35"; /* pure host-RAM tier table without qwen4exp PLE RAM pin */
+        ctx.host_mem_avail_bytes = ram_gib << 30;
+        ctx.host_mem_usable_bytes = ram_gib << 30;
+        Config c;
+        REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(ctx, &c, &rd, empty_env);
+        CHECK_EQ(c.prefix_cache_mib, want_mib);
+    }
+    /* On qwen4exp with unprobed PLE (40 GiB fallback), 64 GiB RAM keeps PLE in RAM and deducts
+     * 40 GiB -> 24 GiB usable -> 2048 MiB prefix cache; 96 GiB RAM -> 56 GiB usable -> 4096 MiB. */
+    for (const auto& [ram_gib, want_mib] : std::vector<std::pair<int64_t, int64_t>>{
+             { 96, 4096 }, { 64, 2048 }, { 48, 4096 } }) {
         omni::AutoPolicyContext ctx = make_qwen4_df2_ctx();
         ctx.host_mem_avail_bytes = ram_gib << 30;
         ctx.host_mem_usable_bytes = ram_gib << 30;
@@ -2113,13 +2128,18 @@ TEST(wave3_kv_prefix_cache_and_hw_ngram_auto_defaults) {
         CHECK_EQ(c.prefix_cache_mib, 0);
     }
 
-    /* 5. Qwen4 lossless BF16 PLE auto ngram-placement: disk across all hardware tiers */
+    /* 5. Qwen4 RAM-aware PLE auto ngram-placement:
+     *    - Tight host RAM (< ple_ngram_bytes + 24 GiB headroom; conservative 40 GiB fallback when
+     *      ple_ngram_bytes == 0): sets TablePlacement::Disk (0 B VRAM, 0 B pinned RAM).
+     *    - Ample host RAM (>= ple_ngram_bytes + 24 GiB headroom, e.g. 19.1 GiB FP8 PLE on 64 GB
+     *      RAM or 38.1 GiB BF16 PLE on 96 GB+ RAM): keeps TablePlacement::Auto (RAM placement for
+     *      full 12,000+ tok/s prefill!). */
     {
         omni::AutoPolicyContext ctx = make_qwen4_df2_ctx();
         ctx.tp = 1;
         ctx.n_cards = 1;
         ctx.min_card_vram_bytes = 32ll << 30;
-        ctx.host_mem_avail_bytes = 64ll << 30;
+        ctx.host_mem_avail_bytes = 48ll << 30; /* 48 GiB < 40 GiB default PLE + 24 GiB headroom -> disk */
 
         Config c;
         REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
@@ -2132,6 +2152,106 @@ TEST(wave3_kv_prefix_cache_and_hw_ngram_auto_defaults) {
         CHECK_EQ(rd.find("ngram-placement")->value, std::string("disk"));
         CHECK_EQ(rd.find("ngram-placement")->source, omni::DefaultSource::AutoModel);
         CHECK_EQ(rd.find("ngram-placement")->opt_out_hint, std::string("--ngram-placement auto"));
+
+        /* Ample RAM branch (a): 19.1 GiB FP8 PLE on 64 GB host (~56 GiB usable >= 43.1 GiB) -> Auto (RAM) */
+        {
+            omni::AutoPolicyContext ctx_fp8 = ctx;
+            ctx_fp8.host_mem_avail_bytes  = 60ll << 30;
+            ctx_fp8.host_mem_usable_bytes = 56ll << 30;
+            ctx_fp8.ple_ngram_bytes       = (int64_t)(19.1 * (double)(1ll << 30));
+            Config c_fp8;
+            REQUIRE_EQ(parse_cli({}, &c_fp8), RAD_OK);
+            omni::ResolvedDefaults rd_fp8;
+            omni::resolve_auto_defaults(ctx_fp8, &c_fp8, &rd_fp8, empty_env);
+            CHECK(c_fp8.ngram_placement == TablePlacement::Auto);
+            CHECK_EQ(c_fp8.given.count("--ngram-placement"), (size_t)0);
+            REQUIRE(rd_fp8.find("ngram-placement") != nullptr);
+            CHECK_EQ(rd_fp8.find("ngram-placement")->value, std::string("auto"));
+            CHECK_EQ(rd_fp8.find("ngram-placement")->source, omni::DefaultSource::AutoHw);
+            CHECK(!rd_fp8.find("ngram-placement")->changed_from_base);
+            CHECK_EQ(rd_fp8.find("ngram-placement")->opt_out_hint, std::string("--ngram-placement disk"));
+
+            /* Explicit --ngram-placement disk ALWAYS wins even on generous RAM hosts, AND frees
+             * the 19.1 GiB PLE RAM pin so prefix_cache_mib can scale higher than RAM-resident PLE! */
+            Config c_fp8_d;
+            REQUIRE_EQ(parse_cli({ "--ngram-placement", "disk" }, &c_fp8_d), RAD_OK);
+            omni::ResolvedDefaults rd_fp8_d;
+            omni::resolve_auto_defaults(ctx_fp8, &c_fp8_d, &rd_fp8_d, empty_env);
+            CHECK(c_fp8_d.ngram_placement == TablePlacement::Disk);
+            CHECK_EQ(rd_fp8_d.find("ngram-placement")->source, omni::DefaultSource::UserOverride);
+            CHECK(c_fp8.prefix_cache_mib <= c_fp8_d.prefix_cache_mib);
+
+            /* Unprobed PLE (ple_ngram_bytes == 0) on a 72 GiB host (>= 40 + 24 GiB) keeps Auto
+             * (RAM) and MUST deduct the conservative 40 GiB PLE fallback from prefix_cache_mib
+             * so prefix cache never overcommits host RAM, AND double-resolve is idempotent! */
+            omni::AutoPolicyContext ctx_unprobed = ctx;
+            ctx_unprobed.host_mem_avail_bytes  = 80ll << 30;
+            ctx_unprobed.host_mem_usable_bytes = 72ll << 30;
+            ctx_unprobed.ple_ngram_bytes       = 0;
+            Config c_up_ram, c_up_disk;
+            REQUIRE_EQ(parse_cli({}, &c_up_ram), RAD_OK);
+            REQUIRE_EQ(parse_cli({ "--ngram-placement", "disk" }, &c_up_disk), RAD_OK);
+            omni::ResolvedDefaults rd_up_ram, rd_up_ram2, rd_up_disk;
+            omni::resolve_auto_defaults(ctx_unprobed, &c_up_ram, &rd_up_ram, empty_env);
+            omni::resolve_auto_defaults(ctx_unprobed, &c_up_disk, &rd_up_disk, empty_env);
+            CHECK(c_up_ram.ngram_placement == TablePlacement::Auto);
+            CHECK(c_up_disk.ngram_placement == TablePlacement::Disk);
+            /* 72 GiB - 40 GiB = 32 GiB usable (RAM PLE) vs 72 GiB usable (Disk PLE) -> strictly smaller prefix cache! */
+            CHECK(c_up_ram.prefix_cache_mib < c_up_disk.prefix_cache_mib);
+            /* Double-resolve idempotency on RAM branch + tight-RAM Disk -> ample-RAM Auto rollback! */
+            const int64_t pfx_first = c_up_ram.prefix_cache_mib;
+            omni::resolve_auto_defaults(ctx_unprobed, &c_up_ram, &rd_up_ram2, empty_env);
+            CHECK(c_up_ram.ngram_placement == TablePlacement::Auto);
+            CHECK_EQ(c_up_ram.prefix_cache_mib, pfx_first);
+            CHECK_EQ(rd_up_ram.entries.size(), rd_up_ram2.entries.size());
+
+            Config c_toggle;
+            REQUIRE_EQ(parse_cli({}, &c_toggle), RAD_OK);
+            omni::ResolvedDefaults rd_t1, rd_t2, rd_t3;
+            omni::resolve_auto_defaults(ctx, &c_toggle, &rd_t1, empty_env);
+            CHECK(c_toggle.ngram_placement == TablePlacement::Disk);
+            CHECK_EQ(c_toggle.given.count("--ngram-placement"), (size_t)1);
+            omni::resolve_auto_defaults(ctx, &c_toggle, &rd_t2, empty_env);
+            CHECK(c_toggle.ngram_placement == TablePlacement::Disk);
+            omni::resolve_auto_defaults(ctx_unprobed, &c_toggle, &rd_t3, empty_env);
+            CHECK(c_toggle.ngram_placement == TablePlacement::Auto);
+            CHECK_EQ(c_toggle.given.count("--ngram-placement"), (size_t)0);
+        }
+
+        /* Ample RAM branch (b): 38.1 GiB BF16 PLE on 96 GB host (~88 GiB usable >= 62.1 GiB) -> Auto (RAM),
+         * while on 64 GB host (~58 GiB usable < 62.1 GiB) -> Disk! */
+        {
+            omni::AutoPolicyContext ctx_bf16 = ctx;
+            ctx_bf16.ple_ngram_bytes       = (int64_t)(38.1 * (double)(1ll << 30));
+            ctx_bf16.host_mem_usable_bytes = 88ll << 30;
+            Config c_hi;
+            REQUIRE_EQ(parse_cli({}, &c_hi), RAD_OK);
+            omni::ResolvedDefaults rd_hi;
+            omni::resolve_auto_defaults(ctx_bf16, &c_hi, &rd_hi, empty_env);
+            CHECK(c_hi.ngram_placement == TablePlacement::Auto);
+            CHECK_EQ(rd_hi.find("ngram-placement")->source, omni::DefaultSource::AutoHw);
+
+            ctx_bf16.host_mem_usable_bytes = 58ll << 30; /* 58 < 38.1 + 24 = 62.1 GiB -> Disk */
+            Config c_lo;
+            REQUIRE_EQ(parse_cli({}, &c_lo), RAD_OK);
+            omni::ResolvedDefaults rd_lo;
+            omni::resolve_auto_defaults(ctx_bf16, &c_lo, &rd_lo, empty_env);
+            CHECK(c_lo.ngram_placement == TablePlacement::Disk);
+            CHECK_EQ(rd_lo.find("ngram-placement")->source, omni::DefaultSource::AutoModel);
+        }
+
+        /* Tight RAM branch with FP8 PLE: 32 GB host (~28 GiB usable < 19.1 + 24 = 43.1 GiB) -> Disk! */
+        {
+            omni::AutoPolicyContext ctx_32g = ctx;
+            ctx_32g.host_mem_usable_bytes = 28ll << 30;
+            ctx_32g.ple_ngram_bytes       = (int64_t)(19.1 * (double)(1ll << 30));
+            Config c_32g;
+            REQUIRE_EQ(parse_cli({}, &c_32g), RAD_OK);
+            omni::ResolvedDefaults rd_32g;
+            omni::resolve_auto_defaults(ctx_32g, &c_32g, &rd_32g, empty_env);
+            CHECK(c_32g.ngram_placement == TablePlacement::Disk);
+            CHECK_EQ(rd_32g.find("ngram-placement")->source, omni::DefaultSource::AutoModel);
+        }
 
         /* Explicit --ngram-placement disk -> LegacyOptinIgnored (user provenance preserved, not omni-auto) */
         Config c_disk;
@@ -3174,7 +3294,8 @@ TEST(v310_vram_tiered_i6r_i4r_and_16gb_arena_guard) {
     const auto empty_env = map_env({});
 
     auto make_qwen38_27b_ctx = [](int64_t card_vram, int64_t free_vram, int tp,
-                                  int64_t static_w, bool i6r_ok, bool i4r_ok, bool i8_ok) {
+                                  int64_t static_w, bool i6r_ok, bool i4r_ok, bool i8_ok,
+                                  int i64r_ok = -1) {
         omni::AutoPolicyContext ctx;
         ctx.gpu_arch                     = i6r_ok ? "gfx1201" : "sm_120";
         ctx.device_backend               = i6r_ok ? "aql" : "cuda";
@@ -3189,40 +3310,41 @@ TEST(v310_vram_tiered_i6r_i4r_and_16gb_arena_guard) {
         ctx.static_weight_bytes_per_card = static_w;
         ctx.has_kv_i8_ops                = i8_ok;
         ctx.has_kv_i6r_ops               = i6r_ok;
+        ctx.has_kv_i64r_ops              = (i64r_ok < 0) ? i6r_ok : (i64r_ok != 0);
         ctx.has_kv_i4r_ops               = i4r_ok;
         ctx.container_kind               = "omni";
         return ctx;
     };
 
     /* 1. Qwen3.8-27B on 32 GB RDNA4 (plenty of post-weight headroom: 30 - 13 = 17 GiB >= 6 GiB):
-     *    promotes VerifiedI6r ("i6r") and keeps max_tok = 2048. */
+     *    promotes VerifiedI6_4r ("i6-4r") and keeps max_tok = 2048. */
     {
-        const auto ctx = make_qwen38_27b_ctx(32LL << 30, 30LL << 30, 1, 13LL << 30, true, true, true);
+        const auto ctx = make_qwen38_27b_ctx(32LL << 30, 30LL << 30, 1, 13LL << 30, true, true, true, true);
         Config c;
         REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
         omni::ResolvedDefaults rd;
         omni::resolve_auto_defaults(ctx, &c, &rd, empty_env);
-        CHECK_EQ(c.kv_cache_dtype, std::string("i6r"));
+        CHECK_EQ(c.kv_cache_dtype, std::string("i6-4r"));
         CHECK_EQ(c.max_tok, 2048);
         CHECK_EQ(rd.model_profile.profile_id, std::string("qwen3.8-27b"));
-        CHECK_EQ(rd.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI6r);
-        CHECK_EQ(rd.model_profile.kv_cache_dtype, std::string("i6r"));
+        CHECK_EQ(rd.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI6_4r);
+        CHECK_EQ(rd.model_profile.kv_cache_dtype, std::string("i6-4r"));
         CHECK_NEAR(rd.model_profile.effective_sampling.temp, 0.6f, 1e-6);
         CHECK_NEAR(rd.model_profile.effective_sampling.top_p, 0.95f, 1e-6);
         CHECK_EQ(rd.model_profile.effective_sampling.top_k, 20);
         REQUIRE(rd.find("kv-cache-dtype") != nullptr);
-        CHECK_EQ(rd.find("kv-cache-dtype")->value, std::string("i6r"));
+        CHECK_EQ(rd.find("kv-cache-dtype")->value, std::string("i6-4r"));
         CHECK_EQ(rd.find("kv-cache-dtype")->source, omni::DefaultSource::AutoModel);
         CHECK(rd.find("max-num-batched-tokens") == nullptr);
         const std::string blk = rd.format_startup_block();
-        CHECK(blk.find("profile  : qwen3.8-27b (kv=i6r [verified-i6r]") != std::string::npos);
+        CHECK(blk.find("profile  : qwen3.8-27b (kv=i6-4r [verified-i6-4r]") != std::string::npos);
         CHECK(!omni::evaluate_kv_vram_advisory(c, 8192, 131072, &rd));
     }
 
     /* 2. Qwen3.8-27B on 16 GB card (e.g. --gpu-memory-mib 15360 -> 15 GiB <= 18 GiB, static=12 GiB >= 10 GiB):
      *    promotes tight-VRAM VerifiedI4rTight ("i4r") AND tight-static 16 GB guard caps max_tok = 256! */
     {
-        const auto ctx = make_qwen38_27b_ctx(16LL << 30, 15LL << 30, 1, 12LL << 30, true, true, true);
+        const auto ctx = make_qwen38_27b_ctx(16LL << 30, 15LL << 30, 1, 12LL << 30, true, true, true, true);
         Config c;
         REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
         omni::ResolvedDefaults rd;
@@ -3244,9 +3366,9 @@ TEST(v310_vram_tiered_i6r_i4r_and_16gb_arena_guard) {
 
     /* 3. Qwen3.8-27B on 32 GB tp=1 with heavy weights leaving < 6 GiB headroom (30 - 25 = 5 GiB):
      *    promotes tight-VRAM "i4r", while max_tok stays 2048 (> 18 GiB card).
-     *    On tp=2 with identical per-card numbers, stays "i6r" (32 GB tight rule is tp=1 only). */
+     *    On tp=2 with identical per-card numbers, stays "i6-4r" (32 GB tight rule is tp=1 only). */
     {
-        const auto ctx_tp1 = make_qwen38_27b_ctx(32LL << 30, 30LL << 30, 1, 25LL << 30, true, true, true);
+        const auto ctx_tp1 = make_qwen38_27b_ctx(32LL << 30, 30LL << 30, 1, 25LL << 30, true, true, true, true);
         Config c1;
         REQUIRE_EQ(parse_cli({}, &c1), RAD_OK);
         omni::ResolvedDefaults rd1;
@@ -3255,23 +3377,23 @@ TEST(v310_vram_tiered_i6r_i4r_and_16gb_arena_guard) {
         CHECK_EQ(rd1.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI4rTight);
         CHECK_EQ(c1.max_tok, 2048);
 
-        const auto ctx_tp2 = make_qwen38_27b_ctx(32LL << 30, 30LL << 30, 2, 25LL << 30, true, true, true);
+        const auto ctx_tp2 = make_qwen38_27b_ctx(32LL << 30, 30LL << 30, 2, 25LL << 30, true, true, true, true);
         Config c2;
         REQUIRE_EQ(parse_cli({}, &c2), RAD_OK);
         omni::ResolvedDefaults rd2;
         omni::resolve_auto_defaults(ctx_tp2, &c2, &rd2, empty_env);
-        CHECK_EQ(c2.kv_cache_dtype, std::string("i6r"));
-        CHECK_EQ(rd2.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI6r);
+        CHECK_EQ(c2.kv_cache_dtype, std::string("i6-4r"));
+        CHECK_EQ(rd2.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI6_4r);
         CHECK_EQ(c2.max_tok, 2048);
     }
 
     /* 4. Fallback ladders:
-     *    (a) 16 GB lacking i4r but having i6r -> falls back to "i6r" (still caps max_tok = 512)
-     *    (b) Blackwell libbw (lacks i4r & i6r, has i8) -> falls back to "i8" (16 GB still caps 512)
-     *    (c) Backend lacking i4r, i6r, AND i8 -> falls back cleanly to lossless "bf16"
+     *    (a) 16 GB lacking i4r & i6-4r but having i6r -> falls back to "i6r" (still caps max_tok = 256)
+     *    (b) Backend lacking i4r, i6-4r, & i6r, having i8 -> falls back to "i8" (16 GB still caps 256)
+     *    (c) Backend lacking i4r, i6-4r, i6r, AND i8 -> falls back cleanly to lossless "bf16"
      *    (d) Other qwen35 geometries (qwen35moe gqa=8, or head_dim=128) -> falls back to "i8" */
     {
-        const auto ctx_noi4r = make_qwen38_27b_ctx(16LL << 30, 15LL << 30, 1, 12LL << 30, true, false, true);
+        const auto ctx_noi4r = make_qwen38_27b_ctx(16LL << 30, 15LL << 30, 1, 12LL << 30, true, false, true, false);
         Config c_noi4r;
         REQUIRE_EQ(parse_cli({}, &c_noi4r), RAD_OK);
         omni::ResolvedDefaults rd_noi4r;
@@ -3280,7 +3402,7 @@ TEST(v310_vram_tiered_i6r_i4r_and_16gb_arena_guard) {
         CHECK_EQ(rd_noi4r.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI6r);
         CHECK_EQ(c_noi4r.max_tok, 256);
 
-        const auto ctx_bw32 = make_qwen38_27b_ctx(32LL << 30, 30LL << 30, 1, 13LL << 30, false, false, true);
+        const auto ctx_bw32 = make_qwen38_27b_ctx(32LL << 30, 30LL << 30, 1, 13LL << 30, false, false, true, false);
         Config c_bw32;
         REQUIRE_EQ(parse_cli({}, &c_bw32), RAD_OK);
         omni::ResolvedDefaults rd_bw32;
@@ -3289,7 +3411,7 @@ TEST(v310_vram_tiered_i6r_i4r_and_16gb_arena_guard) {
         CHECK_EQ(rd_bw32.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI8);
         CHECK_EQ(c_bw32.max_tok, 2048);
 
-        const auto ctx_bw16 = make_qwen38_27b_ctx(16LL << 30, 15LL << 30, 1, 12LL << 30, false, false, true);
+        const auto ctx_bw16 = make_qwen38_27b_ctx(16LL << 30, 15LL << 30, 1, 12LL << 30, false, false, true, false);
         Config c_bw16;
         REQUIRE_EQ(parse_cli({}, &c_bw16), RAD_OK);
         omni::ResolvedDefaults rd_bw16;
@@ -3297,7 +3419,7 @@ TEST(v310_vram_tiered_i6r_i4r_and_16gb_arena_guard) {
         CHECK_EQ(c_bw16.kv_cache_dtype, std::string("i8"));
         CHECK_EQ(c_bw16.max_tok, 256);
 
-        const auto ctx_none = make_qwen38_27b_ctx(32LL << 30, 30LL << 30, 1, 13LL << 30, false, false, false);
+        const auto ctx_none = make_qwen38_27b_ctx(32LL << 30, 30LL << 30, 1, 13LL << 30, false, false, false, false);
         Config c_none;
         REQUIRE_EQ(parse_cli({}, &c_none), RAD_OK);
         omni::ResolvedDefaults rd_none;
@@ -3664,14 +3786,19 @@ TEST(v310_zeroyaml_vram_aware_ctx_seqs_and_vision_offload) {
 
     /* 1. qwen4.omni across 32 GB / 24 GB / 16 GB / 96 GB VRAM tiers with ZERO flags. */
     {
-        /* 32 GB R9700: max_seqs=8, max_ctx=131072, kv=i8, ngram=disk, vision=vram. */
+        /* 32 GB R9700 on 146 GiB usable RAM: max_seqs=8, max_ctx=131072, kv=i8, ngram=auto (RAM),
+         * vision=vram, omni_tools=auto (resolved -> omni_5). */
         const auto ctx32 = make_qwen4_omni_ctx(32LL * kGiB, (int64_t)(31.29 * kGiB));
         Config c32;
         REQUIRE_EQ(parse_cli({}, &c32), RAD_OK);
         omni::ResolvedDefaults rd32;
         omni::resolve_auto_defaults(ctx32, &c32, &rd32, empty_env);
         CHECK_EQ(c32.kv_cache_dtype, std::string("i8"));
-        CHECK_EQ(c32.ngram_placement, TablePlacement::Disk);
+        CHECK_EQ(c32.ngram_placement, TablePlacement::Auto);
+        CHECK_EQ(c32.omni_tools_mode, std::string("auto"));
+        REQUIRE(rd32.find("omni-tools") != nullptr);
+        CHECK_EQ(rd32.find("omni-tools")->value, std::string("omni_5"));
+        CHECK_EQ(rd32.find("omni-tools")->source, omni::DefaultSource::AutoModel);
         CHECK_EQ(c32.embedding_placement, TablePlacement::Ram);
         CHECK_EQ(c32.tower_placement, TablePlacement::Vram);
         CHECK_EQ(c32.max_seqs, 8);
@@ -5276,6 +5403,7 @@ TEST(v320_phase5_per_backend_kv_cert_narrowed_profiles_and_telemetry) {
         bw.static_weight_bytes_per_card = 12LL * kGiB;
         bw.has_kv_i8_ops                = true;
         bw.has_kv_i6r_ops               = true;
+        bw.has_kv_i64r_ops              = true;
         bw.has_kv_i4r_ops               = true;
         bw.container_kind               = "omni";
 
@@ -5289,6 +5417,7 @@ TEST(v320_phase5_per_backend_kv_cert_narrowed_profiles_and_telemetry) {
             CHECK_EQ(rd.model_profile.profile_id, std::string("qwen3.8-27b"));
             CHECK_EQ(c.kv_cache_dtype, std::string("i4r"));
             CHECK_EQ(rd.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI4rTight);
+            CHECK_EQ(rd.model_profile.verified_i64r_backends, std::string("r4d,bw,bw_ada"));
             CHECK_EQ(rd.model_profile.verified_i6r_backends, std::string("r4d,bw,bw_ada"));
             CHECK_EQ(rd.model_profile.verified_i4r_backends, std::string("r4d,bw,bw_ada"));
             CHECK(rd.model_profile.kv_fallback_reason.empty());
@@ -5300,8 +5429,8 @@ TEST(v320_phase5_per_backend_kv_cert_narrowed_profiles_and_telemetry) {
             REQUIRE_EQ(parse_cli({}, &cr), RAD_OK);
             omni::ResolvedDefaults rdr;
             omni::resolve_auto_defaults(nv_roomy, &cr, &rdr, empty_env);
-            CHECK_EQ(cr.kv_cache_dtype, std::string("i6r"));
-            CHECK_EQ(rdr.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI6r);
+            CHECK_EQ(cr.kv_cache_dtype, std::string("i6-4r"));
+            CHECK_EQ(rdr.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI6_4r);
             CHECK(rdr.model_profile.kv_fallback_reason.empty());
         }
 
@@ -5316,6 +5445,7 @@ TEST(v320_phase5_per_backend_kv_cert_narrowed_profiles_and_telemetry) {
         CHECK_EQ(c_unc.kv_cache_dtype, std::string("i8"));
         CHECK_EQ(rd_unc.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI8);
         CHECK_EQ(rd_unc.model_profile.active_backend, std::string("none"));
+        CHECK_EQ(rd_unc.model_profile.verified_i64r_backends, std::string("r4d,bw,bw_ada"));
         CHECK_EQ(rd_unc.model_profile.verified_i6r_backends, std::string("r4d,bw,bw_ada"));
         CHECK_EQ(rd_unc.model_profile.verified_i4r_backends, std::string("r4d,bw,bw_ada"));
         CHECK(rd_unc.model_profile.kv_fallback_reason.find("not yet certified") != std::string::npos);
@@ -5324,6 +5454,7 @@ TEST(v320_phase5_per_backend_kv_cert_narrowed_profiles_and_telemetry) {
         const json& mp = j.at("model_profile");
         CHECK_EQ(mp.at("kv_cache_dtype").get<std::string>(), std::string("i8"));
         CHECK_EQ(mp.at("active_backend").get<std::string>(), std::string("none"));
+        CHECK_EQ(mp.at("verified_i64r_backends").get<std::string>(), std::string("r4d,bw,bw_ada"));
         CHECK_EQ(mp.at("verified_i6r_backends").get<std::string>(), std::string("r4d,bw,bw_ada"));
         CHECK_EQ(mp.at("verified_i4r_backends").get<std::string>(), std::string("r4d,bw,bw_ada"));
         REQUIRE(mp.contains("kv_fallback_reason"));
@@ -5332,7 +5463,7 @@ TEST(v320_phase5_per_backend_kv_cert_narrowed_profiles_and_telemetry) {
     }
 
     /* 2. Headroom check on BOTH 16 GB and 32 GB tiers: Qwen3.8-27B on a 16 GB RDNA4 card with
-     *    ample post-weight headroom (>= 6 GiB free, e.g. 15 - 8 = 7 GiB) MUST stay on i6r and
+     *    ample post-weight headroom (>= 6 GiB free, e.g. 15 - 8 = 7 GiB) MUST stay on i6-4r and
      *    NEVER downgrade to 4-bit i4r! */
     {
         omni::AutoPolicyContext r16{};
@@ -5349,6 +5480,7 @@ TEST(v320_phase5_per_backend_kv_cert_narrowed_profiles_and_telemetry) {
         r16.static_weight_bytes_per_card = 8LL * kGiB;  /* 7 GiB headroom >= 6 GiB */
         r16.has_kv_i8_ops                = true;
         r16.has_kv_i6r_ops               = true;
+        r16.has_kv_i64r_ops              = true;
         r16.has_kv_i4r_ops               = true;
         r16.container_kind               = "omni";
 
@@ -5357,8 +5489,8 @@ TEST(v320_phase5_per_backend_kv_cert_narrowed_profiles_and_telemetry) {
         omni::ResolvedDefaults rd;
         omni::resolve_auto_defaults(r16, &c, &rd, empty_env);
         CHECK_EQ(rd.model_profile.profile_id, std::string("qwen3.8-27b"));
-        CHECK_EQ(c.kv_cache_dtype, std::string("i6r"));
-        CHECK_EQ(rd.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI6r);
+        CHECK_EQ(c.kv_cache_dtype, std::string("i6-4r"));
+        CHECK_EQ(rd.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI6_4r);
         CHECK(rd.model_profile.kv_fallback_reason.empty());
     }
 
@@ -5465,8 +5597,9 @@ TEST(v320_phase5_per_backend_kv_cert_narrowed_profiles_and_telemetry) {
         pfail.model_gqa                    = 6;
         pfail.static_weight_bytes_per_card = 13LL * kGiB;
         pfail.has_kv_i8_ops                = true;
+        pfail.has_kv_i64r_ops              = false;
         pfail.has_kv_i6r_ops               = false;
-        pfail.kv_i6r_probe_fail_reason     = "missing op 'kv_store_streamed' (group=kv_full, hd=256, gqa=6, bs=4, kv=i6r)";
+        pfail.kv_i64r_probe_fail_reason    = "missing op 'kv_store_streamed' (group=kv_full, hd=256, gqa=6, bs=4, kv=i6-4r)";
 
         Config c;
         REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
@@ -5475,25 +5608,26 @@ TEST(v320_phase5_per_backend_kv_cert_narrowed_profiles_and_telemetry) {
         CHECK_EQ(c.kv_cache_dtype, std::string("i8"));
         const json j = json::parse(rd.to_json());
         const std::string fb = j.at("model_profile").at("kv_fallback_reason").get<std::string>();
-        CHECK(fb.find("i6r -> i8") != std::string::npos);
+        CHECK(fb.find("i6-4r -> i8") != std::string::npos);
         CHECK(fb.find("kv_store_streamed") != std::string::npos);
 
         omni::AutoPolicyContext tfail = pfail;
         tfail.min_card_vram_bytes          = 16LL * kGiB;
         tfail.min_card_free_vram_bytes     = 15LL * kGiB;
         tfail.static_weight_bytes_per_card = 12LL * kGiB;
+        tfail.has_kv_i64r_ops              = true;
+        tfail.kv_i64r_probe_fail_reason.clear();
         tfail.has_kv_i6r_ops               = true;
-        tfail.kv_i6r_probe_fail_reason.clear();
         tfail.has_kv_i4r_ops               = false;
         tfail.kv_i4r_probe_fail_reason     = "missing op 'attn_paged' (group=kv_full, hd=256, gqa=6, bs=4, q_len=128, kv=i4r)";
         Config c2;
         REQUIRE_EQ(parse_cli({}, &c2), RAD_OK);
         omni::ResolvedDefaults rd2;
         omni::resolve_auto_defaults(tfail, &c2, &rd2, empty_env);
-        CHECK_EQ(c2.kv_cache_dtype, std::string("i6r"));
+        CHECK_EQ(c2.kv_cache_dtype, std::string("i6-4r"));
         const json j2 = json::parse(rd2.to_json());
         const std::string fb2 = j2.at("model_profile").at("kv_fallback_reason").get<std::string>();
-        CHECK(fb2.find("tight-VRAM i4r -> i6r") != std::string::npos);
+        CHECK(fb2.find("tight-VRAM i4r -> i6-4r") != std::string::npos);
         CHECK(fb2.find("q_len=128") != std::string::npos);
     }
 }
@@ -5741,17 +5875,23 @@ TEST(v320_option_a_verified_i64r_auto_defaults) {
         CHECK_EQ(rdg.model_profile.kv_test_status, omni::KvTestStatus::UntestedSafeBf16);
         CHECK_EQ(rdg.model_profile.verified_i64r_backends, std::string("none"));
 
-        /* Qwen3.8-27B stays i6r on 32 GB RDNA4 even when has_kv_i64r_ops=true. */
-        auto q27 = g4;
-        q27.model_arch     = "qwen35";
-        q27.model_head_dim = 256;
-        q27.model_gqa      = 6;
-        Config c27;
-        REQUIRE_EQ(parse_cli({}, &c27), RAD_OK);
-        omni::ResolvedDefaults rd27;
-        omni::resolve_auto_defaults(q27, &c27, &rd27, empty_env);
-        CHECK_EQ(c27.kv_cache_dtype, std::string("i6r"));
-        CHECK_EQ(rd27.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI6r);
+        /* Qwen3.8-27B promotes to VerifiedI6_4r across RDNA4 + Blackwell + Ada! */
+        for (const char* arch : { "gfx1201", "sm_120", "sm_89" }) {
+            auto q27 = g4;
+            q27.gpu_arch       = arch;
+            q27.device_backend = (arch[0] == 'g') ? "aql" : "cuda";
+            q27.model_arch     = "qwen35";
+            q27.model_head_dim = 256;
+            q27.model_gqa      = 6;
+            Config c27;
+            REQUIRE_EQ(parse_cli({}, &c27), RAD_OK);
+            omni::ResolvedDefaults rd27;
+            omni::resolve_auto_defaults(q27, &c27, &rd27, empty_env);
+            CHECK_EQ(c27.kv_cache_dtype, std::string("i6-4r"));
+            CHECK_EQ(rd27.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI6_4r);
+            CHECK_EQ(rd27.model_profile.verified_i64r_backends, std::string("r4d,bw,bw_ada"));
+            CHECK(rd27.model_profile.kv_fallback_reason.empty());
+        }
 
         /* Qwen3.8-Flash-Next stays i6r on 32 GB RDNA4 even when has_kv_i64r_ops=true. */
         auto qfn = g4;

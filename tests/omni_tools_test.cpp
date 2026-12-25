@@ -1109,6 +1109,87 @@ TEST(omni_jinja_recovery_templates_and_model_profiles) {
     REQUIRE(p_gemma != nullptr);
     CHECK_EQ(p_gemma->omni_tools_default, std::string("off"));
 
+    /* RC2 QA Finding #1: --omni-tools defaults to 'auto' whenever --omni-defaults is active,
+     * activating omni_5 out-of-the-box on qwen4-35b-a3b with zero flags while other profiles stay
+     * off, and --omni-tools off / --no-omni-defaults / --deterministic cleanly opt out! */
+    {
+        auto empty_env = [](const char*) -> const char* { return nullptr; };
+        auto parse_cfg = [](std::initializer_list<const char*> flags, rad::Config* c) {
+            std::vector<const char*> av = { "radiance", "--model", "/tmp/test.rad" };
+            for (const char* f : flags) av.push_back(f);
+            return rad::config_parse((int)av.size(), const_cast<char**>(av.data()), c);
+        };
+        rad::omni::AutoPolicyContext q4{};
+        q4.gpu_arch       = "gfx1201";
+        q4.device_backend = "aql";
+        q4.model_arch     = "qwen4exp";
+        q4.model_head_dim = 256;
+        q4.model_gqa      = 8;
+
+        rad::Config c_def;
+        REQUIRE_EQ(parse_cfg({}, &c_def), RAD_OK);
+        rad::omni::ResolvedDefaults rd_def;
+        rad::omni::resolve_auto_defaults(q4, &c_def, &rd_def, empty_env);
+        CHECK_EQ(c_def.omni_tools_mode, std::string("auto"));
+        REQUIRE(rd_def.find("omni-tools") != nullptr);
+        CHECK_EQ(rd_def.find("omni-tools")->value, std::string("omni_5"));
+        CHECK_EQ(rd_def.find("omni-tools")->source, rad::omni::DefaultSource::AutoModel);
+
+        /* Non-tool profile (e.g. gemma4) still defaults to auto -> off. */
+        rad::omni::AutoPolicyContext gm = q4;
+        gm.model_arch     = "gemma4";
+        gm.model_gqa      = 2;
+        rad::Config c_gm;
+        REQUIRE_EQ(parse_cfg({}, &c_gm), RAD_OK);
+        rad::omni::ResolvedDefaults rd_gm;
+        rad::omni::resolve_auto_defaults(gm, &c_gm, &rd_gm, empty_env);
+        CHECK_EQ(c_gm.omni_tools_mode, std::string("auto"));
+        REQUIRE(rd_gm.find("omni-tools") != nullptr);
+        CHECK_EQ(rd_gm.find("omni-tools")->value, std::string("off"));
+
+        /* Explicit --omni-tools off cleanly opts out. */
+        rad::Config c_off;
+        REQUIRE_EQ(parse_cfg({ "--omni-tools", "off" }, &c_off), RAD_OK);
+        rad::omni::ResolvedDefaults rd_off;
+        rad::omni::resolve_auto_defaults(q4, &c_off, &rd_off, empty_env);
+        CHECK_EQ(c_off.omni_tools_mode, std::string("off"));
+        CHECK_EQ(rd_off.find("omni-tools")->value, std::string("off"));
+        CHECK_EQ(rd_off.find("omni-tools")->source, rad::omni::DefaultSource::OptOut);
+
+        /* --no-omni-defaults cleanly opts out to off. */
+        rad::Config c_no;
+        REQUIRE_EQ(parse_cfg({ "--no-omni-defaults" }, &c_no), RAD_OK);
+        rad::omni::ResolvedDefaults rd_no;
+        rad::omni::resolve_auto_defaults(q4, &c_no, &rd_no, empty_env);
+        CHECK_EQ(c_no.omni_tools_mode, std::string("off"));
+        CHECK_EQ(rd_no.find("omni-tools")->value, std::string("off"));
+        CHECK_EQ(rd_no.find("omni-tools")->source, rad::omni::DefaultSource::OptOut);
+
+        /* --deterministic cleanly suppresses omni-tools auto activation, and double-resolve
+         * toggling back to non-deterministic restores auto -> omni_5 idempotently! */
+        rad::Config c_det;
+        REQUIRE_EQ(parse_cfg({ "--deterministic" }, &c_det), RAD_OK);
+        rad::omni::ResolvedDefaults rd_det, rd_det_back;
+        rad::omni::resolve_auto_defaults(q4, &c_det, &rd_det, empty_env);
+        CHECK_EQ(c_det.omni_tools_mode, std::string("off"));
+        CHECK_EQ(rd_det.find("omni-tools")->value, std::string("off"));
+        c_det.deterministic = false;
+        rad::omni::resolve_auto_defaults(q4, &c_det, &rd_det_back, empty_env);
+        CHECK_EQ(c_det.omni_tools_mode, std::string("auto"));
+        CHECK_EQ(rd_det_back.find("omni-tools")->value, std::string("omni_5"));
+        CHECK_EQ(rd_det_back.find("omni-tools")->source, rad::omni::DefaultSource::AutoModel);
+
+        /* RADIANCE_CVEC_CAPTURE_FILE suppresses omni-tools auto activation (including toggling
+         * from an already-resolved Config back to off cleanly on double-resolve!). */
+        auto cap_env = [](const char* k) -> const char* {
+            return (std::string(k) == "RADIANCE_CVEC_CAPTURE_FILE") ? "/tmp/cap.bin" : nullptr;
+        };
+        rad::omni::ResolvedDefaults rd_cap;
+        rad::omni::resolve_auto_defaults(q4, &c_det, &rd_cap, cap_env);
+        CHECK_EQ(c_det.omni_tools_mode, std::string("off"));
+        CHECK_EQ(rd_cap.find("omni-tools")->value, std::string("off"));
+    }
+
     /* Verify append_jinja_safe_recovery produces strictly valid transcripts across real
      * checked-in Jinja chat templates (Qwen4, Qwen3.8, Gemma 4)! */
     const std::string fixtures = RAD_CHAT_FIXTURES;

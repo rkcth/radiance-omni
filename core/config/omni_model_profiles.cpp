@@ -226,20 +226,22 @@ const std::vector<ModelDefaultProfile>& model_default_profiles() {
         },
 
         /* 4a. Qwen3.8-27B (`qwen35` narrowed to gqa={6}, head_dim={256}):
-         *     - Empirically verified rotated i6r KV + tight-VRAM i4r upgrade on AMD RDNA4,
-         *       NVIDIA Blackwell (`kBackendBw`), and Ada Lovelace (`kBackendBwAda`):
-         *       RDNA4 i6r 100.0% Top-1 @ 32K (KL=0.000963), 27/30 tie vs bf16, +9.5% 64K speed;
-         *       sm_120 i6r 0.000014 KLD, 99.23% Top-1, +26.1% c1 (80.39 tok/s), sm_89 67.24 tok/s;
-         *       tight-VRAM i4r 0.000063 KLD (sm_120) / 98.3% Top-1 (r4d), 0 RULER errors.
+         *     - Empirically verified asymmetric 6-bit K / 4-bit V rotated i6-4r KV cache across
+         *       AMD RDNA4 (`kBackendR4d`), NVIDIA Blackwell (`kBackendBw`), and Ada Lovelace
+         *       (`kBackendBwAda`):
+         *       RDNA4 i6-4r 0.000048 (EXL3 16G) / 0.000042 (IQ8R 32G) KLD, 1.0001x PPL, 6/6 NIAH,
+         *       104/120 vs 103/120 Disjoint Dev, +20% ctx (58.3K -> 70.0K @ 16G, 169K -> 202.7K @ 32G);
+         *       sm_120/sm_89 i6-4r 0.000061 KLD, +29.1% speed, 6/6 NIAH;
+         *       i6r fallback verified on all 3 backends; tight-VRAM i4r 0.000063 KLD, 0 RULER errors.
          *     - Official Qwen3.5/3.8 coding default: temperature=0.6, top_p=0.95, top_k=20. */
         ModelDefaultProfile{
             "qwen3.8-27b",
             "Qwen3.8-27B",
             { "qwen35" },
             { "qwen3827b", "qwen3527b" },
-            std::string("i6r"),
-            KvTestStatus::VerifiedI6r,
-            "Qwen3.8-27B 3.50 bpw verified on RDNA4 + Blackwell + Ada: i6r 0.000014 KLD (sm_120) / 100.0% Top-1 @ 32K (r4d), +26.1% c1; tight-VRAM i4r 0.000063 KLD, 0 RULER errors",
+            std::string("i6-4r"),
+            KvTestStatus::VerifiedI6_4r,
+            "Qwen3.8-27B verified i6-4r on RDNA4 + Blackwell + Ada: 0.000048/0.000042 KLD (r4d) / 0.000061 KLD (sm_120), 1.0001x PPL, 6/6 NIAH, 104/120 vs 103/120 Dev, +20% ctx (70K@16G, 202.7K@32G), +29.1% sm_120 speed; tight-VRAM i4r 0.000063 KLD",
             ModelSamplingDefaults{ 0.6f, 0.95f, 20, std::nullopt, std::nullopt },
             "Qwen3.5/3.8 official coding default (T=0.6, top_p=0.95, top_k=20)",
             ModelDraftPolicy::None,
@@ -250,6 +252,7 @@ const std::vector<ModelDefaultProfile>& model_default_profiles() {
             /*verified_head_dims=*/{ 256 },
             /*verified_i6r_backends=*/kBackendR4d | kBackendBw | kBackendBwAda,
             /*verified_i4r_backends=*/kBackendR4d | kBackendBw | kBackendBwAda,
+            /*verified_i64r_backends=*/kBackendR4d | kBackendBw | kBackendBwAda,
         },
 
         /* 4b. Generic Qwen3.5 / Qwen3.8 Dense (`qwen35`, non-27B geometries such as 0.8B/2B/4B/9B):
