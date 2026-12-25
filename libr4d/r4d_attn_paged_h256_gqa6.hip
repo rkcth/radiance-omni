@@ -403,9 +403,15 @@ DEF_SCR(r4d_rad_attn_decode_h256_gqa2_scratch, 256, 2)
 DEF_SCR(r4d_rad_attn_decode_h256_gqa2_i8_scratch, 256, 2, 516)
 DEF_SCR(r4d_rad_attn_decode_h256_gqa2_i4r_scratch, 256, 2, 260)
 DEF_SCR(r4d_rad_attn_decode_h256_gqa2_i6r_scratch, 256, 2, 388)
+#ifdef RAD_OMNI_ONLY
+DEF_SCR(r4d_rad_attn_decode_h256_gqa2_i64r_scratch, 256, 2, 324)
+#endif
 DEF_DEC(r4d_rad_attn_decode_h256_gqa2_i8, r4d_attn_decode_h256_gqa2_i8kv, false, 256, 2, 516)
 DEF_DEC_ROT(r4d_rad_attn_decode_h256_gqa2_i4r, r4d_attn_decode_h256_gqa2_i4rkv, false, 256, 2, 260)
 DEF_DEC_ROT(r4d_rad_attn_decode_h256_gqa2_i6r, r4d_attn_decode_h256_gqa2_i6rkv, false, 256, 2, 388)
+#ifdef RAD_OMNI_ONLY
+DEF_DEC_ROT(r4d_rad_attn_decode_h256_gqa2_i64r, r4d_attn_decode_h256_gqa2_i64rkv, false, 256, 2, 324)
+#endif
 DEF_DEC(r4d_rad_attn_decode_h256_gqa2_bf16, r4d_attn_decode_h256_gqa2_bf16kv, false, 256, 2)
 
 /* Gemma 3 sliding window (head_dim 128, gqa 2, window 1024) decode. */
@@ -426,9 +432,15 @@ DEF_SCR(r4d_rad_attn_qrow_decode_h256_gqa2_scratch, 256, 2, 0, 1, true)
 DEF_SCR(r4d_rad_attn_qrow_decode_h256_gqa2_i8_scratch, 256, 2, 516, 1, true)
 DEF_SCR(r4d_rad_attn_qrow_decode_h256_gqa2_i4r_scratch, 256, 2, 260, 1, true)
 DEF_SCR(r4d_rad_attn_qrow_decode_h256_gqa2_i6r_scratch, 256, 2, 388, 1, true)
+#ifdef RAD_OMNI_ONLY
+DEF_SCR(r4d_rad_attn_qrow_decode_h256_gqa2_i64r_scratch, 256, 2, 324, 1, true)
+#endif
 DEF_DEC(r4d_rad_attn_qrow_decode_h256_gqa2_i8, r4d_attn_decode_h256_gqa2_qld_i8kv, false, 256, 2, 516, 1, true)
 DEF_DEC_ROT(r4d_rad_attn_qrow_decode_h256_gqa2_i4r, r4d_attn_decode_h256_gqa2_qld_i4rkv, false, 256, 2, 260, 1, true)
 DEF_DEC_ROT(r4d_rad_attn_qrow_decode_h256_gqa2_i6r, r4d_attn_decode_h256_gqa2_qld_i6rkv, false, 256, 2, 388, 1, true)
+#ifdef RAD_OMNI_ONLY
+DEF_DEC_ROT(r4d_rad_attn_qrow_decode_h256_gqa2_i64r, r4d_attn_decode_h256_gqa2_qld_i64rkv, false, 256, 2, 324, 1, true)
+#endif
 DEF_DEC(r4d_rad_attn_qrow_decode_h256_gqa2_bf16, r4d_attn_decode_h256_gqa2_qld_bf16kv, false, 256, 2, 0, 1, true)
 
 /* ...under attn_paged_qrow_tree: the same, with the tree verify's mask from `spec_parent`. */
@@ -460,6 +472,9 @@ static int tree_operand(const RadArgs* a, R4DArgs* r) {
 DEF_TREE_DEC(r4d_rad_attn_qrow_tree_decode_h256_gqa2_i8, r4d_attn_decode_h256_gqa2_qld_tree_i8kv, 256, 2, 516, 1, true)
 DEF_TREE_DEC_ROT(r4d_rad_attn_qrow_tree_decode_h256_gqa2_i4r, r4d_attn_decode_h256_gqa2_qld_tree_i4rkv, 256, 2, 260, 1, true)
 DEF_TREE_DEC_ROT(r4d_rad_attn_qrow_tree_decode_h256_gqa2_i6r, r4d_attn_decode_h256_gqa2_qld_tree_i6rkv, 256, 2, 388, 1, true)
+#ifdef RAD_OMNI_ONLY
+DEF_TREE_DEC_ROT(r4d_rad_attn_qrow_tree_decode_h256_gqa2_i64r, r4d_attn_decode_h256_gqa2_qld_tree_i64rkv, 256, 2, 324, 1, true)
+#endif
 DEF_TREE_DEC(r4d_rad_attn_qrow_tree_decode_h256_gqa2_bf16, r4d_attn_decode_h256_gqa2_qld_tree_bf16kv, 256, 2, 0, 1, true)
 #undef DEF_TREE_DEC_ROT
 #undef DEF_TREE_DEC

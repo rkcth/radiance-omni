@@ -561,7 +561,7 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
     fd.kind      = RAD_KV_FULL;
     fd.dtype     = rad_kv_cache_dtype_i4r(ctx, RAD_BF16);
     if (fd.dtype == RAD_DT_INVALID) return RAD_E_UNSUPPORTED;
-    const bool rotated_kv = (fd.dtype == RAD_I4R || fd.dtype == RAD_I6R);
+    const bool rotated_kv = rad_kvr_is_rot_kv(fd.dtype);
     if (rotated_kv && !rad_kv_i4r_hd_ok(g.head_dim)) {
         fprintf(stderr, "radiance: --kv-cache-dtype %s requires power-of-2 head_dim in [32, %d] "
                         "(got %lld); i8 is the 8-bit cache\n",

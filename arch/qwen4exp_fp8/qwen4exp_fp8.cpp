@@ -1227,7 +1227,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * and libavx. */
         fd.dtype     = rad_kv_cache_dtype_i4r(ctx, RAD_BF16);
         if (fd.dtype == RAD_DT_INVALID) return RAD_E_UNSUPPORTED;
-        const bool rotated_kv = (fd.dtype == RAD_I4R || fd.dtype == RAD_I6R);
+        const bool rotated_kv = rad_kvr_is_rot_kv(fd.dtype);
         if (rotated_kv && !rad_kv_i4r_hd_ok(g.head_dim)) {
             fprintf(stderr, "radiance: --kv-cache-dtype %s requires power-of-2 head_dim in "
                             "[32, %d] (got %lld); i8 is the 8-bit cache\n",
@@ -1866,8 +1866,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                               "attn_output.weight");
             /* QSA uses ratio-token pages; non-QSA keeps 4-token pages on rotated h256 gqa in
              * {4, 6, 8, 12} (fast bs=4 path) and default 16-token pages elsewhere. */
-            const bool is_rot_kv = (std::strcmp(g.kv_dtype, "i4r") == 0 ||
-                                    std::strcmp(g.kv_dtype, "i6r") == 0);
+            const bool is_rot_kv = rad_kvr_is_rot_kv(rad_dtype_parse(g.kv_dtype)) != 0;
             const int64_t gqa_l = g.gqa();
             const bool rot_bs4 = is_rot_kv && g.head_dim == 256 &&
                                  (gqa_l == 4 || gqa_l == 6 || gqa_l == 8 || gqa_l == 12);
@@ -2342,8 +2341,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
         /* Set before declare(), using the exact same kv_block predicate as the trunk. */
         {
-            const bool is_rot_kv = (std::strcmp(g.kv_dtype, "i4r") == 0 ||
-                                    std::strcmp(g.kv_dtype, "i6r") == 0);
+            const bool is_rot_kv = rad_kvr_is_rot_kv(rad_dtype_parse(g.kv_dtype)) != 0;
             const int64_t gqa_m = g.gqa();
             const bool rot_bs4 = is_rot_kv && g.head_dim == 256 &&
                                  (gqa_m == 4 || gqa_m == 6 || gqa_m == 8 || gqa_m == 12);

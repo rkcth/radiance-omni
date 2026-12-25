@@ -41,6 +41,11 @@ extern "C" int r4d_attn_decode_h256_gqa2_i4rkv(const R4DArgs* a, hipStream_t s) 
 extern "C" int r4d_attn_decode_h256_gqa2_i6rkv(const R4DArgs* a, hipStream_t s) {
     return r4d_decode_launch_win<B_HEAD_DIM, B_GQA, (B_OPT & ~O_KRAW) | O_KVI6R, 0>(a, s);
 }
+#ifdef RAD_OMNI_ONLY
+extern "C" int r4d_attn_decode_h256_gqa2_i64rkv(const R4DArgs* a, hipStream_t s) {
+    return r4d_decode_launch_win<B_HEAD_DIM, B_GQA, (B_OPT & ~O_KRAW) | O_KVI64R, 0>(a, s);
+}
+#endif
 extern "C" int r4d_attn_decode_h256_gqa2_bf16kv(const R4DArgs* a, hipStream_t s) {
     return r4d_decode_launch_win<B_HEAD_DIM, B_GQA, B_OPT, 1>(a, s);
 }
@@ -55,6 +60,11 @@ extern "C" int r4d_attn_decode_h256_gqa2_qld_i4rkv(const R4DArgs* a, hipStream_t
 extern "C" int r4d_attn_decode_h256_gqa2_qld_i6rkv(const R4DArgs* a, hipStream_t s) {
     return r4d_decode_launch_win<B_HEAD_DIM, B_GQA, (B_OPT & ~O_KRAW) | O_KVI6R | O_QLD, 0>(a, s);
 }
+#ifdef RAD_OMNI_ONLY
+extern "C" int r4d_attn_decode_h256_gqa2_qld_i64rkv(const R4DArgs* a, hipStream_t s) {
+    return r4d_decode_launch_win<B_HEAD_DIM, B_GQA, (B_OPT & ~O_KRAW) | O_KVI64R | O_QLD, 0>(a, s);
+}
+#endif
 extern "C" int r4d_attn_decode_h256_gqa2_qld_bf16kv(const R4DArgs* a, hipStream_t s) {
     return r4d_decode_launch_win<B_HEAD_DIM, B_GQA, B_OPT | O_QLD, 1>(a, s);
 }
@@ -71,6 +81,12 @@ extern "C" int r4d_attn_decode_h256_gqa2_qld_tree_i6rkv(const R4DArgs* a, hipStr
     return r4d_decode_launch_win<B_HEAD_DIM, B_GQA, (B_OPT & ~O_KRAW) | O_KVI6R | O_QLD | O_TREE,
                                  0>(a, s);
 }
+#ifdef RAD_OMNI_ONLY
+extern "C" int r4d_attn_decode_h256_gqa2_qld_tree_i64rkv(const R4DArgs* a, hipStream_t s) {
+    return r4d_decode_launch_win<B_HEAD_DIM, B_GQA, (B_OPT & ~O_KRAW) | O_KVI64R | O_QLD | O_TREE,
+                                 0>(a, s);
+}
+#endif
 extern "C" int r4d_attn_decode_h256_gqa2_qld_tree_bf16kv(const R4DArgs* a, hipStream_t s) {
     return r4d_decode_launch_win<B_HEAD_DIM, B_GQA, B_OPT | O_QLD | O_TREE, 1>(a, s);
 }
@@ -191,6 +207,11 @@ extern "C" int64_t r4d_rad_attn_prefill_h256_gqa2_i4r_scratch(const RadArgs* a) 
 extern "C" int64_t r4d_rad_attn_prefill_h256_gqa2_i6r_scratch(const RadArgs* a) {
     return prefill_scratch_h256_gqa2(a, 388, true);
 }
+#ifdef RAD_OMNI_ONLY
+extern "C" int64_t r4d_rad_attn_prefill_h256_gqa2_i64r_scratch(const RadArgs* a) {
+    return prefill_scratch_h256_gqa2(a, 324, true);
+}
+#endif
 
 extern "C" int r4d_attn_prefill_h256_gqa2_i8kv(const R4DArgs* a, hipStream_t s) {
     return prefill_launch_h256_gqa2<0, O_KVI8>(a, s);
@@ -201,6 +222,11 @@ extern "C" int r4d_attn_prefill_h256_gqa2_i4rkv(const R4DArgs* a, hipStream_t s)
 extern "C" int r4d_attn_prefill_h256_gqa2_i6rkv(const R4DArgs* a, hipStream_t s) {
     return prefill_launch_h256_gqa2<0, O_KVI6R>(a, s);
 }
+#ifdef RAD_OMNI_ONLY
+extern "C" int r4d_attn_prefill_h256_gqa2_i64rkv(const R4DArgs* a, hipStream_t s) {
+    return prefill_launch_h256_gqa2<0, O_KVI64R>(a, s);
+}
+#endif
 extern "C" int r4d_attn_prefill_h256_gqa2_bf16kv(const R4DArgs* a, hipStream_t s) {
     return prefill_launch_h256_gqa2<1>(a, s);
 }
@@ -234,6 +260,18 @@ extern "C" int r4d_rad_attn_prefill_h256_gqa2_i6r(const RadArgs* a, RadStream s)
     r.splits = prefill_h256_gqa2_can_split(&r) ? r4d_prefill_splits(a, &r, P_BQ, P_TILE) : 1;
     return r4d_attn_prefill_h256_gqa2_i6rkv(&r, (hipStream_t)s);
 }
+#ifdef RAD_OMNI_ONLY
+extern "C" int r4d_rad_attn_prefill_h256_gqa2_i64r(const RadArgs* a, RadStream s) {
+    R4DArgs r;
+    int rc = fill_paged_row(a, &r, B_HEAD_DIM, 324);
+    if (rc != RAD_OK) return rc;
+    r.i4r_rot = rad_kv_i4r_rot_mask();
+    if (!a->scratch || a->scratch_bytes < (int64_t)r4d_decode_scratch(&r, 1, 0))
+        return R4D_NO(RAD_E_SCRATCH);
+    r.splits = prefill_h256_gqa2_can_split(&r) ? r4d_prefill_splits(a, &r, P_BQ, P_TILE) : 1;
+    return r4d_attn_prefill_h256_gqa2_i64rkv(&r, (hipStream_t)s);
+}
+#endif
 extern "C" int r4d_rad_attn_prefill_h256_gqa2_bf16(const RadArgs* a, RadStream s) {
     R4DArgs r;
     int rc = fill_paged(a, &r, B_HEAD_DIM);

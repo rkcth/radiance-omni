@@ -61,7 +61,7 @@ __device__ __forceinline__ void rotate(const uint16_t* __restrict__ nb, uint16_t
     }
 }
 
-template <uint32_t HD, bool VK, int BITS>
+template <uint32_t HD, bool VK, int K_BITS, int V_BITS>
 __device__ __forceinline__ void qkv_norm_rope_i4r_body(
     uint16_t* __restrict__ q, uint16_t* __restrict__ k, uint16_t* __restrict__ v,
     const int32_t* __restrict__ pos, const void* __restrict__ qw, const void* __restrict__ kw,
@@ -82,7 +82,7 @@ __device__ __forceinline__ void qkv_norm_rope_i4r_body(
     if (m >= m_rows) return;
     const float div = rscale != 0.0f ? rscale : 1.0f;
     const float p0 = m < n_pos ? (float)pos[m] / div : 0.0f;
-    constexpr size_t ROW = (size_t)HD * BITS / 4 + 4;
+    constexpr size_t ROW = (size_t)HD * (K_BITS + V_BITS) / 8 + 4;
     size_t base = 0;
     bool put = false;
     if (m < n_slot) {
@@ -117,8 +117,8 @@ __device__ __forceinline__ void qkv_norm_rope_i4r_body(
 #pragma unroll
                 for (int j = 0; j < VPL; ++j) xv[j] = bf16_to_f32(sb[lane * VPL + j]);
                 uint8_t* r0 = (uint8_t*)kvc + base + (size_t)h * head_step;
-                r4d_i4r::store_head<(int)HD, BITS>(xv, lane, 1, wht_norm, (rot_mask >> 1) & 1,
-                                                   r0, nullptr);
+                r4d_i4r::store_head_kv<(int)HD, V_BITS, K_BITS, V_BITS>(
+                    xv, lane, 1, wht_norm, (rot_mask >> 1) & 1, r0, nullptr);
             }
         }
         return;
@@ -155,14 +155,15 @@ __device__ __forceinline__ void qkv_norm_rope_i4r_body(
             float xk[VPL];
 #pragma unroll
             for (int j = 0; j < VPL; ++j) xk[j] = bf16_to_f32(sb[lane * VPL + j]);
-            r4d_i4r::store_head<(int)HD, BITS>(xk, lane, 0, wht_norm, rot_mask & 1, r0, nullptr);
+            r4d_i4r::store_head_kv<(int)HD, K_BITS, K_BITS, V_BITS>(
+                xk, lane, 0, wht_norm, rot_mask & 1, r0, nullptr);
         } else if constexpr (VK) {
             if (wave == 1) {
                 float xv[VPL];
 #pragma unroll
                 for (int j = 0; j < VPL; ++j) xv[j] = bf16_to_f32(vb[lane * VPL + j]);
-                r4d_i4r::store_head<(int)HD, BITS>(xv, lane, 1, wht_norm, (rot_mask >> 1) & 1,
-                                                   r0, nullptr);
+                r4d_i4r::store_head_kv<(int)HD, V_BITS, K_BITS, V_BITS>(
+                    xv, lane, 1, wht_norm, (rot_mask >> 1) & 1, r0, nullptr);
             }
         }
     }
@@ -182,14 +183,14 @@ __device__ __forceinline__ void qkv_norm_rope_i4r_body(
     theta, rscale, n_pos, m_rows, slot, kvc, n_slot, block_size, n_blocks, wf32, vnorm,          \
     wht_norm, rot_mask
 
-template <uint32_t HD, bool VK, int BITS>
+template <uint32_t HD, bool VK, int K_BITS, int V_BITS>
 __global__ __launch_bounds__(HD) void qkv_norm_rope_i4r_kernel(R4D_QNR_I4R_PARAMS) {
-    qkv_norm_rope_i4r_body<HD, VK, BITS>(R4D_QNR_I4R_ARGS);
+    qkv_norm_rope_i4r_body<HD, VK, K_BITS, V_BITS>(R4D_QNR_I4R_ARGS);
 }
-template <uint32_t HD, bool VK, int BITS>
+template <uint32_t HD, bool VK, int K_BITS, int V_BITS>
 __global__ __launch_bounds__(HD) void r4dchain_qkv_norm_rope_i4r(R4D_QNR_I4R_PARAMS) {
     r4d_chain_wait();
-    qkv_norm_rope_i4r_body<HD, VK, BITS>(R4D_QNR_I4R_ARGS);
+    qkv_norm_rope_i4r_body<HD, VK, K_BITS, V_BITS>(R4D_QNR_I4R_ARGS);
     r4d_chain_done();
 }
 #undef R4D_QNR_I4R_ARGS
@@ -218,8 +219,9 @@ extern "C" int r4d_rad_qkv_norm_rope_kv_store_i4r(const RadArgs* a, RadStream st
 
     const char* kvd = r4d_gets(a, "kv_dtype");
     const uint32_t want = kvd ? rad_dtype_parse(kvd) : (uint32_t)RAD_DT_INVALID;
-    const int bits = rad_kvr_bits(kv->dtype);
-    if (!bits || kv->dtype != want) return R4D_NO(RAD_E_DTYPE);
+    const int k_bits = rad_kvr_k_bits(kv->dtype);
+    const int v_bits = rad_kvr_v_bits(kv->dtype);
+    if (!k_bits || !v_bits || kv->dtype != want) return R4D_NO(RAD_E_DTYPE);
 
     const long long hd  = r4d_geti_or(a, "head_dim", 0);
     const long long nq  = r4d_geti_or(a, "n_head", 0);
@@ -233,7 +235,7 @@ extern "C" int r4d_rad_qkv_norm_rope_kv_store_i4r(const RadArgs* a, RadStream st
     if (nq < 0 || nkv <= 0 || rot < 0 || rot > hd || (rot & 1)) return R4D_NO(RAD_E_SHAPE);
     if (r4d_numel(qw) != hd || r4d_numel(kw) != hd) return R4D_NO(RAD_E_SHAPE);
 
-    const long long rowe = rad_kvr_row_bytes(hd, bits);
+    const long long rowe = rad_kvr_row_bytes_kv(hd, k_bits, v_bits);
     if (bs <= 0 || kv->rank != 4 || kv->shape[1] != nkv || kv->shape[2] != bs ||
         kv->shape[3] != rowe)
         return R4D_NO(RAD_E_SHAPE);
@@ -277,26 +279,51 @@ extern "C" int r4d_rad_qkv_norm_rope_kv_store_i4r(const RadArgs* a, RadStream st
     const bool chain = r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
 
     int emit_rc = RAD_OK;
-#define R4D_QNR_E(HD, VK_, B_, CH_)                                                              \
+#ifdef RAD_OMNI_ONLY
+    if (!((k_bits == 4 && v_bits == 4) || (k_bits == 6 && v_bits == 6) ||
+          (k_bits == 6 && v_bits == 4)))
+        return R4D_NO(RAD_E_DTYPE);
+#else
+    if (!((k_bits == 4 && v_bits == 4) || (k_bits == 6 && v_bits == 6)))
+        return R4D_NO(RAD_E_DTYPE);
+#endif
+#define R4D_QNR_E(HD, VK_, KB_, VB_, CH_)                                                        \
     emit_rc = R4D_EMIT(                                                                          \
         stream,                                                                                  \
-        (CH_ ? r4dchain_qkv_norm_rope_i4r<HD, VK_, B_> : qkv_norm_rope_i4r_kernel<HD, VK_, B_>), \
+        (CH_ ? r4dchain_qkv_norm_rope_i4r<HD, VK_, KB_, VB_>                                     \
+             : qkv_norm_rope_i4r_kernel<HD, VK_, KB_, VB_>),                                     \
         grid, dim3(HD), 0, (uint16_t*)r4d_wp(q), (uint16_t*)r4d_wp(k), (uint16_t*)r4d_wp(v),     \
         (const int32_t*)r4d_p(ps), r4d_p(qw), r4d_p(kw), (uint32_t)nq, (uint32_t)nkv, pq, pk,    \
         pv, (uint32_t)q_ld, (uint32_t)k_ld, (uint32_t)v_ld, eps, wadd, (uint32_t)rot_l,          \
         (uint32_t)nfreq, (int)den, theta, rsc, (uint32_t)Mp, (uint32_t)M,                        \
         (const int32_t*)r4d_p(sm), r4d_wp(kv), (uint32_t)nslot, (uint32_t)bs,                    \
         (uint32_t)kv->shape[0], wf32, (uint32_t)(vn ? 1 : 0), wht_norm, rot_mask)
+#ifdef RAD_OMNI_ONLY
 #define R4D_QNR_B(HD, VK_)                                                                       \
     do {                                                                                         \
-        if (bits == 6) {                                                                         \
-            if (chain) R4D_QNR_E(HD, VK_, 6, true);                                              \
-            else       R4D_QNR_E(HD, VK_, 6, false);                                             \
+        if (k_bits == 6 && v_bits == 6) {                                                        \
+            if (chain) R4D_QNR_E(HD, VK_, 6, 6, true);                                           \
+            else       R4D_QNR_E(HD, VK_, 6, 6, false);                                          \
+        } else if (k_bits == 6 && v_bits == 4) {                                                 \
+            if (chain) R4D_QNR_E(HD, VK_, 6, 4, true);                                           \
+            else       R4D_QNR_E(HD, VK_, 6, 4, false);                                          \
         } else {                                                                                 \
-            if (chain) R4D_QNR_E(HD, VK_, 4, true);                                              \
-            else       R4D_QNR_E(HD, VK_, 4, false);                                             \
+            if (chain) R4D_QNR_E(HD, VK_, 4, 4, true);                                           \
+            else       R4D_QNR_E(HD, VK_, 4, 4, false);                                          \
         }                                                                                        \
     } while (0)
+#else
+#define R4D_QNR_B(HD, VK_)                                                                       \
+    do {                                                                                         \
+        if (k_bits == 6) {                                                                       \
+            if (chain) R4D_QNR_E(HD, VK_, 6, 6, true);                                           \
+            else       R4D_QNR_E(HD, VK_, 6, 6, false);                                          \
+        } else {                                                                                 \
+            if (chain) R4D_QNR_E(HD, VK_, 4, 4, true);                                           \
+            else       R4D_QNR_E(HD, VK_, 4, 4, false);                                          \
+        }                                                                                        \
+    } while (0)
+#endif
 #define R4D_QNR_HD(HD)                                                                           \
     do { if (vk) R4D_QNR_B(HD, true); else R4D_QNR_B(HD, false); } while (0)
     if (hd == 128)      R4D_QNR_HD(128);

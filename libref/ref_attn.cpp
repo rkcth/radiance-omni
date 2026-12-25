@@ -102,18 +102,18 @@ static inline void kv_i8_put(void* cache, int64_t row, int64_t head_dim, int hal
     std::memcpy((uint8_t*)cache + row + 2 * head_dim + 2 * half, &h, sizeof h);
 }
 
-/* The rotated int4 / int6 caches (abi/rad_kv_i4r.h, `bits` 4 or 6): one head's K (half 0) or V
+/* The rotated int4 / int6 / i6-4r caches (abi/rad_kv_i4r.h): one head's K (half 0) or V
  * (half 1), read from `x` in the model's basis, rotated and quantised into its row
- * (rad_kvr_row_bytes at byte `row`). */
-static inline void kv_i4r_put(void* cache, int64_t row, int64_t head_dim, int bits, int half,
+ * (rad_kvr_row_bytes_dt at byte `row`). */
+static inline void kv_i4r_put(void* cache, int64_t row, int64_t head_dim, uint32_t kv_dt, int half,
                               const RadTensor* x, int64_t xb, int64_t x_ds) {
     float v[RAD_KV_I4R_MAX_HD];
     for (int64_t d = 0; d < head_dim; ++d) v[d] = ldt(x, xb + d * x_ds);
-    rad_kvr_put((uint8_t*)cache + row, (int)head_dim, bits, half, v);
+    rad_kvr_put_dt((uint8_t*)cache + row, (int)head_dim, kv_dt, half, v);
 }
-/* An i4r / i6r cache operand: dense rows of rad_kvr_row_bytes at a width the format defines. */
-static inline bool kv_i4r_shape(const RadTensor* kv, int64_t head_dim, int bits) {
-    return kv->rank == 4 && kv->shape[3] == rad_kvr_row_bytes(head_dim, bits) &&
+/* A rotated cache operand: dense rows of rad_kvr_row_bytes_dt at a width the format defines. */
+static inline bool kv_i4r_shape(const RadTensor* kv, int64_t head_dim) {
+    return kv->rank == 4 && kv->shape[3] == rad_kvr_row_bytes_dt(head_dim, kv->dtype) &&
            kv->stride[3] == 1 && rad_kv_i4r_hd_ok(head_dim);
 }
 
@@ -202,10 +202,10 @@ static inline void attn_dense_row(const RadTensor* v, const RadTensor* o, const 
 static inline void kv_put_head(const RadTensor* dst, const KVView& v, int64_t cb,
                                const RadTensor* k, int64_t kx, int64_t k_ds,
                                const RadTensor* v_in, int64_t vx, int64_t v_ds,
-                               int64_t head_dim, int rbits, bool i8, float ks, float vs) {
-    if (rbits) {
-        kv_i4r_put(dst->data, cb, head_dim, rbits, 0, k, kx, k_ds);
-        kv_i4r_put(dst->data, cb, head_dim, rbits, 1, v_in, vx, v_ds);
+                               int64_t head_dim, bool is_rot, bool i8, float ks, float vs) {
+    if (is_rot) {
+        kv_i4r_put(dst->data, cb, head_dim, dst->dtype, 0, k, kx, k_ds);
+        kv_i4r_put(dst->data, cb, head_dim, dst->dtype, 1, v_in, vx, v_ds);
     } else if (i8) {
         kv_i8_put(dst->data, cb, head_dim, 0, k, kx, k_ds);
         kv_i8_put(dst->data, cb, head_dim, 1, v_in, vx, v_ds);
@@ -318,12 +318,11 @@ static int attn_paged_impl(const RadArgs* a, const RadTensor* sinks, int oi,
     const int64_t lse_rs = lse_out ? (lse_out->rank >= 2 ? lse_out->stride[lse_out->rank - 2] : q_heads) : 0;
     const int64_t lse_cs = lse_out ? (lse_out->rank >= 2 ? lse_out->stride[lse_out->rank - 1] : 1) : 1;
     if (kv->rank == 4 && kv->shape[2] != block_size) return RAD_E_SHAPE;
-    /* The rotated int4 / int6 caches: dense rows of rad_kvr_row_bytes, each key's scales in its own
-     * row, no descales; the query is rotated once and the output un-rotated once
+    /* The rotated int4 / int6 / i6-4r caches: dense rows of rad_kvr_row_bytes_dt, each key's
+     * scales in its own row, no descales; the query is rotated once and the output un-rotated once
      * (abi/rad_kv_i4r.h). */
-    const int rbits = rad_kvr_bits(kv->dtype);
-    const bool i4r = rbits != 0;
-    if (i4r && !kv_i4r_shape(kv, head_dim, rbits)) return RAD_E_SHAPE;
+    const bool i4r = rad_kvr_is_rot_kv(kv->dtype) != 0;
+    if (i4r && !kv_i4r_shape(kv, head_dim)) return RAD_E_SHAPE;
     if (!i4r && kv->rank == 4 && kv->shape[3] < 2 * head_dim) return RAD_E_SHAPE;
     /* The int8 cache: dense rows of 2 * head_dim + 4 bytes, each key's scales in its own row, and
      * no descales. */
@@ -426,6 +425,7 @@ static int attn_paged_impl(const RadArgs* a, const RadTensor* sinks, int oi,
                  * levels in the rotated basis, the same two passes, the output un-rotated once. */
                 if (i4r) {
                     const int n = (int)head_dim;
+                    const uint32_t kv_dt = kv->dtype;
                     const uint8_t* const cb = (const uint8_t*)kv->data;
                     const int rm = rad_kv_i4r_rot_mask();   /* the ablation switch */
                     if (rm & RAD_KV_I4R_ROT_K) rad_kv_i4r_fwd(qf, n);
@@ -434,10 +434,10 @@ static int attn_paged_impl(const RadArgs* a, const RadTensor* sinks, int oi,
                         const int64_t kb = key_at(j);
                         if (kb < 0) continue;
                         const uint8_t* row = cb + kb;
-                        const float ks = rad_kvr_scale(row, n, rbits, 0);
+                        const float ks = rad_kvr_scale_dt(row, n, kv_dt, 0);
                         float dot = 0.0f;
                         for (int d = 0; d < n; ++d)
-                            dot += qf[d] * rad_kvr_level(rad_kvr_code(row, n, rbits, 0, d), ks);
+                            dot += qf[d] * rad_kvr_level(rad_kvr_code_dt(row, n, kv_dt, 0, d), ks);
                         const float sj = dot * scale;
                         sc[j] = sj;
                         if (sj > mx4) mx4 = sj;
@@ -458,9 +458,9 @@ static int attn_paged_impl(const RadArgs* a, const RadTensor* sinks, int oi,
                         const float w = ref_exp(sc[j] - mx4);
                         sum4 += w;
                         const uint8_t* row = cb + kb;
-                        const float vs = rad_kvr_scale(row, n, rbits, 1);
+                        const float vs = rad_kvr_scale_dt(row, n, kv_dt, 1);
                         for (int d = 0; d < n; ++d)
-                            acc4[d] += w * rad_kvr_level(rad_kvr_code(row, n, rbits, 1, d), vs);
+                            acc4[d] += w * rad_kvr_level(rad_kvr_code_dt(row, n, kv_dt, 1, d), vs);
                     }
                     if (sinks) sum4 += ref_exp(sk4 - mx4);
                     const float inv4 = sum4 > 0.0f ? 1.0f / sum4 : 0.0f;
@@ -1064,10 +1064,9 @@ int ref_kv_store(const RadArgs* a, RadStream) {
         }
         return RAD_OK;
     }
-    /* The rotated int4 / int6 caches: each head's K and V rotated and quantised (kv_i4r_put). */
-    const int rbits = rad_kvr_bits(kv->dtype);
-    const bool i4r = rbits != 0;
-    if (i4r && !kv_i4r_shape(kv, head_dim, rbits)) return RAD_E_SHAPE;
+    /* The rotated int4 / int6 / i6-4r caches: each head's K and V rotated and quantised (kv_i4r_put). */
+    const bool i4r = rad_kvr_is_rot_kv(kv->dtype) != 0;
+    if (i4r && !kv_i4r_shape(kv, head_dim)) return RAD_E_SHAPE;
     if (kv->rank == 4 && (kv->shape[1] != kv_heads || kv->shape[2] != block_size ||
                           (!i4r && kv->shape[3] < 2 * head_dim))) return RAD_E_SHAPE;
 
@@ -1105,9 +1104,9 @@ int ref_kv_store(const RadArgs* a, RadStream) {
             const int64_t cb = (slot / block_size) * kvv.sb + h * kvv.sh + (slot % block_size) * kvv.so;
             float x[RAD_KV_I4R_MAX_HD];
             for (int64_t d = 0; d < head_dim; ++d) x[d] = ldt(k, t * kst.rs + h * kst.hs + d * kst.ds);
-            rad_kvr_put((uint8_t*)kv->data + cb, (int)head_dim, rbits, 0, x);
+            rad_kvr_put_dt((uint8_t*)kv->data + cb, (int)head_dim, kv->dtype, 0, x);
             for (int64_t d = 0; d < head_dim; ++d) x[d] = ldt(v, t * vst.rs + h * vst.hs + d * vst.ds);
-            rad_kvr_put((uint8_t*)kv->data + cb, (int)head_dim, rbits, 1, x);
+            rad_kvr_put_dt((uint8_t*)kv->data + cb, (int)head_dim, kv->dtype, 1, x);
         }
         return RAD_OK;
     }
@@ -1120,7 +1119,7 @@ int ref_kv_store(const RadArgs* a, RadStream) {
         for (int64_t h = 0; h < kv_heads; ++h) {
             const int64_t cb = blk * kvv.sb + h * kvv.sh + off * kvv.so;
             kv_put_head(kv, kvv, cb, k, t * kst.rs + h * kst.hs, kst.ds,
-                        v, t * vst.rs + h * vst.hs, vst.ds, head_dim, rbits, i8, ks, vs);
+                        v, t * vst.rs + h * vst.hs, vst.ds, head_dim, i4r, i8, ks, vs);
         }
     }
     return RAD_OK;
@@ -1212,8 +1211,7 @@ int ref_kv_store_streamed(const RadArgs* a, RadStream) {
      * attention) the value over the reader's descale, a rotated one the codec's two coded halves
      * (abi/rad_kv_i4r.h). */
     const bool i8 = kv->dtype == RAD_I8, fp8 = kv->dtype == RAD_F8E4M3;
-    const int rbits = rad_kvr_bits(kv->dtype);   /* the rotated int4 / int6 caches */
-    const bool i4r = rbits != 0;
+    const bool i4r = rad_kvr_is_rot_kv(kv->dtype) != 0;
     if (!i8 && !i4r && !fp8 && kv->dtype != RAD_BF16) return RAD_E_UNSUPPORTED;
     if (rope_dim > 0) {
         if (!i8) return RAD_E_DTYPE;
@@ -1227,7 +1225,7 @@ int ref_kv_store_streamed(const RadArgs* a, RadStream) {
     if (kv->rank != 4) return RAD_E_SHAPE;
     const int64_t rowe = (i8 && rope_dim > 0) ? L_rot + 4 * (L_rot / 128) + 2 * rope_dim
                        : i8  ? 2 * head_dim + 4
-                       : i4r ? rad_kvr_row_bytes(head_dim, rbits)
+                       : i4r ? rad_kvr_row_bytes_dt(head_dim, kv->dtype)
                              : 2 * head_dim;   /* a token's row in a head */
     if (kv->shape[1] != kv_heads || kv->shape[2] != block_size || kv->shape[3] != rowe ||
         kv->stride[3] != 1) return RAD_E_SHAPE;
@@ -1284,10 +1282,10 @@ int ref_kv_store_streamed(const RadArgs* a, RadStream) {
                 if (cb >= 0) std::memcpy((uint8_t*)kv->data + cb + h * kvv.sh, hp, (size_t)rowe);
                 continue;
             }
-            kv_put_head(&hkv, hv, hb + h * hv.sh, k, kx, kst.ds, v, vx, vst.ds, head_dim, rbits, i8,
+            kv_put_head(&hkv, hv, hb + h * hv.sh, k, kx, kst.ds, v, vx, vst.ds, head_dim, i4r, i8,
                         ks, vs);
             if (cb >= 0)
-                kv_put_head(kv, kvv, cb + h * kvv.sh, k, kx, kst.ds, v, vx, vst.ds, head_dim, rbits,
+                kv_put_head(kv, kvv, cb + h * kvv.sh, k, kx, kst.ds, v, vx, vst.ds, head_dim, i4r,
                             i8, ks, vs);
         }
     }

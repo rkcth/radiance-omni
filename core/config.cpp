@@ -135,10 +135,17 @@ static const Flag g_flags[] = {
                                         "Not with --gpu-headroom-mib" },
     { "--gpu-headroom-mib",   "N",      "VRAM left unclaimed on every card (default 96).\n"
                                         "Not with --gpu-memory-mib" },
-    { "--kv-cache-dtype",     "T",      "bf16 (default) | i8 | i6r | i4r | fp8 -- i8 halves what a\n"
+    { "--kv-cache-dtype",     "T",      "bf16 (default) | i8 | i6r | "
+#ifdef RAD_OMNI_ONLY
+                                        "i6-4r | "
+#endif
+                                        "i4r | fp8 -- i8 halves what a\n"
                                         "token of context costs: K and V as int8 with one scale each per\n"
                                         "token and head. i4r halves i8's: K and V rotated (Hadamard) to\n"
                                         "int4, one scale each; i6r the same at int6 (3/4 of i8's);\n"
+#ifdef RAD_OMNI_ONLY
+                                        "i6-4r (OMNI-ONLY): asymmetric rotated 6-bit K / 4-bit V;\n"
+#endif
                                         "Qwen3.8-Flash-Next only. fp8 (E4M3): GLM-5.3's latent cache;\n"
                                         "DeepSeek-V4.1's compressed latent and index keys, exact" },
     { "--state-cache-dtype",  "T",      "f32 (default) | f16 | f16sr -- the recurrent state cache (delta net):\n"
@@ -1220,11 +1227,21 @@ int config_parse(int argc, char** argv, Config* c) {
                         "8-bit cache (int8 K and V, a scale each per token and head)", v);
                 return RAD_E_INVAL;
             }
+#ifdef RAD_OMNI_ONLY
+            /* OMNI-ONLY — DO NOT UPSTREAM: accept canonical "i6-4r" and "i64r" alias. */
+            if (!std::strcmp(v, "i64r")) v = "i6-4r";
+            if (std::strcmp(v, "bf16") && std::strcmp(v, "i8") && std::strcmp(v, "i6r") &&
+                std::strcmp(v, "i6-4r") && std::strcmp(v, "i4r") && std::strcmp(v, "fp8")) {
+                RAD_ERR("--kv-cache-dtype takes bf16, i8, i6r, i6-4r, i4r or fp8, not '%s'", v);
+                return RAD_E_INVAL;
+            }
+#else
             if (std::strcmp(v, "bf16") && std::strcmp(v, "i8") && std::strcmp(v, "i6r") &&
                 std::strcmp(v, "i4r") && std::strcmp(v, "fp8")) {
                 RAD_ERR("--kv-cache-dtype takes bf16, i8, i6r, i4r or fp8, not '%s'", v);
                 return RAD_E_INVAL;
             }
+#endif
             c->kv_cache_dtype = v;
         }
         else if (S("--state-cache-dtype")) {

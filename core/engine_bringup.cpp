@@ -1310,6 +1310,9 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     bc.kv_dtype = cfg_.kv_cache_dtype == "i8" ? RAD_I8
                 : cfg_.kv_cache_dtype == "i4r" ? RAD_I4R
                 : cfg_.kv_cache_dtype == "i6r" ? RAD_I6R
+#ifdef RAD_OMNI_ONLY
+                : (cfg_.kv_cache_dtype == "i6-4r" || cfg_.kv_cache_dtype == "i64r") ? RAD_I6_4R
+#endif
                 : cfg_.kv_cache_dtype == "fp8" ? RAD_F8E4M3 : RAD_BF16;
     bc.tp_attn_rows = cfg_.tp_attn_rows;
     bc.weight_prefetch_off = cfg_.weight_prefetch ? 0 : 1;
@@ -2308,7 +2311,11 @@ int Engine::declare() {
                     return false;
                 }
                 const bool is_rot =
-                    (std::strcmp(kv_dt, "i4r") == 0 || std::strcmp(kv_dt, "i6r") == 0);
+                    (std::strcmp(kv_dt, "i4r") == 0 || std::strcmp(kv_dt, "i6r") == 0
+#ifdef RAD_OMNI_ONLY
+                     || std::strcmp(kv_dt, "i6-4r") == 0 || std::strcmp(kv_dt, "i64r") == 0
+#endif
+                    );
                 const bool dev_dom = (domain == RAD_DOMAIN_DEVICE);
                 const int64_t hd0 = actx.model_head_dim > 0 ? actx.model_head_dim : 128;
                 const int64_t gq0 = actx.model_gqa > 0 ? actx.model_gqa : 1;

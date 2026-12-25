@@ -477,6 +477,10 @@ static void cross_check(const Plugin& pl) {
     int p_g2dec = -1, p_g2pre = -1, p_g2win = -1;
     int p_g2dec6 = -1, p_g2pre6 = -1, p_g2win6 = -1;
     int p_g16dec6 = -1, p_g16pre6 = -1, p_g16win6 = -1;
+#ifdef RAD_OMNI_ONLY
+    int p_g2dec64 = -1, p_g2pre64 = -1, p_g2win64 = -1;
+    int p_g16dec64 = -1, p_g16pre64 = -1, p_g16win64 = -1;
+#endif
     int p_lsc = -1, p_lsw = -1, p_lsq = -1, p_lec = -1, p_let = -1;
     for (int k = 0; k < nk; ++k) {
         const RadKernelInfo* r = pl.kernel_at(k);
@@ -499,6 +503,14 @@ static void cross_check(const Plugin& pl) {
         if (!std::strcmp(r->name, "attn_decode_h128_gqa16_i6r"))  p_g16dec6 = r->priority;
         if (!std::strcmp(r->name, "attn_prefill_h128_gqa16_i6r")) p_g16pre6 = r->priority;
         if (!std::strcmp(r->name, "attn_window_h128_gqa16_i6rkv"))  p_g16win6 = r->priority;
+#ifdef RAD_OMNI_ONLY
+        if (!std::strcmp(r->name, "attn_decode_h256_gqa2_i64r"))   p_g2dec64 = r->priority;
+        if (!std::strcmp(r->name, "attn_prefill_h256_gqa2_i64r"))  p_g2pre64 = r->priority;
+        if (!std::strcmp(r->name, "attn_window_h256_gqa2_i64rkv")) p_g2win64 = r->priority;
+        if (!std::strcmp(r->name, "attn_decode_h128_gqa16_i64r"))   p_g16dec64 = r->priority;
+        if (!std::strcmp(r->name, "attn_prefill_h128_gqa16_i64r"))  p_g16pre64 = r->priority;
+        if (!std::strcmp(r->name, "attn_window_h128_gqa16_i64rkv")) p_g16win64 = r->priority;
+#endif
         if (!std::strcmp(r->name, "lora_shrink_scalar")) p_lsc = r->priority;
         if (!std::strcmp(r->name, "lora_shrink_wmma"))   p_lsw = r->priority;
         if (!std::strcmp(r->name, "lora_shrink_wmma_q")) p_lsq = r->priority;
@@ -518,6 +530,11 @@ static void cross_check(const Plugin& pl) {
     ok("the h256/gqa2 and h128/gqa16 rotated legs outrank the windowed kernels in both bands",
        p_g2win6 > 0 && p_g2dec6 > p_g2pre6 && p_g2pre6 > p_g2win6 &&
        p_g16win6 > 0 && p_g16dec6 > p_g16pre6 && p_g16pre6 > p_g16win6);
+#ifdef RAD_OMNI_ONLY
+    ok("the h256/gqa2 and h128/gqa16 i6-4r legs outrank the windowed kernels in both bands",
+       p_g2win64 > 0 && p_g2dec64 > p_g2pre64 && p_g2pre64 > p_g2win64 &&
+       p_g16win64 > 0 && p_g16dec64 > p_g16pre64 && p_g16pre64 > p_g16win64);
+#endif
     ok("the tiled LoRA rows outrank the scalar rows they shadow (at every M)",
        p_lsc > 0 && p_lec > 0 && p_lsw > p_lsc && p_lsq > p_lsc && p_let > p_lec);
 
@@ -1249,9 +1266,13 @@ static void attn_oracle_one(const uint16_t* qh, const uint8_t* kv, int kv_is_fp8
     /* kvq 4, i4r (abi/rad_kv_i4r.h): head_dim + 4 bytes, K and V read back through the codec into
      * the model's basis, a whole row at a time (the rotation mixes the row), so the oracle attends
      * exactly as for any other cache and never rotates the query. kvq 5, i6r: the same at 6 bits,
-     * 1.5 head_dim + 4 bytes. */
-    const int rbits = kvq == 5 ? 6 : 4;
-    const int64_t so = kvq >= 4 ? rad_kvr_row_bytes(head_dim, rbits) : kvq == 3 ? 2 * head_dim + 4
+     * 1.5 head_dim + 4 bytes. kvq 6, i6-4r (OMNI-ONLY): 6-bit K + 4-bit V, 1.25 head_dim + 4 bytes. */
+    const uint32_t rdt = kvq == 5 ? (uint32_t)RAD_I6R
+#ifdef RAD_OMNI_ONLY
+                       : kvq == 6 ? (uint32_t)RAD_I6_4R
+#endif
+                       : (uint32_t)RAD_I4R;
+    const int64_t so = kvq >= 4 ? rad_kvr_row_bytes_dt(head_dim, rdt) : kvq == 3 ? 2 * head_dim + 4
                      : kvq == 2 ? 22 * head_dim / 16 : v4 ? 25 * head_dim / 16 : 2 * head_dim;
     thread_local const uint8_t* i4_at = nullptr;
     thread_local int i4_half = -1;
@@ -1259,7 +1280,7 @@ static void attn_oracle_one(const uint16_t* qh, const uint8_t* kv, int kv_is_fp8
     i4_at = nullptr;
     const auto i4el = [&](const uint8_t* row, int half, int64_t d) {
         if (row != i4_at || half != i4_half) {
-            rad_kvr_get(row, (int)head_dim, rbits, half, i4_buf);
+            rad_kvr_get_dt(row, (int)head_dim, rdt, half, i4_buf);
             i4_at = row;
             i4_half = half;
         }
@@ -1487,14 +1508,21 @@ static void attn_slice_case(const Plugin& pl, const char* name, int64_t head_dim
 /* A token's bytes in a (block, head) page of an 8-bit cache: kvq 0 fp8 (K then V), 1 fp8_v4, 2
  * k6_v4 (attn_oracle_one has the layouts). */
 static int64_t kvq_row_bytes(int64_t head_dim, int kvq) {
-    return kvq == 5 ? head_dim * 3 / 2 + 4 : kvq == 4 ? head_dim + 4 : kvq == 3 ? 2 * head_dim + 4
+    return kvq == 6 ? head_dim * 5 / 4 + 4 : kvq == 5 ? head_dim * 3 / 2 + 4
+         : kvq == 4 ? head_dim + 4 : kvq == 3 ? 2 * head_dim + 4
          : kvq == 2 ? 22 * head_dim / 16 : kvq == 1 ? 25 * head_dim / 16 : 2 * head_dim;
 }
-/* The layout a kv_dtype names: 0 fp8 (and bf16), 1 fp8_v4, 2 k6_v4, 3 i8. */
+/* The layout a kv_dtype names: 0 fp8 (and bf16), 1 fp8_v4, 2 k6_v4, 3 i8, 4 i4r, 5 i6r, 6 i6-4r. */
 static int kvq_of(const char* kv_dtype) {
     return !std::strcmp(kv_dtype, "fp8_v4") ? 1 : !std::strcmp(kv_dtype, "k6_v4") ? 2
          : !std::strcmp(kv_dtype, "i8") ? 3 : !std::strcmp(kv_dtype, "i4r") ? 4
-         : !std::strcmp(kv_dtype, "i6r") ? 5 : 0;
+         : !std::strcmp(kv_dtype, "i6r") ? 5 : !std::strcmp(kv_dtype, "i6-4r") ? 6 : 0;
+}
+static uint32_t kvq_rot_dt(int kvq) {
+#ifdef RAD_OMNI_ONLY
+    if (kvq == 6) return RAD_I6_4R;
+#endif
+    return kvq == 5 ? (uint32_t)RAD_I6R : (uint32_t)RAD_I4R;
 }
 
 /* Over random E4M3 bytes in every row of an fp8_v4 (kvq 1) or k6_v4 (kvq 2) cache: V's int4 codes
@@ -1506,16 +1534,19 @@ static void kvq_fill_rows(std::vector<uint8_t>& kv, int64_t nelem, int64_t rowe,
     const int64_t vsoff = kvq == 2 ? head_dim * 21 / 16 : head_dim * 3 / 2;
     for (int64_t r0 = 0; r0 < nelem; r0 += rowe) {
         uint8_t* row = &kv[(size_t)r0];
-        if (kvq == 4 || kvq == 5) {
+        if (kvq == 4 || kvq == 5 || kvq == 6) {
             /* i4r: every code byte random (K's nibbles, then V's), K's scale 1/64 to 1/4 and V's
              * 1/32 to 1/2, so the levels span about +-2 and +-4 in the stored basis. i6r: the
-             * nibbles and the high pairs random, scales a quarter of those (codes to +-31.5). */
-            const int64_t cb = kvq == 5 ? head_dim * 3 / 2 : head_dim;
-            const float k4 = kvq == 5 ? 0.25f : 1.0f;
+             * nibbles and the high pairs random, scales a quarter of those (codes to +-31.5).
+             * i6-4r (OMNI-ONLY): 6-bit K (0.25x scale) + 4-bit V (1.0x scale). */
+            const int64_t cb = kvq == 6 ? head_dim * 5 / 4
+                             : kvq == 5 ? head_dim * 3 / 2 : head_dim;
+            const float kk = (kvq == 5 || kvq == 6) ? 0.25f : 1.0f;
+            const float vk = (kvq == 5) ? 0.25f : 1.0f;
             for (int64_t b = 0; b < cb; ++b)
                 row[b] = (uint8_t)(st_rand_e4m3(r0 * 5 + b + 11) * 29u + (uint32_t)(3 * b));
-            const _Float16 ks = (_Float16)(k4 * 0.015625f * (float)(1 + (st_rand_e4m3(r0 + 7) & 15)));
-            const _Float16 vs = (_Float16)(k4 * 0.03125f * (float)(1 + (st_rand_e4m3(r0) & 15)));
+            const _Float16 ks = (_Float16)(kk * 0.015625f * (float)(1 + (st_rand_e4m3(r0 + 7) & 15)));
+            const _Float16 vs = (_Float16)(vk * 0.03125f * (float)(1 + (st_rand_e4m3(r0) & 15)));
             std::memcpy(row + cb, &ks, 2);
             std::memcpy(row + cb + 2, &vs, 2);
             continue;
@@ -1565,8 +1596,8 @@ static void attn_numeric_case(const Plugin& pl, const char* name, int64_t head_d
     const int kv_is_fp8 = std::strcmp(kv_dtype, "bf16") != 0;
     const int kvq = kvq_of(kv_dtype);
     const int v4 = kvq != 0;
-    const uint32_t kvdt = kvq == 5 ? RAD_I6R : kvq == 4 ? RAD_I4R : kvq == 3 ? RAD_I8
-                        : kv_is_fp8 ? RAD_F8E4M3 : RAD_BF16;
+    const uint32_t kvdt = kvq >= 4 ? kvq_rot_dt(kvq) : kvq == 3 ? (uint32_t)RAD_I8
+                        : kv_is_fp8 ? (uint32_t)RAD_F8E4M3 : (uint32_t)RAD_BF16;
     const int ew = kv_is_fp8 ? 1 : 2;
     const int64_t rowe = kvq_row_bytes(head_dim, kvq);
     const float scale = 1.0f / std::sqrt((float)head_dim);
@@ -1661,9 +1692,9 @@ static void attn_window_rot_edge_case(const Plugin& pl, const char* name, int64_
     const int64_t ctx = ctx_override > 0 ? ctx_override : (q_len >= 64 ? 128 : 96);
     const int64_t max_blocks = (ctx + bs - 1) / bs;
     const int kvq = kvq_of(kv_dtype);
-    const uint32_t kvdt = (kvq == 5) ? RAD_I6R : RAD_I4R;
+    const uint32_t kvdt = kvq_rot_dt(kvq);
     const int64_t rowe = kvq_row_bytes(head_dim, kvq);
-    const int64_t cb = (kvq == 5) ? (head_dim * 3 / 2) : head_dim;
+    const int64_t cb = rowe - 4;
     const float scale = 1.0f / std::sqrt((float)head_dim);
 
     std::vector<uint16_t> qh((size_t)(q_len * q_heads * head_dim));
@@ -1743,7 +1774,6 @@ static void attn_window_rot_edge_case(const Plugin& pl, const char* name, int64_
         }
     } else {
         /* ahead (causal == 0, window > 0): verify exact open-ended window oracle directly. */
-        const int rbits = kvq == 5 ? 6 : 4;
         std::vector<float> oref((size_t)(q_len * q_heads * head_dim), 0.0f);
         st_par_for(q_len * q_heads, [&](int64_t th) {
             const int64_t tok = th / q_heads, h = th % q_heads, kh = h / gqa;
@@ -1757,7 +1787,7 @@ static void attn_window_rot_edge_case(const Plugin& pl, const char* name, int64_
                 if (window > 0 && (pos - j >= window)) continue;
                 const int64_t blk = bt[(size_t)(j / bs)], off = j % bs;
                 const uint8_t* row = &kv[(size_t)(((blk * kv_heads + kh) * bs + off) * rowe)];
-                rad_kvr_get(row, (int)head_dim, rbits, 0, kf.data());
+                rad_kvr_get_dt(row, (int)head_dim, kvdt, 0, kf.data());
                 float s = 0.0f;
                 for (int64_t d = 0; d < head_dim; ++d) s += qf[(size_t)d] * kf[(size_t)d];
                 sc[(size_t)j] = s * scale;
@@ -1771,7 +1801,7 @@ static void attn_window_rot_edge_case(const Plugin& pl, const char* name, int64_
                 denom += p;
                 const int64_t blk = bt[(size_t)(j / bs)], off = j % bs;
                 const uint8_t* row = &kv[(size_t)(((blk * kv_heads + kh) * bs + off) * rowe)];
-                rad_kvr_get(row, (int)head_dim, rbits, 1, vf.data());
+                rad_kvr_get_dt(row, (int)head_dim, kvdt, 1, vf.data());
                 for (int64_t d = 0; d < head_dim; ++d) dst[d] += p * vf[(size_t)d];
             }
             if (denom > 0.0f) for (int64_t d = 0; d < head_dim; ++d) dst[d] /= denom;
@@ -1810,7 +1840,7 @@ static void attn_rot_prefill_edge_case(const Plugin& pl, const char* name, const
        fmt("missing %s_last_splits", hook_base));
 
     const int kvq = kvq_of(kv_dtype);
-    const uint32_t kvdt = (kvq == 5) ? RAD_I6R : RAD_I4R;
+    const uint32_t kvdt = kvq_rot_dt(kvq);
     const int64_t bs = 16, kv_heads = 1, q_heads = kv_heads * gqa;
     const int64_t rowe = kvq_row_bytes(head_dim, kvq);
     const float scale = 1.0f / std::sqrt((float)head_dim);
@@ -1971,7 +2001,7 @@ static void attn_window_rot_tree_case(const Plugin& pl, const char* name, int64_
     const int64_t q_len = 16, ctx = 1009, base = ctx - q_len;
     const int64_t max_blocks = (ctx + bs - 1) / bs;
     const int kvq = kvq_of(kv_dtype);
-    const uint32_t kvdt = (kvq == 5) ? RAD_I6R : RAD_I4R;
+    const uint32_t kvdt = kvq_rot_dt(kvq);
     const int64_t rowe = kvq_row_bytes(head_dim, kvq);
     const float scale = 1.0f / std::sqrt((float)head_dim);
 
@@ -2150,8 +2180,8 @@ static bool attn_verify_bits_case(const Plugin& pl, const char* name, int64_t gq
     const int64_t max_blocks = max_ctx / bs, blocks = (ctx + bs - 1) / bs;
     const int kvq = kvq_of(kv_dtype);
     const int kv_is_fp8 = std::strcmp(kv_dtype, "bf16") != 0;
-    const uint32_t kvdt = kvq == 5 ? RAD_I6R : kvq == 4 ? RAD_I4R : kvq == 3 ? RAD_I8
-                        : kv_is_fp8 ? RAD_F8E4M3 : RAD_BF16;
+    const uint32_t kvdt = kvq >= 4 ? kvq_rot_dt(kvq) : kvq == 3 ? (uint32_t)RAD_I8
+                        : kv_is_fp8 ? (uint32_t)RAD_F8E4M3 : (uint32_t)RAD_BF16;
     const int ew = kv_is_fp8 ? 1 : 2;
     const int64_t rowe = kvq_row_bytes(head_dim, kvq);   /* a token's elements in a page */
     const int64_t nelem = blocks * bs * rowe;
@@ -2278,8 +2308,8 @@ static void attn_split_case(const Plugin& pl, const SplitGeo& g, const char* nam
     const int kv_is_fp8 = std::strcmp(kv_dtype, "bf16") != 0;
     const int kvq = kvq_of(kv_dtype);
     const int v4 = kvq != 0;
-    const uint32_t kvdt = kvq == 5 ? RAD_I6R : kvq == 4 ? RAD_I4R : kvq == 3 ? RAD_I8
-                        : kv_is_fp8 ? RAD_F8E4M3 : RAD_BF16;
+    const uint32_t kvdt = kvq >= 4 ? kvq_rot_dt(kvq) : kvq == 3 ? (uint32_t)RAD_I8
+                        : kv_is_fp8 ? (uint32_t)RAD_F8E4M3 : (uint32_t)RAD_BF16;
     const int ew = kv_is_fp8 ? 1 : 2;
     const int64_t rowe = kvq_row_bytes(head_dim, kvq);
     const float scale = 1.0f / std::sqrt((float)head_dim);
@@ -2635,7 +2665,7 @@ static void attn_mixed_step_case(const Plugin& pl, const SplitGeo& g, const char
         const std::vector<int32_t> uh(used.begin() + s0, used.begin() + s0 + n);
         const std::vector<int32_t> ch(cu.begin() + s0, cu.begin() + s0 + n + 1);
         std::vector<RadTensor> ts = { T(d_q,  RAD_BF16, { rows, q_heads, head_dim }),
-            T(d_kv, kvq == 5 ? RAD_I6R : kvq == 4 ? RAD_I4R : RAD_I8, { ns * mb, kv_heads, bs, rowe }),
+            T(d_kv, kvq >= 4 ? kvq_rot_dt(kvq) : (uint32_t)RAD_I8, { ns * mb, kv_heads, bs, rowe }),
             TI32({ n, mb }, bth), TI32({ n }, uh), TF32({ n, kv_heads }, 1.0f),
             TF32({ n, kv_heads }, 1.0f), TI32({ n + 1 }, ch),
             T(d_o,  RAD_BF16, { rows, q_heads, head_dim }) };
@@ -2743,6 +2773,7 @@ static void attn_decode_scratch_band_case(const Plugin& pl) {
                            : !std::strcmp(kvs, "k6v4") ? 22 * hd / 16
                            : !std::strcmp(kvs, "i8") ? 2 * hd + 4
                            : !std::strcmp(kvs, "i4r") ? hd + 4          /* abi/rad_kv_i4r.h rows */
+                           : !std::strcmp(kvs, "i64r") ? 5 * hd / 4 + 4
                            : !std::strcmp(kvs, "i6r") ? 3 * hd / 2 + 4 : 2 * hd;
         const int64_t bs = std::strstr(r->name, "_bs4_") ? 4 : 16;
         const int64_t max_seqs = 32, max_ctx = 200000, mb = (max_ctx + bs - 1) / bs;
@@ -3236,21 +3267,33 @@ static void qk_kv_fold_case(const Plugin& pl, bool bf16, int kvq = 0, int64_t hd
                     : kvq == 2 ? "qk_norm_rope_gate_kv_store_k6v4"
                     : kvq == 3 ? "qk_norm_rope_gate_kv_store_i8"
                     : kvq == 4 ? "qk_norm_rope_gate_kv_store_i4r"
-                    : kvq == 5 ? "qk_norm_rope_gate_kv_store_i6r" : "qk_norm_rope_gate_kv_store_fp8";
+                    : kvq == 5 ? "qk_norm_rope_gate_kv_store_i6r"
+#ifdef RAD_OMNI_ONLY
+                    : kvq == 6 ? "qk_norm_rope_gate_kv_store_i64r"
+#endif
+                    : "qk_norm_rope_gate_kv_store_fp8";
     if (!sel(row)) return;
     const std::string nm_s = fmt("%s hd=%lld is byte-identical to the prologue + kv_store", row, (long long)hd);
     const char* name = nm_s.c_str();
-    const uint32_t cdt = bf16 ? RAD_BF16 : kvq == 3 ? RAD_I8 : kvq == 4 ? RAD_I4R
-                       : kvq == 5 ? RAD_I6R : RAD_F8E4M3;
+    const uint32_t cdt = bf16 ? (uint32_t)RAD_BF16 : kvq == 3 ? (uint32_t)RAD_I8
+                       : kvq >= 4 ? kvq_rot_dt(kvq) : (uint32_t)RAD_F8E4M3;
     const char* cname = bf16 ? "bf16" : kvq == 1 ? "fp8_v4" : kvq == 2 ? "k6_v4"
-                      : kvq == 3 ? "i8" : kvq == 4 ? "i4r" : kvq == 5 ? "i6r" : "fp8_e4m3";
+                      : kvq == 3 ? "i8" : kvq == 4 ? "i4r" : kvq == 5 ? "i6r"
+#ifdef RAD_OMNI_ONLY
+                      : kvq == 6 ? "i6-4r"
+#endif
+                      : "fp8_e4m3";
     const RadKernelInfo* rk = find(pl, row);
     const RadKernelInfo* rf = find(pl, "qk_norm_rope_gate");
     const RadKernelInfo* rs = find(pl, bf16 ? "kv_store_bf16" : kvq == 1 ? "kv_store_fp8v4"
                                        : kvq == 2 ? "kv_store_k6v4"
                                        : kvq == 3 ? "kv_store_i8"
                                        : kvq == 4 ? "kv_store_i4r"
-                                       : kvq == 5 ? "kv_store_i6r" : "kv_store_fp8");
+                                       : kvq == 5 ? "kv_store_i6r"
+#ifdef RAD_OMNI_ONLY
+                                       : kvq == 6 ? "kv_store_i64r"
+#endif
+                                       : "kv_store_fp8");
     const RadKernelInfo* rt = find(pl, "rope_table_f32");
     if (!rk || !rf || !rs || !rt) { ok(name, false, "row absent"); return; }
 
@@ -4543,7 +4586,8 @@ static void attn_gq_g6_case(const Plugin& pl, int64_t S, int64_t q_len, bool rot
     const RadKernelInfo* rg = find(pl, rot ? "gate_had_quant_i8g" : "gate_quant_fp8");
     if (!rk || !ra || !rg) { ok(tag.c_str(), false, "row absent"); return; }
     const uint32_t cdt = rot ? (uint32_t)RAD_I8 : (uint32_t)RAD_F8E4M3;
-    const uint32_t kdt = kvq == 4 ? (uint32_t)RAD_I4R : (uint32_t)RAD_I6R;
+    const uint32_t kdt = kvq_rot_dt(kvq);
+    const char* kv_param = (kvq == 6) ? "i6-4r" : cache;
     const int64_t nq = 6, nkv = 1, hd = 256, bs = 4, maxb = 600, nb = 700;
     const int64_t TQ = S * q_len;
     const int64_t rowe = kvq_row_bytes(hd, kvq);
@@ -4596,7 +4640,7 @@ static void attn_gq_g6_case(const Plugin& pl, int64_t S, int64_t q_len, bool rot
             T(out, RAD_BF16, { TQ, nq * hd }) }; if (q_len == 1) absent(v[6]); return v; };
     std::vector<RadParam> pa = { PI("q_len", q_len), PI("head_dim", hd), PI("gqa", nq / nkv),
         PI("block_size", bs), PI("causal", 1), PI("window", 0), PS("q_dtype", "bf16"),
-        PS("kv_dtype", cache), PI("n_head", nq), PI("max_seqs", S), PI("max_ctx", maxb * bs) };
+        PS("kv_dtype", kv_param), PI("n_head", nq), PI("max_seqs", S), PI("max_ctx", maxb * bs) };
     /* ---- the pair ---- */
     {
         std::vector<RadTensor> ts = attn_ops(d_o[0]);
@@ -5893,15 +5937,22 @@ static void kv_store_i8_case(const Plugin& pl) {
  * in K (the case the rotation is for) and V spanning +-2000 (the scale's clamp is not reached), a
  * pad row and a slot past the cache. Honours RADIANCE_KV_I4R_ROTATE, as the codec does. */
 static void kv_store_i4r_case(const Plugin& pl) {
-    for (int bits : { 4, 6 })
+    struct RotStoreFmt { uint32_t dt; const char* plain; const char* streamed; };
+    const RotStoreFmt fmts[] = {
+        { RAD_I4R, "kv_store_i4r", "kv_store_streamed_i4r" },
+        { RAD_I6R, "kv_store_i6r", "kv_store_streamed_i6r" },
+#ifdef RAD_OMNI_ONLY
+        { RAD_I6_4R, "kv_store_i64r", "kv_store_streamed_i64r" },
+#endif
+    };
+    for (const auto& fm : fmts)
     for (int streamed = 0; streamed < 2; ++streamed) {
-        const char* name = bits == 6 ? (streamed ? "kv_store_streamed_i6r" : "kv_store_i6r")
-                                     : (streamed ? "kv_store_streamed_i4r" : "kv_store_i4r");
+        const char* name = streamed ? fm.streamed : fm.plain;
         if (!sel(name)) continue;
         FIND_ROW_OR_CONT(r, pl, name);
-        const uint32_t cdt = bits == 6 ? RAD_I6R : RAD_I4R;
+        const uint32_t cdt = fm.dt;
         for (int64_t hd : { 64, 128, 256, 512 }) {
-            const int64_t kvh = 2, bs = 4, nb = 4, rowb = rad_kvr_row_bytes(hd, bits), lane = kvh * hd;
+            const int64_t kvh = 2, bs = 4, nb = 4, rowb = rad_kvr_row_bytes_dt(hd, cdt), lane = kvh * hd;
             const std::vector<int32_t> slots = { 0, 7, 13, -1, (int32_t)(nb * bs), 9, 1 };
             const int64_t T_tok = (int64_t)slots.size();
             StLcg32 rng(0x2545f491u + (uint32_t)hd);
@@ -5957,9 +6008,9 @@ static void kv_store_i4r_case(const Plugin& pl) {
                     uint8_t row[RAD_KV_I4R_MAX_HD * 3 / 2 + 4];
                     float x[RAD_KV_I4R_MAX_HD];
                     for (int64_t d = 0; d < hd; ++d) x[d] = h_bf16(hk[(size_t)(t * lane + h * hd + d)]);
-                    rad_kvr_put(row, (int)hd, bits, 0, x);
+                    rad_kvr_put_dt(row, (int)hd, cdt, 0, x);
                     for (int64_t d = 0; d < hd; ++d) x[d] = h_bf16(hv[(size_t)(t * lane + h * hd + d)]);
-                    rad_kvr_put(row, (int)hd, bits, 1, x);
+                    rad_kvr_put_dt(row, (int)hd, cdt, 1, x);
                     const int64_t blk = sl / bs, off = sl % bs;
                     const size_t o = (size_t)((h * bs + off) * rowb);
                     const size_t brow = (size_t)(kvh * bs * rowb);
@@ -17368,6 +17419,9 @@ static void qkv_norm_rope_numeric(const Plugin& pl) {
                   2, 2 * cl.hd },
                 { "i4r",  RAD_I4R,  "kv_store_i4r",  "qkv_norm_rope_kv_store_i4r", 1, rad_kvr_row_bytes(cl.hd, 4) },
                 { "i6r",  RAD_I6R,  "kv_store_i6r",  "qkv_norm_rope_kv_store_i6r", 1, rad_kvr_row_bytes(cl.hd, 6) },
+#ifdef RAD_OMNI_ONLY
+                { "i6-4r", RAD_I6_4R, "kv_store_i64r", "qkv_norm_rope_kv_store_i64r", 1, rad_kvr_row_bytes_dt(cl.hd, RAD_I6_4R) },
+#endif
             };
             for (const auto& fm : fmts) {
                 const RadKernelInfo* ks = find(pl, fm.ks_row);
@@ -37119,12 +37173,44 @@ static void device_phase(const Plugin& pl) {
             { "attn_window_h512_gqa2_i6rkv", 512, 2, 1, "i6r", 0, 256 },
             { "attn_window_h512_gqa2_i4rkv", 512, 2, 3, "i4r", 0, 256 },
             { "attn_window_h512_gqa2_i6rkv", 512, 2, 3, "i6r", 0, 256 },
+#ifdef RAD_OMNI_ONLY
+            /* OMNI-ONLY: Asymmetric 6/4-bit rotated KV (`i6-4r`) across Muse 1.5, Gemma 4, Qwen4, Qwen3.8. */
+            { "attn_window_h128_gqa16_i64rkv", 128, 16, 1,  "i6-4r", 0,    256 },
+            { "attn_window_h128_gqa16_i64rkv", 128, 16, 1,  "i6-4r", 0,    1024 },
+            { "attn_window_h128_gqa16_i64rkv", 128, 16, 64, "i6-4r", 2048, 256 },
+            { "attn_window_h256_gqa2_i64rkv",  256, 2,  1,  "i6-4r", 1024, 256 },
+            { "attn_window_h256_gqa2_i64rkv",  256, 2,  1,  "i6-4r", 1024, 1024 },
+            { "attn_window_h256_gqa2_i64rkv",  256, 2,  64, "i6-4r", 1024, 700 },
+            { "attn_qrow_h256_gqa2_i64rkv",    256, 2,  64, "i6-4r", 1024, 256, 16, 2048 },
+            { "attn_window_h256_gqa4_i64rkv",  256, 4,  64, "i6-4r", 256,  700 },
+            { "attn_window_h256_gqa6_i64rkv",  256, 6,  64, "i6-4r", 256,  700 },
+            { "attn_window_h256_gqa8_i64rkv",  256, 8,  64, "i6-4r", 256,  700 },
+            { "attn_window_h512_gqa8_i64rkv",  512, 8,  1,  "i6-4r", 0,    64 },
+            { "attn_window_h512_gqa8_i64rkv",  512, 8,  1,  "i6-4r", 0,    1024 },
+            { "attn_window_h512_gqa8_i64rkv",  512, 8,  64, "i6-4r", 0,    700 },
+            { "attn_qrow_h512_gqa8_i64rkv",    512, 8,  64, "i6-4r", 0,    256, 16, 2048 },
+            { "attn_window_h512_gqa2_i64rkv",  512, 2,  3,  "i6-4r", 0,    256 },
+            { "attn_decode_h128_gqa16_i64r",   128, 16, 1,  "i6-4r", 0,    256 },
+            { "attn_decode_h128_gqa16_i64r",   128, 16, 16, "i6-4r", 0,    1024 },
+            { "attn_decode_h128_gqa16_i64r",   128, 16, 16, "i6-4r", 512,  1024 },
+            { "attn_prefill_h128_gqa16_i64r",  128, 16, 64, "i6-4r", 0,    256 },
+            { "attn_prefill_h128_gqa16_i64r",  128, 16, 64, "i6-4r", 512,  1024 },
+            { "attn_decode_h256_gqa2_i64r",    256, 2,  1,  "i6-4r", 1024, 2048 },
+            { "attn_decode_h256_gqa2_i64r",    256, 2,  16, "i6-4r", 1024, 2048 },
+            { "attn_qrow_decode_h256_gqa2_i64r", 256, 2, 8, "i6-4r", 1024, 2048, 16, 2048 },
+            { "attn_prefill_h256_gqa2_i64r",   256, 2,  64, "i6-4r", 1024, 2048 },
+            { "attn_prefill_h256_gqa2_i64r",   256, 2,  64, "i6-4r", 0,    1024 },
+#endif
         };
         for (const auto& c : kNum) attn_numeric_case(pl, c.nm, c.hd, c.gqa, c.q, c.kv, c.win, c.ctx, c.bs, c.qex);
         attn_rot_prefill_edge_case(pl, "attn_prefill_h128_gqa16_i4r", "r4d_attn_prefill_h128_gqa16_bs16", 128, 16, "i4r");
         attn_rot_prefill_edge_case(pl, "attn_prefill_h128_gqa16_i6r", "r4d_attn_prefill_h128_gqa16_bs16", 128, 16, "i6r");
         attn_rot_prefill_edge_case(pl, "attn_prefill_h256_gqa2_i4r",  "r4d_attn_prefill_h256_gqa2",      256, 2,  "i4r");
         attn_rot_prefill_edge_case(pl, "attn_prefill_h256_gqa2_i6r",  "r4d_attn_prefill_h256_gqa2",      256, 2,  "i6r");
+#ifdef RAD_OMNI_ONLY
+        attn_rot_prefill_edge_case(pl, "attn_prefill_h128_gqa16_i64r", "r4d_attn_prefill_h128_gqa16_bs16", 128, 16, "i6-4r");
+        attn_rot_prefill_edge_case(pl, "attn_prefill_h256_gqa2_i64r",  "r4d_attn_prefill_h256_gqa2",      256, 2,  "i6-4r");
+#endif
         /* Rotated windowed edge cases: all-zero scales, mixed-zero scales (short + ctx=1024
          * split-KV merge), discriminating open-ended ahead (ctx=256, win=32 so pos+win < ctx), and
          * rotated qrow tree verification (incl. chained h512 gqa={2,4,8} rows). */
@@ -37136,9 +37222,17 @@ static void device_phase(const Plugin& pl) {
                 attn_window_rot_edge_case(pl, "attn_window_h256_gqa2_i6rkv",  256, 2,  ql, "i6r", 1024, 1, zm);
                 attn_window_rot_edge_case(pl, "attn_window_h512_gqa8_i4rkv",  512, 8,  ql, "i4r", 0,    1, zm);
                 attn_window_rot_edge_case(pl, "attn_window_h512_gqa8_i6rkv",  512, 8,  ql, "i6r", 0,    1, zm);
+#ifdef RAD_OMNI_ONLY
+                attn_window_rot_edge_case(pl, "attn_window_h128_gqa16_i64rkv", 128, 16, ql, "i6-4r", 0,    1, zm);
+                attn_window_rot_edge_case(pl, "attn_window_h256_gqa2_i64rkv",  256, 2,  ql, "i6-4r", 1024, 1, zm);
+                attn_window_rot_edge_case(pl, "attn_window_h512_gqa8_i64rkv",  512, 8,  ql, "i6-4r", 0,    1, zm);
+#endif
             }
             attn_window_rot_edge_case(pl, "attn_window_h256_gqa2_i6rkv", 256, 2, 1, "i6r", 1024, 1, zm, 0, 1024);
             attn_window_rot_edge_case(pl, "attn_window_h512_gqa8_i4rkv", 512, 8, 1, "i4r", 0,    1, zm, 0, 1024);
+#ifdef RAD_OMNI_ONLY
+            attn_window_rot_edge_case(pl, "attn_window_h512_gqa8_i64rkv", 512, 8, 1, "i6-4r", 0, 1, zm, 0, 1024);
+#endif
         }
         for (int64_t ql : { (int64_t)1, (int64_t)64 }) {
             attn_window_rot_edge_case(pl, "attn_ahead_h128_gqa16_i4rkv",     128, 16, ql, "i4r", 32, 0, 0, 0,    256);
@@ -37146,6 +37240,12 @@ static void device_phase(const Plugin& pl) {
             attn_window_rot_edge_case(pl, "attn_qrow_ahead_h256_gqa2_i6rkv", 256, 2,  ql, "i6r", 32, 0, 0, 2048, 256);
             attn_window_rot_edge_case(pl, "attn_ahead_h256_gqa6_i6rkv",      256, 6,  ql, "i6r", 32, 0, 0, 0,    256);
             attn_window_rot_edge_case(pl, "attn_qrow_ahead_h512_gqa8_i6rkv", 512, 8,  ql, "i6r", 32, 0, 0, 2048, 256);
+#ifdef RAD_OMNI_ONLY
+            attn_window_rot_edge_case(pl, "attn_ahead_h128_gqa16_i64rkv",     128, 16, ql, "i6-4r", 32, 0, 0, 0,    256);
+            attn_window_rot_edge_case(pl, "attn_qrow_ahead_h256_gqa2_i64rkv", 256, 2,  ql, "i6-4r", 32, 0, 0, 2048, 256);
+            attn_window_rot_edge_case(pl, "attn_ahead_h256_gqa6_i64rkv",      256, 6,  ql, "i6-4r", 32, 0, 0, 0,    256);
+            attn_window_rot_edge_case(pl, "attn_qrow_ahead_h512_gqa8_i64rkv", 512, 8,  ql, "i6-4r", 32, 0, 0, 2048, 256);
+#endif
         }
         attn_window_rot_tree_case(pl, "attn_qrow_tree_h128_gqa16_i4rkv", 128, 16, "i4r", 0);
         attn_window_rot_tree_case(pl, "attn_qrow_tree_h128_gqa16_i6rkv", 128, 16, "i6r", 512);
@@ -37161,18 +37261,32 @@ static void device_phase(const Plugin& pl) {
         attn_window_rot_tree_case(pl, "attn_qrow_tree_h512_gqa4_i6rkv",  512, 4,  "i6r", 0);
         attn_window_rot_tree_case(pl, "attn_qrow_tree_h512_gqa8_i4rkv",  512, 8,  "i4r", 0);
         attn_window_rot_tree_case(pl, "attn_qrow_tree_h512_gqa8_i6rkv",  512, 8,  "i6r", 0);
-        /* Rotated int4 and int6 caches at gqa 12 and gqa 6 (4-token pages). */
-        for (const char* dt : { "i4r", "i6r" }) {
-            const std::string p12 = fmt("attn_prefill_h256_gqa12_%s", dt);
-            const std::string d12 = fmt("attn_decode_h256_gqa12_%s", dt);
-            const std::string p6  = fmt("attn_prefill_h256_gqa6_bs4_%s", dt);
-            const std::string d6  = fmt("attn_decode_h256_gqa6_bs4_%s", dt);
+#ifdef RAD_OMNI_ONLY
+        attn_window_rot_tree_case(pl, "attn_qrow_tree_h128_gqa16_i64rkv", 128, 16, "i6-4r", 512);
+        attn_window_rot_tree_case(pl, "attn_qrow_tree_h256_gqa2_i64rkv",  256, 2,  "i6-4r", 512);
+        attn_window_rot_tree_case(pl, "attn_qrow_tree_decode_h256_gqa2_i64r", 256, 2, "i6-4r", 512);
+        attn_window_rot_tree_case(pl, "attn_qrow_tree_h256_gqa6_i64rkv",  256, 6,  "i6-4r", 0);
+        attn_window_rot_tree_case(pl, "attn_qrow_tree_h512_gqa2_i64rkv",  512, 2,  "i6-4r", 0);
+        attn_window_rot_tree_case(pl, "attn_qrow_tree_h512_gqa4_i64rkv",  512, 4,  "i6-4r", 0);
+        attn_window_rot_tree_case(pl, "attn_qrow_tree_h512_gqa8_i64rkv",  512, 8,  "i6-4r", 0);
+#endif
+        /* Rotated int4, int6, and i6-4r caches at gqa 12 and gqa 6 (4-token pages). */
+        for (const auto& kv : std::initializer_list<std::pair<const char*, const char*>>{
+                { "i4r", "i4r" }, { "i6r", "i6r" }
+#ifdef RAD_OMNI_ONLY
+                , { "i64r", "i6-4r" }
+#endif
+             }) {
+            const std::string p12 = fmt("attn_prefill_h256_gqa12_%s", kv.first);
+            const std::string d12 = fmt("attn_decode_h256_gqa12_%s", kv.first);
+            const std::string p6  = fmt("attn_prefill_h256_gqa6_bs4_%s", kv.first);
+            const std::string d6  = fmt("attn_decode_h256_gqa6_bs4_%s", kv.first);
             const AttnNum rot[] = {
-                { p12.c_str(), 256, 12, 100, dt, 0, 1024, 4 }, { p12.c_str(), 256, 12, 64, dt, 0, 9000, 4 },
-                { d12.c_str(), 256, 12, 1, dt, 0, 1024, 4 }, { d12.c_str(), 256, 12, 5, dt, 0, 2048, 4 },
-                { p6.c_str(), 256, 6, 100, dt, 0, 1024, 4 }, { p6.c_str(), 256, 6, 64, dt, 0, 9000, 4 },
-                { d6.c_str(), 256, 6, 1, dt, 0, 1024, 4 }, { d6.c_str(), 256, 6, 4, dt, 0, 4096, 4 },
-                { d6.c_str(), 256, 6, 10, dt, 0, 2048, 4 },
+                { p12.c_str(), 256, 12, 100, kv.second, 0, 1024, 4 }, { p12.c_str(), 256, 12, 64, kv.second, 0, 9000, 4 },
+                { d12.c_str(), 256, 12, 1, kv.second, 0, 1024, 4 }, { d12.c_str(), 256, 12, 5, kv.second, 0, 2048, 4 },
+                { p6.c_str(), 256, 6, 100, kv.second, 0, 1024, 4 }, { p6.c_str(), 256, 6, 64, kv.second, 0, 9000, 4 },
+                { d6.c_str(), 256, 6, 1, kv.second, 0, 1024, 4 }, { d6.c_str(), 256, 6, 4, kv.second, 0, 4096, 4 },
+                { d6.c_str(), 256, 6, 10, kv.second, 0, 2048, 4 },
             };
             for (const auto& c : rot) attn_numeric_case(pl, c.nm, c.hd, c.gqa, c.q, c.kv, c.win, c.ctx, c.bs);
         }
@@ -37182,7 +37296,11 @@ static void device_phase(const Plugin& pl) {
         for (int g : { 4, 8 }) {
             const int vq = 64 / g;
             for (const auto& kv : std::initializer_list<std::pair<const char*, const char*>>{
-                    { "bf16kv", "bf16" }, { "i8", "i8" }, { "i4r", "i4r" }, { "i6r", "i6r" } }) {
+                    { "bf16kv", "bf16" }, { "i8", "i8" }, { "i4r", "i4r" }, { "i6r", "i6r" }
+#ifdef RAD_OMNI_ONLY
+                    , { "i64r", "i6-4r" }
+#endif
+                 }) {
                 const std::string p = fmt("attn_prefill_h256_gqa%d_bs4_%s", g, kv.first);
                 const std::string d = fmt("attn_decode_h256_gqa%d_bs4_%s", g, kv.first);
                 attn_numeric_case(pl, p.c_str(), 256, g, 100, kv.second, 0, 1024, 4);
@@ -37250,6 +37368,9 @@ static void device_phase(const Plugin& pl) {
             { &kSplitG6Bs4, "attn_prefill_h256_gqa6_bs4_i8", "attn_decode_h256_gqa6_bs4_i8", "i8" },
             { &kSplitG6Bs4, "attn_prefill_h256_gqa6_bs4_i4r", "attn_decode_h256_gqa6_bs4_i4r", "i4r" },
             { &kSplitG6Bs4, "attn_prefill_h256_gqa6_bs4_i6r", "attn_decode_h256_gqa6_bs4_i6r", "i6r" },
+#ifdef RAD_OMNI_ONLY
+            { &kSplitG6Bs4, "attn_prefill_h256_gqa6_bs4_i64r", "attn_decode_h256_gqa6_bs4_i64r", "i6-4r" },
+#endif
             { &kSplitG8, "attn_prefill_h256_gqa8_i8", "attn_decode_h256_gqa8_i8", "i8" },
             { &kSplitG4, "attn_prefill_h256_gqa4_i8", "attn_decode_h256_gqa4_i8", "i8" },
             { &kSplitG2Kv2, "attn_prefill_h256_gqa2_i8", "attn_decode_h256_gqa2_i8", "i8" },
@@ -37297,6 +37418,9 @@ static void device_phase(const Plugin& pl) {
             for (const int64_t ql : { 1, 5, 8 }) {
                 for (bool ch : { true, false }) attn_gq_g6_case(pl, S, ql, ch, "i6r", 5);
                 for (bool ch : { true, false }) attn_gq_g6_case(pl, S, ql, ch, "i4r", 4);
+#ifdef RAD_OMNI_ONLY
+                for (bool ch : { true, false }) attn_gq_g6_case(pl, S, ql, ch, "i64r", 6);
+#endif
             }
         attn_usel_case(pl, 300, 9000);
         attn_usel_case(pl, 300, 1500);
@@ -38868,6 +38992,10 @@ static void device_phase(const Plugin& pl) {
         qk_kv_fold_case(pl, false, 4, 512);
         qk_kv_fold_case(pl, false, 5, 256);
         qk_kv_fold_case(pl, false, 5, 512);
+#ifdef RAD_OMNI_ONLY
+        qk_kv_fold_case(pl, false, 6, 256);
+        qk_kv_fold_case(pl, false, 6, 512);
+#endif
         qsa_qprep_case(pl);
         topk_scatter_case(pl);
         router_gemm_fused_case(pl);
@@ -38971,6 +39099,15 @@ static void device_phase(const Plugin& pl) {
         qk_kv_fold_streamed_case(pl, "qk_norm_rope_gate_kv_store_streamed_i6r", "i6r", RAD_I6R, 1, 64);
         qk_kv_fold_streamed_case(pl, "qk_norm_rope_gate_kv_store_streamed_i6r", "i6r", RAD_I6R, 1, 512);
     }
+#ifdef RAD_OMNI_ONLY
+    if (sel("qk_norm_rope_gate_kv_store_streamed_i64r")) {
+        if (!g_case)
+            std::printf("\nthe folded streamed store, the rotated i6-4r cache, against the prologue "
+                        "and libref's store\n");
+        qk_kv_fold_streamed_case(pl, "qk_norm_rope_gate_kv_store_streamed_i64r", "i6-4r", RAD_I6_4R, 1, 64);
+        qk_kv_fold_streamed_case(pl, "qk_norm_rope_gate_kv_store_streamed_i64r", "i6-4r", RAD_I6_4R, 1, 512);
+    }
+#endif
     if (sel("qk_norm_rope_gate_kv_store_streamed_bf16")) {
         if (!g_case)
             std::printf("\nthe folded streamed store, bf16, against the prologue and libref's "
@@ -39858,7 +39995,11 @@ static void device_phase(const Plugin& pl) {
     }
     if (sel("qkv_norm_rope_bf16") | sel("qkv_norm_rope_kv_store_i8") |
         sel("qkv_norm_rope_kv_store_bf16") | sel("qkv_norm_rope_kv_store_h128_bf16") |
-        sel("qkv_norm_rope_kv_store_i4r") | sel("qkv_norm_rope_kv_store_i6r")) {
+        sel("qkv_norm_rope_kv_store_i4r") | sel("qkv_norm_rope_kv_store_i6r")
+#ifdef RAD_OMNI_ONLY
+        | sel("qkv_norm_rope_kv_store_i64r")
+#endif
+        ) {
         if (!g_case) std::printf("\nqkv_norm_rope, and with kv_store folded in, against the ops it "
                                  "replaces\n");
         qkv_norm_rope_numeric(pl);

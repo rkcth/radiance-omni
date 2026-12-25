@@ -799,6 +799,10 @@ extern "C" int GQ_SYM(r4d_rad_attn_decode_h128_gqa, _##TAG)(const RadArgs* a,   
 }
 G8_H128_ROT_ENTRIES(i4r, 132, O_KVI4R)
 G8_H128_ROT_ENTRIES(i6r, 196, O_KVI6R)
+#ifdef RAD_OMNI_ONLY
+/* OMNI-ONLY — DO NOT UPSTREAM: asymmetric 6-bit K / 4-bit V rotated KV (164 B/head). */
+G8_H128_ROT_ENTRIES(i64r, 164, O_KVI64R)
+#endif
 #undef G8_H128_ROT_ENTRIES
 #endif
 #endif
@@ -862,6 +866,10 @@ G8_I8_ENTRIES(i8, 516, O_KVI8)
 #if G8_BLOCK_SIZE == 4
 G8_I8_ENTRIES(i4r, 260, O_KVI4R)
 G8_I8_ENTRIES(i6r, 388, O_KVI6R)
+#ifdef RAD_OMNI_ONLY
+/* OMNI-ONLY — DO NOT UPSTREAM: asymmetric 6-bit K / 4-bit V rotated KV (324 B/head). */
+G8_I8_ENTRIES(i64r, 324, O_KVI64R)
+#endif
 #endif
 #undef G8_I8_ENTRIES
 
@@ -908,6 +916,9 @@ extern "C" int GQ_SYM(r4d_rad_attn_decode_lse_h256_gqa, _##TAG)(const RadArgs* a
 G8_LSE_ENTRY(i8,  516, O_KVI8)
 G8_LSE_ENTRY(i4r, 260, O_KVI4R)
 G8_LSE_ENTRY(i6r, 388, O_KVI6R)
+#ifdef RAD_OMNI_ONLY
+G8_LSE_ENTRY(i64r, 324, O_KVI64R)
+#endif
 #undef G8_LSE_ENTRY
 #endif
 #endif

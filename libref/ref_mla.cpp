@@ -183,8 +183,10 @@ int ref_mla_attn(const RadArgs* a, RadStream) {
     const float scale = p_f32(a, "scale", 0);
     const bool i8 = kv.dtype == RAD_I8;
     /* The rotated caches: the latent is two halves, each a signed-Hadamard rotation coded at the
-     * dtype's width (i6r 6 bits, i4r 4). 'd + 4' at i8 is the same two-half shape in codes only. */
+     * dtype's width (i6r 6 bits, i4r 4). Asymmetric rotated dtypes (e.g. OMNI-ONLY i6-4r) are
+     * rejected here so MLA never reads packed bytes as unscaled uint8s. */
     const int bits = rad_kvr_bits(kv.dtype);
+    if (rad_kvr_is_rot_kv(kv.dtype) && !bits) return RAD_E_DTYPE;
     const int64_t row = bits ? rad_kvr_row_bytes(d / 2, bits) : d + (i8 ? 4 : 0);
     if (d < 1 || d > 2048 || h < 1 || bs < 1 || !std::isfinite(scale) || scale <= 0 ||
         q.rank != 3 || q.shape[0] < 1 || q.shape[1] != h || q.shape[2] != d || kv.rank != 4 ||

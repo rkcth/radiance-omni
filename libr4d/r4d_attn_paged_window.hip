@@ -248,10 +248,10 @@ __device__ __forceinline__ void lds4_kvr(const unsigned char* row, int half, int
     }
 }
 
-/* K (half 0) or V (half 1) f16 scale of a rotated i4r/i6r slot row via 4-byte uint32_t load. */
-template <int HD, int BITS>
+/* K (half 0) or V (half 1) f16 scale of a rotated i4r/i6r/i6-4r slot row via 4-byte uint32_t load. */
+template <int HD, int K_BITS, int V_BITS = K_BITS>
 __device__ __forceinline__ float kvr_scale(const unsigned char* row, int half) {
-    constexpr int SOFF = HD * BITS / 4;
+    constexpr int SOFF = HD * (K_BITS + V_BITS) / 8;
     const uint32_t pair = *(const uint32_t*)(row + SOFF);
     const uint16_t h16 = (uint16_t)(half ? (pair >> 16) : (pair & 0xffffu));
     return (float)__builtin_bit_cast(_Float16, h16);
@@ -368,16 +368,18 @@ __device__ void find_tile(const int* cu, int n_seq, int tile, int* s_scan, int* 
 
 /* ------------------------------------------------------------------ the attention kernel */
 /* The body; attn_kernel and its chained form r4dchain_attn_window (r4d_chain.h) wrap it below,
- * since its blocks return early. KV8: 0 bf16, 1 fp8, 2 i8, 3 i4r, 4 i6r. */
+ * since its blocks return early. KV8: 0 bf16, 1 fp8, 2 i8, 3 i4r, 4 i6r, 5 i6-4r (OMNI-ONLY). */
 template <int HD, int GQA, int KV8, bool TREE = false>
 __device__ __forceinline__ void attn_body(AttnArgs A) {
     constexpr int R = RowsG<HD, GQA>::R, BK = Geo<HD>::BK, RW = R / kWaves, BQ = R / GQA;
     constexpr int EL = HD < 128 ? 2 : 4;             /* elements per chunk per lane (2 at HD 64, 4 at >=128) */
     constexpr int NC = HD / (32 * EL);               /* chunks a lane holds of a row */
     constexpr int ESZ = KV8 ? 1 : 2;
-    constexpr int KVR_BITS = KV8 == 4 ? 6 : (KV8 == 3 ? 4 : 0);
-    constexpr int TAIL = KV8 >= 2 ? 4 : 0;           /* f16 scale tail (i8 / i4r / i6r) */
-    constexpr int KEY_BYTES = KV8 == 4 ? (HD * 3 / 2 + 4)
+    constexpr int KVR_K_BITS = (KV8 == 4 || KV8 == 5) ? 6 : (KV8 == 3 ? 4 : 0);
+    constexpr int KVR_V_BITS = (KV8 == 4) ? 6 : ((KV8 == 3 || KV8 == 5) ? 4 : 0);
+    constexpr int TAIL = KV8 >= 2 ? 4 : 0;           /* f16 scale tail (i8 / i4r / i6r / i6-4r) */
+    constexpr int KEY_BYTES = KV8 == 5 ? (HD * 5 / 4 + 4)
+                            : KV8 == 4 ? (HD * 3 / 2 + 4)
                             : KV8 == 3 ? (HD + 4)
                                        : (2 * HD * ESZ + TAIL);
     constexpr int TILE_U4 = BK * KEY_BYTES / 16;
@@ -588,7 +590,7 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
 #pragma unroll
             for (int j = 0; j < BK; ++j) {
                 const unsigned char* row = sb + j * KEY_BYTES;
-                const float ks_raw = kvr_scale<HD, KVR_BITS>(row, 0);
+                const float ks_raw = kvr_scale<HD, KVR_K_BITS, KVR_V_BITS>(row, 0);
                 const float ks = isfinite(ks_raw) ? ks_raw : 0.0f;
                 if (ks != 0.0f) {
                     float acc[RW] = {};
@@ -598,7 +600,7 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
 #pragma unroll
                     for (int c = 0; c < NC; ++c) {
                         float k[4];
-                        lds4_kvr<HD, KVR_BITS, false>(row, 0, c, lane, k);
+                        lds4_kvr<HD, KVR_K_BITS, false>(row, 0, c, lane, k);
 #pragma unroll
                         for (int i = 0; i < RW; ++i) {
                             if (!val[i]) continue;
@@ -660,7 +662,7 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
                 }
                 if (any_p) {
                     const unsigned char* row = sb + j * KEY_BYTES;
-                    const float vs_raw = kvr_scale<HD, KVR_BITS>(row, 1);
+                    const float vs_raw = kvr_scale<HD, KVR_K_BITS, KVR_V_BITS>(row, 1);
                     const float vs = isfinite(vs_raw) ? vs_raw : 0.0f;
                     if (vs != 0.0f) {
                         float pv[RW] = {};
@@ -673,7 +675,7 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
 #pragma unroll
                         for (int c = 0; c < NC; ++c) {
                             float v[4];
-                            lds4_kvr<HD, KVR_BITS, false>(row, 1, c, lane, v);
+                            lds4_kvr<HD, KVR_V_BITS, false>(row, 1, c, lane, v);
 #pragma unroll
                             for (int i = 0; i < RW; ++i) {
                                 if (!val[i]) continue;
@@ -695,14 +697,14 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
                 const unsigned char* row = sb + j * KEY_BYTES;
                 float acc = 0.0f;
                 if constexpr (KV8 >= 3) {
-                    const float ks_raw = kvr_scale<HD, KVR_BITS>(row, 0);
+                    const float ks_raw = kvr_scale<HD, KVR_K_BITS, KVR_V_BITS>(row, 0);
                     const float ks = isfinite(ks_raw) ? ks_raw : 0.0f;
                     if (ks != 0.0f) {
                         acc = q_half_sum[i];
 #pragma unroll
                         for (int c = 0; c < NC; ++c) {
                             float k[4];
-                            lds4_kvr<HD, KVR_BITS, false>(row, 0, c, lane, k);
+                            lds4_kvr<HD, KVR_K_BITS, false>(row, 0, c, lane, k);
 #pragma unroll
                             for (int e = 0; e < 4; ++e) acc = __builtin_fmaf(qf[i][c][e], k[e], acc);
                         }
@@ -754,7 +756,7 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
                 if (pj != 0.0f) {
                     const unsigned char* row = sb + j * KEY_BYTES;
                     if constexpr (KV8 >= 3) {
-                        const float vs_raw = kvr_scale<HD, KVR_BITS>(row, 1);
+                        const float vs_raw = kvr_scale<HD, KVR_K_BITS, KVR_V_BITS>(row, 1);
                         const float vs = isfinite(vs_raw) ? vs_raw : 0.0f;
                         if (vs != 0.0f) {
                             const float pv = pj * vs;
@@ -762,7 +764,7 @@ __device__ __forceinline__ void attn_body(AttnArgs A) {
 #pragma unroll
                             for (int c = 0; c < NC; ++c) {
                                 float v[4];
-                                lds4_kvr<HD, KVR_BITS, false>(row, 1, c, lane, v);
+                                lds4_kvr<HD, KVR_V_BITS, false>(row, 1, c, lane, v);
 #pragma unroll
                                 for (int e = 0; e < 4; ++e)
                                     o[i][c][e] = __builtin_fmaf(pv, v[e], o[i][c][e]);
@@ -956,6 +958,46 @@ __device__ __forceinline__ void kv8x16_bf16(const uint4 w, unsigned (&h)[16]) {
     }
 }
 
+typedef _Float16 win_h2_t __attribute__((ext_vector_type(2)));
+
+/* Packed 8-element f16 midrise decode (unit scale: c + 0.5 for c in [-32, 31] is exact in f16 & bf16). */
+template <int BITS>
+__device__ __forceinline__ void wmma_decode8_h2(uint32_t lo, uint32_t hb, int half,
+                                                win_h2_t (&out)[4]) {
+    uint32_t ev, od;
+    win_h2_t bias;
+    if constexpr (BITS == 6) {
+        ev = ((lo & 0x0F0F0F0Fu) | ((half ? hb : hb << 4) & 0x30303030u)) ^ 0x20202020u;
+        od = (((lo >> 4) & 0x0F0F0F0Fu) | ((half ? hb >> 2 : hb << 2) & 0x30303030u)) ^ 0x20202020u;
+        bias = { (_Float16)544.0f, (_Float16)544.0f };
+    } else {
+        const uint32_t u = lo ^ 0x88888888u;
+        ev = u & 0x0F0F0F0Fu;
+        od = (u >> 4) & 0x0F0F0F0Fu;
+        bias = { (_Float16)520.0f, (_Float16)520.0f };
+    }
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        const uint32_t sel = (uint32_t)b | 0x0c00u | ((uint32_t)(4 + b) << 16) | 0x0c000000u;
+        const uint32_t x = (__builtin_amdgcn_perm(od, ev, sel) << 1) | 0x60016001u;
+        out[b] = __builtin_bit_cast(win_h2_t, x) - bias;
+    }
+}
+
+template <int BITS, int VPL>
+__device__ __forceinline__ float wmma_decode4_f32(uint32_t lo16, uint32_t hi_w, int kl, int j) {
+    const uint32_t nib = (lo16 >> (4 * j)) & 15u;
+    if constexpr (BITS == 6) {
+        const int dc = (kl * VPL + j) & 15;
+        const uint32_t u = nib | (((hi_w >> r4d_i4r::hi_bit(dc)) & 3u) << 4);
+        const int code = ((int)(u << 26)) >> 26;
+        return (float)code + 0.5f;
+    } else {
+        const int code = ((int)(lo16 << (28 - 4 * j))) >> 28;
+        return (float)code + 0.5f;
+    }
+}
+
 template <int HD, int GQA, int KV8>
 __global__ __launch_bounds__(kWThreads)
 __attribute__((amdgpu_waves_per_eu(KV8 >= 3 ? 8 : 1)))
@@ -963,10 +1005,12 @@ void attn_wmma_kernel(AttnArgs A) {
     using G = WGeo<HD>;
     constexpr int DQ = G::DQ, NS = G::NS, R = G::R, BQ = R / GQA, KS = G::KS, VS = G::VS;
     constexpr int ESZ = KV8 ? 1 : 2;
-    constexpr int KVR_BITS = KV8 == 4 ? 6 : (KV8 == 3 ? 4 : 0);
+    constexpr int KVR_K_BITS = (KV8 == 4 || KV8 == 5) ? 6 : (KV8 == 3 ? 4 : 0);
+    constexpr int KVR_V_BITS = (KV8 == 4) ? 6 : ((KV8 == 3 || KV8 == 5) ? 4 : 0);
     constexpr int VPL = HD / 32;
-    /* bytes of one key's slot: K then V, and at KV8 2/3/4 the token's two f16 scales */
-    constexpr int SLOT = KV8 == 4 ? (HD * 3 / 2 + 4)
+    /* bytes of one key's slot: K then V, and at KV8 2/3/4/5 the token's two f16 scales */
+    constexpr int SLOT = KV8 == 5 ? (HD * 5 / 4 + 4)
+                       : KV8 == 4 ? (HD * 3 / 2 + 4)
                        : KV8 == 3 ? (HD + 4)
                                   : (2 * HD * ESZ + (KV8 == 2 ? 4 : 0));
     constexpr int CW = 16 / ESZ;                  /* cache elements one 16-byte load carries */
@@ -1171,71 +1215,36 @@ void attn_wmma_kernel(AttnArgs A) {
             const int kk = k0 + w;
             const bool keep = tok && kk >= lo && kk < hi;
             const unsigned char* row = base + w * SLOT;
-            const uint32_t sc_w = keep ? *(const uint32_t*)(row + HD * KVR_BITS / 4) : 0u;
+            const uint32_t sc_w =
+                keep ? *(const uint32_t*)(row + HD * (KVR_K_BITS + KVR_V_BITS) / 8) : 0u;
             if (kl == 0) s_sc[w] = sc_w;
             const float ksc = (float)__builtin_bit_cast(_Float16, (uint16_t)(sc_w & 0xffffu));
             const float vsc = (float)__builtin_bit_cast(_Float16, (uint16_t)(sc_w >> 16));
             const bool k_nz = keep && (ksc != 0.0f) && isfinite(ksc);
             const bool v_nz = keep && (vsc != 0.0f) && isfinite(vsc);
 
-            typedef _Float16 h2_t __attribute__((ext_vector_type(2)));
-            /* Packed 8-element f16 midrise decode (same v_perm_b32 + v_pk_add_f16 trick as
-             * r4d_dt16.h, unit scale: c + 0.5 for c in [-32, 31] is 100% exact in f16 and bf16). */
-            auto decode8_h2 = [](uint32_t lo, uint32_t hb, int half, h2_t (&out)[4]) __attribute__((always_inline)) {
-                uint32_t ev, od;
-                h2_t bias;
-                if constexpr (KVR_BITS == 6) {
-                    ev = ((lo & 0x0F0F0F0Fu) | ((half ? hb : hb << 4) & 0x30303030u)) ^ 0x20202020u;
-                    od = (((lo >> 4) & 0x0F0F0F0Fu) | ((half ? hb >> 2 : hb << 2) & 0x30303030u)) ^ 0x20202020u;
-                    bias = { (_Float16)544.0f, (_Float16)544.0f };
-                } else {
-                    const uint32_t u = lo ^ 0x88888888u;
-                    ev = u & 0x0F0F0F0Fu;
-                    od = (u >> 4) & 0x0F0F0F0Fu;
-                    bias = { (_Float16)520.0f, (_Float16)520.0f };
-                }
-#pragma unroll
-                for (int b = 0; b < 4; ++b) {
-                    const uint32_t sel = (uint32_t)b | 0x0c00u | ((uint32_t)(4 + b) << 16) | 0x0c000000u;
-                    const uint32_t x = (__builtin_amdgcn_perm(od, ev, sel) << 1) | 0x60016001u;
-                    out[b] = __builtin_bit_cast(h2_t, x) - bias;
-                }
-            };
-            auto decode4_f32 = [&](uint32_t lo16, uint32_t hi_w, int j) -> float {
-                const uint32_t nib = (lo16 >> (4 * j)) & 15u;
-                if constexpr (KVR_BITS == 6) {
-                    const int dc = (kl * VPL + j) & 15;
-                    const uint32_t u = nib | (((hi_w >> r4d_i4r::hi_bit(dc)) & 3u) << 4);
-                    const int code = ((int)(u << 26)) >> 26;
-                    return (float)code + 0.5f;
-                } else {
-                    const int code = ((int)(lo16 << (28 - 4 * j))) >> 28;
-                    return (float)code + 0.5f;
-                }
-            };
-
             if (k_nz) {
                 uint32_t* kdst = (uint32_t*)(kb + w * KS + kl * VPL * 2);
                 uint32_t hi_w = 0u;
-                if constexpr (KVR_BITS == 6) {
+                if constexpr (KVR_K_BITS == 6) {
                     const int chunk = (kl * VPL) >> 4;
                     hi_w = *(const uint32_t*)(row + HD + 4 * chunk);
                 }
                 if constexpr (VPL == 16) {
-                    h2_t h[4];
-                    decode8_h2(*(const uint32_t*)(row + kl * 8), hi_w, 0, h);
+                    win_h2_t h[4];
+                    wmma_decode8_h2<KVR_K_BITS>(*(const uint32_t*)(row + kl * 8), hi_w, 0, h);
 #pragma unroll
                     for (int b = 0; b < 4; ++b)
                         kdst[b] = (__float_as_uint((float)h[b][0]) >> 16) |
                                   (__float_as_uint((float)h[b][1]) & 0xffff0000u);
-                    decode8_h2(*(const uint32_t*)(row + kl * 8 + 4), hi_w, 1, h);
+                    wmma_decode8_h2<KVR_K_BITS>(*(const uint32_t*)(row + kl * 8 + 4), hi_w, 1, h);
 #pragma unroll
                     for (int b = 0; b < 4; ++b)
                         kdst[4 + b] = (__float_as_uint((float)h[b][0]) >> 16) |
                                       (__float_as_uint((float)h[b][1]) & 0xffff0000u);
                 } else if constexpr (VPL == 8) {
-                    h2_t h0[4];
-                    decode8_h2(*(const uint32_t*)(row + kl * 4), hi_w, kl & 1, h0);
+                    win_h2_t h0[4];
+                    wmma_decode8_h2<KVR_K_BITS>(*(const uint32_t*)(row + kl * 4), hi_w, kl & 1, h0);
 #pragma unroll
                     for (int b = 0; b < 4; ++b)
                         kdst[b] = (__float_as_uint((float)h0[b][0]) >> 16) |
@@ -1246,8 +1255,8 @@ void attn_wmma_kernel(AttnArgs A) {
                     const uint32_t lo16 = (kl & 1) ? (kt0 >> 16) : (kt0 & 0xffffu);
 #pragma unroll
                     for (int p2 = 0; p2 < 2; ++p2) {
-                        const float a = decode4_f32(lo16, hi_w, 2 * p2);
-                        const float b = decode4_f32(lo16, hi_w, 2 * p2 + 1);
+                        const float a = wmma_decode4_f32<KVR_K_BITS, VPL>(lo16, hi_w, kl, 2 * p2);
+                        const float b = wmma_decode4_f32<KVR_K_BITS, VPL>(lo16, hi_w, kl, 2 * p2 + 1);
                         kdst[p2] = (__float_as_uint(a) >> 16) | (__float_as_uint(b) & 0xffff0000u);
                     }
                 }
@@ -1260,20 +1269,20 @@ void attn_wmma_kernel(AttnArgs A) {
             if (v_nz) {
                 const unsigned char* vlo = row + HD / 2;
                 uint32_t hi_w = 0u;
-                if constexpr (KVR_BITS == 6) {
+                if constexpr (KVR_V_BITS == 6) {
                     const int chunk = (kl * VPL) >> 4;
                     hi_w = *(const uint32_t*)(row + HD + HD / 4 + 4 * chunk);
                 }
                 if constexpr (VPL == 16) {
-                    h2_t h[4];
-                    decode8_h2(*(const uint32_t*)(vlo + kl * 8), hi_w, 0, h);
+                    win_h2_t h[4];
+                    wmma_decode8_h2<KVR_V_BITS>(*(const uint32_t*)(vlo + kl * 8), hi_w, 0, h);
 #pragma unroll
                     for (int b = 0; b < 4; ++b) {
                         const uint32_t u0 = __builtin_bit_cast(uint32_t, h[b]);
                         *(uint16_t*)(vb + (kl * 16 + 2 * b) * VS + w * 2)     = (uint16_t)(u0 & 0xffffu);
                         *(uint16_t*)(vb + (kl * 16 + 2 * b + 1) * VS + w * 2) = (uint16_t)(u0 >> 16);
                     }
-                    decode8_h2(*(const uint32_t*)(vlo + kl * 8 + 4), hi_w, 1, h);
+                    wmma_decode8_h2<KVR_V_BITS>(*(const uint32_t*)(vlo + kl * 8 + 4), hi_w, 1, h);
 #pragma unroll
                     for (int b = 0; b < 4; ++b) {
                         const uint32_t u1 = __builtin_bit_cast(uint32_t, h[b]);
@@ -1281,8 +1290,8 @@ void attn_wmma_kernel(AttnArgs A) {
                         *(uint16_t*)(vb + (kl * 16 + 8 + 2 * b + 1) * VS + w * 2) = (uint16_t)(u1 >> 16);
                     }
                 } else if constexpr (VPL == 8) {
-                    h2_t h0[4];
-                    decode8_h2(*(const uint32_t*)(vlo + kl * 4), hi_w, kl & 1, h0);
+                    win_h2_t h0[4];
+                    wmma_decode8_h2<KVR_V_BITS>(*(const uint32_t*)(vlo + kl * 4), hi_w, kl & 1, h0);
 #pragma unroll
                     for (int b = 0; b < 4; ++b) {
                         const uint32_t u0 = __builtin_bit_cast(uint32_t, h0[b]);
@@ -1295,7 +1304,7 @@ void attn_wmma_kernel(AttnArgs A) {
                     const uint32_t lo16 = (kl & 1) ? (vt0 >> 16) : (vt0 & 0xffffu);
 #pragma unroll
                     for (int j = 0; j < 4; ++j) {
-                        const float vval = decode4_f32(lo16, hi_w, j);
+                        const float vval = wmma_decode4_f32<KVR_V_BITS, VPL>(lo16, hi_w, kl, j);
                         const uint16_t h16 = (uint16_t)(f16x2_exact(vval, 0.0f) & 0xffffu);
                         *(uint16_t*)(vb + (kl * 4 + j) * VS + w * 2) = h16;
                     }
@@ -1789,12 +1798,17 @@ static int launch_attn(const RadArgs* a, RadStream stream, bool sink = false) {
      * the per-head_dim r4d_rad_attn_window_h<HD>_scratch sized by RowsCap<HD>::R. */
     static_assert(R <= RowsCap<HD>::R || (HD == 128 && GQA == 10),
                   "the split partials are sized for RowsCap's rows");
-    /* A slot's elements: K then V, and for i8/i4r/i6r its packed layout + 4-byte scale tail
+    /* A slot's elements: K then V, and for i8/i4r/i6r/i6-4r its packed layout + 4-byte scale tail
      * (abi/rad_builder.h, rad_kv_row_elems). */
-    constexpr int SLOT_E = KV8 == 4 ? (HD * 3 / 2 + 4)
+    constexpr int SLOT_E = KV8 == 5 ? (HD * 5 / 4 + 4)
+                         : KV8 == 4 ? (HD * 3 / 2 + 4)
                          : KV8 == 3 ? (HD + 4)
                                     : (2 * HD + (KV8 == 2 ? 4 : 0));
-    constexpr uint32_t WANT_KV_DT = KV8 == 4 ? (uint32_t)RAD_I6R
+    constexpr uint32_t WANT_KV_DT =
+#ifdef RAD_OMNI_ONLY
+                                    KV8 == 5 ? (uint32_t)RAD_I6_4R :
+#endif
+                                    KV8 == 4 ? (uint32_t)RAD_I6R
                                   : KV8 == 3 ? (uint32_t)RAD_I4R
                                   : KV8 == 2 ? (uint32_t)RAD_I8
                                   : KV8 == 1 ? (uint32_t)RAD_F8E4M3
@@ -2039,6 +2053,21 @@ R4D_WIN_DEF(512, 1) R4D_WIN_DEF(512, 2) R4D_WIN_DEF(512, 4) R4D_WIN_DEF(512, 8) 
  * h128 gqa={4,8,16} (Muse 1.5), h256 gqa={2,4,6,8} (Gemma 4 sliding / Qwen), h512 gqa={1,2,4,8,16}
  * (Gemma 4 full). Served under attn_paged, attn_paged_qrow, attn_paged_qrow_tree, attn_paged_ahead,
  * and attn_paged_qrow_ahead. */
+#ifdef RAD_OMNI_ONLY
+/* OMNI-ONLY — DO NOT UPSTREAM: asymmetric 6-bit K / 4-bit V rotated KV (KV8=5). */
+#define R4D_WIN_ROT_I64R_DEF(HD, G)                                                               \
+    int r4d_rad_attn_window_h##HD##_gqa##G##_i64r(const RadArgs* a, RadStream s) {                \
+        return r4d_win::launch_attn<HD, G, 5>(a, s);                                              \
+    }                                                                                             \
+    int r4d_rad_attn_window_ahead_h##HD##_gqa##G##_i64r(const RadArgs* a, RadStream s) {          \
+        return r4d_win::launch_attn<HD, G, 5, false, false, true>(a, s);                          \
+    }                                                                                             \
+    int r4d_rad_attn_window_tree_h##HD##_gqa##G##_i64r(const RadArgs* a, RadStream s) {           \
+        return r4d_win::launch_attn<HD, G, 5, true>(a, s);                                        \
+    }
+#else
+#define R4D_WIN_ROT_I64R_DEF(HD, G)
+#endif
 #define R4D_WIN_ROT_DEF(HD, G)                                                                    \
     int r4d_rad_attn_window_h##HD##_gqa##G##_i4r(const RadArgs* a, RadStream s) {                 \
         return r4d_win::launch_attn<HD, G, 3>(a, s);                                              \
@@ -2057,12 +2086,14 @@ R4D_WIN_DEF(512, 1) R4D_WIN_DEF(512, 2) R4D_WIN_DEF(512, 4) R4D_WIN_DEF(512, 8) 
     }                                                                                             \
     int r4d_rad_attn_window_tree_h##HD##_gqa##G##_i6r(const RadArgs* a, RadStream s) {            \
         return r4d_win::launch_attn<HD, G, 4, true>(a, s);                                        \
-    }
+    }                                                                                             \
+    R4D_WIN_ROT_I64R_DEF(HD, G)
 R4D_WIN_ROT_DEF(128, 4) R4D_WIN_ROT_DEF(128, 8) R4D_WIN_ROT_DEF(128, 16)
 R4D_WIN_ROT_DEF(256, 2) R4D_WIN_ROT_DEF(256, 4) R4D_WIN_ROT_DEF(256, 6) R4D_WIN_ROT_DEF(256, 8)
 R4D_WIN_ROT_DEF(512, 1) R4D_WIN_ROT_DEF(512, 2) R4D_WIN_ROT_DEF(512, 4) R4D_WIN_ROT_DEF(512, 8)
 R4D_WIN_ROT_DEF(512, 16)
 #undef R4D_WIN_ROT_DEF
+#undef R4D_WIN_ROT_I64R_DEF
 
 /* attn_paged_ahead and attn_paged_qrow_ahead: a non-causal window that bounds the keys behind only
  * (FWD), the sliding layers' mask over a picture's rows (docs/OPS.md). */

@@ -202,19 +202,18 @@ __device__ __forceinline__ void put_hi(uint8_t* plane, uint32_t w, int lane) {
 }
 
 // One head's K (half 0) or V (half 1), held VPL = HD / 32 a lane in the model's basis, rotated
-// (`rot`), quantised at BITS and written into each of the token rows at `r0` and `r1` (null: none;
-// a streamed store's mirror and ring), at the format's offsets (rad_kvr_lo_off, _hi_off,
-// _scale_off). The two store kernels and the folded prologue stores share it, so their bytes are
-// the codec's by one path. Every lane of the wave must call it (the row pointers may differ only
-// uniformly).
-template <int HD, int BITS>
-__device__ __forceinline__ void store_head(float (&x)[HD / 32], int lane, int half, float nrm,
-                                           int rot, uint8_t* r0, uint8_t* r1) {
+// (`rot`), quantised at HALF_BITS and written into each of the token rows at `r0` and `r1`
+// (null: none; a streamed store's mirror and ring), at the format's offsets (rad_kvr_lo_off,
+// _hi_off, _scale_off_kv). Supports symmetric (i4r: 4/4, i6r: 6/6) and asymmetric OMNI-ONLY
+// (i6-4r: 6/4) layouts where V never touches a high-pair plane and scales sit at HD*(K_BITS+V_BITS)/8.
+template <int HD, int HALF_BITS, int K_BITS = HALF_BITS, int V_BITS = HALF_BITS>
+__device__ __forceinline__ void store_head_kv(float (&x)[HD / 32], int lane, int half, float nrm,
+                                              int rot, uint8_t* r0, uint8_t* r1) {
     constexpr int VPL = HD / 32;
     uint32_t w[VPL == 16 ? 2 : 1] = {};
     uint32_t wh = 0;
-    const uint16_t sc = quant<HD, BITS>(x, lane, nrm, rot, w, &wh);
-    constexpr size_t SOFF = (size_t)HD * BITS / 4;
+    const uint16_t sc = quant<HD, HALF_BITS>(x, lane, nrm, rot, w, &wh);
+    constexpr size_t SOFF = (size_t)HD * (K_BITS + V_BITS) / 8;
     const size_t lo = (size_t)half * (HD / 2) + (size_t)lane * (VPL / 2);
     const size_t hp = (size_t)HD + (size_t)half * (HD / 4);
     uint8_t* rows[2] = { r0, r1 };
@@ -223,9 +222,15 @@ __device__ __forceinline__ void store_head(float (&x)[HD / 32], int lane, int ha
         uint8_t* r = rows[i];
         if (!r) continue;
         put_codes<VPL>(r + lo, w);
-        if constexpr (BITS == 6) put_hi<VPL>(r + hp, wh, lane);
+        if constexpr (HALF_BITS == 6) put_hi<VPL>(r + hp, wh, lane);
         if (lane == 0) *(uint16_t*)(r + SOFF + 2 * half) = sc;
     }
+}
+
+template <int HD, int BITS>
+__device__ __forceinline__ void store_head(float (&x)[HD / 32], int lane, int half, float nrm,
+                                           int rot, uint8_t* r0, uint8_t* r1) {
+    store_head_kv<HD, BITS, BITS, BITS>(x, lane, half, nrm, rot, r0, r1);
 }
 
 // ---- stride-128 chunked WHT for r4d_attn_paged_window (d = c * 128 + lane * 4 + e) ------------

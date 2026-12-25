@@ -58,6 +58,9 @@ static bool ref_readable(uint32_t dt) {
         case RAD_I8: case RAD_U8: case RAD_BOOL: case RAD_I16: case RAD_U16: case RAD_I32:
         case RAD_U32: case RAD_I64: case RAD_I4: case RAD_I2: case RAD_FP4E2M1: case RAD_E8M0:
         case RAD_I4R: case RAD_I6R:   /* the rotated caches' rows: bytes, read through abi/rad_kv_i4r.h */
+#ifdef RAD_OMNI_ONLY
+        case RAD_I6_4R:
+#endif
             return true;
         default:
             return false;
@@ -69,6 +72,9 @@ static bool ref_storable(uint32_t dt) {
         case RAD_I8: case RAD_U8: case RAD_BOOL: case RAD_I16: case RAD_U16: case RAD_I32:
         case RAD_U32: case RAD_I64: case RAD_I4: case RAD_I2: case RAD_FP4E2M1:
         case RAD_I4R: case RAD_I6R:
+#ifdef RAD_OMNI_ONLY
+        case RAD_I6_4R:
+#endif
             return true;
         default:
             return false;

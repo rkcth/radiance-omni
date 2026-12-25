@@ -3925,7 +3925,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (is_global[(size_t)l]) has_global = true;
         else                      has_sliding = true;
     }
-    if ((kvdt == RAD_I4R || kvdt == RAD_I6R) &&
+    if (rad_kvr_is_rot_kv(kvdt) &&
         ((has_sliding && !rad_kv_i4r_hd_ok(g.head_dim)) ||
          (has_global && !rad_kv_i4r_hd_ok(head_g)))) {
         fprintf(stderr, "radiance: gemma4: --kv-cache-dtype %s requires power-of-2 "

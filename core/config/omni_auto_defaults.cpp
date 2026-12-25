@@ -1052,9 +1052,10 @@ void resolve_max_num_seqs(const AutoPolicyContext& ctx,
 int64_t scaled_kv_bytes_per_tok(int64_t bf16_bpt, const std::string& kv_dtype) {
     if (bf16_bpt <= 0) return 0;
     /* Conservative scale factors matching real-silicon KVManager::plan_groups() bytes/tok:
-     *   bf16: 1.00x, i8/fp8: ~0.53x (incl. per-token scales), i6r: ~0.39x, i4r: ~0.27x. */
+     *   bf16: 1.00x, i8/fp8: ~0.53x (incl. per-token scales), i6r: ~0.39x, i6-4r: ~0.33x, i4r: ~0.27x. */
     int64_t num = 100;
     if      (kv_dtype == "i4r")                      num = 27;
+    else if (kv_dtype == "i6-4r" || kv_dtype == "i64r") num = 33;
     else if (kv_dtype == "i6r")                      num = 39;
     else if (kv_dtype == "i8" || kv_dtype == "fp8")  num = 53;
     const __int128 scaled = ((__int128)bf16_bpt * num + 99) / 100;

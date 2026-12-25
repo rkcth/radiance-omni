@@ -128,7 +128,11 @@ int64_t dt_bytes(uint32_t dt, int64_t n) {
         case RAD_F16: case RAD_BF16: case RAD_I16:           return n * 2;
         case RAD_I8: case RAD_U8: case RAD_BOOL:
         case RAD_F8E4M3: case RAD_F8E5M2:
-        case RAD_I4R: case RAD_I6R:                          return n;   /* cache rows are bytes */
+        case RAD_I4R: case RAD_I6R:
+#ifdef RAD_OMNI_ONLY
+        case RAD_I6_4R:
+#endif
+            return n;   /* cache rows are bytes */
         case RAD_I4: case RAD_FP4E2M1:                         return (n + 1) / 2;
         case RAD_I2:                                         return (n + 3) / 4;
         default:                                             return n * 4;
@@ -1966,6 +1970,19 @@ TEST(mla_latent_shape_keeps_queries_wide_and_appends_only_cache_metadata_bytes) 
           .d("scale", 1).s("dtype", "bf16").s("kv_dtype", "i6r");
     args = halved.get();
     CHECK_EQ(k->opd_shape(args->p, args->n_p, 1, &kv), RAD_E_UNSUPPORTED);
+#ifdef RAD_OMNI_ONLY
+    /* Asymmetric rotated KV (i6-4r) is refused by MLA shape & runtime (never read as raw bytes). */
+    A asym;
+    asym.i("M", 1).i("latent_dim", 512).i("heads", 1).i("blocks", 1).i("block_size", 4)
+        .d("scale", 1).s("dtype", "bf16").s("kv_dtype", "i6-4r");
+    args = asym.get();
+    CHECK_EQ(k->opd_shape(args->p, args->n_p, 1, &kv), RAD_E_UNSUPPORTED);
+    T aq(RAD_BF16, {1, 1, 512}), akv(RAD_I6_4R, {1, 1, 4, 324}), abt(RAD_I32, {1, 1}),
+      alen(RAD_I32, {1}), aout(RAD_BF16, {1, 1, 512});
+    CHECK_EQ(run("mla_attn", A().t(aq).t(akv).t(abt).t(alen).t(aout)
+          .i("M", 1).i("latent_dim", 512).i("heads", 1).i("blocks", 1).i("block_size", 4)
+          .d("scale", 1).s("dtype", "bf16").s("kv_dtype", "i6-4r")), RAD_E_DTYPE);
+#endif
 }
 
 TEST(dsa_score_relu_is_per_head_before_signed_weights_and_masks_invalid_history) {
@@ -6067,10 +6084,15 @@ std::vector<double> i4r_attend(const float* q, const std::vector<float>& K,
 }  /* namespace */
 
 TEST(op_kv_store_i4r_and_i6r_write_the_codecs_bytes) {
-    for (int bits : { 4, 6 }) {
-    const uint32_t DT = bits == 6 ? RAD_I6R : RAD_I4R;
-    const char* dts = bits == 6 ? "i6r" : "i4r";
-    const int64_t HD = 64, KVH = 2, BS = 4, NB = 3, M = 3, ROW = rad_kvr_row_bytes(HD, bits);
+    const uint32_t dts_list[] = {
+        RAD_I4R, RAD_I6R
+#ifdef RAD_OMNI_ONLY
+        , RAD_I6_4R
+#endif
+    };
+    for (uint32_t DT : dts_list) {
+    const char* dts = rad_dtype_name(DT);
+    const int64_t HD = 64, KVH = 2, BS = 4, NB = 3, M = 3, ROW = rad_kvr_row_bytes_dt(HD, DT);
     const std::vector<float> kf = i4r_draw(1, M * KVH, HD, 3, 15.0f);
     const std::vector<float> vf = i4r_draw(2, M * KVH, HD, 0, 1.0f);
     T k(RAD_BF16, {M, KVH, HD}); k.f(kf);
@@ -6089,9 +6111,9 @@ TEST(op_kv_store_i4r_and_i6r_write_the_codecs_bytes) {
             uint8_t* row = &want[(size_t)((((slots[t] / BS) * KVH + h) * BS + slots[t] % BS) * ROW)];
             float x[64];
             for (int64_t d = 0; d < HD; ++d) x[d] = bf16_to_f32(f32_to_bf16(kf[(size_t)((t * KVH + h) * HD + d)]));
-            rad_kvr_put(row, (int)HD, bits, 0, x);
+            rad_kvr_put_dt(row, (int)HD, DT, 0, x);
             for (int64_t d = 0; d < HD; ++d) x[d] = bf16_to_f32(f32_to_bf16(vf[(size_t)((t * KVH + h) * HD + d)]));
-            rad_kvr_put(row, (int)HD, bits, 1, x);
+            rad_kvr_put_dt(row, (int)HD, DT, 1, x);
         }
     CHECK(std::memcmp(kv.mem.data(), want.data(), want.size()) == 0);
 
@@ -6106,11 +6128,17 @@ TEST(op_kv_store_i4r_and_i6r_write_the_codecs_bytes) {
 TEST(op_attn_paged_i4r_and_i6r_rotate_the_query_and_unrotate_the_output) {
     /* One sequence, two query heads on one kv head, head_dim 64, pages of 4, 11 keys in 3 pages
      * placed out of order, a verify of 3 rows (causal). */
-    for (int bits : { 4, 6 })
+    const uint32_t dts_list[] = {
+        RAD_I4R, RAD_I6R
+#ifdef RAD_OMNI_ONLY
+        , RAD_I6_4R
+#endif
+    };
+    for (uint32_t DT : dts_list)
     for (int outl = 0; outl < 2; ++outl) {
-        const uint32_t DT = bits == 6 ? RAD_I6R : RAD_I4R;
+        const char* dts = rad_dtype_name(DT);
         const int64_t HD = 64, G = 2, BS = 4, NB = 4, CTX = 11, QL = 3;
-        const int64_t ROW = rad_kvr_row_bytes(HD, bits);
+        const int64_t ROW = rad_kvr_row_bytes_dt(HD, DT);
         const std::vector<float> K = i4r_draw(10 + outl, CTX, HD, outl ? 4 : 0, 12.0f);
         const std::vector<float> V = i4r_draw(20 + outl, CTX, HD, outl ? 2 : 0, 6.0f);
         const std::vector<float> Q = i4r_draw(30 + outl, QL * G, HD, 0, 1.0f);
@@ -6119,10 +6147,10 @@ TEST(op_attn_paged_i4r_and_i6r_rotate_the_query_and_unrotate_the_output) {
         std::vector<float> Kh((size_t)(CTX * HD)), Vh((size_t)(CTX * HD));
         for (int64_t j = 0; j < CTX; ++j) {
             uint8_t* row = &kv.mem[(size_t)((table[j / BS] * BS + j % BS) * ROW)];
-            rad_kvr_put(row, (int)HD, bits, 0, &K[(size_t)(j * HD)]);
-            rad_kvr_put(row, (int)HD, bits, 1, &V[(size_t)(j * HD)]);
-            rad_kvr_get(row, (int)HD, bits, 0, &Kh[(size_t)(j * HD)]);
-            rad_kvr_get(row, (int)HD, bits, 1, &Vh[(size_t)(j * HD)]);
+            rad_kvr_put_dt(row, (int)HD, DT, 0, &K[(size_t)(j * HD)]);
+            rad_kvr_put_dt(row, (int)HD, DT, 1, &V[(size_t)(j * HD)]);
+            rad_kvr_get_dt(row, (int)HD, DT, 0, &Kh[(size_t)(j * HD)]);
+            rad_kvr_get_dt(row, (int)HD, DT, 1, &Vh[(size_t)(j * HD)]);
         }
         T q(RAD_F32, {QL, G, HD}); q.f(Q);
         T bt(RAD_I32, {1, 3}); bt.n({ table[0], table[1], table[2] });
@@ -6131,7 +6159,7 @@ TEST(op_attn_paged_i4r_and_i6r_rotate_the_query_and_unrotate_the_output) {
         CHECK_OK(run("attn_paged", A().t(q).t(kv).t(bt).t(su).tnull().tnull().tnull().t(out)
               .i("q_len", QL).i("head_dim", HD).i("gqa", G).i("block_size", BS)
               .i("causal", 1).i("window", 0).s("q_dtype", "f32")
-              .s("kv_dtype", bits == 6 ? "i6r" : "i4r")));
+              .s("kv_dtype", dts)));
         const double scale = 1.0 / 8.0;
         double e_read = 0, e_exact = 0, nrm = 0;
         for (int64_t i = 0; i < QL; ++i)
@@ -6152,18 +6180,23 @@ TEST(op_attn_paged_i4r_and_i6r_rotate_the_query_and_unrotate_the_output) {
         /* Within the quantisation's reach of the exact attention, when both halves are rotated
          * (the default; RADIANCE_KV_I4R_ROTATE's ablations are meant to be worse on outliers):
          * 64 levels are about four times finer than 16. */
-        if (rad_kv_i4r_rot_mask() == 3) CHECK(std::sqrt(e_exact / nrm) < (bits == 6 ? 0.05 : 0.2));
+        if (rad_kv_i4r_rot_mask() == 3) CHECK(std::sqrt(e_exact / nrm) < (DT == RAD_I6R ? 0.05 : 0.2));
         if (std::getenv("RAD_I4R_STATS"))
             std::printf("  attn_paged %s, %s: rel err vs read-back %.2e, vs exact K/V %.3e\n",
-                        bits == 6 ? "i6r" : "i4r", outl ? "outlier K/V" : "random K/V",
+                        dts, outl ? "outlier K/V" : "random K/V",
                         std::sqrt(e_read / nrm), std::sqrt(e_exact / nrm));
     }
 }
 
 TEST(op_kv_store_streamed_i4r_and_i6r_write_both_planes_alike) {
-    for (int bits : { 4, 6 }) {
-    const uint32_t DT = bits == 6 ? RAD_I6R : RAD_I4R;
-    const int64_t HD = 64, KVH = 1, BS = 2, ROW = rad_kvr_row_bytes(HD, bits), BROW = KVH * BS * ROW;
+    const uint32_t dts_list[] = {
+        RAD_I4R, RAD_I6R
+#ifdef RAD_OMNI_ONLY
+        , RAD_I6_4R
+#endif
+    };
+    for (uint32_t DT : dts_list) {
+    const int64_t HD = 64, KVH = 1, BS = 2, ROW = rad_kvr_row_bytes_dt(HD, DT), BROW = KVH * BS * ROW;
     const std::vector<float> kf = i4r_draw(40, 2, HD, 2, 20.0f), vf = i4r_draw(41, 2, HD, 0, 1.0f);
     T k(RAD_BF16, {2, KVH, HD}); k.f(kf);
     T v(RAD_BF16, {2, KVH, HD}); v.f(vf);
@@ -6173,15 +6206,15 @@ TEST(op_kv_store_streamed_i4r_and_i6r_write_both_planes_alike) {
     T kv(DT, {1, KVH, BS, ROW});
     A a; a.t(k).t(v).t(sm).t(kv).t(res).t(host)
           .i("M", 2).i("head_dim", HD).i("n_head_kv", KVH).i("block_size", BS)
-          .s("kv_dtype", bits == 6 ? "i6r" : "i4r");
+          .s("kv_dtype", rad_dtype_name(DT));
     CHECK_OK(run("kv_store_streamed", a));
     uint8_t want[2][100];
     for (int t = 0; t < 2; ++t) {
         float x[64];
         for (int d = 0; d < HD; ++d) x[d] = bf16_to_f32(f32_to_bf16(kf[(size_t)(t * HD + d)]));
-        rad_kvr_put(want[t], (int)HD, bits, 0, x);
+        rad_kvr_put_dt(want[t], (int)HD, DT, 0, x);
         for (int d = 0; d < HD; ++d) x[d] = bf16_to_f32(f32_to_bf16(vf[(size_t)(t * HD + d)]));
-        rad_kvr_put(want[t], (int)HD, bits, 1, x);
+        rad_kvr_put_dt(want[t], (int)HD, DT, 1, x);
     }
     CHECK(std::memcmp(host.mem.data(), want[0], (size_t)ROW) == 0);                  /* block 0 pos 0 */
     CHECK(std::memcmp(host.mem.data() + BROW + ROW, want[1], (size_t)ROW) == 0);     /* block 1 pos 1 */
@@ -12919,10 +12952,15 @@ TEST(kv_resolve_a_reused_block_id_reads_its_new_owner_through_the_ring) {
  * ids come back, not how a row is written, so this is the rotated caches' whole streamed path at
  * the reference level. */
 TEST(kv_resolve_a_reused_block_id_reads_its_new_owner_through_the_ring_rotated) {
-    for (int bits : { 4, 6 }) {
-        const uint32_t DT = bits == 6 ? RAD_I6R : RAD_I4R;
-        const char* dts = bits == 6 ? "i6r" : "i4r";
-        const int64_t HD = 64, BS = 2, ROW = rad_kvr_row_bytes(HD, bits), BB = BS * ROW;
+    const uint32_t dts_list[] = {
+        RAD_I4R, RAD_I6R
+#ifdef RAD_OMNI_ONLY
+        , RAD_I6_4R
+#endif
+    };
+    for (uint32_t DT : dts_list) {
+        const char* dts = rad_dtype_name(DT);
+        const int64_t HD = 64, BS = 2, ROW = rad_kvr_row_bytes_dt(HD, DT), BB = BS * ROW;
         std::vector<float> kf((size_t)HD), vf((size_t)HD);
         for (int64_t d = 0; d < HD; ++d) {
             kf[(size_t)d] = (float)((d * 7) % 13 - 6) * (d == 9 ? 12.0f : 0.5f);
@@ -12943,9 +12981,9 @@ TEST(kv_resolve_a_reused_block_id_reads_its_new_owner_through_the_ring_rotated) 
         {
             float x[64];
             for (int64_t d = 0; d < HD; ++d) x[d] = bf16_to_f32(f32_to_bf16(kf[(size_t)d]));
-            rad_kvr_put(want.data(), (int)HD, bits, 0, x);
+            rad_kvr_put_dt(want.data(), (int)HD, DT, 0, x);
             for (int64_t d = 0; d < HD; ++d) x[d] = bf16_to_f32(f32_to_bf16(vf[(size_t)d]));
-            rad_kvr_put(want.data(), (int)HD, bits, 1, x);
+            rad_kvr_put_dt(want.data(), (int)HD, DT, 1, x);
         }
 
         KVF f(1, 2, 1, 1, BB);
@@ -12981,7 +13019,7 @@ TEST(kv_resolve_a_reused_block_id_reads_its_new_owner_through_the_ring_rotated) 
               .i("q_len", 1).i("head_dim", HD).i("gqa", 1).i("block_size", BS)
               .i("causal", 1).i("window", 0).s("q_dtype", "f32").s("kv_dtype", dts)));
         std::vector<float> vb((size_t)HD);
-        rad_kvr_get(want.data(), (int)HD, bits, 1, vb.data());
+        rad_kvr_get_dt(want.data(), (int)HD, DT, 1, vb.data());
         double e = 0, n = 0;
         for (int64_t d = 0; d < HD; ++d) {
             e += ((double)out.at(d) - vb[(size_t)d]) * ((double)out.at(d) - vb[(size_t)d]);

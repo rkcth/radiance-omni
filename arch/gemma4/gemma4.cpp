@@ -782,7 +782,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     {
         const uint32_t kvdt = rad_kv_cache_dtype_i4r(ctx, RAD_BF16);
         if (kvdt == RAD_DT_INVALID) return RAD_E_UNSUPPORTED;
-        if ((kvdt == RAD_I4R || kvdt == RAD_I6R) &&
+        if (rad_kvr_is_rot_kv(kvdt) &&
             (!rad_kv_i4r_hd_ok(m.ks.hd) || !rad_kv_i4r_hd_ok(m.kf.hd))) {
             fprintf(stderr, "radiance: gemma4: --kv-cache-dtype %s requires power-of-2 "
                             "head_dim in [32, %d] (got sliding=%lld, global=%lld)\n",

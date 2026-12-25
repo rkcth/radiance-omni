@@ -266,7 +266,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * the full layers' does not. A group with no bound layers is a declare error. */
     const uint32_t kvdt = rad_kv_cache_dtype_i4r(ctx, RAD_BF16);
     if (kvdt == RAD_DT_INVALID) return RAD_E_UNSUPPORTED;
-    if ((kvdt == RAD_I4R || kvdt == RAD_I6R) && !rad_kv_i4r_hd_ok(g.head_dim)) {
+    if (rad_kvr_is_rot_kv(kvdt) && !rad_kv_i4r_hd_ok(g.head_dim)) {
         fprintf(stderr, "radiance: museglimmer: --kv-cache-dtype %s requires power-of-2 "
                         "head_dim in [32, %d] (got %lld)\n",
                 rad_dtype_name(kvdt), RAD_KV_I4R_MAX_HD, (long long)g.head_dim);

@@ -198,6 +198,11 @@ target_include_directories(rad_abi INTERFACE
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/kernelcommon/npack>
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/radiance>)
 target_compile_definitions(rad_abi INTERFACE RAD_DEFAULT_HOME="${RAD_DEFAULT_HOME}")
+if(RAD_OMNI_ONLY)
+  # OMNI-ONLY — DO NOT UPSTREAM: propagate RAD_OMNI_ONLY=1 to installed/out-of-tree SDK consumers
+  # so plugins built via find_package(radiance) see the exact same abi/ dtype & helper definitions.
+  target_compile_definitions(rad_abi INTERFACE RAD_OMNI_ONLY=1)
+endif()
 
 if(RAD_HIP_FOUND)
   target_compile_definitions(rad_abi INTERFACE RAD_HAVE_HIP=1)
