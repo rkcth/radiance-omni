@@ -44,11 +44,15 @@ using json = rad::Json;
 
 namespace {
 
-int parse_cli(std::initializer_list<const char*> flags, Config* c) {
+int parse_cli(const std::vector<const char*>& flags, Config* c) {
     std::vector<std::string> args{ "--model", "/srv/secret/models/qwen4-test.rad" };
     args.insert(args.end(), flags.begin(), flags.end());
     Argv a(std::move(args));
     return config_parse(a.argc(), a.argv.data(), c);
+}
+
+int parse_cli(std::initializer_list<const char*> flags, Config* c) {
+    return parse_cli(std::vector<const char*>(flags.begin(), flags.end()), c);
 }
 
 struct EnvGuard {
@@ -2629,7 +2633,7 @@ TEST(v310_museglimmer_and_nemochonk_verified_profiles) {
         /* Incompatible flags (--draft-depth adaptive, --grammar-jump-forward on, --draft-suffix on,
          * --num-speculative-tokens 0, and --num-speculative-tokens 31 > RAD_MTP_COUPLE_MAX_ROUNDS)
          * MUST NOT auto-enable draft-coupling / draft-verify=block! */
-        for (const auto& flags : std::vector<std::initializer_list<const char*>>{
+        for (const auto& flags : std::vector<std::vector<const char*>>{
                  { "--draft-depth", "adaptive" },
                  { "--grammar-jump-forward", "on" },
                  { "--draft-suffix", "on" },

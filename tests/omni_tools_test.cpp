@@ -731,12 +731,18 @@ TEST(omni_lua_pool_isolation_poisoning_hostile_fd_env_and_leak_checks) {
         ::closedir(dir);
         CHECK(child_fds == std::set<int>({ 0, 1, 2 }));
 
-        /* Verify child /proc/<pid>/environ contains ONLY LC_ALL=C and ZERO RADIANCE_API_KEY */
+        /* Verify child /proc/<pid>/environ contains ONLY LC_ALL=C and ZERO RADIANCE_API_KEY.
+         * Note: inside root Docker containers without CAP_SYS_PTRACE, cos_exec_cli drops UID 0 ->
+         * nobody (clearing dumpable), making /proc/<pid>/environ EACCES; non-root always reads it. */
         std::ifstream envf("/proc/" + std::to_string(cpid) + "/environ", std::ios::binary);
-        std::string env_bytes((std::istreambuf_iterator<char>(envf)), std::istreambuf_iterator<char>());
-        CHECK(env_bytes.find("LC_ALL=C") != std::string::npos);
-        CHECK(env_bytes.find("RADIANCE_API_KEY") == std::string::npos);
-        CHECK(env_bytes.find("sk-super-secret") == std::string::npos);
+        if (envf.is_open()) {
+            std::string env_bytes((std::istreambuf_iterator<char>(envf)), std::istreambuf_iterator<char>());
+            CHECK(env_bytes.find("LC_ALL=C") != std::string::npos);
+            CHECK(env_bytes.find("RADIANCE_API_KEY") == std::string::npos);
+            CHECK(env_bytes.find("sk-super-secret") == std::string::npos);
+        } else {
+            CHECK_EQ(::geteuid(), (uid_t)0);
+        }
 
         ::close(extra_pipe[0]);
         ::close(extra_pipe[1]);
