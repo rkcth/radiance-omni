@@ -985,26 +985,31 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (m.want_mtp) RAD_ARCH_TRY(declare_mtp(b, m, meta, ctx));
     if (m.want_df) {
         const char* dh_name = nm.f("dflash.draft_head.weight");
-        RadEncoding dhe{};
-        auto is_supported_q_head = [](const RadEncoding& e) -> bool {
-            if (!rad_enc_is(&e, "affine") || e.n_planes < 2 || e.transform[0]) return false;
-            const RadEncPlane* sc = rad_enc_plane(&e, "scale");
-            if (!sc || sc->dtype != RAD_F16 || sc->block[1] != 128) return false;
-            if (e.plane[0].dtype == RAD_I8) return e.n_planes == 2;
-            if (e.plane[0].dtype == RAD_U2) {
-                const RadEncPlane* zp = rad_enc_plane(&e, "zero");
-                return zp != nullptr && zp->dtype == RAD_U8 && zp->block[1] == 128;
-            }
-            return false;
-        };
-        const bool has_dedicated_q_head =
-            weight_enc(b, dh_name, &dhe) && is_supported_q_head(dhe);
         const char* th_env = std::getenv("RADIANCE_DFLASH_TARGET_HEAD");
         const bool force_target_head = (th_env && th_env[0] == '1' && !th_env[1]);
-        const bool use_target_head = force_target_head || !has_dedicated_q_head;
-        if (!use_target_head) {
+        bool has_dedicated_q_head = false;
+        if (!force_target_head) {
+            /* Register map_copy BEFORE weight_enc() per Radiance's rad-convert/builder contract
+             * so recipe rules targeting dflash.draft_head.weight resolve via prog.name_map. */
             RAD_ARCH_TRY(map_copy(b, dh_name, nm.ckpt("output.weight")));
+            RadEncoding dhe{};
+            auto is_supported_q_head = [](const RadEncoding& e) -> bool {
+                if (!rad_enc_is(&e, "affine") || e.n_planes < 2 || e.transform[0]) return false;
+                if (e.plane[0].block[0] != 1 || e.plane[0].block[1] != 1) return false;
+                const RadEncPlane* sc = rad_enc_plane(&e, "scale");
+                if (!sc || sc->dtype != RAD_F16 || sc->block[0] != 1 || sc->block[1] != 128)
+                    return false;
+                if (e.plane[0].dtype == RAD_I8) return e.n_planes == 2;
+                if (e.plane[0].dtype == RAD_U2) {
+                    const RadEncPlane* zp = rad_enc_plane(&e, "zero");
+                    return e.n_planes == 3 && zp != nullptr && zp->dtype == RAD_U8 &&
+                           zp->block[0] == 1 && zp->block[1] == 128;
+                }
+                return false;
+            };
+            has_dedicated_q_head = weight_enc(b, dh_name, &dhe) && is_supported_q_head(dhe);
         }
+        const bool use_target_head = force_target_head || !has_dedicated_q_head;
         const char* repl_env = std::getenv("RADIANCE_DFLASH2_REPL_LAYERS");
         const bool repl_on = (repl_env && repl_env[0] == '1' && !repl_env[1]);
         /* Offset DFlash2 layer groups past Pixtral (n_sub + kMtpLayers .. + vis_layers - 1) so
@@ -1025,7 +1030,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         o.tok_embd          = m.token;
         o.head_w            = m.head;
         o.use_target_head   = use_target_head;
-        o.head_mapped       = !use_target_head;
+        o.head_mapped       = !force_target_head;
         o.kv_dtype_override = RAD_BF16;
         o.rerank_bf16       = true;
         o.kv_repl_ok        = true;

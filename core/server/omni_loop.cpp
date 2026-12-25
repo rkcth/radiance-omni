@@ -329,22 +329,48 @@ HttpResponse Server::serve_chat_json(
         return fallback_stock();
     }
 
-    /* Validate all five stock oai.cpp token-budget aliases in parity with get_any(): reject 0
-     * and non-integers with HTTP 400; treat negative values (-1 unlimited sentinel) as nullopt! */
+    /* Validate ALL five stock oai.cpp token-budget aliases without early break: reject non-int,
+     * out-of-int32-range (incl. uint64 > INT32_MAX), and 0 with HTTP 400. Preserve explicit
+     * `max_completion_tokens > max_tokens > max_output_tokens > max_new_tokens > n_predict`
+     * precedence (OpenAI callers send both `max_completion_tokens` and legacy `max_tokens`), and
+     * preserve an explicit negative sentinel (-1) so `--default-max-tokens` does not override it. */
     std::optional<int64_t> parsed_total_max_tokens;
-    for (const char* mt_key : { "max_tokens", "max_completion_tokens", "max_output_tokens",
+    bool parsed_unlimited_sentinel = false;
+    bool budget_decided = false;
+    for (const char* mt_key : { "max_completion_tokens", "max_tokens", "max_output_tokens",
                                 "max_new_tokens", "n_predict" }) {
         if (!b.contains(mt_key) || b[mt_key].is_null()) continue;
-        if (!b[mt_key].is_number_integer() || b[mt_key].get<int64_t>() == 0) {
+        const json& jv = b[mt_key];
+        if (!jv.is_number_integer()) {
             return error_response(
                 err_bad(mt_key, std::string(mt_key) + " must be a positive integer or -1"),
                 req.peer, shape);
         }
-        if (!parsed_total_max_tokens.has_value()) {
-            const int64_t v = b[mt_key].get<int64_t>();
-            if (v > 0) parsed_total_max_tokens = v;
+        int64_t v = 0;
+        if (jv.is_number_unsigned()) {
+            const uint64_t u = jv.get<uint64_t>();
+            if (u == 0 || u > (uint64_t)INT32_MAX) {
+                return error_response(
+                    err_bad(mt_key, std::string(mt_key) + " must be a 32-bit positive integer or -1"),
+                    req.peer, shape);
+            }
+            v = (int64_t)u;
+        } else {
+            v = jv.get<int64_t>();
+            if (v == 0 || v < (int64_t)INT32_MIN || v > (int64_t)INT32_MAX) {
+                return error_response(
+                    err_bad(mt_key, std::string(mt_key) + " must be a 32-bit positive integer or -1"),
+                    req.peer, shape);
+            }
         }
-        break;
+        if (!budget_decided) {
+            budget_decided = true;
+            if (v > 0) {
+                parsed_total_max_tokens = v;
+            } else {
+                parsed_unlimited_sentinel = true;
+            }
+        }
     }
 
     /* Step 3: Build OmniLoopState and run SYNCHRONOUS Round-0 parse BEFORE HTTP 200 OK! */
@@ -405,8 +431,11 @@ HttpResponse Server::serve_chat_json(
     }
     if (st->total_max_tokens.has_value()) {
         st->base_req_json["max_tokens"] = *st->total_max_tokens;
+    } else if (parsed_unlimited_sentinel) {
+        /* Preserve explicit negative sentinel (-1) so parse_chat_request treats it as unlimited
+         * rather than substituting --default-max-tokens. */
+        st->base_req_json["max_tokens"] = -1;
     } else {
-        /* If caller passed negative sentinel (-1), erase max_tokens so parse_chat_request uses unlimited. */
         st->base_req_json.erase("max_tokens");
     }
 
