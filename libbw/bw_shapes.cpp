@@ -43,10 +43,20 @@ uint32_t act_dt(const RadParam* p, int n_p, const char* key = "dtype") {
     return dt != RAD_DT_INVALID ? dt : static_cast<uint32_t>(RAD_BF16);
 }
 
-/* Defensive KV row width helper: independently rejects non-power-of-2 head_dim for i4r/i6r. */
+/* Defensive KV row width helper: independently rejects non-power-of-2 head_dim for i4r/i6r/i6-4r. */
+bool bw_is_rot_kv_dt(uint32_t kdt) {
+    if (kdt == static_cast<uint32_t>(RAD_I4R) || kdt == static_cast<uint32_t>(RAD_I6R))
+        return true;
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY — DO NOT UPSTREAM: asymmetric 6-bit K / 4-bit V rotated KV (i6-4r). */
+    if (kdt == static_cast<uint32_t>(RAD_I6_4R)) return true;
+#endif
+    return false;
+}
+
 int64_t bw_kv_row_elems(uint32_t kdt, int64_t hd) {
     if (hd <= 0) return 0;
-    if (kdt == static_cast<uint32_t>(RAD_I4R) || kdt == static_cast<uint32_t>(RAD_I6R)) {
+    if (bw_is_rot_kv_dt(kdt)) {
         if (hd != 32 && hd != 64 && hd != 128 && hd != 256 && hd != 512) return 0;
     }
     return rad_kv_row_elems(kdt, hd);
@@ -327,7 +337,7 @@ int bw_shape_kv_store_streamed(const RadParam* p, int n_p, int operand, RadOpdDe
     if (M <= 0 || hd <= 0 || hd > (INT64_MAX / 4) || nk <= 0 || bs <= 0 || M > bs || rope_dim < 0)
         return RAD_E_UNSUPPORTED;
     const uint32_t kdt = act_dt(p, n_p, "kv_dtype");
-    if (kdt != RAD_BF16 && kdt != RAD_F8E4M3 && kdt != RAD_I8 && kdt != RAD_I4R && kdt != RAD_I6R)
+    if (kdt != RAD_BF16 && kdt != RAD_F8E4M3 && kdt != RAD_I8 && !bw_is_rot_kv_dt(kdt))
         return RAD_E_UNSUPPORTED;
     int64_t row_el = 0;
     if (rope_dim > 0) {
@@ -395,8 +405,7 @@ int bw_shape_attn_paged(const RadParam* p, int n_p, int operand, RadOpdDesc* out
     const uint32_t kdt = (kdt_raw != RAD_DT_INVALID) ? kdt_raw : qdt;
     /* Match ref_shapes.cpp:1904-1914: int8 / rotated-int4/6 caches carry inline scales that
      * cannot be drawn at random, and descales are skipped in cold shape probes. */
-    if (kdt == static_cast<uint32_t>(RAD_I8) || kdt == static_cast<uint32_t>(RAD_I4R) ||
-        kdt == static_cast<uint32_t>(RAD_I6R))
+    if (kdt == static_cast<uint32_t>(RAD_I8) || bw_is_rot_kv_dt(kdt))
         return RAD_E_UNSUPPORTED;
     OpdList o;
     o.t(qdt, { ns * ql, nh, hd });
@@ -597,7 +606,7 @@ int bw_shape_qk_norm_rope_gate_kv_store_streamed(const RadParam* p, int n_p, int
     if (M <= 0 || hd < 2 || hd > 512 || (hd & 1) || nq < 0 || nkv <= 0 ||
         rot < 2 || (rot & 1) || rot > hd || bs <= 0 || M > bs)
         return RAD_E_UNSUPPORTED;
-    if (KVD != RAD_BF16 && KVD != RAD_F8E4M3 && KVD != RAD_I8 && KVD != RAD_I4R && KVD != RAD_I6R)
+    if (KVD != RAD_BF16 && KVD != RAD_F8E4M3 && KVD != RAD_I8 && !bw_is_rot_kv_dt(KVD))
         return RAD_E_UNSUPPORTED;
     const int64_t row_el = bw_kv_row_elems(KVD, hd);
     if (row_el <= 0) return RAD_E_UNSUPPORTED;
@@ -1965,7 +1974,8 @@ int bw_shape_mla_attn(const RadParam* p, int n_p, int operand, RadOpdDesc* out) 
     const uint32_t D = act_dt(p, n_p);
     const uint32_t kdt_raw = rad_param_getdt(p, n_p, "kv_dtype");
     const uint32_t KDT = (kdt_raw != RAD_DT_INVALID) ? kdt_raw : D;
-    if (KDT == static_cast<uint32_t>(RAD_I8)) return RAD_E_UNSUPPORTED;  /* inline scales cannot be drawn at random */
+    if (KDT == static_cast<uint32_t>(RAD_I8) || bw_is_rot_kv_dt(KDT))
+        return RAD_E_UNSUPPORTED;  /* inline scales cannot be drawn at random; rotated KV unsupported for MLA */
     OpdList o;
     o.t(D, { M, h, d });
     o.t(KDT, { blk, 1, bs, d });
@@ -1983,6 +1993,8 @@ int bw_shape_mla_attn_sparse(const RadParam* p, int n_p, int operand, RadOpdDesc
     const uint32_t D = act_dt(p, n_p);
     const uint32_t kdt_raw = rad_param_getdt(p, n_p, "kv_dtype");
     const uint32_t KDT = (kdt_raw != RAD_DT_INVALID) ? kdt_raw : D;
+    if (KDT == static_cast<uint32_t>(RAD_I8) || bw_is_rot_kv_dt(KDT))
+        return RAD_E_UNSUPPORTED;
     OpdList o;
     o.t(D, { M, h, L });
     if (R > 0) o.t(D, { M, h, R });

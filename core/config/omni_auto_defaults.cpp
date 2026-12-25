@@ -339,6 +339,14 @@ void resolve_kv_cache_policy(const ModelDefaultProfile* profile,
                              bool cvec_capture,
                              Config* cfg,
                              ResolvedDefaults* out) {
+    /* Roll back any prior omni-auto KV assignment so re-resolving on a changed mode/context
+     * is cleanly idempotent and never leaks a stale auto-promoted dtype into cfg->kv_cache_dtype. */
+    if (auto it = cfg->given.find("--kv-cache-dtype");
+        it != cfg->given.end() && it->second.rfind("omni-auto", 0) == 0) {
+        cfg->given.erase(it);
+        cfg->kv_cache_dtype = "bf16";
+    }
+
     const bool profile_wants_i8 =
         profile &&
         profile->kv_test_status == KvTestStatus::VerifiedI8 &&
@@ -349,13 +357,19 @@ void resolve_kv_cache_policy(const ModelDefaultProfile* profile,
         profile->kv_test_status == KvTestStatus::VerifiedFp8 &&
         profile->kv_cache_dtype.has_value() &&
         (*profile->kv_cache_dtype == "fp8");
+    const bool profile_wants_i64r =
+        profile &&
+        profile->kv_test_status == KvTestStatus::VerifiedI6_4r &&
+        profile->kv_cache_dtype.has_value() &&
+        (*profile->kv_cache_dtype == "i6-4r" || *profile->kv_cache_dtype == "i64r");
     const bool profile_wants_i6r =
         profile &&
         (profile->kv_test_status == KvTestStatus::VerifiedI6r ||
          profile->kv_test_status == KvTestStatus::VerifiedI4rTight) &&
         profile->kv_cache_dtype.has_value() &&
         (*profile->kv_cache_dtype == "i6r" || *profile->kv_cache_dtype == "i4r");
-    const bool profile_wants_verified = profile_wants_i8 || profile_wants_fp8 || profile_wants_i6r;
+    const bool profile_wants_rot = profile_wants_i64r || profile_wants_i6r;
+    const bool profile_wants_verified = profile_wants_i8 || profile_wants_fp8 || profile_wants_rot;
 
     std::string   target_kv;
     bool          target_supported = false;
@@ -366,6 +380,8 @@ void resolve_kv_cache_policy(const ModelDefaultProfile* profile,
 
     const uint32_t cur_backend = detect_policy_backend(ctx.gpu_arch, ctx.device_backend);
     out->model_profile.active_backend = verified_backends_name(cur_backend);
+    out->model_profile.verified_i64r_backends =
+        profile ? verified_backends_name(profile->verified_i64r_backends) : "none";
     out->model_profile.verified_i6r_backends =
         profile ? verified_backends_name(profile->verified_i6r_backends) : "none";
     out->model_profile.verified_i4r_backends =
@@ -387,7 +403,7 @@ void resolve_kv_cache_policy(const ModelDefaultProfile* profile,
             unsupported_reason = "kept lossless bf16 (loaded arch plugin did not advertise kv_fp8_ok)";
             out->model_profile.kv_fallback_reason = unsupported_reason;
         }
-    } else if (profile_wants_i6r) {
+    } else if (profile_wants_rot) {
         const bool rot_hd_ok =
             profile->verified_head_dims.empty() ||
             std::find(profile->verified_head_dims.begin(), profile->verified_head_dims.end(),
@@ -396,6 +412,9 @@ void resolve_kv_cache_policy(const ModelDefaultProfile* profile,
             rot_hd_ok &&
             (!profile->kv_i6r_requires_h256_gqa6_12 ||
              (ctx.model_head_dim == 256 && (ctx.model_gqa == 6 || ctx.model_gqa == 12)));
+        const bool i64r_backend_cert =
+            (cur_backend != kBackendNone) &&
+            ((profile->verified_i64r_backends & cur_backend) != 0);
         const bool i6r_backend_cert =
             (cur_backend != kBackendNone) &&
             ((profile->verified_i6r_backends & cur_backend) != 0);
@@ -415,7 +434,7 @@ void resolve_kv_cache_policy(const ModelDefaultProfile* profile,
         /* Enforce < 6 GiB post-weight KV headroom on BOTH 16 GB and 32 GB tp=1 tiers so a small
          * model with ample free VRAM on a 16 GB card never downgrades to 4-bit i4r. When weight
          * estimation is unavailable (total_gpu_w < 0), treat the 16 GB tier conservatively as
-         * tight so a verified dense model cannot accidentally OOM on i6r. */
+         * tight so a verified dense model cannot accidentally OOM on i6r/i6-4r. */
         const bool has_tight_headroom =
             (total_gpu_w >= 0) && ((eff_vram - total_gpu_w) < kTightKvHeadroomBytes);
         const bool is_16g_tight = is_16g_tier && (total_gpu_w < 0 || has_tight_headroom);
@@ -423,6 +442,7 @@ void resolve_kv_cache_policy(const ModelDefaultProfile* profile,
             (ctx.tp == 1 && eff_vram > kVram16GbTierBytes && eff_vram <= kVram32GbTierMaxBytes &&
              has_tight_headroom);
         const bool want_tight_i4r = profile->allow_tight_vram_i4r && (is_16g_tight || is_32g_tp1_tight);
+        const std::string primary_rot = profile_wants_i64r ? "i6-4r" : "i6r";
 
         if (want_tight_i4r && rot_geom_ok && i4r_backend_cert && ctx.has_kv_i4r_ops) {
             target_kv        = "i4r";
@@ -437,12 +457,41 @@ void resolve_kv_cache_policy(const ModelDefaultProfile* profile,
                                                 profile->profile_id + "' to i4r (" + profile->kv_evidence + ")")
                                    : "tight-VRAM 32 GB tp=1 (< 6 GiB post-weight KV headroom) promoted verified profile '" +
                                          profile->profile_id + "' to i4r (" + profile->kv_evidence + ")";
+        } else if (profile_wants_i64r && rot_geom_ok && i64r_backend_cert && ctx.has_kv_i64r_ops) {
+            target_kv        = "i6-4r";
+            target_supported = true;
+            target_source    = DefaultSource::AutoModel;
+            resolved_status  = KvTestStatus::VerifiedI6_4r;
+            if (want_tight_i4r) {
+                const std::string tight_fb = !i4r_backend_cert
+                    ? ("tight-VRAM i4r -> i6-4r fallback: backend '" +
+                       out->model_profile.active_backend + "' not certified for i4r (verified='" +
+                       out->model_profile.verified_i4r_backends + "')")
+                    : append_probe_detail("tight-VRAM i4r -> i6-4r fallback: backend lacks i4r kernels",
+                                          ctx.kv_i4r_probe_fail_reason);
+                out->model_profile.kv_fallback_reason = tight_fb;
+                promote_reason = "verified model profile '" + profile->profile_id + "' i6-4r (" +
+                                 tight_fb + "; " + profile->kv_evidence + ")";
+            } else {
+                promote_reason = "verified model profile '" + profile->profile_id + "' (" +
+                                 profile->kv_evidence + ")";
+            }
         } else if (rot_geom_ok && i6r_backend_cert && ctx.has_kv_i6r_ops) {
             target_kv        = "i6r";
             target_supported = true;
             target_source    = DefaultSource::AutoModel;
             resolved_status  = KvTestStatus::VerifiedI6r;
-            if (want_tight_i4r) {
+            if (profile_wants_i64r) {
+                const std::string i64r_fb = !i64r_backend_cert
+                    ? ("i6-4r -> i6r fallback: backend '" +
+                       out->model_profile.active_backend + "' not certified for i6-4r (verified='" +
+                       out->model_profile.verified_i64r_backends + "')")
+                    : append_probe_detail("i6-4r -> i6r fallback: backend lacks i6-4r kernels",
+                                          ctx.kv_i64r_probe_fail_reason);
+                out->model_profile.kv_fallback_reason = i64r_fb;
+                promote_reason = "verified model profile '" + profile->profile_id + "' i6r (" +
+                                 i64r_fb + "; " + profile->kv_evidence + ")";
+            } else if (want_tight_i4r) {
                 const std::string tight_fb = !i4r_backend_cert
                     ? ("tight-VRAM i4r -> i6r fallback: backend '" +
                        out->model_profile.active_backend + "' not certified for i4r (verified='" +
@@ -463,31 +512,47 @@ void resolve_kv_cache_policy(const ModelDefaultProfile* profile,
             resolved_status  = KvTestStatus::VerifiedI8;
             std::string fb;
             if (!rot_geom_ok) {
-                fb = "i6r -> i8 fallback: geometry head_dim=" +
+                fb = primary_rot + " -> i8 fallback: geometry head_dim=" +
                      std::to_string(ctx.model_head_dim) + ", gqa=" +
                      std::to_string(ctx.model_gqa) + " outside verified profile bounds";
-            } else if (!i6r_backend_cert) {
+            } else if (profile_wants_i64r && !i64r_backend_cert) {
+                fb = "i6-4r -> i8 fallback: backend '" + out->model_profile.active_backend +
+                     "' not yet certified for i6-4r (verified_i64r_backends='" +
+                     out->model_profile.verified_i64r_backends + "')";
+            } else if (!profile_wants_i64r && !i6r_backend_cert) {
                 fb = "i6r -> i8 fallback: backend '" + out->model_profile.active_backend +
                      "' not yet certified for i6r (verified_i6r_backends='" +
                      out->model_profile.verified_i6r_backends + "')";
             } else {
-                fb = append_probe_detail("i6r -> i8 fallback: backend capability probe failed",
-                                         ctx.kv_i6r_probe_fail_reason);
+                const std::string& rot_detail =
+                    profile_wants_i64r
+                        ? (!ctx.kv_i64r_probe_fail_reason.empty()
+                               ? ctx.kv_i64r_probe_fail_reason
+                               : (i6r_backend_cert ? ctx.kv_i6r_probe_fail_reason
+                                                   : ctx.kv_i64r_probe_fail_reason))
+                        : ctx.kv_i6r_probe_fail_reason;
+                fb = append_probe_detail(primary_rot + " -> i8 fallback: backend capability probe failed",
+                                         rot_detail);
             }
             out->model_profile.kv_fallback_reason = fb;
             promote_reason = "verified model profile '" + profile->profile_id + "' (" + fb + ")";
         } else {
             std::string fb;
             if (!rot_geom_ok) {
-                fb = "i6r -> bf16 fallback: geometry outside verified bounds and backend lacks i8 KV kernels";
-            } else if (!i6r_backend_cert) {
-                fb = "i6r -> bf16 fallback: backend '" + out->model_profile.active_backend +
-                     "' not certified for i6r and lacks i8 KV kernels";
+                fb = primary_rot + " -> bf16 fallback: geometry outside verified bounds and backend lacks i8 KV kernels";
+            } else if ((profile_wants_i64r && !i64r_backend_cert) || (!profile_wants_i64r && !i6r_backend_cert)) {
+                fb = primary_rot + " -> bf16 fallback: backend '" + out->model_profile.active_backend +
+                     "' not certified for " + primary_rot + " and lacks i8 KV kernels";
             } else {
-                fb = append_probe_detail("i6r -> bf16 fallback: backend lacks rotated i6r and i8 KV kernels",
-                                         !ctx.kv_i6r_probe_fail_reason.empty()
-                                             ? ctx.kv_i6r_probe_fail_reason
-                                             : ctx.kv_i8_probe_fail_reason);
+                const std::string& rot_detail =
+                    (profile_wants_i64r && !ctx.kv_i64r_probe_fail_reason.empty())
+                        ? ctx.kv_i64r_probe_fail_reason
+                        : ((!profile_wants_i64r || i6r_backend_cert) && !ctx.kv_i6r_probe_fail_reason.empty()
+                               ? ctx.kv_i6r_probe_fail_reason
+                               : ctx.kv_i8_probe_fail_reason);
+                fb = append_probe_detail(
+                    primary_rot + " -> bf16 fallback: backend lacks rotated " + primary_rot + " and i8 KV kernels",
+                    rot_detail);
             }
             out->model_profile.kv_fallback_reason = fb;
             unsupported_reason = "kept lossless bf16 (" + fb + ")";
@@ -515,8 +580,17 @@ void resolve_kv_cache_policy(const ModelDefaultProfile* profile,
         profile_wants_verified && target_supported && !master_disabled && !mode_blocks_verified;
     const bool given = has_user_flag(*cfg, "--kv-cache-dtype");
     const std::string cur_val = cfg->kv_cache_dtype.empty() ? "bf16" : cfg->kv_cache_dtype;
-    if (profile && profile_wants_verified && policy_promotes && (!given || cur_val == target_kv)) {
-        out->model_profile.kv_test_status = resolved_status;
+    if (given || master_disabled || mode_blocks_verified) {
+        /* No automatic fallback occurred when the user explicitly chose a dtype or when
+         * --no-omni-defaults / deterministic / KLD / calib / cvec_capture suppressed promotion. */
+        out->model_profile.kv_fallback_reason.clear();
+    }
+    if (profile && profile_wants_verified) {
+        if (policy_promotes && (!given || cur_val == target_kv)) {
+            out->model_profile.kv_test_status = resolved_status;
+        } else if (!target_supported && !given && !master_disabled && !mode_blocks_verified) {
+            out->model_profile.kv_test_status = KvTestStatus::UntestedSafeBf16;
+        }
     }
     const std::string opt_in_hint =
         (profile_wants_verified && target_supported)
@@ -547,8 +621,8 @@ void resolve_kv_cache_policy(const ModelDefaultProfile* profile,
             e.opt_out_hint      = "--kv-cache-dtype bf16";
             e.is_lossy_guard    = false;
             e.source            = DefaultSource::LegacyOptinIgnored;
-            e.reason            = "matches verified model-profile " + target_kv +
-                                  " KV default (" + profile->kv_evidence + ")";
+            e.reason            = "matches resolved model-profile " + target_kv +
+                                  " KV target (" + promote_reason + ")";
             e.changed_from_base = true;
         } else {
             e.opt_out_hint      = "--kv-cache-dtype bf16";
@@ -3883,10 +3957,13 @@ bool evaluate_kv_vram_advisory(const Config& cfg,
     if (rd->master_disabled) return false;
     if (cfg.deterministic || cfg.kld() || cfg.calib() || rd->mode_blocks_kv_advisory) return false;
     if (cfg.kv_cache_dtype != "bf16") return false;
-    /* Only advise i8 on untested models running bf16: never advise i8 on KV-sensitive models
-     * (PinnedBf16Sensitive, e.g. Inkling-2) or on verified-i8 models where the user explicitly
-     * opted out to bf16! */
+    /* Only advise i8 on untested models running bf16 when the backend actually supports i8:
+     * never advise i8 on KV-sensitive models (PinnedBf16Sensitive, e.g. Inkling-2), on
+     * verified-profile capability fallbacks (kv_fallback_reason non-empty, e.g. NemoChonk
+     * kv_fp8_ok==0 or missing backend ops), or when the backend lacks i8 KV ops! */
     if (rd->model_profile.kv_test_status != KvTestStatus::UntestedSafeBf16) return false;
+    if (!rd->model_profile.kv_fallback_reason.empty()) return false;
+    if (!rd->ctx.has_kv_i8_ops) return false;
     if (resolved_kv_tokens <= 0) return false;
     if (resolved_kv_tokens >= kKvAdvisoryTokenThreshold) return false;
     /* Never nudge toward lossy i8 when lossless bf16 already fits the full max context! */
@@ -4390,9 +4467,10 @@ std::string ResolvedDefaults::to_json() const {
     mp["kv_test_status"]        = kv_test_status_name(model_profile.kv_test_status);
     mp["kv_cache_dtype"]        = model_profile.kv_cache_dtype;
     mp["kv_evidence"]           = model_profile.kv_evidence;
-    mp["active_backend"]        = model_profile.active_backend;
-    mp["verified_i6r_backends"] = model_profile.verified_i6r_backends;
-    mp["verified_i4r_backends"] = model_profile.verified_i4r_backends;
+    mp["active_backend"]         = model_profile.active_backend;
+    mp["verified_i64r_backends"] = model_profile.verified_i64r_backends;
+    mp["verified_i6r_backends"]  = model_profile.verified_i6r_backends;
+    mp["verified_i4r_backends"]  = model_profile.verified_i4r_backends;
     if (!model_profile.kv_fallback_reason.empty())
         mp["kv_fallback_reason"] = model_profile.kv_fallback_reason;
     Json sd = Json::object();

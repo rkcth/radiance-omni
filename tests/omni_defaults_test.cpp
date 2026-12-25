@@ -3128,11 +3128,11 @@ TEST(v310_vram_tiered_i6r_i4r_and_16gb_arena_guard) {
         }
 
         /* Qwen4-35B-A3B (gqa=8 at TP=1/2, gqa=4 at TP=4, head_dim=256):
-         *   - On certified RDNA4 (`kBackendR4d`) with ample VRAM: promotes to VerifiedI6r ("i6r").
+         *   - On certified RDNA4 (`kBackendR4d`) with ample VRAM: promotes to VerifiedI6_4r ("i6-4r").
          *   - On certified RDNA4 with tight VRAM (<=18 GiB or 32 GB tp=1 <6 GiB headroom):
          *     promotes to VerifiedI4rTight ("i4r").
          *   - On uncertified Blackwell (`sm_120`, `kBackendBw`): stays safely on VerifiedI8 ("i8")
-         *     even if ops report i6r/i4r support!
+         *     even if ops report i6-4r/i6r/i4r support!
          *   - On non-256 head_dim: falls back cleanly to VerifiedI8 ("i8"). */
         for (int64_t gqa : { (int64_t)8, (int64_t)4 }) {
             auto q4 = make_qwen4_df2_ctx();
@@ -3140,6 +3140,7 @@ TEST(v310_vram_tiered_i6r_i4r_and_16gb_arena_guard) {
             q4.model_gqa                    = gqa;
             q4.has_kv_i8_ops                = true;
             q4.has_kv_i6r_ops               = true;
+            q4.has_kv_i64r_ops              = true;
             q4.has_kv_i4r_ops               = true;
             q4.static_weight_bytes_per_card = 12LL << 30;
             q4.expert_weight_bytes_per_card = 4LL << 30;
@@ -3148,8 +3149,9 @@ TEST(v310_vram_tiered_i6r_i4r_and_16gb_arena_guard) {
             omni::ResolvedDefaults rd;
             omni::resolve_auto_defaults(q4, &c, &rd, empty_env);
             CHECK_EQ(rd.model_profile.profile_id, std::string("qwen4-35b-a3b"));
-            CHECK_EQ(c.kv_cache_dtype, std::string("i6r"));
-            CHECK_EQ(rd.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI6r);
+            CHECK_EQ(c.kv_cache_dtype, std::string("i6-4r"));
+            CHECK_EQ(rd.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI6_4r);
+            CHECK_EQ(rd.model_profile.verified_i64r_backends, std::string("r4d"));
             CHECK_EQ(rd.model_profile.verified_i6r_backends, std::string("r4d"));
             CHECK_EQ(rd.model_profile.verified_i4r_backends, std::string("r4d"));
             CHECK(rd.model_profile.kv_fallback_reason.empty());
@@ -5049,8 +5051,11 @@ TEST(v320_phase5_per_backend_kv_cert_narrowed_profiles_and_telemetry) {
         CHECK_EQ(rd.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI8);
     }
 
-    /* 4. No lossy defaults (AGENTS.md): Muse Glimmer 1.5 (VerifiedI8) and Gemma-4-31B-it
-     *    (UntestedSafeBf16) MUST NOT auto-promote to i6r even when backend has i6r/i4r ops! */
+    /* 4. No lossy defaults (AGENTS.md):
+     *    - Muse Glimmer 1.5 (Option A VerifiedI6_4r on RDNA4) MUST NOT promote to i6r even when
+     *      has_kv_i6r_ops=true; when has_kv_i64r_ops=false it falls back to i8, and when
+     *      has_kv_i64r_ops=true it promotes to i6-4r (never i6r or i4r!).
+     *    - Gemma-4-31B-it (UntestedSafeBf16) stays lossless bf16 even when all rotated ops exist! */
     {
         omni::AutoPolicyContext muse{};
         muse.gpu_arch                 = "gfx1201";
@@ -5063,12 +5068,23 @@ TEST(v320_phase5_per_backend_kv_cert_narrowed_profiles_and_telemetry) {
         muse.has_kv_i8_ops            = true;
         muse.has_kv_i6r_ops           = true;
         muse.has_kv_i4r_ops           = true;
+        muse.has_kv_i64r_ops          = false;
         Config cm;
         REQUIRE_EQ(parse_cli({}, &cm), RAD_OK);
         omni::ResolvedDefaults rdm;
         omni::resolve_auto_defaults(muse, &cm, &rdm, empty_env);
         CHECK_EQ(cm.kv_cache_dtype, std::string("i8"));
         CHECK_EQ(rdm.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI8);
+        CHECK(rdm.model_profile.kv_fallback_reason.find("i6-4r -> i8") != std::string::npos);
+
+        muse.has_kv_i64r_ops = true;
+        Config cm64;
+        REQUIRE_EQ(parse_cli({}, &cm64), RAD_OK);
+        omni::ResolvedDefaults rdm64;
+        omni::resolve_auto_defaults(muse, &cm64, &rdm64, empty_env);
+        CHECK_EQ(cm64.kv_cache_dtype, std::string("i6-4r"));
+        CHECK_EQ(rdm64.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI6_4r);
+        CHECK(rdm64.model_profile.kv_fallback_reason.empty());
 
         omni::AutoPolicyContext g4 = muse;
         g4.model_arch     = "gemma4";
@@ -5131,6 +5147,367 @@ TEST(v320_phase5_per_backend_kv_cert_narrowed_profiles_and_telemetry) {
     }
 }
 
+TEST(v320_option_a_verified_i64r_auto_defaults) {
+    /* User-Approved Option A VerifiedI6_4r Auto-Defaults (OMNI-ONLY — DO NOT UPSTREAM):
+     *   - Qwen4-35B-A3B: VerifiedI6_4r (r4d), allow_tight_vram_i4r=true (r4d), fallback i6r -> i8 -> bf16
+     *   - Muse Glimmer 1.5 (16 GB & 32 GB): VerifiedI6_4r (r4d), allow_tight_vram_i4r=false (NEVER
+     *     drops to i4r on 16 GB!), fallback i8 -> bf16 on uncertified backends (e.g. libbw)
+     *   - Gemma-4-31B-it: UntestedSafeBf16 (stays bf16, verified_i64r_backends="none")
+     *   - Qwen3.8-27B / Qwen3.8-Flash-Next / generic qwen35 / NemoChonk: untouched! */
+    constexpr int64_t kGiB = 1ll << 30;
+    const auto empty_env = map_env({});
+
+    /* 1. Qwen4-35B-A3B on RDNA4: roomy -> i6-4r, tight-VRAM -> i4r, missing i4r -> i6-4r,
+     *    missing i6-4r -> i6r, uncertified Blackwell/Ada -> i8 (NOT bf16!). */
+    {
+        omni::AutoPolicyContext q4{};
+        q4.gpu_arch                     = "gfx1201";
+        q4.device_backend               = "aql";
+        q4.n_cards                      = 2;
+        q4.tp                           = 2;
+        q4.min_card_vram_bytes          = 32LL * kGiB;
+        q4.min_card_free_vram_bytes     = 30LL * kGiB;
+        q4.host_mem_avail_bytes         = 112LL * kGiB;
+        q4.model_arch                   = "qwen4exp";
+        q4.model_head_dim               = 256;
+        q4.model_gqa                    = 8;
+        q4.static_weight_bytes_per_card = 4LL * kGiB;
+        q4.expert_weight_bytes_per_card = 8LL * kGiB;
+        q4.has_kv_i8_ops                = true;
+        q4.has_kv_i6r_ops               = true;
+        q4.has_kv_i64r_ops              = true;
+        q4.has_kv_i4r_ops               = true;
+        q4.container_kind               = "omni";
+
+        /* 1a. Roomy 32 GB RDNA4 -> i6-4r */
+        Config c;
+        REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(q4, &c, &rd, empty_env);
+        CHECK_EQ(rd.model_profile.profile_id, std::string("qwen4-35b-a3b"));
+        CHECK_EQ(c.kv_cache_dtype, std::string("i6-4r"));
+        CHECK_EQ(rd.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI6_4r);
+        CHECK_EQ(rd.model_profile.verified_i64r_backends, std::string("r4d"));
+        CHECK_EQ(rd.model_profile.verified_i6r_backends, std::string("r4d"));
+        CHECK_EQ(rd.model_profile.verified_i4r_backends, std::string("r4d"));
+        CHECK(rd.model_profile.kv_fallback_reason.empty());
+        const json j = json::parse(rd.to_json());
+        const json& mp = j.at("model_profile");
+        CHECK_EQ(mp.at("kv_test_status").get<std::string>(), std::string("verified-i6-4r"));
+        CHECK_EQ(mp.at("kv_cache_dtype").get<std::string>(), std::string("i6-4r"));
+        CHECK_EQ(mp.at("verified_i64r_backends").get<std::string>(), std::string("r4d"));
+        CHECK_EQ(mp.at("verified_i6r_backends").get<std::string>(), std::string("r4d"));
+        CHECK_EQ(mp.at("verified_i4r_backends").get<std::string>(), std::string("r4d"));
+
+        /* 1b. Tight-VRAM 32 GB tp=1 (< 6 GiB post-weight headroom) -> i4r */
+        auto q4_tight = q4;
+        q4_tight.n_cards = 1;
+        q4_tight.tp = 1;
+        q4_tight.static_weight_bytes_per_card = 6LL * kGiB;
+        q4_tight.expert_weight_bytes_per_card = 20LL * kGiB; /* 4 GiB headroom < 6 GiB */
+        Config ct;
+        REQUIRE_EQ(parse_cli({}, &ct), RAD_OK);
+        omni::ResolvedDefaults rdt;
+        omni::resolve_auto_defaults(q4_tight, &ct, &rdt, empty_env);
+        CHECK_EQ(ct.kv_cache_dtype, std::string("i4r"));
+        CHECK_EQ(rdt.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI4rTight);
+
+        /* 1c. Tight-VRAM when i4r ops missing -> falls back to i6-4r with explicit reason */
+        auto q4_noi4r = q4_tight;
+        q4_noi4r.has_kv_i4r_ops = false;
+        q4_noi4r.kv_i4r_probe_fail_reason = "missing op 'attn_paged' (kv=i4r)";
+        Config c_noi4r;
+        REQUIRE_EQ(parse_cli({}, &c_noi4r), RAD_OK);
+        omni::ResolvedDefaults rd_noi4r;
+        omni::resolve_auto_defaults(q4_noi4r, &c_noi4r, &rd_noi4r, empty_env);
+        CHECK_EQ(c_noi4r.kv_cache_dtype, std::string("i6-4r"));
+        CHECK_EQ(rd_noi4r.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI6_4r);
+        CHECK(rd_noi4r.model_profile.kv_fallback_reason.find("tight-VRAM i4r -> i6-4r") != std::string::npos);
+
+        /* 1d. Missing i6-4r ops on RDNA4 -> falls back cleanly to i6r */
+        auto q4_noi64r = q4;
+        q4_noi64r.has_kv_i64r_ops = false;
+        q4_noi64r.kv_i64r_probe_fail_reason = "missing op 'kv_store' (kv=i6-4r)";
+        Config c_noi64r;
+        REQUIRE_EQ(parse_cli({}, &c_noi64r), RAD_OK);
+        omni::ResolvedDefaults rd_noi64r;
+        omni::resolve_auto_defaults(q4_noi64r, &c_noi64r, &rd_noi64r, empty_env);
+        CHECK_EQ(c_noi64r.kv_cache_dtype, std::string("i6r"));
+        CHECK_EQ(rd_noi64r.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI6r);
+        CHECK(rd_noi64r.model_profile.kv_fallback_reason.find("i6-4r -> i6r") != std::string::npos);
+
+        /* 1e. Uncertified NVIDIA libbw (sm_120 & sm_89) -> conservative fallback to i8 (NOT bf16!) */
+        for (const char* nv_arch : { "sm_120", "sm_89" }) {
+            auto q4_nv = q4;
+            q4_nv.gpu_arch = nv_arch;
+            q4_nv.device_backend = "cuda";
+            Config cnv;
+            REQUIRE_EQ(parse_cli({}, &cnv), RAD_OK);
+            omni::ResolvedDefaults rdnv;
+            omni::resolve_auto_defaults(q4_nv, &cnv, &rdnv, empty_env);
+            CHECK_EQ(cnv.kv_cache_dtype, std::string("i8"));
+            CHECK_EQ(rdnv.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI8);
+            CHECK(rdnv.model_profile.kv_fallback_reason.find("i6-4r -> i8") != std::string::npos);
+        }
+    }
+
+    /* 2. Muse Glimmer 1.5 (museglimmer & museglimmer_ktq):
+     *    - RDNA4 32 GB AND tight 16 GB -> STAYS on i6-4r (allow_tight_vram_i4r=false; NEVER drops to i4r!)
+     *    - NVIDIA libbw (sm_120 & sm_89) -> falls back to i8 (NOT bf16!)
+     *    - Missing i6-4r ops on RDNA4 -> falls back to i8 (verified_i6r_backends=none) */
+    for (const char* march : { "museglimmer", "museglimmer_ktq" }) {
+        omni::AutoPolicyContext m16{};
+        m16.gpu_arch                     = "gfx1201";
+        m16.device_backend               = "aql";
+        m16.n_cards                      = 1;
+        m16.tp                           = 1;
+        m16.min_card_vram_bytes          = 16LL * kGiB;
+        m16.min_card_free_vram_bytes     = 15LL * kGiB;
+        m16.host_mem_avail_bytes         = 64LL * kGiB;
+        m16.model_arch                   = march;
+        m16.model_head_dim               = 128;
+        m16.model_gqa                    = 16;
+        m16.static_weight_bytes_per_card = 12LL * kGiB; /* 3 GiB headroom < 6 GiB -> STILL i6-4r! */
+        m16.has_kv_i8_ops                = true;
+        m16.has_kv_i6r_ops               = true;
+        m16.has_kv_i64r_ops              = true;
+        m16.has_kv_i4r_ops               = true;
+        m16.container_kind               = "omni";
+
+        Config c16;
+        REQUIRE_EQ(parse_cli({}, &c16), RAD_OK);
+        omni::ResolvedDefaults rd16;
+        omni::resolve_auto_defaults(m16, &c16, &rd16, empty_env);
+        CHECK_EQ(rd16.model_profile.profile_id, std::string("museglimmer-1.5"));
+        CHECK_EQ(c16.kv_cache_dtype, std::string("i6-4r"));
+        CHECK_EQ(rd16.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI6_4r);
+        CHECK_EQ(rd16.model_profile.verified_i64r_backends, std::string("r4d"));
+        CHECK_EQ(rd16.model_profile.verified_i4r_backends, std::string("none"));
+        CHECK(rd16.model_profile.kv_fallback_reason.empty());
+
+        auto m32 = m16;
+        m32.min_card_vram_bytes      = 32LL * kGiB;
+        m32.min_card_free_vram_bytes = 30LL * kGiB;
+        Config c32;
+        REQUIRE_EQ(parse_cli({}, &c32), RAD_OK);
+        omni::ResolvedDefaults rd32;
+        omni::resolve_auto_defaults(m32, &c32, &rd32, empty_env);
+        CHECK_EQ(c32.kv_cache_dtype, std::string("i6-4r"));
+        CHECK_EQ(rd32.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI6_4r);
+
+        /* NVIDIA libbw (sm_120 & sm_89) before Modal cert -> i8 (NOT bf16!) */
+        for (const char* nv_arch : { "sm_120", "sm_89" }) {
+            auto mnv = m16;
+            mnv.gpu_arch = nv_arch;
+            mnv.device_backend = "cuda";
+            Config cnv;
+            REQUIRE_EQ(parse_cli({}, &cnv), RAD_OK);
+            omni::ResolvedDefaults rdnv;
+            omni::resolve_auto_defaults(mnv, &cnv, &rdnv, empty_env);
+            CHECK_EQ(cnv.kv_cache_dtype, std::string("i8"));
+            CHECK_EQ(rdnv.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI8);
+            CHECK(rdnv.model_profile.kv_fallback_reason.find("i6-4r -> i8") != std::string::npos);
+        }
+
+        /* Explicit overrides, --no-omni-defaults, --deterministic, KLD, calib, cvec-capture */
+        for (const char* dt : { "bf16", "i8", "i6r", "i6-4r", "i64r", "i4r" }) {
+            Config co;
+            REQUIRE_EQ(parse_cli({ "--kv-cache-dtype", dt }, &co), RAD_OK);
+            omni::ResolvedDefaults rdo;
+            omni::resolve_auto_defaults(m16, &co, &rdo, empty_env);
+            const std::string want = (std::string(dt) == "i64r") ? "i6-4r" : std::string(dt);
+            CHECK_EQ(co.kv_cache_dtype, want);
+        }
+        {
+            Config c_off, c_det, c_kld, c_cal, c_cap;
+            REQUIRE_EQ(parse_cli({ "--no-omni-defaults" }, &c_off), RAD_OK);
+            REQUIRE_EQ(parse_cli({ "--deterministic" }, &c_det), RAD_OK);
+            REQUIRE_EQ(parse_cli({ "--kld-record", "/tmp/ref", "--kld-corpus", "/tmp/c.jsonl" }, &c_kld), RAD_OK);
+            REQUIRE_EQ(parse_cli({ "--calib-corpus", "/tmp/c.jsonl", "--calib-dir", "/tmp/d" }, &c_cal), RAD_OK);
+            REQUIRE_EQ(parse_cli({}, &c_cap), RAD_OK);
+            omni::ResolvedDefaults r1, r2, r3, r4, r5;
+            omni::resolve_auto_defaults(m16, &c_off, &r1, empty_env);
+            omni::resolve_auto_defaults(m16, &c_det, &r2, empty_env);
+            omni::resolve_auto_defaults(m16, &c_kld, &r3, empty_env);
+            omni::resolve_auto_defaults(m16, &c_cal, &r4, empty_env);
+            omni::resolve_auto_defaults(m16, &c_cap, &r5, map_env({ { "RADIANCE_CVEC_CAPTURE_FILE", "/tmp/cap.bin" } }));
+            CHECK_EQ(c_off.kv_cache_dtype, std::string("bf16"));
+            CHECK_EQ(c_det.kv_cache_dtype, std::string("bf16"));
+            CHECK_EQ(c_kld.kv_cache_dtype, std::string("bf16"));
+            CHECK_EQ(c_cal.kv_cache_dtype, std::string("bf16"));
+            CHECK_EQ(c_cap.kv_cache_dtype, std::string("bf16"));
+        }
+    }
+
+    /* 3. Gemma-4-31B-it stays UntestedSafeBf16 (opt-in only), and Qwen3.8-27B / Flash-Next /
+     *    NemoChonk keep their existing verified defaults untouched! */
+    {
+        omni::AutoPolicyContext g4{};
+        g4.gpu_arch                 = "gfx1201";
+        g4.device_backend           = "aql";
+        g4.min_card_vram_bytes      = 32LL * kGiB;
+        g4.min_card_free_vram_bytes = 30LL * kGiB;
+        g4.model_arch               = "gemma4";
+        g4.model_head_dim           = 256;
+        g4.model_gqa                = 2;
+        g4.has_kv_i8_ops            = true;
+        g4.has_kv_i6r_ops           = true;
+        g4.has_kv_i64r_ops          = true;
+        g4.has_kv_i4r_ops           = true;
+        Config cg;
+        REQUIRE_EQ(parse_cli({}, &cg), RAD_OK);
+        omni::ResolvedDefaults rdg;
+        omni::resolve_auto_defaults(g4, &cg, &rdg, empty_env);
+        CHECK_EQ(cg.kv_cache_dtype, std::string("bf16"));
+        CHECK_EQ(rdg.model_profile.kv_test_status, omni::KvTestStatus::UntestedSafeBf16);
+        CHECK_EQ(rdg.model_profile.verified_i64r_backends, std::string("none"));
+
+        /* Qwen3.8-27B stays i6r on 32 GB RDNA4 even when has_kv_i64r_ops=true. */
+        auto q27 = g4;
+        q27.model_arch     = "qwen35";
+        q27.model_head_dim = 256;
+        q27.model_gqa      = 6;
+        Config c27;
+        REQUIRE_EQ(parse_cli({}, &c27), RAD_OK);
+        omni::ResolvedDefaults rd27;
+        omni::resolve_auto_defaults(q27, &c27, &rd27, empty_env);
+        CHECK_EQ(c27.kv_cache_dtype, std::string("i6r"));
+        CHECK_EQ(rd27.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI6r);
+
+        /* Qwen3.8-Flash-Next stays i6r on 32 GB RDNA4 even when has_kv_i64r_ops=true. */
+        auto qfn = g4;
+        qfn.model_arch     = "qwen4exp";
+        qfn.model_head_dim = 256;
+        qfn.model_gqa      = 12;
+        Config cfn;
+        REQUIRE_EQ(parse_cli({}, &cfn), RAD_OK);
+        omni::ResolvedDefaults rdfn;
+        omni::resolve_auto_defaults(qfn, &cfn, &rdfn, empty_env);
+        CHECK_EQ(cfn.kv_cache_dtype, std::string("i6r"));
+        CHECK_EQ(rdfn.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI6r);
+
+        /* NemoChonk stays VerifiedFp8 untouched across both canonical arches even when has_kv_i64r_ops=true. */
+        for (const char* nc_arch : { "mistrallarge5", "nemochonk_ktq" }) {
+            auto nc = g4;
+            nc.model_arch      = nc_arch;
+            nc.model_head_dim  = 128;
+            nc.model_gqa       = 8;
+            nc.probe.kv_fp8_ok = 1;
+            Config cnc;
+            REQUIRE_EQ(parse_cli({}, &cnc), RAD_OK);
+            omni::ResolvedDefaults rdnc;
+            omni::resolve_auto_defaults(nc, &cnc, &rdnc, empty_env);
+            CHECK_EQ(cnc.kv_cache_dtype, std::string("fp8"));
+            CHECK_EQ(rdnc.model_profile.kv_test_status, omni::KvTestStatus::VerifiedFp8);
+        }
+
+        /* Helper for Option A regression cases below (all KV ops enabled by default). */
+        auto make_ctx = [&](const char* arch_gpu, const char* dev_be, const char* model_arch,
+                            int64_t hd, int64_t gqa, int64_t vram_b, int64_t static_w_b) {
+            omni::AutoPolicyContext c{};
+            c.gpu_arch                     = arch_gpu;
+            c.device_backend               = dev_be;
+            c.n_cards                      = 1;
+            c.tp                           = 1;
+            c.min_card_vram_bytes          = vram_b;
+            c.min_card_free_vram_bytes     = vram_b - (1LL * kGiB);
+            c.host_mem_avail_bytes         = 64LL * kGiB;
+            c.model_arch                   = model_arch;
+            c.model_head_dim               = hd;
+            c.model_gqa                    = gqa;
+            c.static_weight_bytes_per_card = static_w_b;
+            c.has_kv_i8_ops                = true;
+            c.has_kv_i6r_ops               = true;
+            c.has_kv_i64r_ops              = true;
+            c.has_kv_i4r_ops               = true;
+            c.container_kind               = "omni";
+            return c;
+        };
+
+        /* NVIDIA Ada sm_89 reports active_backend="bw_ada" (never "none") and falls back to i8! */
+        auto ada = make_ctx("sm_89", "cuda", "museglimmer", 128, 16, 24LL * kGiB, 10LL * kGiB);
+        Config cada;
+        REQUIRE_EQ(parse_cli({}, &cada), RAD_OK);
+        omni::ResolvedDefaults rdada;
+        omni::resolve_auto_defaults(ada, &cada, &rdada, empty_env);
+        CHECK_EQ(cada.kv_cache_dtype, std::string("i8"));
+        CHECK_EQ(rdada.model_profile.active_backend, std::string("bw_ada"));
+        CHECK_EQ(rdada.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI8);
+        CHECK(rdada.model_profile.kv_fallback_reason.find("bw_ada") != std::string::npos);
+
+        /* Explicit --kv-cache-dtype i6-4r on uncertified libbw, --no-omni-defaults, and
+         * --deterministic MUST clear kv_fallback_reason (no contradictory fallback message)! */
+        auto bw_ctx = make_ctx("sm_120", "cuda", "museglimmer", 128, 16, 32LL * kGiB, 10LL * kGiB);
+        {
+            Config c_exp;
+            REQUIRE_EQ(parse_cli({ "--kv-cache-dtype", "i6-4r" }, &c_exp), RAD_OK);
+            omni::ResolvedDefaults rd_exp;
+            omni::resolve_auto_defaults(bw_ctx, &c_exp, &rd_exp, empty_env);
+            CHECK_EQ(c_exp.kv_cache_dtype, std::string("i6-4r"));
+            CHECK(rd_exp.model_profile.kv_fallback_reason.empty());
+        }
+        {
+            Config c_off;
+            REQUIRE_EQ(parse_cli({ "--no-omni-defaults" }, &c_off), RAD_OK);
+            omni::ResolvedDefaults rd_off;
+            omni::resolve_auto_defaults(bw_ctx, &c_off, &rd_off, empty_env);
+            CHECK_EQ(c_off.kv_cache_dtype, std::string("bf16"));
+            CHECK(rd_off.model_profile.kv_fallback_reason.empty());
+        }
+        {
+            Config c_det;
+            REQUIRE_EQ(parse_cli({ "--deterministic" }, &c_det), RAD_OK);
+            omni::ResolvedDefaults rd_det;
+            omni::resolve_auto_defaults(bw_ctx, &c_det, &rd_det, empty_env);
+            CHECK_EQ(c_det.kv_cache_dtype, std::string("bf16"));
+            CHECK(rd_det.model_profile.kv_fallback_reason.empty());
+        }
+
+        /* i6-4r -> bf16 fallback when backend lacks i8 AND rotated ops resets kv_test_status
+         * to UntestedSafeBf16 so /server_info never pairs verified-i6-4r with bf16! */
+        {
+            auto no_ops = make_ctx("gfx1201", "aql", "museglimmer", 128, 16, 32LL * kGiB, 10LL * kGiB);
+            no_ops.has_kv_i64r_ops = false;
+            no_ops.has_kv_i6r_ops  = false;
+            no_ops.has_kv_i4r_ops  = false;
+            no_ops.has_kv_i8_ops   = false;
+            Config c_fb;
+            REQUIRE_EQ(parse_cli({}, &c_fb), RAD_OK);
+            omni::ResolvedDefaults rd_fb;
+            omni::resolve_auto_defaults(no_ops, &c_fb, &rd_fb, empty_env);
+            CHECK_EQ(c_fb.kv_cache_dtype, std::string("bf16"));
+            CHECK_EQ(rd_fb.model_profile.kv_test_status, omni::KvTestStatus::UntestedSafeBf16);
+            CHECK(rd_fb.model_profile.kv_fallback_reason.find("i6-4r -> bf16") != std::string::npos);
+            /* Must NEVER advise --kv-cache-dtype i8 on a verified-profile fallback / no-i8 backend! */
+            CHECK(!omni::evaluate_kv_vram_advisory(c_fb, 8192, 131072, &rd_fb));
+        }
+
+        /* Double-resolve idempotency & mode-switch rollback (i6-4r -> deterministic bf16 -> i6-4r)! */
+        {
+            auto r4d_q4 = make_ctx("gfx1201", "aql", "qwen4exp", 256, 8, 32LL * kGiB, 22LL * kGiB);
+            Config c_idem;
+            REQUIRE_EQ(parse_cli({}, &c_idem), RAD_OK);
+            omni::ResolvedDefaults r1, r2, r3, r4;
+            omni::resolve_auto_defaults(r4d_q4, &c_idem, &r1, empty_env);
+            CHECK_EQ(c_idem.kv_cache_dtype, std::string("i6-4r"));
+            omni::resolve_auto_defaults(r4d_q4, &c_idem, &r2, empty_env);
+            CHECK_EQ(c_idem.kv_cache_dtype, std::string("i6-4r"));
+            CHECK_EQ(r1.entries.size(), r2.entries.size());
+            c_idem.deterministic = true;
+            omni::resolve_auto_defaults(r4d_q4, &c_idem, &r3, empty_env);
+            CHECK_EQ(c_idem.kv_cache_dtype, std::string("bf16"));
+            CHECK(r3.model_profile.kv_fallback_reason.empty());
+            c_idem.deterministic = false;
+            omni::resolve_auto_defaults(r4d_q4, &c_idem, &r4, empty_env);
+            CHECK_EQ(c_idem.kv_cache_dtype, std::string("i6-4r"));
+        }
+
+        /* Token fallback with unknown arch MUST NEVER match VerifiedI6_4r! */
+        CHECK(omni::match_model_profile("unknown", "Muse-Glimmer-1.5") == nullptr);
+        CHECK(omni::match_model_profile("", "Qwen/Qwen4-35B-A3B") == nullptr);
+    }
+}
+
 #else  /* !RAD_OMNI_ONLY: verify 100% stock upstream build cleanliness */
 
 TEST(stock_build_without_rad_omni_only_keeps_upstream_defaults) {
@@ -5144,12 +5521,13 @@ TEST(stock_build_without_rad_omni_only_keeps_upstream_defaults) {
     CHECK_EQ(c.kv_cache_dtype, std::string("bf16"));
     CHECK_EQ(c.state_cache_dtype, std::string("f32"));
 
-    /* All Omni-only flags are absent when compiled with -DRAD_OMNI_ONLY=OFF */
-    Config c2, c3, c4, c5;
+    /* All Omni-only flags & dtypes are absent when compiled with -DRAD_OMNI_ONLY=OFF */
+    Config c2, c3, c4, c5, c6;
     CHECK_EQ(parse_cli({ "--no-omni-defaults" }, &c2), RAD_E_INVAL);
     CHECK_EQ(parse_cli({ "--omni-defaults", "false" }, &c3), RAD_E_INVAL);
     CHECK_EQ(parse_cli({ "--no-defer-think-grammar" }, &c4), RAD_E_INVAL);
     CHECK_EQ(parse_cli({ "--defer-think-grammar", "false" }, &c5), RAD_E_INVAL);
+    CHECK_EQ(parse_cli({ "--kv-cache-dtype", "i6-4r" }, &c6), RAD_E_INVAL);
 
     /* /server_info omits resolved_defaults in stock build */
     StubSched sched;

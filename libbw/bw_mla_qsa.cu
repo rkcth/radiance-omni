@@ -1221,16 +1221,25 @@ extern "C" int bw_rad_mla_attn(const RadArgs* a, RadStream s) {
     const int64_t bs    = rad_args_geti_or(a, "block_size", 0);
     const float   scale = static_cast<float>(rad_args_getf_or(a, "scale", 0.0));
     const bool    i8    = (kv->dtype == RAD_I8);
+    /* Validate dtypes (incl. optional kv_dtype param) BEFORE shape so rotated KV
+     * (i4r / i6r / i6-4r) always fails closed with RAD_E_DTYPE rather than RAD_E_SHAPE. */
+    if (!bw::is_float_dt(q->dtype) || !bw::is_float_dt(out->dtype) ||
+        (!i8 && !bw::is_float_dt(kv->dtype) && kv->dtype != RAD_F8E4M3) ||
+        bt->dtype != RAD_I32 || len->dtype != RAD_I32)
+        return RAD_E_DTYPE;
+    if (const char* kvd = rad_args_gets_or(a, "kv_dtype", nullptr)) {
+        if (*kvd) {
+            const uint32_t want = rad_dtype_parse(kvd);
+            if (want == static_cast<uint32_t>(RAD_DT_INVALID) || want != kv->dtype)
+                return RAD_E_DTYPE;
+        }
+    }
     if (d < 1 || d > kMlaMaxD || h < 1 || bs < 1 || !std::isfinite(scale) || scale <= 0.0f ||
         q->rank != 3 || q->shape[0] < 1 || q->shape[1] != h || q->shape[2] != d ||
         kv->rank != 4 || kv->shape[1] != 1 || kv->shape[2] != bs || kv->shape[3] != d + (i8 ? 4 : 0) ||
         bt->rank != 2 || bt->shape[0] != q->shape[0] || len->rank != 1 || len->shape[0] != q->shape[0] ||
-        out->rank != 3 || out->shape[0] != q->shape[0] || out->shape[1] != h || out->shape[2] != d ||
-        bt->dtype != RAD_I32 || len->dtype != RAD_I32)
+        out->rank != 3 || out->shape[0] != q->shape[0] || out->shape[1] != h || out->shape[2] != d)
         return RAD_E_SHAPE;
-    if (!bw::is_float_dt(q->dtype) || !bw::is_float_dt(out->dtype) ||
-        (!i8 && !bw::is_float_dt(kv->dtype) && kv->dtype != RAD_F8E4M3))
-        return RAD_E_DTYPE;
     if (i8 && (d % 2) != 0) return RAD_E_SHAPE;
     if (i8 && (kv->stride[3] != 1 || kv->stride[2] < d + 4 || kv->stride[0] / bs < kv->stride[2]))
         return RAD_E_STRIDE;

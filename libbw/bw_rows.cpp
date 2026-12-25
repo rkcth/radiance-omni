@@ -1040,11 +1040,18 @@ static const RadConstraint cQkvNormRopeKv[] = {
     { "dtype",      RAD_C_IN,  0,   "bf16,f16,f32" },
     { "kv_dtype",   RAD_C_IN,  0,   "bf16,f16,f32,fp8_e4m3,i8" },
 };
+#ifdef RAD_OMNI_ONLY
+/* OMNI-ONLY — DO NOT UPSTREAM: include asymmetric 6-bit K / 4-bit V rotated KV (i6-4r). */
+#define BW_ROT_KV_DTYPES "i4r,i6r,i6-4r"
+#else
+#define BW_ROT_KV_DTYPES "i4r,i6r"
+#endif
+
 static const RadConstraint cQkvNormRopeKvRot[] = {
     { "head_dim",   RAD_C_IN,  0,   "32,64,128,256,512" },
     { "block_size", RAD_C_GE,  1,   nullptr },
     { "dtype",      RAD_C_IN,  0,   "bf16,f16,f32" },
-    { "kv_dtype",   RAD_C_IN,  0,   "i4r,i6r" },
+    { "kv_dtype",   RAD_C_IN,  0,   BW_ROT_KV_DTYPES },
 };
 static const RadConstraint cQkNormRopeGate[] = {
     { "head_dim",   RAD_C_GE,  2,   nullptr },
@@ -1064,7 +1071,7 @@ static const RadConstraint cQkNormRopeGateKvRot[] = {
     { "head_dim",   RAD_C_IN,  0,   "32,64,128,256,512" },
     { "q_dtype",    RAD_C_IN,  0,   "bf16,f16,f32" },
     { "block_size", RAD_C_GE,  1,   nullptr },
-    { "kv_dtype",   RAD_C_IN,  0,   "i4r,i6r" },
+    { "kv_dtype",   RAD_C_IN,  0,   BW_ROT_KV_DTYPES },
 };
 static const RadConstraint cQkNormRopeGateKvStreamed[] = {
     { "head_dim",   RAD_C_GE,  2,   nullptr },
@@ -1078,7 +1085,7 @@ static const RadConstraint cQkNormRopeGateKvStreamedRot[] = {
     { "head_dim",   RAD_C_IN,  0,   "32,64,128,256,512" },
     { "q_dtype",    RAD_C_IN,  0,   "bf16,f16,f32" },
     { "block_size", RAD_C_GE,  1,   nullptr },
-    { "kv_dtype",   RAD_C_IN,  0,   "i4r,i6r" },
+    { "kv_dtype",   RAD_C_IN,  0,   BW_ROT_KV_DTYPES },
 };
 static const RadConstraint cQuantI8[] = {
     { "dtype", RAD_C_IN,  0,  "bf16,f16,f32" },
@@ -1171,7 +1178,7 @@ static const RadConstraint cKvStore[] = {
 static const RadConstraint cKvStoreRot[] = {
     { "block_size", RAD_C_GE, 1,   nullptr },
     { "head_dim",   RAD_C_IN,  0, "32,64,128,256,512" },
-    { "kv_dtype",   RAD_C_IN,  0, "i4r,i6r" },
+    { "kv_dtype",   RAD_C_IN,  0, BW_ROT_KV_DTYPES },
 };
 static const RadConstraint cKvStoreStreamed[] = {
     { "block_size", RAD_C_GE, 1,   nullptr },
@@ -1180,7 +1187,7 @@ static const RadConstraint cKvStoreStreamed[] = {
 static const RadConstraint cKvStoreStreamedRot[] = {
     { "block_size", RAD_C_GE, 1,   nullptr },
     { "head_dim",   RAD_C_IN,  0, "32,64,128,256,512" },
-    { "kv_dtype",   RAD_C_IN,  0, "i4r,i6r" },
+    { "kv_dtype",   RAD_C_IN,  0, BW_ROT_KV_DTYPES },
 };
 static const RadConstraint cKvResolve[] = {
     { "blocks",      RAD_C_GE, 1, nullptr },
@@ -1203,7 +1210,7 @@ static const RadConstraint cAttnPagedRot[] = {
     { "gqa",        RAD_C_GE,  1, nullptr },
     { "gqa",        RAD_C_LE, 16, nullptr },
     { "q_dtype",    RAD_C_IN,  0, "bf16,f16,f32" },
-    { "kv_dtype",   RAD_C_IN,  0, "i4r,i6r" },
+    { "kv_dtype",   RAD_C_IN,  0, BW_ROT_KV_DTYPES },
 };
 static const RadConstraint cAttnPagedAhead[] = {
     { "block_size", RAD_C_GE, 1,   nullptr },
@@ -1224,7 +1231,7 @@ static const RadConstraint cAttnPagedAheadRot[] = {
     { "causal",     RAD_C_EQ,  0, nullptr },
     { "window",     RAD_C_GE,  1, nullptr },
     { "q_dtype",    RAD_C_IN,  0, "bf16,f16,f32" },
-    { "kv_dtype",   RAD_C_IN,  0, "i4r,i6r" },
+    { "kv_dtype",   RAD_C_IN,  0, BW_ROT_KV_DTYPES },
 };
 static const RadConstraint cDequantW4[] = {
     { "dtype", RAD_C_IN, 0, "bf16,f16,f32" },
@@ -1424,7 +1431,7 @@ static const RadConstraint cAttnPagedTreeRot[] = {
     { "q_len",      RAD_C_LE, 64,  nullptr },
     { "causal",     RAD_C_EQ,  1,  nullptr },
     { "q_dtype",    RAD_C_IN,  0,  "bf16,f16,f32" },
-    { "kv_dtype",   RAD_C_IN,  0,  "i4r,i6r" },
+    { "kv_dtype",   RAD_C_IN,  0,  BW_ROT_KV_DTYPES },
 };
 static const RadConstraint cAttnDense[] = {
     { "head_dim", RAD_C_GE, 1,   nullptr },
@@ -1435,14 +1442,20 @@ static const RadConstraint cMlaProject[] = {
     { "mode",  RAD_C_IN, 0, "absorb,expand" },
     { "dtype", RAD_C_IN, 0, "bf16" },
 };
+/* Note: glm5next omits "kv_dtype" when serving bf16 (matching libr4d/r4d_rows.cpp:cMlaAttn), so
+ * cMlaAttn leaves kv_dtype optional while bw_shape_mla_attn & bw_rad_mla_attn fail closed on
+ * rotated KV dtypes (RAD_E_UNSUPPORTED / RAD_E_DTYPE). cMlaAttnSparse callers always state
+ * kv_dtype and are constrained directly here. */
 static const RadConstraint cMlaAttn[] = {
     { "latent_dim", RAD_C_LE, 2048, nullptr },
     { "dtype",      RAD_C_IN, 0,    "bf16,f16,f32" },
 };
+/* bw_rad_mla_attn_sparse supports bf16/f16/f32/fp8_e4m3 only (no i8 or rotated KV). */
 static const RadConstraint cMlaAttnSparse[] = {
     { "latent_dim", RAD_C_LE, 2048, nullptr },
     { "rope_dim",   RAD_C_LE, 512,  nullptr },
     { "dtype",      RAD_C_IN, 0,    "bf16,f16,f32" },
+    { "kv_dtype",   RAD_C_IN, 0,    "bf16,f16,f32,fp8_e4m3" },
 };
 static const RadConstraint cQsaBlockKey[] = {
     { "n",     RAD_C_LE, 256, nullptr },

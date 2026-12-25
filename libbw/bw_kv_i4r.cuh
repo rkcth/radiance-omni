@@ -1,5 +1,6 @@
-/* bw_kv_i4r.cuh -- Clean-room NVIDIA Blackwell (sm_120) CUDA codec for Hadamard-rotated
- * low-bit KV caches (`i4r` = 4-bit, `i6r` = 6-bit) across HD in {32, 64, 128, 256, 512}.
+/* bw_kv_i4r.cuh -- Clean-room NVIDIA Ada (sm_89) & Blackwell (sm_120) CUDA codec for
+ * Hadamard-rotated low-bit KV caches (`i4r` = 4-bit, `i6r` = 6-bit, and OMNI-ONLY `i6-4r` =
+ * asymmetric 6-bit K / 4-bit V) across HD in {32, 64, 128, 256, 512}.
  *
  * Bit-exact transcription of abi/rad_kv_i4r.h:
  *   - Normative forward transform:  y = (H_d (D_d x)) * wht_norm    (sign flip -> FWHT -> * nrm)
@@ -8,9 +9,15 @@
  *   - 16-candidate midrise MSE scale search uses #pragma unroll 1, explicit __fmul_rn,
  *     __fdiv_rn(1.0f, s), fmaf(q + 0.5f, s, -v[j]), fmaf(d, d, e), and 5-step XOR warp
  *     reduction (1, 2, 4, 8, 16) for 0.000 byte-exact parity with rad_kvr_quant.
- *   - STRICT 4-BYTE ALIGNMENT (NO uint2!): rad_kvr_row_bytes(HD, bits) % 8 == 4 for ALL
- *     HD >= 32, bits in {4, 6}, so odd token slots sit at addr % 8 == 4. At VPL == 16
- *     (HD == 512), low-nibble loads/stores ALWAYS use two 4-byte uint32_t accesses.
+ *   - STRICT 4-BYTE ALIGNMENT (NO uint2!): rad_kvr_row_bytes_kv(HD, k_bits, v_bits) % 8 == 4
+ *     for ALL HD >= 32 and (k_bits, v_bits) in {(4,4), (6,6), (6,4)}, so odd token slots sit
+ *     at addr % 8 == 4. At VPL == 16 (HD == 512), low-nibble loads/stores ALWAYS use two 4-byte
+ *     uint32_t accesses.
+ *   - OMNI-ONLY — DO NOT UPSTREAM (`RAD_I6_4R`, K_BITS=6, V_BITS=4):
+ *       [0, HD/2)            K lo4
+ *       [HD/2, HD)           V lo4
+ *       [HD, HD + HD/4)      K hi2 (NO V hi2 plane!)
+ *       [5*HD/4, 5*HD/4 + 4) K f16 scale, V f16 scale  (row_bytes = 5*HD/4 + 4)
  *   - Zero-scale rows decode to exact 0.0f / bf16(0.0f) (never +0.5f * 0 or Inf * 0 NaN).
  */
 #pragma once
@@ -212,13 +219,27 @@ __device__ __forceinline__ uint16_t quant(float (&v)[HD / 32], int lane, float w
 
 /* Write pre-quantized packed nibbles, optional 6-bit high-pair words, and f16 scale into
  * a single 4-byte-aligned token row `row_ptr` (NEVER uint2!). All warp shuffles are completed
- * before calling this helper so dual-destination streamed stores stay 100% warp-uniform. */
-template <int HD, int BITS>
-__device__ __forceinline__ void write_packed_head(uint32_t lo0, uint32_t lo1, uint32_t pair_b,
-                                                  uint32_t wh, uint16_t sc, int lane, int half,
-                                                  uint8_t* row_ptr) {
-    constexpr int VPL = HD / 32;
-    uint8_t* lo_plane = row_ptr + static_cast<size_t>(half) * (HD / 2);
+ * before calling this helper so dual-destination streamed stores stay 100% warp-uniform.
+ * Supports both symmetric (K_BITS == V_BITS) and OMNI-ONLY asymmetric (K_BITS=6, V_BITS=4):
+ * V in i6-4r has BITS == 4 so NO V high-pair plane is ever touched, and scales sit at
+ * HD * (K_BITS + V_BITS) / 8 + 2 * HALF. */
+template <int K_BITS, int V_BITS>
+inline constexpr bool kValidLayout =
+    (K_BITS == 4 && V_BITS == 4) || (K_BITS == 6 && V_BITS == 6)
+#ifdef RAD_OMNI_ONLY
+    || (K_BITS == 6 && V_BITS == 4)
+#endif
+    ;
+
+template <int HD, int K_BITS, int V_BITS, int HALF>
+__device__ __forceinline__ void write_packed_head_kv(uint32_t lo0, uint32_t lo1, uint32_t pair_b,
+                                                     uint32_t wh, uint16_t sc, int lane,
+                                                     uint8_t* row_ptr) {
+    static_assert(HALF == 0 || HALF == 1, "HALF must be 0 (K) or 1 (V)");
+    static_assert(kValidLayout<K_BITS, V_BITS>, "Unsupported (K_BITS, V_BITS) rotated KV layout");
+    constexpr int VPL  = HD / 32;
+    constexpr int BITS = (HALF == 0) ? K_BITS : V_BITS;
+    uint8_t* lo_plane = row_ptr + static_cast<size_t>(HALF) * (HD / 2);
     if constexpr (VPL == 16) {
         /* STRICT 4-BYTE ALIGNMENT (NO uint2!): odd slots sit at addr % 8 == 4. */
         uint32_t* p32 = reinterpret_cast<uint32_t*>(lo_plane + static_cast<size_t>(lane) * 8);
@@ -239,26 +260,31 @@ __device__ __forceinline__ void write_packed_head(uint32_t lo0, uint32_t lo1, ui
     if constexpr (BITS == 6) {
         constexpr int G = 16 / VPL;
         if ((lane & (G - 1)) == 0) {
-            uint8_t* hi_plane = row_ptr + static_cast<size_t>(HD) + static_cast<size_t>(half) * (HD / 4);
+            constexpr size_t HI_OFF = (HALF == 0)
+                ? static_cast<size_t>(HD)
+                : (static_cast<size_t>(HD) + (K_BITS == 6 ? static_cast<size_t>(HD) / 4 : 0));
+            uint8_t* hi_plane = row_ptr + HI_OFF;
             *reinterpret_cast<uint32_t*>(hi_plane + static_cast<size_t>(lane / G) * 4) = wh;
         }
     }
 
     if (lane == 0) {
-        constexpr size_t SOFF = static_cast<size_t>(HD) * BITS / 4;
-        row_ptr[SOFF + 2 * half]     = static_cast<uint8_t>(sc & 0xFFu);
-        row_ptr[SOFF + 2 * half + 1] = static_cast<uint8_t>(sc >> 8);
+        constexpr size_t SOFF = static_cast<size_t>(HD) * (K_BITS + V_BITS) / 8;
+        row_ptr[SOFF + 2 * HALF]     = static_cast<uint8_t>(sc & 0xFFu);
+        row_ptr[SOFF + 2 * HALF + 1] = static_cast<uint8_t>(sc >> 8);
     }
 }
 
-/* Store one head half (0 = K, 1 = V) into token row `row_ptr` and optionally a second
- * destination `row_ptr2` (for streamed KV: host mirror always + resident ring slot when present).
+/* Store one compile-time head half (HALF 0 = K, 1 = V) into token row `row_ptr` and optionally
+ * a second destination `row_ptr2` (for streamed KV: host mirror always + resident ring slot).
  * Strictly 4-byte aligned (NEVER uint2!). */
-template <int HD, int BITS>
-__device__ __forceinline__ void store_head(float (&v)[HD / 32], int lane, int half,
-                                           float wht_norm, int rot, uint8_t* row_ptr,
-                                           uint8_t* row_ptr2 = nullptr) {
-    constexpr int VPL = HD / 32;
+template <int HD, int K_BITS, int V_BITS, int HALF>
+__device__ __forceinline__ void store_head_kv(float (&v)[HD / 32], int lane,
+                                              float wht_norm, int rot, uint8_t* row_ptr,
+                                              uint8_t* row_ptr2 = nullptr) {
+    static_assert(HALF == 0 || HALF == 1, "HALF must be 0 (K) or 1 (V)");
+    constexpr int VPL  = HD / 32;
+    constexpr int BITS = (HALF == 0) ? K_BITS : V_BITS;
     uint32_t lo0 = 0u, lo1 = 0u, wh = 0u;
     const uint16_t sc = quant<HD, BITS>(v, lane, wht_norm, rot, lo0, lo1, wh);
 
@@ -276,36 +302,58 @@ __device__ __forceinline__ void store_head(float (&v)[HD / 32], int lane, int ha
         if constexpr (G >= 16) wh |= __shfl_xor_sync(0xffffffffu, wh, 8);
     }
 
-    write_packed_head<HD, BITS>(lo0, lo1, pair_b, wh, sc, lane, half, row_ptr);
+    write_packed_head_kv<HD, K_BITS, V_BITS, HALF>(lo0, lo1, pair_b, wh, sc, lane, row_ptr);
     if (row_ptr2) {
-        write_packed_head<HD, BITS>(lo0, lo1, pair_b, wh, sc, lane, half, row_ptr2);
+        write_packed_head_kv<HD, K_BITS, V_BITS, HALF>(lo0, lo1, pair_b, wh, sc, lane, row_ptr2);
     }
+}
+
+/* Symmetric convenience wrapper (runtime `half` for K_BITS == V_BITS). */
+template <int HD, int BITS>
+__device__ __forceinline__ void store_head(float (&v)[HD / 32], int lane, int half,
+                                           float wht_norm, int rot, uint8_t* row_ptr,
+                                           uint8_t* row_ptr2 = nullptr) {
+    if (half == 0) store_head_kv<HD, BITS, BITS, 0>(v, lane, wht_norm, rot, row_ptr, row_ptr2);
+    else           store_head_kv<HD, BITS, BITS, 1>(v, lane, wht_norm, rot, row_ptr, row_ptr2);
+}
+
+template <int HD, int K_BITS, int V_BITS, int HALF>
+__device__ __forceinline__ float load_scale_kv(const uint8_t* row_ptr) {
+    static_assert(HALF == 0 || HALF == 1, "HALF must be 0 (K) or 1 (V)");
+    static_assert(kValidLayout<K_BITS, V_BITS>, "Unsupported (K_BITS, V_BITS) rotated KV layout");
+    constexpr size_t SOFF = static_cast<size_t>(HD) * (K_BITS + V_BITS) / 8;
+    const uint8_t* sp = row_ptr + SOFF + 2 * HALF;
+    const uint16_t hs = static_cast<uint16_t>(sp[0]) | (static_cast<uint16_t>(sp[1]) << 8);
+    return bw::f16_to_f32(hs);
 }
 
 template <int HD, int BITS>
 __device__ __forceinline__ float load_scale(const uint8_t* row_ptr, int half) {
-    constexpr size_t SOFF = static_cast<size_t>(HD) * BITS / 4;
-    const uint8_t* sp = row_ptr + SOFF + 2 * half;
-    const uint16_t hs = static_cast<uint16_t>(sp[0]) | (static_cast<uint16_t>(sp[1]) << 8);
-    return bw::f16_to_f32(hs);
+    return (half == 0) ? load_scale_kv<HD, BITS, BITS, 0>(row_ptr)
+                       : load_scale_kv<HD, BITS, BITS, 1>(row_ptr);
 }
 
 /* Unpack lane's VPL contiguous elements in the rotated basis:
  *   - scale == 0.0f -> exact 0.0f for all VPL lanes
  *   - else          -> __fmul_rn(static_cast<float>(c) + 0.5f, scale) (1 FMUL!)
+ * Supports symmetric (4,4)/(6,6) and OMNI-ONLY asymmetric (6,4): V in i6-4r has BITS==4 and
+ * NEVER reads a high-pair plane; scale offset is HD * (K_BITS + V_BITS) / 8 + 2 * HALF.
  * STRICT 4-BYTE ALIGNMENT (NO uint2!). */
-template <int HD, int BITS>
-__device__ __forceinline__ void unpack_lane(const uint8_t* row_ptr, int half, int lane,
-                                            float (&out)[HD / 32]) {
-    constexpr int VPL = HD / 32;
-    const float scale = load_scale<HD, BITS>(row_ptr, half);
+template <int HD, int K_BITS, int V_BITS, int HALF>
+__device__ __forceinline__ void unpack_lane_kv(const uint8_t* row_ptr, int lane,
+                                               float (&out)[HD / 32]) {
+    static_assert(HALF == 0 || HALF == 1, "HALF must be 0 (K) or 1 (V)");
+    static_assert(kValidLayout<K_BITS, V_BITS>, "Unsupported (K_BITS, V_BITS) rotated KV layout");
+    constexpr int VPL  = HD / 32;
+    constexpr int BITS = (HALF == 0) ? K_BITS : V_BITS;
+    const float scale = load_scale_kv<HD, K_BITS, V_BITS, HALF>(row_ptr);
     if (scale == 0.0f) {
 #pragma unroll
         for (int j = 0; j < VPL; ++j) out[j] = 0.0f;
         return;
     }
 
-    const uint8_t* lo_plane = row_ptr + static_cast<size_t>(half) * (HD / 2);
+    const uint8_t* lo_plane = row_ptr + static_cast<size_t>(HALF) * (HD / 2);
     uint32_t lo0 = 0u, lo1 = 0u;
     if constexpr (VPL == 16) {
         const uint32_t* p32 = reinterpret_cast<const uint32_t*>(lo_plane + static_cast<size_t>(lane) * 8);
@@ -323,7 +371,10 @@ __device__ __forceinline__ void unpack_lane(const uint8_t* row_ptr, int half, in
 
     uint32_t hb = 0u;
     if constexpr (BITS == 6) {
-        const uint8_t* hi_plane = row_ptr + static_cast<size_t>(HD) + static_cast<size_t>(half) * (HD / 4);
+        constexpr size_t HI_OFF = (HALF == 0)
+            ? static_cast<size_t>(HD)
+            : (static_cast<size_t>(HD) + (K_BITS == 6 ? static_cast<size_t>(HD) / 4 : 0));
+        const uint8_t* hi_plane = row_ptr + HI_OFF;
         const int chunk = (lane * VPL) >> 4;
         hb = *reinterpret_cast<const uint32_t*>(hi_plane + static_cast<size_t>(chunk) * 4);
     }
@@ -348,22 +399,33 @@ __device__ __forceinline__ void unpack_lane(const uint8_t* row_ptr, int half, in
     }
 }
 
+template <int HD, int BITS>
+__device__ __forceinline__ void unpack_lane(const uint8_t* row_ptr, int half, int lane,
+                                            float (&out)[HD / 32]) {
+    if (half == 0) unpack_lane_kv<HD, BITS, BITS, 0>(row_ptr, lane, out);
+    else           unpack_lane_kv<HD, BITS, BITS, 1>(row_ptr, lane, out);
+}
+
 /* Unpack lane's VPL unscaled BF16 midrise levels for Tensor-Core FA2 SMEM loading:
  *   - scale == 0.0f -> exact bf16(0.0f) (0u) for all VPL lanes
  *   - else          -> exact bf16(c + 0.5f) (100% lossless in BF16 for c in [-32, 31]!)
+ * Supports symmetric (4,4)/(6,6) and OMNI-ONLY asymmetric (6,4): V in i6-4r reads ONLY V_lo.
  * STRICT 4-BYTE ALIGNMENT (NO uint2!). */
-template <int HD, int BITS>
-__device__ __forceinline__ void unpack_lane_bf16_unscaled(const uint8_t* row_ptr, int half,
-                                                          int lane, float scale,
-                                                          uint16_t (&out)[HD / 32]) {
-    constexpr int VPL = HD / 32;
+template <int HD, int K_BITS, int V_BITS, int HALF>
+__device__ __forceinline__ void unpack_lane_bf16_unscaled_kv(const uint8_t* row_ptr, int lane,
+                                                             float scale,
+                                                             uint16_t (&out)[HD / 32]) {
+    static_assert(HALF == 0 || HALF == 1, "HALF must be 0 (K) or 1 (V)");
+    static_assert(kValidLayout<K_BITS, V_BITS>, "Unsupported (K_BITS, V_BITS) rotated KV layout");
+    constexpr int VPL  = HD / 32;
+    constexpr int BITS = (HALF == 0) ? K_BITS : V_BITS;
     if (scale == 0.0f) {
 #pragma unroll
         for (int j = 0; j < VPL; ++j) out[j] = 0u;
         return;
     }
 
-    const uint8_t* lo_plane = row_ptr + static_cast<size_t>(half) * (HD / 2);
+    const uint8_t* lo_plane = row_ptr + static_cast<size_t>(HALF) * (HD / 2);
     uint32_t lo0 = 0u, lo1 = 0u;
     if constexpr (VPL == 16) {
         const uint32_t* p32 = reinterpret_cast<const uint32_t*>(lo_plane + static_cast<size_t>(lane) * 8);
@@ -381,7 +443,10 @@ __device__ __forceinline__ void unpack_lane_bf16_unscaled(const uint8_t* row_ptr
 
     uint32_t hb = 0u;
     if constexpr (BITS == 6) {
-        const uint8_t* hi_plane = row_ptr + static_cast<size_t>(HD) + static_cast<size_t>(half) * (HD / 4);
+        constexpr size_t HI_OFF = (HALF == 0)
+            ? static_cast<size_t>(HD)
+            : (static_cast<size_t>(HD) + (K_BITS == 6 ? static_cast<size_t>(HD) / 4 : 0));
+        const uint8_t* hi_plane = row_ptr + HI_OFF;
         const int chunk = (lane * VPL) >> 4;
         hb = *reinterpret_cast<const uint32_t*>(hi_plane + static_cast<size_t>(chunk) * 4);
     }
@@ -404,6 +469,14 @@ __device__ __forceinline__ void unpack_lane_bf16_unscaled(const uint8_t* row_ptr
         }
         out[j] = bw::f32_to_bf16(static_cast<float>(c) + 0.5f);
     }
+}
+
+template <int HD, int BITS>
+__device__ __forceinline__ void unpack_lane_bf16_unscaled(const uint8_t* row_ptr, int half,
+                                                          int lane, float scale,
+                                                          uint16_t (&out)[HD / 32]) {
+    if (half == 0) unpack_lane_bf16_unscaled_kv<HD, BITS, BITS, 0>(row_ptr, lane, scale, out);
+    else           unpack_lane_bf16_unscaled_kv<HD, BITS, BITS, 1>(row_ptr, lane, scale, out);
 }
 
 }  /* namespace bw_kvr */

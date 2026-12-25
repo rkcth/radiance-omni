@@ -700,7 +700,7 @@ TEST(declare_matrix_qwen4_35b_a3b) {
 #endif
         };
         for (uint32_t kv : kvs) {
-            if (rad_kvr_is_rot_kv(kv) && lib != "libr4d") continue;
+            if (rad_kvr_is_rot_kv(kv) && lib != "libr4d" && lib != "libbw") continue;
             for (int tp : { 1, 2 }) {
                 /* On libbw (v3.2.0 Phase 0C audit):
                  *   - qwen4-35b-a3b-iq5r-df2 tp=1 (bf16 & i8 KV) passes 100% today!
@@ -715,6 +715,13 @@ TEST(declare_matrix_qwen4_35b_a3b) {
                 if (!bw_gap_tp2) {
                     check_declare_case(env, "qwen4-35b-a3b-iq5r-df2", "qwen4exp_fp8",
                                        qwen4_35b_a3b_meta(true), iq5r, kv, tp, /*max_spec=*/7);
+                    /* Qwen3.8-Flash-Next (gqa=12 at TP=1/2, head_dim=256) on both libr4d & libbw. */
+                    MetaKV fn = qwen4_35b_a3b_meta(true);
+                    fn.m.name = "matrix-qwen38-flash-next";
+                    fn.m.n_head = 24;
+                    fn.m.n_head_kv = 2;
+                    check_declare_case(env, "qwen38-flash-next-iq5r-df2", "qwen4exp_fp8",
+                                       fn, iq5r, kv, tp, /*max_spec=*/7);
                 }
                 if (!bw_gap_e4m3_nl64) {
                     check_declare_case(env, "qwen4-35b-a3b-iqr-v4-df2", "qwen4exp_fp8",
@@ -757,7 +764,7 @@ TEST(declare_matrix_qwen35_dense_and_moe) {
 #endif
         };
         for (uint32_t kv : kvs) {
-            if (rad_kvr_is_rot_kv(kv) && lib != "libr4d") continue;
+            if (rad_kvr_is_rot_kv(kv) && lib != "libr4d" && lib != "libbw") continue;
             for (int tp : { 1, 2 }) {
                 /* On libbw (v3.2.0 Phase 0C audit):
                  *   - qwen35-27b-iq8r-df2 tp=1, qwen35-27b-iq4r-v4 tp=1, and qwen35-35b-moe-iq8r tp=1
@@ -802,7 +809,7 @@ TEST(declare_matrix_gemma4) {
 #endif
         };
         for (uint32_t kv : kvs) {
-            if (rad_kvr_is_rot_kv(kv) && lib != "libr4d") continue;
+            if (rad_kvr_is_rot_kv(kv) && lib != "libr4d" && lib != "libbw") continue;
             check_declare_case(env, "gemma4-31b-bf16", "gemma4_bf16",
                                gemma4_31b_meta("bf16"), empty_r, kv, 1);
             check_declare_case(env, "gemma4-31b-i8g", "gemma4_bf16",
@@ -1004,7 +1011,7 @@ TEST(declare_matrix_gemma4_ktq) {
 #endif
         };
         for (uint32_t kv : kvs) {
-            if (rad_kvr_is_rot_kv(kv) && lib != "libr4d") continue;
+            if (rad_kvr_is_rot_kv(kv) && lib != "libr4d" && lib != "libbw") continue;
             run_ktq_case("gemma4-31b-ktq-base", kv, 1, nullptr);
         }
         /* HATS/CAST v3+ active (dir == nullptr -> b_proj_on == 0, b_cast_on != 0). */
@@ -1203,7 +1210,7 @@ TEST(declare_matrix_museglimmer) {
         run_case("muse15-iq8r-vis-tp2",           "museglimmer-30b-iq8r.recipe",               2, true, false, nullptr);
         run_case("muse15-iq4r-s-v4-i8vis-cast-1", "museglimmer-30b-iq4r-s-v4-i8vision.recipe", 1, true, true,  &cv);
         run_case("muse15-iq4r-s-v4-i8vis-cast-2", "museglimmer-30b-iq4r-s-v4-i8vision.recipe", 2, true, true,  &cv);
-        if (lib == "libr4d") {
+        if (lib == "libr4d" || lib == "libbw") {
             run_case("muse15-iq4r-vis-dflash-tp1-i6r", "museglimmer-30b-iq4r-s-v4-i8vision.recipe", 1, true, true, &cv, RAD_I6R);
             run_case("muse15-iq4r-vis-dflash-tp2-i4r", "museglimmer-30b-iq4r-s-v4-i8vision.recipe", 2, true, true, &cv, RAD_I4R);
 #ifdef RAD_OMNI_ONLY
@@ -1378,7 +1385,7 @@ TEST(declare_matrix_museglimmer_ktq) {
         run_ktq_case("muse15-ktq-vis-df2-tp2", 2, true, true, nullptr);
         run_ktq_case("muse15-ktq-cast-tp1",    1, true, true, &cv);
         run_ktq_case("muse15-ktq-cast-tp2",    2, true, true, &cv);
-        if (lib == "libr4d") {
+        if (lib == "libr4d" || lib == "libbw") {
             run_ktq_case("muse15-ktq-vis-df2-tp1-i6r", 1, true, true, nullptr, RAD_I6R);
             run_ktq_case("muse15-ktq-vis-df2-tp2-i4r", 2, true, true, nullptr, RAD_I4R);
 #ifdef RAD_OMNI_ONLY
@@ -1492,14 +1499,15 @@ TEST(declare_matrix_ktq_phase2_moe) {
             const Plugin* ap = env.arch_plugin("qwen4_ktq");
             REQUIRE(ap != nullptr && ap->arch_declare != nullptr);
 
-            auto run_qwen4_ktq = [&](const char* label, const RadControlVector* cv) {
+            auto run_qwen4_ktq = [&](const char* label, const RadControlVector* cv,
+                                     uint32_t kv_dt = RAD_BF16) {
                 MetaKV mk = qwen4_35b_a3b_meta(/*with_dflash=*/false);
                 mk.m.quant = "ktq";
                 mk.set("ktq.act.*", "a8g128");
                 const RadModelMeta* meta = mk.meta();
                 RadBuildCtx c2{};
                 c2.rank = 0; c2.world_size = 1; c2.max_tok = 2048; c2.max_seqs = 8;
-                c2.max_ctx = 32768; c2.max_spec = 0; c2.kv_dtype = RAD_BF16;
+                c2.max_ctx = 32768; c2.max_spec = 0; c2.kv_dtype = kv_dt;
                 c2.cvec = cv;
 
                 Builder b2(env.reg, *meta, c2);
@@ -1599,6 +1607,9 @@ TEST(declare_matrix_ktq_phase2_moe) {
             };
 
             run_qwen4_ktq("qwen4-35b-a3b-ktq-base", nullptr);
+#ifdef RAD_OMNI_ONLY
+            run_qwen4_ktq("qwen4-35b-a3b-ktq-i6-4r", nullptr, RAD_I6_4R);
+#endif
             const int64_t E = 2048, n_layers = 4, n_routes = 2, n_experts = 2, max_slots = 256;
             std::vector<float>   cast_dir((size_t)(n_layers * n_experts * E), 0.1f);
             std::vector<float>   cast_router((size_t)((1 + n_routes) * E + 2 * n_routes), 0.1f);
@@ -2203,8 +2214,13 @@ TEST(declare_matrix_kvstream_sparse) {
         REQUIRE(iq5r.load_file("qwen4-35b-a3b-iq5r-df2.recipe", env.reg, &why));
         REQUIRE(iq5r.load_text(kQwen4PlainAuxRecipe, "inline:qwen4-aux", env.reg, &why));
 
-        for (uint32_t kv_dt : { (uint32_t)RAD_BF16, (uint32_t)RAD_I8,
-                                (uint32_t)RAD_I6R,  (uint32_t)RAD_I4R }) {
+        const uint32_t kKvStreamDts[] = {
+            (uint32_t)RAD_BF16, (uint32_t)RAD_I8, (uint32_t)RAD_I6R, (uint32_t)RAD_I4R,
+#ifdef RAD_OMNI_ONLY
+            (uint32_t)RAD_I6_4R,
+#endif
+        };
+        for (uint32_t kv_dt : kKvStreamDts) {
             MetaKV mk = qwen4_35b_a3b_meta(/*with_df2=*/true);
             const RadModelMeta* meta = mk.meta();
             RadBuildCtx c2{};

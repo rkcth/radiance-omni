@@ -215,9 +215,9 @@ __global__ void bw_kv_store_i8_kernel(const void* k, const void* v,
     }
 }
 
-/* Hadamard-rotated i4r / i6r KV store: 1 warp per (row, kv_head), 4 warps/CTA.
- * Strictly 4-byte aligned (NO uint2!) across HD in {32, 64, 128, 256, 512} x BITS in {4, 6}. */
-template <int HD, int BITS>
+/* Hadamard-rotated i4r / i6r / OMNI-ONLY i6-4r KV store: 1 warp per (row, kv_head), 4 warps/CTA.
+ * Strictly 4-byte aligned (NO uint2!) across HD in {32, 64, 128, 256, 512}. */
+template <int HD, int K_BITS, int V_BITS>
 __global__ __launch_bounds__(128, 4) void bw_kv_store_rot_kernel(
     const void* k, const void* v,
     const void* slot_mapping, bw::TensorView sm_v,
@@ -250,7 +250,7 @@ __global__ __launch_bounds__(128, 4) void bw_kv_store_rot_kernel(
         const int64_t d = static_cast<int64_t>(lane * VPL + j);
         x[j] = bw::ld_dt(kdt_in, k, kb + d * k_ds);
     }
-    bw_kvr::store_head<HD, BITS>(x, lane, 0, wht_norm, rot_mask & 1, row_ptr);
+    bw_kvr::store_head_kv<HD, K_BITS, V_BITS, 0>(x, lane, wht_norm, rot_mask & 1, row_ptr);
 
     const int64_t vb = r * v_rs + h * v_hs;
 #pragma unroll
@@ -258,7 +258,7 @@ __global__ __launch_bounds__(128, 4) void bw_kv_store_rot_kernel(
         const int64_t d = static_cast<int64_t>(lane * VPL + j);
         x[j] = bw::ld_dt(vdt_in, v, vb + d * v_ds);
     }
-    bw_kvr::store_head<HD, BITS>(x, lane, 1, wht_norm, (rot_mask >> 1) & 1, row_ptr);
+    bw_kvr::store_head_kv<HD, K_BITS, V_BITS, 1>(x, lane, wht_norm, (rot_mask >> 1) & 1, row_ptr);
 }
 
 /* === ABI-52 streamed KV store helpers ============================================================
@@ -605,12 +605,12 @@ __global__ __launch_bounds__(128, 4) void bw_kv_store_i8_row_kernel(
     }
 }
 
-/* Streamed Hadamard-rotated i4r / i6r KV store: 1 warp per (row, kv_head, half) (K and V in
- * parallel, 4 warps/CTA) so each warp keeps only one half's pointers live across quant<HD, BITS>
- * (0 B stack frame / 0 B spills on BOTH sm_89 and sm_120 even at HD=512).
+/* Streamed Hadamard-rotated i4r / i6r / OMNI-ONLY i6-4r KV store: 1 warp per (row, kv_head, half)
+ * (K and V in parallel, 4 warps/CTA) so each warp keeps only one half's pointers live across
+ * quant<HD, BITS> (0 B stack frame / 0 B spills on BOTH sm_89 and sm_120 even at HD=512).
  * Quantizes once and writes to pinned host mirror always + VRAM ring slot when resident.
- * Strictly 4-byte aligned (NO uint2!) across HD in {32, 64, 128, 256, 512} x BITS in {4, 6}. */
-template <int HD, int BITS>
+ * Strictly 4-byte aligned (NO uint2!) across HD in {32, 64, 128, 256, 512}. */
+template <int HD, int K_BITS, int V_BITS>
 __global__ __launch_bounds__(128, (HD == 512) ? 2 : 4) void bw_kv_store_streamed_rot_kernel(
     const void* k, const void* v,
     const void* slot_mapping, bw::TensorView sm_v,
@@ -653,7 +653,20 @@ __global__ __launch_bounds__(128, (HD == 512) ? 2 : 4) void bw_kv_store_streamed
         const int64_t d = static_cast<int64_t>(lane * VPL + j);
         x[j] = bw::ld_dt(sdt, src, base + d * ds);
     }
-    bw_kvr::store_head<HD, BITS>(x, lane, half, wht_norm, (rot_mask >> half) & 1, h_ptr, c_ptr);
+    if (half == 0) {
+        bw_kvr::store_head_kv<HD, K_BITS, V_BITS, 0>(x, lane, wht_norm, rot_mask & 1, h_ptr, c_ptr);
+    } else {
+        bw_kvr::store_head_kv<HD, K_BITS, V_BITS, 1>(x, lane, wht_norm, (rot_mask >> 1) & 1, h_ptr, c_ptr);
+    }
+}
+
+static inline bool bw_rot_bits_valid(int k_bits, int v_bits) {
+    if ((k_bits == 4 && v_bits == 4) || (k_bits == 6 && v_bits == 6)) return true;
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY — DO NOT UPSTREAM: asymmetric 6-bit K / 4-bit V rotated KV (i6-4r). */
+    if (k_bits == 6 && v_bits == 4) return true;
+#endif
+    return false;
 }
 
 static inline int bw_launch_kv_store_rot_streamed(
@@ -662,8 +675,8 @@ static inline int bw_launch_kv_store_rot_streamed(
     const RadTensor* smap, uint8_t* kv_data, int32_t* res_data, uint8_t* host_data,
     int32_t* slot_block_data,
     int64_t rows, int64_t nk, int64_t hd, int64_t bs, int64_t blocks, int64_t slots,
-    int64_t sb, int64_t sh, int64_t so, int bits, cudaStream_t cs) {
-    if (bits != 4 && bits != 6) return RAD_E_DTYPE;
+    int64_t sb, int64_t sh, int64_t so, int k_bits, int v_bits, cudaStream_t cs) {
+    if (!bw_rot_bits_valid(k_bits, v_bits)) return RAD_E_DTYPE;
     if (bs <= 0 || blocks <= 0 || slots <= 0) return RAD_E_SHAPE;
     const int64_t smap_len = smap ? rad_tensor_numel(smap) : 0;
     if (rows > smap_len) rows = smap_len;
@@ -678,14 +691,25 @@ static inline int bw_launch_kv_store_rot_streamed(
     if (!bw::grid_fits_1d(grid_i64)) return RAD_E_SHAPE;
     const unsigned grid = static_cast<unsigned>(grid_i64);
     const bw::TensorView sm_v = bw::make_view(smap);
-#define BW_DISP_KVRS(H) \
-    if (bits == 6) { \
-        bw_kv_store_streamed_rot_kernel<H, 6><<<grid, 128, 0, cs>>>( \
+#ifdef RAD_OMNI_ONLY
+#define BW_DISP_KVRS_OMNI(H) \
+    else if (k_bits == 6 && v_bits == 4) { \
+        bw_kv_store_streamed_rot_kernel<H, 6, 4><<<grid, 128, 0, cs>>>( \
             k_data, v_data, smap->data, sm_v, kv_data, res_data, host_data, slot_block_data, \
             rows, nk, bs, blocks, slots, k_rs, k_hs, k_ds, v_rs, v_hs, v_ds, \
             sb, sh, so, k_dt, v_dt, rot_mask, wht_norm); \
-    } else { \
-        bw_kv_store_streamed_rot_kernel<H, 4><<<grid, 128, 0, cs>>>( \
+    }
+#else
+#define BW_DISP_KVRS_OMNI(H)
+#endif
+#define BW_DISP_KVRS(H) \
+    if (k_bits == 6 && v_bits == 6) { \
+        bw_kv_store_streamed_rot_kernel<H, 6, 6><<<grid, 128, 0, cs>>>( \
+            k_data, v_data, smap->data, sm_v, kv_data, res_data, host_data, slot_block_data, \
+            rows, nk, bs, blocks, slots, k_rs, k_hs, k_ds, v_rs, v_hs, v_ds, \
+            sb, sh, so, k_dt, v_dt, rot_mask, wht_norm); \
+    } BW_DISP_KVRS_OMNI(H) else { \
+        bw_kv_store_streamed_rot_kernel<H, 4, 4><<<grid, 128, 0, cs>>>( \
             k_data, v_data, smap->data, sm_v, kv_data, res_data, host_data, slot_block_data, \
             rows, nk, bs, blocks, slots, k_rs, k_hs, k_ds, v_rs, v_hs, v_ds, \
             sb, sh, so, k_dt, v_dt, rot_mask, wht_norm); \
@@ -699,6 +723,7 @@ static inline int bw_launch_kv_store_rot_streamed(
         default:  return RAD_E_SHAPE;
     }
 #undef BW_DISP_KVRS
+#undef BW_DISP_KVRS_OMNI
     return bw::check_cuda(cudaGetLastError());
 }
 
@@ -707,8 +732,8 @@ static inline int bw_launch_kv_store_rot(
     const void* v_data, uint32_t v_dt, int64_t v_rs, int64_t v_hs, int64_t v_ds,
     const RadTensor* smap, uint8_t* kv_data,
     int64_t rows, int64_t nk, int64_t hd, int64_t bs, int64_t n_blocks,
-    int64_t sb, int64_t sh, int64_t so, int bits, cudaStream_t cs) {
-    if (bits != 4 && bits != 6) return RAD_E_DTYPE;
+    int64_t sb, int64_t sh, int64_t so, int k_bits, int v_bits, cudaStream_t cs) {
+    if (!bw_rot_bits_valid(k_bits, v_bits)) return RAD_E_DTYPE;
     if (bs <= 0 || n_blocks <= 0) return RAD_E_SHAPE;
     const int64_t smap_len = smap ? rad_tensor_numel(smap) : 0;
     if (rows > smap_len) rows = smap_len;
@@ -720,13 +745,23 @@ static inline int bw_launch_kv_store_rot(
     if (!bw::grid_fits_1d(grid_i64)) return RAD_E_SHAPE;
     const unsigned grid = static_cast<unsigned>(grid_i64);
     const bw::TensorView sm_v = bw::make_view(smap);
-#define BW_DISP_KVR(H) \
-    if (bits == 6) { \
-        bw_kv_store_rot_kernel<H, 6><<<grid, 128, 0, cs>>>( \
+#ifdef RAD_OMNI_ONLY
+#define BW_DISP_KVR_OMNI(H) \
+    else if (k_bits == 6 && v_bits == 4) { \
+        bw_kv_store_rot_kernel<H, 6, 4><<<grid, 128, 0, cs>>>( \
             k_data, v_data, smap->data, sm_v, kv_data, rows, nk, bs, n_blocks, \
             k_rs, k_hs, k_ds, v_rs, v_hs, v_ds, sb, sh, so, k_dt, v_dt, rot_mask, wht_norm); \
-    } else { \
-        bw_kv_store_rot_kernel<H, 4><<<grid, 128, 0, cs>>>( \
+    }
+#else
+#define BW_DISP_KVR_OMNI(H)
+#endif
+#define BW_DISP_KVR(H) \
+    if (k_bits == 6 && v_bits == 6) { \
+        bw_kv_store_rot_kernel<H, 6, 6><<<grid, 128, 0, cs>>>( \
+            k_data, v_data, smap->data, sm_v, kv_data, rows, nk, bs, n_blocks, \
+            k_rs, k_hs, k_ds, v_rs, v_hs, v_ds, sb, sh, so, k_dt, v_dt, rot_mask, wht_norm); \
+    } BW_DISP_KVR_OMNI(H) else { \
+        bw_kv_store_rot_kernel<H, 4, 4><<<grid, 128, 0, cs>>>( \
             k_data, v_data, smap->data, sm_v, kv_data, rows, nk, bs, n_blocks, \
             k_rs, k_hs, k_ds, v_rs, v_hs, v_ds, sb, sh, so, k_dt, v_dt, rot_mask, wht_norm); \
     }
@@ -739,6 +774,7 @@ static inline int bw_launch_kv_store_rot(
         default:  return RAD_E_SHAPE;
     }
 #undef BW_DISP_KVR
+#undef BW_DISP_KVR_OMNI
     return bw::check_cuda(cudaGetLastError());
 }
 
@@ -858,10 +894,18 @@ extern "C" int bw_rad_kv_store(const RadArgs* a, RadStream s) {
     const RadTensor* kv   = rad_arg_in(a, 3);
     if (!k || !v || !smap || !kv) return RAD_E_INVAL;
     if (!bw::is_float_dt(k->dtype) || !bw::is_float_dt(v->dtype)) return RAD_E_DTYPE;
-    const int rot_bits = rad_kvr_bits(kv->dtype);
-    if (rot_bits != 0 && rot_bits != 4 && rot_bits != 6) return RAD_E_DTYPE;
-    if (!bw::is_float_dt(kv->dtype) && kv->dtype != RAD_F8E4M3 && kv->dtype != RAD_I8 && rot_bits == 0)
+    const int k_bits = rad_kvr_k_bits(kv->dtype);
+    const int v_bits = rad_kvr_v_bits(kv->dtype);
+    const bool is_rot = (k_bits != 0);
+    if (is_rot && !bw_rot_bits_valid(k_bits, v_bits)) return RAD_E_DTYPE;
+    if (!bw::is_float_dt(kv->dtype) && kv->dtype != RAD_F8E4M3 && kv->dtype != RAD_I8 && !is_rot)
         return RAD_E_DTYPE;
+    if (const char* kvd = rad_args_gets_or(a, "kv_dtype", nullptr)) {
+        if (*kvd) {
+            const uint32_t want = rad_dtype_parse(kvd);
+            if (want == static_cast<uint32_t>(RAD_DT_INVALID) || want != kv->dtype) return RAD_E_DTYPE;
+        }
+    }
 
     const int64_t hd = rad_args_geti_or(a, "head_dim", 0);
     const int64_t nk = rad_args_geti_or(a, "n_head_kv", 0);
@@ -907,7 +951,7 @@ extern "C" int bw_rad_kv_store(const RadArgs* a, RadStream s) {
             k_rs, k_ds, v_rs, v_ds, sb, so, k->dtype, v->dtype);
         return bw::check_cuda(cudaGetLastError());
     }
-    if (rot_bits != 0 && !rad_kv_i4r_hd_ok(hd)) return RAD_E_SHAPE;
+    if (is_rot && !rad_kv_i4r_hd_ok(hd)) return RAD_E_SHAPE;
     /* Derive active rows strictly from `slot_mapping` operand (never band ceiling `M`). */
     const int64_t rows = rad_tensor_numel(smap);
     const int64_t row_w = nk * hd;
@@ -922,15 +966,15 @@ extern "C" int bw_rad_kv_store(const RadArgs* a, RadStream s) {
     const int64_t k_hs = (k->rank >= 3) ? k->stride[k->rank - 2] : (hd * k_ds);
     const int64_t v_hs = (v->rank >= 3) ? v->stride[v->rank - 2] : (hd * v_ds);
 
-    const int64_t row_el = (rot_bits != 0) ? rad_kvr_row_bytes(hd, rot_bits)
+    const int64_t row_el = is_rot ? rad_kvr_row_bytes_kv(hd, k_bits, v_bits)
                          : (kv->dtype == RAD_I8 ? (2 * hd + 4) : (2 * hd));
     const int64_t sd = (kv->rank == 4) ? kv->stride[3] : 1;
-    if ((kv->dtype == RAD_I8 || rot_bits != 0) && sd != 1) return RAD_E_STRIDE;
+    if ((kv->dtype == RAD_I8 || is_rot) && sd != 1) return RAD_E_STRIDE;
     const int64_t so = (kv->rank == 4) ? kv->stride[2] : row_el;
     const int64_t sh = (kv->rank == 4) ? kv->stride[1] : bs * so;
     const int64_t sb = (kv->rank == 4) ? kv->stride[0] : nk * sh;
-    if (rot_bits != 0 && ((so & 3) != 0 || (sh & 3) != 0 || (sb & 3) != 0 ||
-                          (reinterpret_cast<uintptr_t>(kv->data) & 3u) != 0u))
+    if (is_rot && ((so & 3) != 0 || (sh & 3) != 0 || (sb & 3) != 0 ||
+                   (reinterpret_cast<uintptr_t>(kv->data) & 3u) != 0u))
         return RAD_E_STRIDE;
     if (kv->rank == 4 && (kv->shape[1] < nk || kv->shape[2] < bs || kv->shape[3] < row_el))
         return RAD_E_SHAPE;
@@ -939,12 +983,12 @@ extern "C" int bw_rad_kv_store(const RadArgs* a, RadStream s) {
     if (n_blocks <= 0) return RAD_E_SHAPE;
 
     bw::drain_stale_error("bw_kv_store");
-    if (rot_bits != 0) {
+    if (is_rot) {
         return bw_launch_kv_store_rot(
             k->data, k->dtype, k_rs, k_hs, k_ds,
             v->data, v->dtype, v_rs, v_hs, v_ds,
             smap, static_cast<uint8_t*>(kv->data),
-            rows, nk, hd, bs, n_blocks, sb, sh, so, rot_bits, bw::to_cuda_stream(s));
+            rows, nk, hd, bs, n_blocks, sb, sh, so, k_bits, v_bits, bw::to_cuda_stream(s));
     }
     if (kv->dtype == RAD_I8) {
         const int64_t n_warps  = rows * nk;
@@ -992,14 +1036,18 @@ extern "C" int bw_rad_kv_store_streamed(const RadArgs* a, RadStream s) {
     if (res->dtype != RAD_I32 || host->dtype != RAD_U8) return RAD_E_DTYPE;
     if (sblk && sblk->dtype != RAD_I32) return RAD_E_DTYPE;
 
-    const int rot_bits = rad_kvr_bits(kv->dtype);
+    const int k_bits = rad_kvr_k_bits(kv->dtype);
+    const int v_bits = rad_kvr_v_bits(kv->dtype);
+    const bool is_rot = (k_bits != 0);
     if (kv->dtype != RAD_BF16 && kv->dtype != RAD_F8E4M3 && kv->dtype != RAD_I8 &&
-        rot_bits != 4 && rot_bits != 6) {
+        !bw_rot_bits_valid(k_bits, v_bits)) {
         return RAD_E_UNSUPPORTED;
     }
     if (const char* kvd = rad_args_gets_or(a, "kv_dtype", nullptr)) {
-        const uint32_t want = rad_dtype_parse(kvd);
-        if (want == static_cast<uint32_t>(RAD_DT_INVALID) || want != kv->dtype) return RAD_E_DTYPE;
+        if (*kvd) {
+            const uint32_t want = rad_dtype_parse(kvd);
+            if (want == static_cast<uint32_t>(RAD_DT_INVALID) || want != kv->dtype) return RAD_E_DTYPE;
+        }
     }
 
     const int64_t hd = rad_args_geti_or(a, "head_dim", (k->rank == 3) ? k->shape[2] : 0);
@@ -1011,7 +1059,7 @@ extern "C" int bw_rad_kv_store_streamed(const RadArgs* a, RadStream s) {
         if (kv->dtype != RAD_I8) return RAD_E_DTYPE;
         if (nk != 1) return RAD_E_UNSUPPORTED;
     }
-    if (rot_bits != 0 && !rad_kv_i4r_hd_ok(hd)) return RAD_E_SHAPE;
+    if (is_rot && !rad_kv_i4r_hd_ok(hd)) return RAD_E_SHAPE;
 
     if (!bw_dt_aligned(smap) || !bw_check_positive_strides(smap)) return RAD_E_STRIDE;
     const int64_t rows = rad_tensor_numel(smap);
@@ -1030,7 +1078,7 @@ extern "C" int bw_rad_kv_store_streamed(const RadArgs* a, RadStream s) {
         if (L_rot <= 0 || (L_rot % 128) != 0) return RAD_E_SHAPE;
         row_el = L_rot + 4 * (L_rot / 128) + 2 * rope_dim;
     } else {
-        row_el = (rot_bits != 0) ? rad_kvr_row_bytes(hd, rot_bits)
+        row_el = is_rot ? rad_kvr_row_bytes_kv(hd, k_bits, v_bits)
                : (kv->dtype == RAD_I8 ? (2 * hd + 4) : (2 * hd));
     }
     const int64_t elem_b = (kv->dtype == RAD_BF16) ? 2 : 1;
@@ -1063,7 +1111,7 @@ extern "C" int bw_rad_kv_store_streamed(const RadArgs* a, RadStream s) {
         if (rad_tensor_numel(sblk) < slots) return RAD_E_SHAPE;
     }
 
-    if ((rot_bits != 0 || rope_dim > 0) &&
+    if ((is_rot || rope_dim > 0) &&
         (((reinterpret_cast<uintptr_t>(kv->data) & 3u) != 0u) ||
          ((reinterpret_cast<uintptr_t>(host->data) & 3u) != 0u)))
         return RAD_E_STRIDE;
@@ -1085,12 +1133,12 @@ extern "C" int bw_rad_kv_store_streamed(const RadArgs* a, RadStream s) {
             k_rs, k_ds, v_rs, v_ds, sb, so, k->dtype, v->dtype);
         return bw::check_cuda(cudaGetLastError());
     }
-    if (rot_bits != 0) {
+    if (is_rot) {
         return bw_launch_kv_store_rot_streamed(
             k->data, k->dtype, k_rs, k_hs, k_ds,
             v->data, v->dtype, v_rs, v_hs, v_ds,
             smap, static_cast<uint8_t*>(kv->data), res_p, static_cast<uint8_t*>(host->data),
-            sblk_p, rows, nk, hd, bs, blocks, slots, sb, sh, so, rot_bits, cs);
+            sblk_p, rows, nk, hd, bs, blocks, slots, sb, sh, so, k_bits, v_bits, cs);
     }
 
     int64_t n_warps = 0, n_threads = 0;
@@ -1423,7 +1471,7 @@ static_assert(sizeof(QkNormRopeGateCfg) == 33 * sizeof(int64_t) + 4 * sizeof(bw:
               16 * sizeof(int),
               "QkNormRopeGateCfg must have no implicit padding");
 
-template <int HD_ITERS, bool DO_STORE, int ROT_BITS = 0, bool STREAMED = false>
+template <int HD_ITERS, bool DO_STORE, int K_BITS = 0, int V_BITS = 0, bool STREAMED = false>
 __global__ __launch_bounds__(128, 2) void bw_qk_norm_rope_gate_kernel(
     const void* q_gate, const void* k, const void* cos_sin, const void* positions,
     const void* q_w, const void* k_w,
@@ -1561,7 +1609,7 @@ __global__ __launch_bounds__(128, 2) void bw_qk_norm_rope_gate_kernel(
             resident = (rs >= 0 && static_cast<int64_t>(rs) < cfg.n_blocks);
         }
 
-        if constexpr (ROT_BITS != 0) {
+        if constexpr (K_BITS != 0) {
             constexpr int HD = HD_ITERS * 32;
             uint8_t* const p0 = static_cast<uint8_t*>(STREAMED ? host_kv : kv_cache) +
                                 blk * cfg.sb + kh * cfg.sh + off * cfg.so;
@@ -1573,14 +1621,14 @@ __global__ __launch_bounds__(128, 2) void bw_qk_norm_rope_gate_kernel(
             float xk[HD_ITERS];
 #pragma unroll
             for (int j = 0; j < HD_ITERS; ++j) xk[j] = sh[lane * HD_ITERS + j];
-            bw_kvr::store_head<HD, ROT_BITS>(xk, lane, 0, cfg.wht_norm, cfg.rot_mask & 1, p0, p1);
+            bw_kvr::store_head_kv<HD, K_BITS, V_BITS, 0>(xk, lane, cfg.wht_norm, cfg.rot_mask & 1, p0, p1);
             float xv[HD_ITERS];
 #pragma unroll
             for (int j = 0; j < HD_ITERS; ++j) {
                 const int d = lane * HD_ITERS + j;
                 xv[j] = bw::ld_dt(cfg.v_dt, v, v_base + static_cast<int64_t>(d) * cfg.v_ds);
             }
-            bw_kvr::store_head<HD, ROT_BITS>(xv, lane, 1, cfg.wht_norm, (cfg.rot_mask >> 1) & 1, p0, p1);
+            bw_kvr::store_head_kv<HD, K_BITS, V_BITS, 1>(xv, lane, cfg.wht_norm, (cfg.rot_mask >> 1) & 1, p0, p1);
         } else {
             if (cfg.kv_dt == RAD_I8) {
                 uint8_t* const p0 = static_cast<uint8_t*>(STREAMED ? host_kv : kv_cache) +
@@ -1703,12 +1751,23 @@ int bw_qkv_norm_rope_impl(const RadArgs* a, RadStream s, bool do_store) {
     if (!bw::is_float_dt(k->dtype) || !bw::is_float_dt(v->dtype) || !bw::is_float_dt(kw->dtype))
         return RAD_E_DTYPE;
     if (!bw::is_int_dt(pos->dtype) && !bw::is_float_dt(pos->dtype)) return RAD_E_DTYPE;
-    const int rot_bits = do_store ? rad_kvr_bits(kv->dtype) : 0;
-    if (rot_bits != 0 && rot_bits != 4 && rot_bits != 6) return RAD_E_DTYPE;
+    const int k_bits = do_store ? rad_kvr_k_bits(kv->dtype) : 0;
+    const int v_bits = do_store ? rad_kvr_v_bits(kv->dtype) : 0;
+    const bool is_rot = (k_bits != 0);
+    if (is_rot && !bw_rot_bits_valid(k_bits, v_bits)) return RAD_E_DTYPE;
     if (do_store && !bw::is_int_dt(smap->dtype)) return RAD_E_DTYPE;
-    if (do_store && !bw::is_float_dt(kv->dtype) && kv->dtype != RAD_F8E4M3 && kv->dtype != RAD_I8 && rot_bits == 0)
+    if (do_store && !bw::is_float_dt(kv->dtype) && kv->dtype != RAD_F8E4M3 && kv->dtype != RAD_I8 && !is_rot)
         return RAD_E_DTYPE;
-    if (rot_bits != 0 && !rad_kv_i4r_hd_ok(hd)) return RAD_E_SHAPE;
+    if (do_store) {
+        if (const char* kvd = rad_args_gets_or(a, "kv_dtype", nullptr)) {
+            if (*kvd) {
+                const uint32_t want = rad_dtype_parse(kvd);
+                if (want == static_cast<uint32_t>(RAD_DT_INVALID) || want != kv->dtype)
+                    return RAD_E_DTYPE;
+            }
+        }
+    }
+    if (is_rot && !rad_kv_i4r_hd_ok(hd)) return RAD_E_SHAPE;
     if (nh > 0 && (!q || !qw)) return RAD_E_INVAL;
     if (nh > 0 && (!bw::is_float_dt(q->dtype) || !bw::is_float_dt(qw->dtype)))
         return RAD_E_DTYPE;
@@ -1763,17 +1822,17 @@ int bw_qkv_norm_rope_impl(const RadArgs* a, RadStream s, bool do_store) {
     cfg.v_inv_scale = 1.0f;
 
     if (do_store) {
-        const int64_t row_el = (rot_bits != 0) ? rad_kvr_row_bytes(hd, rot_bits)
+        const int64_t row_el = is_rot ? rad_kvr_row_bytes_kv(hd, k_bits, v_bits)
                              : ((kv->dtype == RAD_I8) ? (2 * hd + 4) : (2 * hd));
         if (kv->rank == 4 && (kv->shape[1] < nk || kv->shape[2] < bs || kv->shape[3] < row_el))
             return RAD_E_SHAPE;
         const int64_t sd = (kv->rank == 4) ? kv->stride[3] : 1;
-        if ((kv->dtype == RAD_I8 || rot_bits != 0) && sd != 1) return RAD_E_STRIDE;
+        if ((kv->dtype == RAD_I8 || is_rot) && sd != 1) return RAD_E_STRIDE;
         const int64_t so = (kv->rank == 4) ? kv->stride[2] : row_el;
         const int64_t sh = (kv->rank == 4) ? kv->stride[1] : bs * so;
         const int64_t sb = (kv->rank == 4) ? kv->stride[0] : nk * sh;
-        if (rot_bits != 0 && ((so & 3) != 0 || (sh & 3) != 0 || (sb & 3) != 0 ||
-                              (reinterpret_cast<uintptr_t>(kv->data) & 3u) != 0u))
+        if (is_rot && ((so & 3) != 0 || (sh & 3) != 0 || (sb & 3) != 0 ||
+                       (reinterpret_cast<uintptr_t>(kv->data) & 3u) != 0u))
             return RAD_E_STRIDE;
         const int64_t blk_el = nk * bs * row_el;
         const int64_t n_blocks = (kv->rank == 4) ? kv->shape[0] : (blk_el > 0 ? rad_tensor_numel(kv) / blk_el : 0);
@@ -1782,7 +1841,7 @@ int bw_qkv_norm_rope_impl(const RadArgs* a, RadStream s, bool do_store) {
         cfg.n_blocks   = n_blocks;
         cfg.sb = sb; cfg.sh = sh; cfg.so = so; cfg.sd = sd;
         cfg.kv_dt = kv->dtype;
-        if (rot_bits == 0 && kv->dtype == RAD_F8E4M3) {
+        if (!is_rot && kv->dtype == RAD_F8E4M3) {
             const float ks = static_cast<float>(rad_args_getf_or(a, "k_scale", 1.0));
             const float vs = static_cast<float>(rad_args_getf_or(a, "v_scale", 1.0));
             if (ks > 0.0f) cfg.k_inv_scale = 1.0f / ks;
@@ -1807,8 +1866,11 @@ int bw_qkv_norm_rope_impl(const RadArgs* a, RadStream s, bool do_store) {
     const void* smp = smap ? smap->data : nullptr;
     void* kvp = kv ? kv->data : nullptr;
 
-    if (do_store && rot_bits != 0) {
-        /* Two CUDA-Graph-safe kernels: existing QK norm+RoPE followed by 0-spill bw_kv_store_rot. */
+    if (do_store && is_rot) {
+        /* Two CUDA-Graph-safe kernels: bw_qkv_norm_rope_kernel<..., false> updates k->data
+         * (post-norm + RoPE) and v->data (post v_norm / Gemma-4 v_from_k derived from raw K)
+         * in place per the qkv_norm_rope_kv_store ABI contract; bw_launch_kv_store_rot then
+         * quantizes and packs those updated buffers (K at k_bits, V at v_bits) with 0 spills. */
         if (hd <= 64)       bw_qkv_norm_rope_kernel<2, false><<<grid, 128, 0, cs>>>(qp, k->data, v->data, pos->data, qwp, kw->data, nullptr, nullptr, cfg);
         else if (hd <= 128) bw_qkv_norm_rope_kernel<4, false><<<grid, 128, 0, cs>>>(qp, k->data, v->data, pos->data, qwp, kw->data, nullptr, nullptr, cfg);
         else if (hd <= 256) bw_qkv_norm_rope_kernel<8, false><<<grid, 128, 0, cs>>>(qp, k->data, v->data, pos->data, qwp, kw->data, nullptr, nullptr, cfg);
@@ -1820,7 +1882,7 @@ int bw_qkv_norm_rope_impl(const RadArgs* a, RadStream s, bool do_store) {
             k->data, k->dtype, cfg.k_rs, cfg.k_hs, cfg.k_ds,
             v->data, v->dtype, cfg.v_rs, cfg.v_hs, cfg.v_ds,
             smap, static_cast<uint8_t*>(kv->data),
-            store_rows, nk, hd, bs, cfg.n_blocks, cfg.sb, cfg.sh, cfg.so, rot_bits, cs);
+            store_rows, nk, hd, bs, cfg.n_blocks, cfg.sb, cfg.sh, cfg.so, k_bits, v_bits, cs);
     } else if (do_store) {
         if (hd <= 64)       bw_qkv_norm_rope_kernel<2, true><<<grid, 128, 0, cs>>>(qp, k->data, v->data, pos->data, qwp, kw->data, smp, kvp, cfg);
         else if (hd <= 128) bw_qkv_norm_rope_kernel<4, true><<<grid, 128, 0, cs>>>(qp, k->data, v->data, pos->data, qwp, kw->data, smp, kvp, cfg);
@@ -1871,26 +1933,30 @@ int bw_qk_norm_rope_gate_impl(const RadArgs* a, RadStream s, bool do_store, bool
     if (nh > 0 && (!bw::is_float_dt(qg->dtype) || !bw::is_float_dt(qw->dtype) || !bw::is_float_dt(qo->dtype)))
         return RAD_E_DTYPE;
     if (go && !bw::is_float_dt(go->dtype)) return RAD_E_DTYPE;
-    const int rot_bits = do_store ? rad_kvr_bits(kv->dtype) : 0;
-    if (rot_bits != 0 && rot_bits != 4 && rot_bits != 6) return RAD_E_DTYPE;
+    const int k_bits = do_store ? rad_kvr_k_bits(kv->dtype) : 0;
+    const int v_bits = do_store ? rad_kvr_v_bits(kv->dtype) : 0;
+    const bool is_rot = (k_bits != 0);
+    if (is_rot && !bw_rot_bits_valid(k_bits, v_bits)) return RAD_E_DTYPE;
     if (do_store) {
         if (!bw::is_float_dt(v->dtype) || !bw::is_int_dt(smap->dtype)) return RAD_E_DTYPE;
         if (streamed) {
             if (kv->dtype != RAD_BF16 && kv->dtype != RAD_F8E4M3 && kv->dtype != RAD_I8 &&
-                rot_bits == 0)
+                !is_rot)
                 return RAD_E_UNSUPPORTED;
             if (res->dtype != RAD_I32 || host->dtype != RAD_U8) return RAD_E_DTYPE;
             if (sblk && sblk->dtype != RAD_I32) return RAD_E_DTYPE;
-            if (const char* kvd = rad_args_gets_or(a, "kv_dtype", nullptr)) {
+        } else {
+            if (!bw::is_float_dt(kv->dtype) && kv->dtype != RAD_F8E4M3 && kv->dtype != RAD_I8 && !is_rot)
+                return RAD_E_DTYPE;
+        }
+        if (const char* kvd = rad_args_gets_or(a, "kv_dtype", nullptr)) {
+            if (*kvd) {
                 const uint32_t want = rad_dtype_parse(kvd);
                 if (want == static_cast<uint32_t>(RAD_DT_INVALID) || want != kv->dtype)
                     return RAD_E_DTYPE;
             }
-        } else {
-            if (!bw::is_float_dt(kv->dtype) && kv->dtype != RAD_F8E4M3 && kv->dtype != RAD_I8 && rot_bits == 0)
-                return RAD_E_DTYPE;
         }
-        if (rot_bits != 0 && !rad_kv_i4r_hd_ok(hd)) return RAD_E_SHAPE;
+        if (is_rot && !rad_kv_i4r_hd_ok(hd)) return RAD_E_SHAPE;
     }
 
     if (cs_t->rank < 1 || cs_t->rank > RAD_MAX_RANK) return RAD_E_SHAPE;
@@ -1961,7 +2027,7 @@ int bw_qk_norm_rope_gate_impl(const RadArgs* a, RadStream s, bool do_store, bool
         if (rc_v != RAD_OK) return rc_v;
         const int64_t bs = rad_args_geti_or(a, "block_size", 16);
         if (bs <= 0) return RAD_E_SHAPE;
-        const int64_t row_el = (rot_bits != 0) ? rad_kvr_row_bytes(hd, rot_bits)
+        const int64_t row_el = is_rot ? rad_kvr_row_bytes_kv(hd, k_bits, v_bits)
                              : ((kv->dtype == RAD_I8) ? (2 * hd + 4) : (2 * hd));
         if (streamed) {
             if (kv->rank != 4 || kv->shape[1] != nk || kv->shape[2] != bs || kv->shape[3] != row_el)
@@ -1993,8 +2059,8 @@ int bw_qk_norm_rope_gate_impl(const RadArgs* a, RadStream s, bool do_store, bool
                     return RAD_E_STRIDE;
                 if (rad_tensor_numel(sblk) < slots) return RAD_E_SHAPE;
             }
-            if (rot_bits != 0 && (((reinterpret_cast<uintptr_t>(kv->data) & 3u) != 0u) ||
-                                  ((reinterpret_cast<uintptr_t>(host->data) & 3u) != 0u)))
+            if (is_rot && (((reinterpret_cast<uintptr_t>(kv->data) & 3u) != 0u) ||
+                           ((reinterpret_cast<uintptr_t>(host->data) & 3u) != 0u)))
                 return RAD_E_STRIDE;
             if (kv->dtype == RAD_BF16 && (((reinterpret_cast<uintptr_t>(kv->data) & 1u) != 0u) ||
                                           ((reinterpret_cast<uintptr_t>(host->data) & 1u) != 0u)))
@@ -2007,12 +2073,12 @@ int bw_qk_norm_rope_gate_impl(const RadArgs* a, RadStream s, bool do_store, bool
             if (kv->rank == 4 && (kv->shape[1] < nk || kv->shape[2] < bs || kv->shape[3] < row_el))
                 return RAD_E_SHAPE;
             const int64_t sd = (kv->rank == 4) ? kv->stride[3] : 1;
-            if ((kv->dtype == RAD_I8 || rot_bits != 0) && sd != 1) return RAD_E_STRIDE;
+            if ((kv->dtype == RAD_I8 || is_rot) && sd != 1) return RAD_E_STRIDE;
             const int64_t so = (kv->rank == 4) ? kv->stride[2] : row_el;
             const int64_t sh = (kv->rank == 4) ? kv->stride[1] : bs * so;
             const int64_t sb = (kv->rank == 4) ? kv->stride[0] : nk * sh;
-            if (rot_bits != 0 && ((so & 3) != 0 || (sh & 3) != 0 || (sb & 3) != 0 ||
-                                  (reinterpret_cast<uintptr_t>(kv->data) & 3u) != 0u))
+            if (is_rot && ((so & 3) != 0 || (sh & 3) != 0 || (sb & 3) != 0 ||
+                           (reinterpret_cast<uintptr_t>(kv->data) & 3u) != 0u))
                 return RAD_E_STRIDE;
             const int64_t blk_el = nk * bs * row_el;
             const int64_t n_blocks = (kv->rank == 4) ? kv->shape[0] : (blk_el > 0 ? rad_tensor_numel(kv) / blk_el : 0);
@@ -2024,7 +2090,7 @@ int bw_qk_norm_rope_gate_impl(const RadArgs* a, RadStream s, bool do_store, bool
         }
         cfg.v_dt  = v->dtype;
         cfg.kv_dt = kv->dtype;
-        if (rot_bits != 0) {
+        if (is_rot) {
             cfg.rot_mask = rad_kv_i4r_rot_mask();
             cfg.wht_norm = rad_kv_i4r_norm(static_cast<int>(hd));
         } else if (kv->dtype == RAD_F8E4M3) {
@@ -2062,10 +2128,10 @@ int bw_qk_norm_rope_gate_impl(const RadArgs* a, RadStream s, bool do_store, bool
     void*       hop  = host ? host->data : nullptr;
     int32_t*    sbp  = sblk ? static_cast<int32_t*>(sblk->data) : nullptr;
 
-    if (do_store && rot_bits != 0) {
+    if (do_store && is_rot) {
         if (hd == 512) {
             /* Two CUDA-Graph-safe kernels at HD=512 to maintain 0 B spills / <= 160 regs. */
-            bw_qk_norm_rope_gate_kernel<16, false, 0, false><<<grid, 128, 0, cs>>>(
+            bw_qk_norm_rope_gate_kernel<16, false, 0, 0, false><<<grid, 128, 0, cs>>>(
                 qgp, k->data, cs_t->data, pos->data, qwp, kw->data, qop, ko->data, gop,
                 nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, cfg);
             const int rc1 = bw::check_cuda(cudaGetLastError());
@@ -2078,17 +2144,24 @@ int bw_qk_norm_rope_gate_impl(const RadArgs* a, RadStream s, bool do_store, bool
                     v->data, v->dtype, cfg.v_rs, cfg.v_hs, cfg.v_ds,
                     smap, static_cast<uint8_t*>(kv->data), resp, static_cast<uint8_t*>(hop), sbp,
                     store_rows, nk, hd, cfg.block_size, cfg.blocks, cfg.n_blocks,
-                    cfg.sb, cfg.sh, cfg.so, rot_bits, cs);
+                    cfg.sb, cfg.sh, cfg.so, k_bits, v_bits, cs);
             }
             return bw_launch_kv_store_rot(
                 ko->data, ko->dtype, cfg.ko_rs, cfg.ko_hs, cfg.ko_ds,
                 v->data, v->dtype, cfg.v_rs, cfg.v_hs, cfg.v_ds,
                 smap, static_cast<uint8_t*>(kv->data),
-                store_rows, nk, hd, cfg.block_size, cfg.n_blocks, cfg.sb, cfg.sh, cfg.so, rot_bits, cs);
+                store_rows, nk, hd, cfg.block_size, cfg.n_blocks, cfg.sb, cfg.sh, cfg.so, k_bits, v_bits, cs);
         }
+#ifdef RAD_OMNI_ONLY
+#define BW_DISP_QKG_ROT_OMNI(IT, ST) \
+        else if (k_bits == 6 && v_bits == 4) bw_qk_norm_rope_gate_kernel<IT, true, 6, 4, ST><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kw->data, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
+#else
+#define BW_DISP_QKG_ROT_OMNI(IT, ST)
+#endif
 #define BW_DISP_QKG_ROT(IT, ST) \
-        if (rot_bits == 6) bw_qk_norm_rope_gate_kernel<IT, true, 6, ST><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kw->data, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg); \
-        else               bw_qk_norm_rope_gate_kernel<IT, true, 4, ST><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kw->data, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
+        if (k_bits == 6 && v_bits == 6) bw_qk_norm_rope_gate_kernel<IT, true, 6, 6, ST><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kw->data, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg); \
+        BW_DISP_QKG_ROT_OMNI(IT, ST) \
+        else bw_qk_norm_rope_gate_kernel<IT, true, 4, 4, ST><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kw->data, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
         if (streamed) {
             switch (hd) {
                 case 32:  BW_DISP_QKG_ROT(1, true); break;
@@ -2107,21 +2180,22 @@ int bw_qk_norm_rope_gate_impl(const RadArgs* a, RadStream s, bool do_store, bool
             }
         }
 #undef BW_DISP_QKG_ROT
+#undef BW_DISP_QKG_ROT_OMNI
     } else if (do_store && streamed) {
-        if (hd <= 64)       bw_qk_norm_rope_gate_kernel<2,  true, 0, true><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kw->data, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
-        else if (hd <= 128) bw_qk_norm_rope_gate_kernel<4,  true, 0, true><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kw->data, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
-        else if (hd <= 256) bw_qk_norm_rope_gate_kernel<8,  true, 0, true><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kw->data, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
-        else                bw_qk_norm_rope_gate_kernel<16, true, 0, true><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kw->data, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
+        if (hd <= 64)       bw_qk_norm_rope_gate_kernel<2,  true, 0, 0, true><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kw->data, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
+        else if (hd <= 128) bw_qk_norm_rope_gate_kernel<4,  true, 0, 0, true><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kw->data, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
+        else if (hd <= 256) bw_qk_norm_rope_gate_kernel<8,  true, 0, 0, true><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kw->data, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
+        else                bw_qk_norm_rope_gate_kernel<16, true, 0, 0, true><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kw->data, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
     } else if (do_store) {
-        if (hd <= 64)       bw_qk_norm_rope_gate_kernel<2,  true, 0, false><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kw->data, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
-        else if (hd <= 128) bw_qk_norm_rope_gate_kernel<4,  true, 0, false><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kw->data, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
-        else if (hd <= 256) bw_qk_norm_rope_gate_kernel<8,  true, 0, false><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kw->data, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
-        else                bw_qk_norm_rope_gate_kernel<16, true, 0, false><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kw->data, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
+        if (hd <= 64)       bw_qk_norm_rope_gate_kernel<2,  true, 0, 0, false><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kw->data, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
+        else if (hd <= 128) bw_qk_norm_rope_gate_kernel<4,  true, 0, 0, false><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kw->data, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
+        else if (hd <= 256) bw_qk_norm_rope_gate_kernel<8,  true, 0, 0, false><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kw->data, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
+        else                bw_qk_norm_rope_gate_kernel<16, true, 0, 0, false><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kw->data, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
     } else {
-        if (hd <= 64)       bw_qk_norm_rope_gate_kernel<2,  false, 0, false><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kw->data, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
-        else if (hd <= 128) bw_qk_norm_rope_gate_kernel<4,  false, 0, false><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kw->data, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
-        else if (hd <= 256) bw_qk_norm_rope_gate_kernel<8,  false, 0, false><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kw->data, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
-        else                bw_qk_norm_rope_gate_kernel<16, false, 0, false><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kw->data, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
+        if (hd <= 64)       bw_qk_norm_rope_gate_kernel<2,  false, 0, 0, false><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kw->data, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
+        else if (hd <= 128) bw_qk_norm_rope_gate_kernel<4,  false, 0, 0, false><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kw->data, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
+        else if (hd <= 256) bw_qk_norm_rope_gate_kernel<8,  false, 0, 0, false><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kw->data, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
+        else                bw_qk_norm_rope_gate_kernel<16, false, 0, 0, false><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kw->data, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
     }
     return bw::check_cuda(cudaGetLastError());
 }

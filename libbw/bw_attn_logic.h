@@ -46,7 +46,12 @@ static inline bool use_tensor_core_path(int64_t q_len_eff, int64_t gqa, int64_t 
     if (q_len_eff < (kTcMinQGroup + gqa - 1) / gqa) return false; /* overflow-safe q_len*gqa >= 16 */
     if (head_dim <= 0 || head_dim > kTcMaxHd) return false;
     if (q_dtype != RAD_BF16) return false;
-    if (kv_dtype == RAD_I4R || kv_dtype == RAD_I6R) {
+    if (kv_dtype == RAD_I4R || kv_dtype == RAD_I6R
+#ifdef RAD_OMNI_ONLY
+        /* OMNI-ONLY — DO NOT UPSTREAM: asymmetric 6-bit K / 4-bit V rotated KV (i6-4r). */
+        || kv_dtype == RAD_I6_4R
+#endif
+    ) {
         return head_dim == 64 || head_dim == 128 || head_dim == 256 || head_dim == 512;
     }
     return kv_dtype == RAD_BF16 || kv_dtype == RAD_I8 || kv_dtype == RAD_F8E4M3;

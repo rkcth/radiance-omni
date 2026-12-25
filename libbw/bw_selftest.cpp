@@ -14668,16 +14668,23 @@ void test_nemochonk_ml5_sdsa_vision(const LoadedPlugin& bw, const LoadedPlugin& 
 void test_v320_kv_rot_and_parity(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStream_t s) {
     RadTensor empty{};
 
-    /* 25a. Standalone kv_store (i4r & i6r) across HD in {32, 64, 128, 256, 512}, bs in {4, 16},
-     * odd slot (addr % 8 == 4!), asserting bit-exact 0.000 byte parity with libref! */
+    /* 25a. Standalone kv_store (i4r, i6r, & OMNI-ONLY i6-4r) across HD in {32, 64, 128, 256, 512},
+     * bs in {4, 16}, odd slot (addr % 8 == 4!), asserting bit-exact 0.000 byte parity with libref! */
     const int kRotHds[] = { 32, 64, 128, 256, 512 };
-    const int kRotBits[] = { 4, 6 };
-    for (int bits : kRotBits) {
-        const uint32_t kdt = (bits == 4) ? RAD_I4R : RAD_I6R;
-        const char* kdt_s  = (bits == 4) ? "i4r" : "i6r";
+    struct RotStoreDt { uint32_t kdt; const char* name; };
+    const RotStoreDt kRotDts[] = {
+        { RAD_I4R, "i4r" },
+        { RAD_I6R, "i6r" },
+#ifdef RAD_OMNI_ONLY
+        { RAD_I6_4R, "i6-4r" },
+#endif
+    };
+    for (const auto& rd : kRotDts) {
+        const uint32_t kdt = rd.kdt;
+        const char* kdt_s  = rd.name;
         for (int HD : kRotHds) {
             const int64_t M = 3, NK = 2, BS = (HD == 512 ? 4 : 16), NBLK = 2;
-            const int64_t row_b = rad_kvr_row_bytes(HD, bits);
+            const int64_t row_b = rad_kvr_row_bytes_dt(HD, kdt);
             std::vector<uint16_t> hk(M * NK * HD), hv(M * NK * HD);
             for (auto& v : hk) v = rad_f32_to_bf16(rand_f32(1.5f));
             for (auto& v : hv) v = rad_f32_to_bf16(rand_f32(1.5f));
@@ -14719,13 +14726,27 @@ void test_v320_kv_rot_and_parity(const LoadedPlugin& bw, const LoadedPlugin& ref
         }
     }
 
-    /* 25b. Fused qkv_norm_rope_kv_store_rot & qk_norm_rope_gate_kv_store_rot (HD=128, 256, 512) */
-    for (int HD : { 128, 256, 512 }) {
-        const int bits = (HD == 256) ? 4 : 6;
-        const uint32_t kdt = (bits == 4) ? RAD_I4R : RAD_I6R;
-        const char* kdt_s  = (bits == 4) ? "i4r" : "i6r";
+    /* 25b. Fused qkv_norm_rope_kv_store_rot (incl. Gemma-4 v_from_k=1) & qk_norm_rope_gate_kv_store_rot */
+    struct FusedRotCase { int hd; uint32_t kdt; const char* kdt_s; int v_from_k; };
+    const FusedRotCase kFusedRotCases[] = {
+        { 128, RAD_I6R, "i6r", 0 },
+        { 256, RAD_I4R, "i4r", 0 },
+        { 512, RAD_I6R, "i6r", 0 },
+#ifdef RAD_OMNI_ONLY
+        { 32,  RAD_I6_4R, "i6-4r", 0 },
+        { 64,  RAD_I6_4R, "i6-4r", 0 },
+        { 128, RAD_I6_4R, "i6-4r", 0 },
+        { 256, RAD_I6_4R, "i6-4r", 0 },
+        { 512, RAD_I6_4R, "i6-4r", 0 },
+        { 512, RAD_I6_4R, "i6-4r", 1 }, /* Gemma-4 global v_from_k=1: K 6-bit, V 4-bit! */
+#endif
+    };
+    for (const auto& fc : kFusedRotCases) {
+        const int HD = fc.hd;
+        const uint32_t kdt = fc.kdt;
+        const char* kdt_s  = fc.kdt_s;
         const int64_t M = 3, NH = 4, NK = 2, BS = 4, NBLK = 2;
-        const int64_t row_b = rad_kvr_row_bytes(HD, bits);
+        const int64_t row_b = rad_kvr_row_bytes_dt(HD, kdt);
         std::vector<uint16_t> hq(M * NH * HD), hk(M * NK * HD), hv(M * NK * HD), hqw(HD), hkw(HD);
         for (auto& v : hq)  v = rad_f32_to_bf16(rand_f32(1.2f));
         for (auto& v : hk)  v = rad_f32_to_bf16(rand_f32(1.2f));
@@ -14736,9 +14757,26 @@ void test_v320_kv_rot_and_parity(const LoadedPlugin& bw, const LoadedPlugin& ref
 
         /* qkv_norm_rope_kv_store_rot */
         {
-            std::vector<uint16_t> hq_ref = hq, hk_ref = hk, hq_bw = hq, hk_bw = hk;
+            std::vector<uint16_t> hq_ref = hq, hk_ref = hk, hv_ref = fc.v_from_k ? hk : hv;
+            std::vector<uint16_t> hq_bw = hq, hk_bw = hk, hv_bw = hv;
             std::vector<uint8_t> hkv_ref(static_cast<size_t>(NBLK * NK * BS * row_b), 0),
                                  hkv_bw(static_cast<size_t>(NBLK * NK * BS * row_b), 0);
+            if (fc.v_from_k) {
+                /* Weightless V RMSNorm over raw K before K norm+RoPE (Gemma-4 global class). */
+                for (int64_t r = 0; r < M; ++r) {
+                    for (int64_t kh = 0; kh < NK; ++kh) {
+                        float ss = 0.0f;
+                        const int64_t base = (r * NK + kh) * HD;
+                        for (int64_t d = 0; d < HD; ++d) {
+                            const float x = rad_bf16_to_f32(hv_ref[base + d]);
+                            ss += x * x;
+                        }
+                        const float inv = 1.0f / std::sqrt(ss / float(HD) + 1e-6f);
+                        for (int64_t d = 0; d < HD; ++d)
+                            hv_ref[base + d] = rad_f32_to_bf16(rad_bf16_to_f32(hv_ref[base + d]) * inv);
+                    }
+                }
+            }
             RadParam pnq[] = { P_I("M", M * NH), P_I("n", HD), P_F("eps", 1e-6), P_S("dtype", "bf16"), P_F("wadd", 0.0) };
             RadTensor rt_nq[] = { make_2d(hq_ref.data(), RAD_BF16, M * NH, HD), make_1d(hqw.data(), RAD_BF16, HD),
                                   make_2d(hq_ref.data(), RAD_BF16, M * NH, HD) };
@@ -14766,21 +14804,22 @@ void test_v320_kv_rot_and_parity(const LoadedPlugin& bw, const LoadedPlugin& ref
             RadParam pkv[] = { P_I("M", M), P_I("head_dim", HD), P_I("n_head_kv", NK),
                                P_I("block_size", BS), P_S("kv_dtype", kdt_s) };
             RadTensor rtkv[] = { make_3d(hk_ref.data(), RAD_BF16, M, NK, HD),
-                                 make_3d(hv.data(), RAD_BF16, M, NK, HD),
+                                 make_3d(hv_ref.data(), RAD_BF16, M, NK, HD),
                                  make_1d(hsmap.data(), RAD_I32, M),
                                  make_4d(hkv_ref.data(), kdt, NBLK, NK, BS, row_b) };
             RadArgs rakv { rtkv, 4, pkv, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
             ok = ok && launch_ref_ok(ref, "kv_store", rakv);
 
-            DevBuf dq(hq_bw.size() * 2), dk(hk_bw.size() * 2), dv(hv.size() * 2),
+            DevBuf dq(hq_bw.size() * 2), dk(hk_bw.size() * 2), dv(hv_bw.size() * 2),
                    dpos(M * 4), dqw(HD * 2), dkw(HD * 2), dsmap(M * 4), dkv(hkv_bw.size());
-            ok = ok && dq.upload(hq_bw.data()) && dk.upload(hk_bw.data()) && dv.upload(hv.data()) &&
+            ok = ok && dq.upload(hq_bw.data()) && dk.upload(hk_bw.data()) && dv.upload(hv_bw.data()) &&
                  dpos.upload(hpos.data()) && dqw.upload(hqw.data()) && dkw.upload(hkw.data()) &&
                  dsmap.upload(hsmap.data()) && dkv.upload(hkv_bw.data());
             RadParam pf[] = { P_I("M", M), P_I("head_dim", HD), P_I("n_head", NH), P_I("n_head_kv", NK),
                               P_F("theta", 1000000.0), P_F("eps", 1e-6), P_F("scale", 1.0), P_S("mode", "neox"),
                               P_I("rotary_dim", HD), P_F("wadd", 0.0), P_S("dtype", "bf16"),
-                              P_I("v_norm", 0), P_I("block_size", BS), P_S("kv_dtype", kdt_s) };
+                              P_I("v_norm", fc.v_from_k ? 1 : 0), P_I("v_from_k", fc.v_from_k),
+                              P_I("block_size", BS), P_S("kv_dtype", kdt_s) };
             RadTensor bt[] = { make_3d(dq.ptr, RAD_BF16, M, NH, HD),
                                make_3d(dk.ptr, RAD_BF16, M, NK, HD),
                                make_3d(dv.ptr, RAD_BF16, M, NK, HD),
@@ -14788,37 +14827,52 @@ void test_v320_kv_rot_and_parity(const LoadedPlugin& bw, const LoadedPlugin& ref
                                make_1d(dqw.ptr, RAD_BF16, HD), make_1d(dkw.ptr, RAD_BF16, HD),
                                make_1d(dsmap.ptr, RAD_I32, M),
                                make_4d(dkv.ptr, kdt, NBLK, NK, BS, row_b) };
-            RadArgs ba { bt, 8, pf, 14, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            RadArgs ba { bt, 8, pf, 15, nullptr, 0, nullptr, 0, 1, -1, 0 };
             ok = ok && launch_bw_ok(bw, "bw_qkv_norm_rope_kv_store_rot", ba, s) &&
-                 dq.download(hq_bw.data()) && dk.download(hk_bw.data()) && dkv.download(hkv_bw.data());
+                 dq.download(hq_bw.data()) && dk.download(hk_bw.data()) &&
+                 dv.download(hv_bw.data()) && dkv.download(hkv_bw.data());
             double worst = 0.0;
             if (!g_dry_run) {
                 worst = std::max(bf16_ulp_check(hq_ref, hq_bw, 2.0, 2e-4),
                                  bf16_ulp_check(hk_ref, hk_bw, 2.0, 2e-4));
-                /* Verify dequantized KV matches within quant tolerance! */
+                if (fc.v_from_k) worst = std::max(worst, bf16_ulp_check(hv_ref, hv_bw, 2.0, 2e-4));
+                /* Two-kernel rotated path quantizes post-writeback hk_bw/hv_bw directly: assert
+                 * exact 0-byte parity against libref kv_store(hk_bw, hv_bw) AND tight dequant check
+                 * against libref kv_store(hk_ref, hv_ref)! */
+                std::vector<uint8_t> hkv_bw_ref(hkv_bw.size(), 0);
+                RadTensor rtkv2[] = { make_3d(hk_bw.data(), RAD_BF16, M, NK, HD),
+                                      make_3d(hv_bw.data(), RAD_BF16, M, NK, HD),
+                                      make_1d(hsmap.data(), RAD_I32, M),
+                                      make_4d(hkv_bw_ref.data(), kdt, NBLK, NK, BS, row_b) };
+                RadArgs rakv2 { rtkv2, 4, pkv, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
+                ok = ok && launch_ref_ok(ref, "kv_store", rakv2);
+                int byte_mm = 0;
+                for (size_t i = 0; i < hkv_bw.size(); ++i) if (hkv_bw[i] != hkv_bw_ref[i]) ++byte_mm;
+                if (byte_mm != 0) worst = std::max(worst, 1.0 + static_cast<double>(byte_mm));
                 std::vector<float> dr(HD), db(HD);
                 for (int64_t r = 0; r < M; ++r) {
                     const int64_t sl = hsmap[r];
                     const int64_t blk = sl / BS, boff = sl % BS;
                     for (int64_t kh = 0; kh < NK; ++kh) {
                         const size_t base = static_cast<size_t>(((blk * NK + kh) * BS + boff) * row_b);
-                        rad_kvr_get(hkv_ref.data() + base, HD, bits, 0, dr.data());
-                        rad_kvr_get(hkv_bw.data() + base, HD, bits, 0, db.data());
+                        rad_kvr_get_dt(hkv_ref.data() + base, HD, kdt, 0, dr.data());
+                        rad_kvr_get_dt(hkv_bw.data() + base, HD, kdt, 0, db.data());
                         worst = std::max(worst, f32_rel_check(dr, db, 5e-2, 2e-2));
-                        rad_kvr_get(hkv_ref.data() + base, HD, bits, 1, dr.data());
-                        rad_kvr_get(hkv_bw.data() + base, HD, bits, 1, db.data());
+                        rad_kvr_get_dt(hkv_ref.data() + base, HD, kdt, 1, dr.data());
+                        rad_kvr_get_dt(hkv_bw.data() + base, HD, kdt, 1, db.data());
                         worst = std::max(worst, f32_rel_check(dr, db, 5e-2, 2e-2));
                     }
                 }
                 ok = ok && (worst <= 1.0);
             }
-            char lbl[64];
-            std::snprintf(lbl, sizeof(lbl), "qkv_norm_rope_kv_store_%s_hd%d", kdt_s, HD);
+            char lbl[80];
+            std::snprintf(lbl, sizeof(lbl), "qkv_norm_rope_kv_store_%s_hd%d%s", kdt_s, HD,
+                          fc.v_from_k ? "_vfromk" : "");
             report(lbl, "qkv_norm_rope_kv_store", ok, worst, 1.0);
         }
 
-        /* qk_norm_rope_gate_kv_store_rot */
-        {
+        /* qk_norm_rope_gate_kv_store_rot (skip duplicate v_from_k case) */
+        if (!fc.v_from_k) {
             const int64_t ROT = HD;
             std::vector<uint16_t> hqg(M * NH * 2 * HD), hqo_ref(M * NH * HD, 0), hko_ref(M * NK * HD, 0), hgo_ref(M * NH * HD, 0);
             std::vector<uint16_t> hqo_bw(M * NH * HD, 0), hko_bw(M * NK * HD, 0), hgo_bw(M * NH * HD, 0);
@@ -14891,18 +14945,31 @@ void test_v320_kv_rot_and_parity(const LoadedPlugin& bw, const LoadedPlugin& ref
             double worst = 0.0;
             if (!g_dry_run) {
                 worst = bf16_ulp_check(hko_ref, hko_bw, 2.0, 2e-4);
+                std::vector<uint8_t> hkv_bw_ref(hkv_bw.size(), 0);
+                RadTensor rtkv2[] = { make_3d(hko_bw.data(), RAD_BF16, M, NK, HD),
+                                      make_3d(hv.data(), RAD_BF16, M, NK, HD),
+                                      make_1d(hsmap.data(), RAD_I32, M),
+                                      make_4d(hkv_bw_ref.data(), kdt, NBLK, NK, BS, row_b) };
+                RadArgs rakv2 { rtkv2, 4, pkv, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
+                ok = ok && launch_ref_ok(ref, "kv_store", rakv2);
+                /* bw_qk_norm_rope_gate_kernel rounds sh[d] via bw::round_dt(ko_dt, sh[d]) before
+                 * both writing k_out and packing store_head_kv (and HD=512 packs written hko_bw),
+                 * so hkv_bw matches libref kv_store(hko_bw, hv) bit-for-bit across all HDs! */
+                int byte_mm = 0;
+                for (size_t i = 0; i < hkv_bw.size(); ++i) if (hkv_bw[i] != hkv_bw_ref[i]) ++byte_mm;
+                if (byte_mm != 0) worst = std::max(worst, 1.0 + static_cast<double>(byte_mm));
                 std::vector<float> dr(HD), db(HD);
                 for (int64_t r = 0; r < M; ++r) {
                     const int64_t sl = hsmap[r];
                     const int64_t blk = sl / BS, boff = sl % BS;
                     for (int64_t kh = 0; kh < NK; ++kh) {
                         const size_t base = static_cast<size_t>(((blk * NK + kh) * BS + boff) * row_b);
-                        rad_kvr_get(hkv_ref.data() + base, HD, bits, 0, dr.data());
-                        rad_kvr_get(hkv_bw.data() + base, HD, bits, 0, db.data());
+                        rad_kvr_get_dt(hkv_ref.data() + base, HD, kdt, 0, dr.data());
+                        rad_kvr_get_dt(hkv_bw.data() + base, HD, kdt, 0, db.data());
                         worst = std::max(worst, f32_rel_check(dr, db, 5e-2, 2e-2));
-                        rad_kvr_get(hkv_ref.data() + base, HD, bits, 1, dr.data());
-                        rad_kvr_get(hkv_bw.data() + base, HD, bits, 1, db.data());
-                        worst = std::max(worst, f32_rel_check(dr, db, 5e-2, 2e-2));
+                        rad_kvr_get_dt(hkv_ref.data() + base, HD, kdt, 1, dr.data());
+                        rad_kvr_get_dt(hkv_bw.data() + base, HD, kdt, 1, db.data());
+                        worst = std::max(worst, f32_rel_check(dr, db, 1e-4, 1e-4));
                     }
                 }
                 ok = ok && (worst <= 1.0);
@@ -14914,37 +14981,52 @@ void test_v320_kv_rot_and_parity(const LoadedPlugin& bw, const LoadedPlugin& ref
     }
 
     /* 25c. Rotated attn_paged (GQA=16 HD=128 Muse, GQA=12 HD=256 Flash-Next, GQA=8/16 HD=512 Gemma 4,
-     * tc512 q_len=8 HD=512 i6r/bf16, tc256 i6r, gqa=1 i4r, Split-KV ctx=544 i6r, all-zero & mixed-zero KV scales!) */
+     * tc64/128/256/512, Split-KV ctx=544, all-zero & mixed-zero KV scales across i4r, i6r, i6-4r!) */
     struct RotAttnCase {
         const char* name;
         int64_t q_len, ctx, hd, gqa, nk, bs;
-        int bits; /* 0 = bf16, 4 = i4r, 6 = i6r */
+        uint32_t kdt;
+        const char* kdt_s;
         int zero_mode; /* 0 = normal, 1 = all-zero KV, 2 = mixed-zero KV */
         bool want_lse;
     };
     const RotAttnCase rot_cases[] = {
-        { "attn_rot_gqa16_hd128_i6r",       1,  48, 128, 16, 1, 16, 6, 0, false },
-        { "attn_rot_gqa12_hd256_i4r",       1,  36, 256, 12, 1, 16, 4, 0, false },
-        { "attn_rot_gqa8_hd512_i6r",        1,  20, 512,  8, 1,  4, 6, 0, false },
-        { "attn_rot_gqa16_hd512_i4r",       1,  12, 512, 16, 1,  4, 4, 0, false },
-        { "attn_rot_gqa16_hd512_i6r",       1,  16, 512, 16, 1,  4, 6, 0, false },
-        { "attn_bf16_gqa16_hd512",          1,  16, 512, 16, 1,  4, 0, 0, false },
-        { "attn_rot_gqa1_hd128_i4r",        1,  24, 128,  1, 2, 16, 4, 0, false },
-        { "attn_tc256_q8_i6r",              8,  32, 256,  4, 1, 16, 6, 0, false },
-        { "attn_tc512_q8_i6r",              8,  24, 512,  4, 1,  4, 6, 0, true  },
-        { "attn_tc512_q8_bf16",             8,  20, 512,  4, 1,  4, 0, 0, true  },
-        { "attn_rot_splitk_ctx544_i6r",     1, 544, 128,  4, 1, 16, 6, 0, true  },
-        { "attn_rot_gqa16_splitk_ctx544_i6r", 1, 544, 128, 16, 1, 16, 6, 0, true },
-        { "attn_rot_allzero_hd128_tc",      8,  16, 128,  2, 1, 16, 6, 1, false },
-        { "attn_rot_mixedzero_hd512_tc",    8,  16, 512,  2, 1,  4, 4, 2, false },
+        { "attn_rot_gqa16_hd128_i6r",          1,  48, 128, 16, 1, 16, RAD_I6R,  "i6r",   0, false },
+        { "attn_rot_gqa12_hd256_i4r",          1,  36, 256, 12, 1, 16, RAD_I4R,  "i4r",   0, false },
+        { "attn_rot_gqa8_hd512_i6r",           1,  20, 512,  8, 1,  4, RAD_I6R,  "i6r",   0, false },
+        { "attn_rot_gqa16_hd512_i4r",          1,  12, 512, 16, 1,  4, RAD_I4R,  "i4r",   0, false },
+        { "attn_rot_gqa16_hd512_i6r",          1,  16, 512, 16, 1,  4, RAD_I6R,  "i6r",   0, false },
+        { "attn_bf16_gqa16_hd512",             1,  16, 512, 16, 1,  4, RAD_BF16, "bf16",  0, false },
+        { "attn_rot_gqa1_hd128_i4r",           1,  24, 128,  1, 2, 16, RAD_I4R,  "i4r",   0, false },
+        { "attn_tc256_q8_i6r",                 8,  32, 256,  4, 1, 16, RAD_I6R,  "i6r",   0, false },
+        { "attn_tc512_q8_i6r",                 8,  24, 512,  4, 1,  4, RAD_I6R,  "i6r",   0, true  },
+        { "attn_tc512_q8_bf16",                8,  20, 512,  4, 1,  4, RAD_BF16, "bf16",  0, true  },
+        { "attn_rot_splitk_ctx544_i6r",        1, 544, 128,  4, 1, 16, RAD_I6R,  "i6r",   0, true  },
+        { "attn_rot_gqa16_splitk_ctx544_i6r",  1, 544, 128, 16, 1, 16, RAD_I6R,  "i6r",   0, true  },
+        { "attn_rot_allzero_hd128_tc",         8,  16, 128,  2, 1, 16, RAD_I6R,  "i6r",   1, false },
+        { "attn_rot_mixedzero_hd512_tc",       8,  16, 512,  2, 1,  4, RAD_I4R,  "i4r",   2, false },
+#ifdef RAD_OMNI_ONLY
+        { "attn_rot_gqa4_hd32_i64r",           1,  24,  32,  4, 1, 16, RAD_I6_4R, "i6-4r", 0, false },
+        { "attn_rot_gqa1_hd64_i64r",           1,  24,  64,  1, 2, 16, RAD_I6_4R, "i6-4r", 0, false },
+        { "attn_rot_gqa16_hd128_i64r",         1,  48, 128, 16, 1, 16, RAD_I6_4R, "i6-4r", 0, false },
+        { "attn_rot_gqa8_hd256_i64r",          1,  36, 256,  8, 1,  4, RAD_I6_4R, "i6-4r", 0, true  },
+        { "attn_rot_gqa8_hd512_i64r",          1,  20, 512,  8, 1,  4, RAD_I6_4R, "i6-4r", 0, false },
+        { "attn_tc64_q8_i64r",                 8,  24,  64,  4, 1, 16, RAD_I6_4R, "i6-4r", 0, false },
+        { "attn_tc128_q8_i64r",                8,  32, 128,  4, 1, 16, RAD_I6_4R, "i6-4r", 0, false },
+        { "attn_tc256_q8_i64r",                8,  32, 256,  4, 1,  4, RAD_I6_4R, "i6-4r", 0, false },
+        { "attn_tc512_q8_i64r",                8,  24, 512,  4, 1,  4, RAD_I6_4R, "i6-4r", 0, true  },
+        { "attn_rot_gqa16_splitk_ctx544_i64r", 1, 544, 128, 16, 1, 16, RAD_I6_4R, "i6-4r", 0, true  },
+        { "attn_rot_mixedzero_hd256_tc_i64r",  8,  16, 256,  2, 1,  4, RAD_I6_4R, "i6-4r", 2, false },
+#endif
     };
     for (const auto& c : rot_cases) {
         const int64_t nh = c.nk * c.gqa;
         const int64_t nblk = (c.ctx + c.bs - 1) / c.bs;
-        const uint32_t kdt = (c.bits == 0) ? RAD_BF16 : (c.bits == 4 ? RAD_I4R : RAD_I6R);
-        const char* kdt_s  = (c.bits == 0) ? "bf16" : (c.bits == 4 ? "i4r" : "i6r");
-        const int64_t row_el = (c.bits == 0) ? (2 * c.hd) : rad_kvr_row_bytes(c.hd, c.bits);
-        const size_t el_sz = (c.bits == 0) ? 2u : 1u;
+        const uint32_t kdt = c.kdt;
+        const char* kdt_s  = c.kdt_s;
+        const bool is_rot  = rad_kvr_is_rot_kv(kdt) != 0;
+        const int64_t row_el = is_rot ? rad_kvr_row_bytes_dt(c.hd, kdt) : (2 * c.hd);
+        const size_t el_sz = is_rot ? 1u : 2u;
 
         std::vector<uint16_t> hq(static_cast<size_t>(c.q_len * nh * c.hd));
         std::vector<uint16_t> hk(static_cast<size_t>(c.ctx * c.nk * c.hd), 0),
@@ -14978,8 +15060,8 @@ void test_v320_kv_rot_and_parity(const LoadedPlugin& bw, const LoadedPlugin& ref
         std::vector<float> hlse_ref(static_cast<size_t>(c.q_len * nh), 0.0f),
                            hlse_bw(static_cast<size_t>(c.q_len * nh), 0.0f);
         const char* op_name = c.want_lse ? "attn_paged_lse" : "attn_paged";
-        const char* kn_name = c.want_lse ? (c.bits ? "bw_attn_paged_lse_rot" : "bw_attn_paged_lse")
-                                         : (c.bits ? "bw_attn_paged_rot" : "bw_attn_paged");
+        const char* kn_name = c.want_lse ? (is_rot ? "bw_attn_paged_lse_rot" : "bw_attn_paged_lse")
+                                         : (is_rot ? "bw_attn_paged_rot" : "bw_attn_paged");
         RadParam pa[] = { P_I("q_len", c.q_len), P_I("head_dim", c.hd), P_I("gqa", c.gqa),
                           P_I("block_size", c.bs), P_I("causal", 1), P_I("window", 0),
                           P_S("q_dtype", "bf16"), P_S("kv_dtype", kdt_s),
@@ -15037,10 +15119,24 @@ void test_v320_kv_rot_and_parity(const LoadedPlugin& bw, const LoadedPlugin& ref
         std::vector<int32_t> hpar = { -1, 0, 0, 1 };
         std::vector<float> hsinks(NH, -0.5f);
 
-        for (int rot = 0; rot < 2; ++rot) {
-            const uint32_t kdt = rot ? RAD_I6R : RAD_BF16;
-            const char* kdt_s  = rot ? "i6r" : "bf16";
-            const int64_t row_el = rot ? rad_kvr_row_bytes(HD, 6) : (2 * HD);
+        const int rot_modes =
+#ifdef RAD_OMNI_ONLY
+            3; /* 0 = bf16, 1 = i6r, 2 = i6-4r */
+#else
+            2; /* 0 = bf16, 1 = i6r */
+#endif
+        for (int rot = 0; rot < rot_modes; ++rot) {
+            const uint32_t kdt = (rot == 0) ? RAD_BF16
+#ifdef RAD_OMNI_ONLY
+                               : (rot == 2) ? RAD_I6_4R
+#endif
+                               : RAD_I6R;
+            const char* kdt_s  = (rot == 0) ? "bf16"
+#ifdef RAD_OMNI_ONLY
+                               : (rot == 2) ? "i6-4r"
+#endif
+                               : "i6r";
+            const int64_t row_el = rot ? rad_kvr_row_bytes_dt(HD, kdt) : (2 * HD);
             const size_t el_sz = rot ? 1u : 2u;
             std::vector<uint8_t> hkv(static_cast<size_t>(NBLK * NK * BS * row_el) * el_sz, 0);
             RadParam pkv[] = { P_I("M", CTX), P_I("head_dim", HD), P_I("n_head_kv", NK),
@@ -15079,7 +15175,9 @@ void test_v320_kv_rot_and_parity(const LoadedPlugin& bw, const LoadedPlugin& ref
                 const char* kn = rot ? "bw_attn_paged_qrow_rot" : "bw_attn_paged_qrow";
                 ok = ok && launch_bw_ok(bw, kn, ba, s) && do_.download(ho_bw.data());
                 double err = g_dry_run ? 0.0 : bf16_ulp_check(ho_ref, ho_bw, 4.0, 2e-2);
-                report(kn, "attn_paged_qrow", ok && err <= 1.0, err, 1.0);
+                char lbl[80];
+                std::snprintf(lbl, sizeof(lbl), "%s_%s", kn, kdt_s);
+                report(lbl, "attn_paged_qrow", ok && err <= 1.0, err, 1.0);
             }
 
             /* (2) attn_paged_tree_rot + attn_paged_qrow_tree / qrow_tree_rot */
@@ -15105,7 +15203,9 @@ void test_v320_kv_rot_and_parity(const LoadedPlugin& bw, const LoadedPlugin& ref
                     RadArgs ba_t { bt_t, 9, pa, 10, nullptr, 0, nullptr, 0, 1, -1, 0 };
                     bool okt = ok && launch_bw_ok(bw, "bw_attn_paged_tree_rot", ba_t, s) && do_.download(ho_bw.data());
                     double err = g_dry_run ? 0.0 : bf16_ulp_check(ho_ref, ho_bw, 4.0, 2e-2);
-                    report("bw_attn_paged_tree_rot", "attn_paged_tree", okt && err <= 1.0, err, 1.0);
+                    char lbl[80];
+                    std::snprintf(lbl, sizeof(lbl), "bw_attn_paged_tree_rot_%s", kdt_s);
+                    report(lbl, "attn_paged_tree", okt && err <= 1.0, err, 1.0);
                 }
                 RadTensor bt_qt[] = { make_3d(dqp.ptr, RAD_BF16, QL, NH, HD, Q_PITCH, HD),
                                       make_4d(dkv.ptr, kdt, NBLK, NK, BS, row_el),
@@ -15116,7 +15216,9 @@ void test_v320_kv_rot_and_parity(const LoadedPlugin& bw, const LoadedPlugin& ref
                 const char* kn = rot ? "bw_attn_paged_qrow_tree_rot" : "bw_attn_paged_qrow_tree";
                 ok = ok && launch_bw_ok(bw, kn, ba_qt, s) && do_.download(ho_bw.data());
                 double err = g_dry_run ? 0.0 : bf16_ulp_check(ho_ref, ho_bw, 4.0, 2e-2);
-                report(kn, "attn_paged_qrow_tree", ok && err <= 1.0, err, 1.0);
+                char lbl[80];
+                std::snprintf(lbl, sizeof(lbl), "%s_%s", kn, kdt_s);
+                report(lbl, "attn_paged_qrow_tree", ok && err <= 1.0, err, 1.0);
             }
 
             /* (3) attn_paged_sink_rot */
@@ -15141,7 +15243,9 @@ void test_v320_kv_rot_and_parity(const LoadedPlugin& bw, const LoadedPlugin& ref
                 RadArgs ba { bt, 9, pa, 10, nullptr, 0, nullptr, 0, 1, -1, 0 };
                 ok = ok && launch_bw_ok(bw, "bw_attn_paged_sink_rot", ba, s) && do_.download(ho_bw.data());
                 double err = g_dry_run ? 0.0 : bf16_ulp_check(ho_ref, ho_bw, 4.0, 2e-2);
-                report("bw_attn_paged_sink_rot", "attn_paged_sink", ok && err <= 1.0, err, 1.0);
+                char lbl[80];
+                std::snprintf(lbl, sizeof(lbl), "bw_attn_paged_sink_rot_%s", kdt_s);
+                report(lbl, "attn_paged_sink", ok && err <= 1.0, err, 1.0);
             }
 
             /* (4) attn_paged_ahead / ahead_rot / qrow_ahead / qrow_ahead_rot (behind-only window=4, causal=0) */
@@ -15154,8 +15258,8 @@ void test_v320_kv_rot_and_parity(const LoadedPlugin& bw, const LoadedPlugin& ref
                     for (int64_t kh = 0; kh < NK; ++kh) {
                         if (rot) {
                             const size_t base = static_cast<size_t>((kh * BS + t) * row_el);
-                            rad_kvr_get(hkv.data() + base, HD, 6, 0, kd.data() + (t * NK + kh) * HD);
-                            rad_kvr_get(hkv.data() + base, HD, 6, 1, vd.data() + (t * NK + kh) * HD);
+                            rad_kvr_get_dt(hkv.data() + base, HD, kdt, 0, kd.data() + (t * NK + kh) * HD);
+                            rad_kvr_get_dt(hkv.data() + base, HD, kdt, 1, vd.data() + (t * NK + kh) * HD);
                         } else {
                             for (int64_t d = 0; d < HD; ++d) {
                                 kd[(t * NK + kh) * HD + d] = rad_bf16_to_f32(hk[(t * NK + kh) * HD + d]);
@@ -15204,11 +15308,103 @@ void test_v320_kv_rot_and_parity(const LoadedPlugin& bw, const LoadedPlugin& ref
                     RadArgs ba { bt, 8, pa, 10, nullptr, 0, nullptr, 0, 1, -1, 0 };
                     bool ok = base_ok && launch_bw_ok(bw, kn, ba, s) && do_.download(ho_bw.data());
                     double err = g_dry_run ? 0.0 : bf16_ulp_check(ho_ref, ho_bw, 4.0, 2e-2);
-                    report(kn, op, ok && err <= 1.0, err, 1.0);
+                    char lbl[80];
+                    std::snprintf(lbl, sizeof(lbl), "%s_%s", kn, kdt_s);
+                    report(lbl, op, ok && err <= 1.0, err, 1.0);
                 }
             }
         }
     }
+
+#ifdef RAD_OMNI_ONLY
+    /* 25d2. Fail-closed RAD_E_DTYPE checks: MLA / rope_dim > 0 rejects RAD_I6_4R cleanly across
+     * kv_store, kv_store_streamed, mla_attn, and mla_attn_sparse (using valid rotated HD=256 and
+     * valid MLA L=2*256-128=384 so any failure is strictly RAD_E_DTYPE, never RAD_E_SHAPE!). */
+    {
+        const int64_t M = 2, NK = 1, HD = 256, R = 128, BS = 4, NBLK = 1;
+        const int64_t row_b = rad_kvr_row_bytes_dt(HD, RAD_I6_4R);
+        const int64_t blk_b = NK * BS * row_b;
+        std::vector<uint16_t> hk(M * NK * HD, 0), hv(M * NK * HD, 0);
+        std::vector<int32_t> hsmap = { 0, 1 }, hres = { 0 };
+        std::vector<uint8_t> hkv(static_cast<size_t>(NBLK * blk_b), 0), hhost(static_cast<size_t>(NBLK * blk_b), 0);
+        DevBuf dk(hk.size() * 2), dv(hv.size() * 2), dsmap(M * 4), dkv(hkv.size()), dres(4), dhost(hhost.size());
+        bool ok_base = dk.upload(hk.data()) && dv.upload(hv.data()) && dsmap.upload(hsmap.data()) &&
+                       dkv.upload(hkv.data()) && dres.upload(hres.data()) && dhost.upload(hhost.data());
+        RadParam p[] = { P_I("M", M), P_I("head_dim", HD), P_I("n_head_kv", NK),
+                         P_I("block_size", BS), P_I("rope_dim", R), P_S("kv_dtype", "i6-4r") };
+        /* (a) bw_kv_store_rot with rope_dim > 0 -> RAD_E_DTYPE */
+        {
+            RadTensor bt[] = { make_3d(dk.ptr, RAD_BF16, M, NK, HD),
+                               make_3d(dv.ptr, RAD_BF16, M, NK, HD),
+                               make_1d(dsmap.ptr, RAD_I32, M),
+                               make_4d(dkv.ptr, RAD_I6_4R, NBLK, NK, BS, row_b) };
+            RadArgs ba { bt, 4, p, 6, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            const RadKernelInfo* k = bw.find_kernel("bw_kv_store_rot");
+            bool ok = ok_base && (k != nullptr);
+            if (!g_dry_run) ok = ok && k->launch && (k->launch(&ba, s) == RAD_E_DTYPE);
+            report("kv_store_i64r_rope_dim_fail_closed", "kv_store", ok, ok ? 0.0 : 1.0, 0.0);
+        }
+        /* (b) bw_kv_store_streamed_rot with rope_dim > 0 -> RAD_E_DTYPE */
+        {
+            RadTensor bt[] = { make_3d(dk.ptr, RAD_BF16, M, NK, HD),
+                               make_3d(dv.ptr, RAD_BF16, M, NK, HD),
+                               make_1d(dsmap.ptr, RAD_I32, M),
+                               make_4d(dkv.ptr, RAD_I6_4R, NBLK, NK, BS, row_b),
+                               make_1d(dres.ptr, RAD_I32, NBLK),
+                               make_2d(dhost.ptr, RAD_U8, NBLK, blk_b) };
+            RadArgs ba { bt, 6, p, 6, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            const RadKernelInfo* k = bw.find_kernel("bw_kv_store_streamed_rot");
+            bool ok = ok_base && (k != nullptr);
+            if (!g_dry_run) ok = ok && k->launch && (k->launch(&ba, s) == RAD_E_DTYPE);
+            report("kv_store_streamed_i64r_rope_dim_fail_closed", "kv_store_streamed", ok, ok ? 0.0 : 1.0, 0.0);
+        }
+        /* (c) bw_mla_attn with RAD_I6_4R -> RAD_E_DTYPE (and shape hook returns RAD_E_UNSUPPORTED) */
+        {
+            const int64_t H = 2, D = 512, L = 128, R2 = 32;
+            std::vector<uint16_t> hq(M * H * D, 0), ho(M * H * D, 0), hqr(M * H * R2, 0);
+            std::vector<int32_t> hbt(M * NBLK, 0), hlen(M, 1);
+            DevBuf dq(hq.size() * 2), dqr(hqr.size() * 2), dbt(hbt.size() * 4), dlen(hlen.size() * 4), dout(ho.size() * 2);
+            bool ok_m = dq.upload(hq.data()) && dqr.upload(hqr.data()) && dbt.upload(hbt.data()) &&
+                        dlen.upload(hlen.data()) && dout.upload(ho.data());
+            RadParam pm[] = { P_I("M", M), P_I("latent_dim", D), P_I("heads", H), P_I("blocks", NBLK),
+                              P_I("block_size", BS), P_F("scale", 0.0625), P_S("dtype", "bf16"), P_S("kv_dtype", "i6-4r") };
+            RadTensor bm[] = { make_3d(dq.ptr, RAD_BF16, M, H, D),
+                               make_4d(dkv.ptr, RAD_I6_4R, NBLK, 1, BS, row_b),
+                               make_2d(dbt.ptr, RAD_I32, M, NBLK),
+                               make_1d(dlen.ptr, RAD_I32, M),
+                               make_3d(dout.ptr, RAD_BF16, M, H, D) };
+            RadArgs bam { bm, 5, pm, 8, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            const RadKernelInfo* km = bw.find_kernel("bw_mla_attn");
+            bool ok = ok_m && (km != nullptr);
+            if (km && km->opd_shape) {
+                RadOpdDesc od{};
+                ok = ok && (km->opd_shape(pm, 8, 1, &od) == RAD_E_UNSUPPORTED);
+            }
+            if (!g_dry_run) ok = ok && km->launch && (km->launch(&bam, s) == RAD_E_DTYPE);
+            report("mla_attn_i64r_fail_closed", "mla_attn", ok, ok ? 0.0 : 1.0, 0.0);
+
+            /* (d) bw_mla_attn_sparse with RAD_I6_4R -> RAD_E_DTYPE (and shape hook returns RAD_E_UNSUPPORTED) */
+            RadParam pms[] = { P_I("M", M), P_I("heads", H), P_I("latent_dim", L), P_I("rope_dim", R2),
+                               P_I("block_size", BS), P_F("scale", 0.0625), P_S("dtype", "bf16"), P_S("kv_dtype", "i6-4r") };
+            RadTensor bms[] = { make_3d(dq.ptr, RAD_BF16, M, H, L),
+                                make_3d(dqr.ptr, RAD_BF16, M, H, R2),
+                                make_4d(dkv.ptr, RAD_I6_4R, NBLK, 1, BS, row_b),
+                                make_2d(dbt.ptr, RAD_I32, M, NBLK),
+                                make_1d(dlen.ptr, RAD_I32, M),
+                                RadTensor{},
+                                make_3d(dout.ptr, RAD_BF16, M, H, L) };
+            RadArgs bams { bms, 7, pms, 8, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            const RadKernelInfo* kms = bw.find_kernel("bw_mla_attn_sparse");
+            bool oks = ok_m && (kms != nullptr);
+            if (kms && kms->opd_shape) {
+                RadOpdDesc od{};
+                oks = oks && (kms->opd_shape(pms, 8, 2, &od) == RAD_E_UNSUPPORTED);
+            }
+            if (!g_dry_run) oks = oks && kms->launch && (kms->launch(&bams, s) == RAD_E_DTYPE);
+            report("mla_attn_sparse_i64r_fail_closed", "mla_attn_sparse", oks, oks ? 0.0 : 1.0, 0.0);
+        }
+    }
+#endif
 
     /* 25e. Phase 4: sample_mguard_gate & sample_mguard_apply (with deferred commit + spec tree + sharded vocab_off!) */
     {
@@ -15607,11 +15803,18 @@ void test_v320_kv_streaming(const LoadedPlugin& bw, const LoadedPlugin& ref, cud
         { "i6r",      RAD_I6R,    "bw_kv_store_streamed_rot", 128, 4, 1.0, 1.0 },
         { "i6r",      RAD_I6R,    "bw_kv_store_streamed_rot", 256, 4, 1.0, 1.0 },
         { "i6r",      RAD_I6R,    "bw_kv_store_streamed_rot", 512, 4, 1.0, 1.0 },
+#ifdef RAD_OMNI_ONLY
+        { "i6-4r",    RAD_I6_4R,  "bw_kv_store_streamed_rot", 32,  4, 1.0, 1.0 },
+        { "i6-4r",    RAD_I6_4R,  "bw_kv_store_streamed_rot", 64,  4, 1.0, 1.0 },
+        { "i6-4r",    RAD_I6_4R,  "bw_kv_store_streamed_rot", 128, 4, 1.0, 1.0 },
+        { "i6-4r",    RAD_I6_4R,  "bw_kv_store_streamed_rot", 256, 4, 1.0, 1.0 },
+        { "i6-4r",    RAD_I6_4R,  "bw_kv_store_streamed_rot", 512, 4, 1.0, 1.0 },
+#endif
     };
     for (const auto& c : kStreamCfgs) {
         const int64_t M = 4, NK = 2, HD = c.hd, BS = c.bs, BLOCKS = 4, SLOTS = 2;
-        const int rbits = rad_kvr_bits(c.kdt);
-        const int64_t row_el = (rbits != 0) ? rad_kvr_row_bytes(HD, rbits)
+        const bool is_rot = rad_kvr_is_rot_kv(c.kdt) != 0;
+        const int64_t row_el = is_rot ? rad_kvr_row_bytes_dt(HD, c.kdt)
                              : (c.kdt == RAD_I8 ? (2 * HD + 4) : (2 * HD));
         const int64_t elem_b = (c.kdt == RAD_BF16) ? 2 : 1;
         const int64_t row_bytes = NK * BS * row_el * elem_b;
@@ -15743,7 +15946,8 @@ void test_v320_kv_streaming(const LoadedPlugin& bw, const LoadedPlugin& ref, cud
      * followed by bw_kv_resolve parity check confirming every offset matches in kv_cache. */
     struct SlotBlockCase {
         const char*          tag;
-        bool                 is_rot;
+        uint32_t             kdt;
+        const char*          kdt_s;
         std::vector<int32_t> smap;
         std::vector<int32_t> exp_res;
         std::vector<int32_t> exp_sblk;
@@ -15754,20 +15958,26 @@ void test_v320_kv_streaming(const LoadedPlugin& bw, const LoadedPlugin& ref, cud
     smap_wide35[33] = 3; /* off=3 of blk 0 */
     smap_wide35[34] = 0; /* off=0 of blk 0 in partial tail (> 32)! */
     const SlotBlockCase kSbCases[] = {
-        { "i8_contig",       false, { 0, 1, 4, 8, -1 },          { 0, 1, -1, -1 }, { 0, 1 } },
-        { "i6r_contig",      true,  { 0, 1, 4, 8, -1 },          { 0, 1, -1, -1 }, { 0, 1 } },
-        { "i8_reversed",     false, { 1, 0 },                    { 0, -1, -1, -1 }, { 0, -1 } },
-        { "i6r_permuted",    true,  { -1, 3, 1, 0, 2, 5, 4 },    { 0, 1, -1, -1 }, { 0, 1 } },
-        { "i8_neg_no_off0",  false, { 1, 5 },                    { -1, -1, -1, -1 }, { -1, -1 } },
-        { "i6r_wide35_tail", true,  smap_wide35,                 { 0, -1, -1, -1 }, { 0, -1 } },
+        { "i8_contig",       RAD_I8,  "i8",    { 0, 1, 4, 8, -1 },          { 0, 1, -1, -1 }, { 0, 1 } },
+        { "i6r_contig",      RAD_I6R, "i6r",   { 0, 1, 4, 8, -1 },          { 0, 1, -1, -1 }, { 0, 1 } },
+        { "i8_reversed",     RAD_I8,  "i8",    { 1, 0 },                    { 0, -1, -1, -1 }, { 0, -1 } },
+        { "i6r_permuted",    RAD_I6R, "i6r",   { -1, 3, 1, 0, 2, 5, 4 },    { 0, 1, -1, -1 }, { 0, 1 } },
+        { "i8_neg_no_off0",  RAD_I8,  "i8",    { 1, 5 },                    { -1, -1, -1, -1 }, { -1, -1 } },
+        { "i6r_wide35_tail", RAD_I6R, "i6r",   smap_wide35,                 { 0, -1, -1, -1 }, { 0, -1 } },
+#ifdef RAD_OMNI_ONLY
+        { "i6-4r_contig",      RAD_I6_4R, "i6-4r", { 0, 1, 4, 8, -1 },       { 0, 1, -1, -1 }, { 0, 1 } },
+        { "i6-4r_permuted",    RAD_I6_4R, "i6-4r", { -1, 3, 1, 0, 2, 5, 4 }, { 0, 1, -1, -1 }, { 0, 1 } },
+        { "i6-4r_wide35_tail", RAD_I6_4R, "i6-4r", smap_wide35,              { 0, -1, -1, -1 }, { 0, -1 } },
+#endif
     };
     for (const auto& sc : kSbCases) {
-        const uint32_t kdt = sc.is_rot ? RAD_I6R : RAD_I8;
-        const char* kdt_s  = sc.is_rot ? "i6r" : "i8";
-        const char* kname  = sc.is_rot ? "bw_kv_store_streamed_rot" : "bw_kv_store_streamed";
+        const uint32_t kdt = sc.kdt;
+        const char* kdt_s  = sc.kdt_s;
+        const bool is_rot  = (rad_kvr_k_bits(kdt) != 0);
+        const char* kname  = is_rot ? "bw_kv_store_streamed_rot" : "bw_kv_store_streamed";
         const int64_t M = static_cast<int64_t>(sc.smap.size());
         const int64_t NK = 2, HD = 256, BS = 4, BLOCKS = 4, SLOTS = 2;
-        const int64_t row_el = sc.is_rot ? rad_kvr_row_bytes(HD, 6) : (2 * HD + 4);
+        const int64_t row_el = is_rot ? rad_kvr_row_bytes_dt(HD, kdt) : (2 * HD + 4);
         const int64_t row_bytes = NK * BS * row_el;
         std::vector<uint16_t> hk(static_cast<size_t>(M * NK * HD)), hv(static_cast<size_t>(M * NK * HD));
         for (auto& v : hk) v = rad_f32_to_bf16(rand_f32(1.2f));
@@ -15901,6 +16111,12 @@ void test_v320_kv_streaming(const LoadedPlugin& bw, const LoadedPlugin& ref, cud
         { "i6r",      RAD_I6R,    "bf16", RAD_BF16, "bw_qk_norm_rope_gate_kv_store_streamed_rot", 32,  16,  false, false, false },
         { "i6r",      RAD_I6R,    "bf16", RAD_BF16, "bw_qk_norm_rope_gate_kv_store_streamed_rot", 256, 64,  true,  true,  false },
         { "i6r",      RAD_I6R,    "bf16", RAD_BF16, "bw_qk_norm_rope_gate_kv_store_streamed_rot", 512, 128, false, false, true  },
+#ifdef RAD_OMNI_ONLY
+        { "i6-4r",    RAD_I6_4R,  "bf16", RAD_BF16, "bw_qk_norm_rope_gate_kv_store_streamed_rot", 32,  16,  false, false, false },
+        { "i6-4r",    RAD_I6_4R,  "bf16", RAD_BF16, "bw_qk_norm_rope_gate_kv_store_streamed_rot", 128, 64,  false, false, false },
+        { "i6-4r",    RAD_I6_4R,  "bf16", RAD_BF16, "bw_qk_norm_rope_gate_kv_store_streamed_rot", 256, 64,  true,  true,  false },
+        { "i6-4r",    RAD_I6_4R,  "bf16", RAD_BF16, "bw_qk_norm_rope_gate_kv_store_streamed_rot", 512, 128, false, false, true  },
+#endif
     };
     auto f32_to_q = [](uint32_t qdt, float x, uint8_t* dst, size_t idx) {
         if (qdt == RAD_BF16) {
@@ -15928,8 +16144,8 @@ void test_v320_kv_streaming(const LoadedPlugin& bw, const LoadedPlugin& ref, cud
     for (const auto& fc : kFusedCfgs) {
         const int64_t M = fc.permuted_smap ? 4 : 3;
         const int64_t NH = 4, NK = 2, HD = fc.hd, ROT = fc.rot, BS = 4, BLOCKS = 4, SLOTS = 2;
-        const int rbits = rad_kvr_bits(fc.kdt);
-        const int64_t row_el = (rbits != 0) ? rad_kvr_row_bytes(HD, rbits)
+        const bool is_rot = rad_kvr_is_rot_kv(fc.kdt) != 0;
+        const int64_t row_el = is_rot ? rad_kvr_row_bytes_dt(HD, fc.kdt)
                              : (fc.kdt == RAD_I8 ? (2 * HD + 4) : (2 * HD));
         const int64_t elem_b = (fc.kdt == RAD_BF16) ? 2 : 1;
         const int64_t row_bytes = NK * BS * row_el * elem_b;
@@ -16108,12 +16324,12 @@ void test_v320_kv_streaming(const LoadedPlugin& bw, const LoadedPlugin& ref, cud
                 for (int64_t kh = 0; kh < NK; ++kh) {
                     const size_t ho = static_cast<size_t>(blk * row_bytes + (kh * BS + boff) * row_el * elem_b);
                     std::vector<float> dr(HD), db(HD);
-                    if (rbits != 0) {
-                        rad_kvr_get(hhost_ref.data() + ho, HD, rbits, 0, dr.data());
-                        rad_kvr_get(hb + ho, HD, rbits, 0, db.data());
+                    if (is_rot) {
+                        rad_kvr_get_dt(hhost_ref.data() + ho, HD, fc.kdt, 0, dr.data());
+                        rad_kvr_get_dt(hb + ho, HD, fc.kdt, 0, db.data());
                         worst = std::max(worst, f32_rel_check(dr, db, 5e-2, 2e-2));
-                        rad_kvr_get(hhost_ref.data() + ho, HD, rbits, 1, dr.data());
-                        rad_kvr_get(hb + ho, HD, rbits, 1, db.data());
+                        rad_kvr_get_dt(hhost_ref.data() + ho, HD, fc.kdt, 1, dr.data());
+                        rad_kvr_get_dt(hb + ho, HD, fc.kdt, 1, db.data());
                         worst = std::max(worst, f32_rel_check(dr, db, 1e-4, 1e-4));
                     } else if (fc.kdt == RAD_I8) {
                         uint16_t sk_r, sv_r, sk_b, sv_b;

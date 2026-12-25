@@ -2533,6 +2533,8 @@ int Engine::declare() {
                 has_kv_dtype_ops_all("i8", kv_i8_dom, &actx.kv_i8_probe_fail_reason);
             actx.has_kv_i6r_ops =
                 has_kv_dtype_ops_all("i6r", RAD_DOMAIN_DEVICE, &actx.kv_i6r_probe_fail_reason);
+            actx.has_kv_i64r_ops =
+                has_kv_dtype_ops_all("i6-4r", RAD_DOMAIN_DEVICE, &actx.kv_i64r_probe_fail_reason);
             actx.has_kv_i4r_ops =
                 has_kv_dtype_ops_all("i4r", RAD_DOMAIN_DEVICE, &actx.kv_i4r_probe_fail_reason);
         }

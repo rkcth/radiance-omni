@@ -759,6 +759,18 @@ TEST(routing_and_static_split_kv_envelope) {
     CHECK(bw_attn::use_tensor_core_path(16, 4, 512, RAD_BF16, RAD_I6R));
     CHECK(!bw_attn::use_tensor_core_path(16, 4, 32, RAD_BF16, RAD_I4R));
     CHECK(!bw_attn::use_tensor_core_path(16, 4, 96, RAD_BF16, RAD_I6R));
+#ifdef RAD_OMNI_ONLY
+    CHECK(!bw_attn::use_tensor_core_path(1, 16, 128, RAD_BF16, RAD_I6_4R));
+    CHECK(!bw_attn::use_tensor_core_path(1, 16, 512, RAD_BF16, RAD_I6_4R));
+    CHECK(bw_attn::use_tensor_core_path(2, 16, 128, RAD_BF16, RAD_I6_4R));
+    CHECK(bw_attn::use_tensor_core_path(2, 16, 512, RAD_BF16, RAD_I6_4R));
+    CHECK(bw_attn::use_tensor_core_path(16, 4, 64, RAD_BF16, RAD_I6_4R));
+    CHECK(bw_attn::use_tensor_core_path(16, 4, 128, RAD_BF16, RAD_I6_4R));
+    CHECK(bw_attn::use_tensor_core_path(16, 4, 256, RAD_BF16, RAD_I6_4R));
+    CHECK(bw_attn::use_tensor_core_path(16, 4, 512, RAD_BF16, RAD_I6_4R));
+    CHECK(!bw_attn::use_tensor_core_path(16, 4, 32, RAD_BF16, RAD_I6_4R));
+    CHECK(!bw_attn::use_tensor_core_path(16, 4, 96, RAD_BF16, RAD_I6_4R));
+#endif
 
     /* Effective q_len for uniform vs ragged batches. */
     CHECK_EQ(bw_attn::effective_q_len(8, 8, false), 1);

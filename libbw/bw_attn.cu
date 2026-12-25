@@ -747,17 +747,17 @@ __global__ void bw_attn_paged_combine_kernel(const float* __restrict__ scratch,
     }
 }
 
-/* ================================================================== Hadamard-Rotated i4r/i6r Decode & Split-KV
+/* ================================================================== Hadamard-Rotated i4r/i6r/i6-4r Decode & Split-KV
  *
  * Lane l holds VPL = HD/32 contiguous elements d = lane*VPL + j in the rotated domain:
  *   - Query prologue applies bw_kvr::fwd<HD> ONCE per (row, q_head).
  *   - GQA decode (gqa in [2..16], HD in {32, 64, 128, 256, 512}): 1 warp per Q-head, warp 0
- *     unpacks K and warp 1 unpacks V in parallel into transposed SMEM [j * 32 + lane] (0 bank
- *     conflicts!) with mandatory dual __syncthreads().
+ *     unpacks K (K_BITS) and warp 1 unpacks V (V_BITS) in parallel into transposed SMEM
+ *     [j * 32 + lane] (0 bank conflicts!) with mandatory dual __syncthreads().
  *   - Split-KV writes coalesced scratch[j * 32 + lane] in the rotated domain; combine_rot_kernel
  *     merges all splits and runs bw_kvr::inv<HD> ONCE (skipping WHT on NaN).
  */
-template <int HD, int BITS, bool BS16>
+template <int HD, int K_BITS, int V_BITS, bool BS16>
 __device__ __forceinline__ void bw_attn_kv_range_rot(
     const float (&q_reg)[HD / 32], float (&acc)[HD / 32], float& m_max, float& l_sum,
     const uint8_t* kv, const int32_t* bt_row,
@@ -779,7 +779,7 @@ __device__ __forceinline__ void bw_attn_kv_range_rot(
         const uint8_t* rp = kv + static_cast<int64_t>(phys_blk) * cfg.kv_sb
                           + kvh * cfg.kv_sh + blk_off * cfg.kv_so;
         float kv_v[VPL];
-        bw_kvr::unpack_lane<HD, BITS>(rp, 0, lane, kv_v);
+        bw_kvr::unpack_lane_kv<HD, K_BITS, V_BITS, 0>(rp, lane, kv_v);
         float partial = 0.0f;
 #pragma unroll
         for (int j = 0; j < VPL; ++j) partial = fmaf(q_reg[j], kv_v[j], partial);
@@ -792,13 +792,13 @@ __device__ __forceinline__ void bw_attn_kv_range_rot(
         l_sum = l_sum * alpha + p_val;
         m_max = m_new;
 
-        bw_kvr::unpack_lane<HD, BITS>(rp, 1, lane, kv_v);
+        bw_kvr::unpack_lane_kv<HD, K_BITS, V_BITS, 1>(rp, lane, kv_v);
 #pragma unroll
         for (int j = 0; j < VPL; ++j) acc[j] = fmaf(p_val, kv_v[j], acc[j] * alpha);
     }
 }
 
-template <int HD, int BITS, bool BS16>
+template <int HD, int K_BITS, int V_BITS, bool BS16>
 __global__ void bw_attn_paged_rot_kernel(const void* q, const uint8_t* kv,
                                          const int32_t* block_table, const void* seqused,
                                          const void* cu_seqlens, const void* tpar,
@@ -832,9 +832,9 @@ __global__ void bw_attn_paged_rot_kernel(const void* q, const uint8_t* kv,
     float m_max = -INFINITY;
     float l_sum = 0.0f;
     if (qb.k_lo < qb.k_hi) {
-        bw_attn_kv_range_rot<HD, BITS, BS16>(q_reg, acc, m_max, l_sum, kv, bt_row, kvh,
-                                             qb.k_lo, qb.k_hi, qb.tree, qb.base, qb.tmask,
-                                             lane, cfg);
+        bw_attn_kv_range_rot<HD, K_BITS, V_BITS, BS16>(q_reg, acc, m_max, l_sum, kv, bt_row, kvh,
+                                                       qb.k_lo, qb.k_hi, qb.tree, qb.base, qb.tmask,
+                                                       lane, cfg);
     }
 
     const bool has_keys = (l_sum > 0.0f) || isnan(m_max) || isnan(l_sum);
@@ -870,7 +870,7 @@ __global__ void bw_attn_paged_rot_kernel(const void* q, const uint8_t* kv,
     }
 }
 
-template <int HD, int BITS, bool BS16>
+template <int HD, int K_BITS, int V_BITS, bool BS16>
 __global__ __launch_bounds__(512, 1) void bw_attn_paged_gqa_rot_kernel(const void* q, const uint8_t* kv,
                                              const int32_t* block_table, const void* seqused,
                                              const void* cu_seqlens, const void* tpar,
@@ -953,10 +953,11 @@ __global__ __launch_bounds__(512, 1) void bw_attn_paged_gqa_rot_kernel(const voi
         const uint8_t* rp = kv + static_cast<int64_t>(phys_blk) * cfg.kv_sb
                           + kvh * cfg.kv_sh + blk_off * cfg.kv_so;
 
-        /* Parallel cooperative unpack: warp 0 -> K, warp 1 -> V (gqa >= 2 guarantees >= 2 warps). */
+        /* Parallel cooperative unpack: warp 0 -> K (K_BITS), warp 1 -> V (V_BITS) (gqa >= 2). */
         if (wid < 2) {
             float tmp[VPL];
-            bw_kvr::unpack_lane<HD, BITS>(rp, wid, lane, tmp);
+            if (wid == 0) bw_kvr::unpack_lane_kv<HD, K_BITS, V_BITS, 0>(rp, lane, tmp);
+            else          bw_kvr::unpack_lane_kv<HD, K_BITS, V_BITS, 1>(rp, lane, tmp);
             float* dst_s = (wid == 0) ? s_k : s_v;
 #pragma unroll
             for (int j = 0; j < VPL; ++j) dst_s[j * 32 + lane] = tmp[j];
@@ -1024,7 +1025,7 @@ __global__ __launch_bounds__(512, 1) void bw_attn_paged_gqa_rot_kernel(const voi
     }
 }
 
-template <int HD, int BITS, bool BS16>
+template <int HD, int K_BITS, int V_BITS, bool BS16>
 __global__ void bw_attn_paged_splitk_rot_kernel(const void* q, const uint8_t* kv,
                                                 const int32_t* block_table, const void* seqused,
                                                 const void* cu_seqlens, const void* tpar,
@@ -1073,8 +1074,8 @@ __global__ void bw_attn_paged_splitk_rot_kernel(const void* q, const uint8_t* kv
     const int32_t* bt_row = block_table + qb.seq * cfg.bt_pitch;
     float m_max = -INFINITY;
     float l_sum = 0.0f;
-    bw_attn_kv_range_rot<HD, BITS, BS16>(q_reg, acc, m_max, l_sum, kv, bt_row, kvh,
-                                         s_lo, s_hi, qb.tree, qb.base, qb.tmask, lane, cfg);
+    bw_attn_kv_range_rot<HD, K_BITS, V_BITS, BS16>(q_reg, acc, m_max, l_sum, kv, bt_row, kvh,
+                                                   s_lo, s_hi, qb.tree, qb.base, qb.tmask, lane, cfg);
 
 #pragma unroll
     for (int j = 0; j < VPL; ++j) dst[j * 32 + lane] = acc[j];
@@ -1193,13 +1194,14 @@ __device__ __forceinline__ int bw_sv_swiz16(int d, int col) {
     return col ^ (((d >> 3) & 7) << 1);
 }
 
-template <int HD_PAD, int ROT_BITS, bool BS16>
+template <int HD_PAD, int K_BITS, int V_BITS, bool BS16>
 __global__ __launch_bounds__(128, 2) void bw_attn_paged_tc_kernel(
     const void* q, const void* kv,
     const int32_t* block_table, const void* seqused,
     const void* k_descale, const void* v_descale,
     const void* cu_seqlens, const void* tpar,
     const void* sinks, void* out, void* lse_out, AttnPagedCfg cfg) {
+    constexpr int ROT_BITS   = K_BITS;
     constexpr int BM         = bw_attn::kTcBlockM;   /* 64 */
     constexpr int BN         = bw_attn::kTcBlockN;   /* 32 */
     constexpr int K_TILES    = HD_PAD / 16;
@@ -1429,16 +1431,16 @@ __global__ __launch_bounds__(128, 2) void bw_attn_paged_tc_kernel(
                     if constexpr (ROT_BITS != 0) {
                         constexpr int VPL = HD_PAD / 32;
                         const uint8_t* rp = static_cast<const uint8_t*>(kv) + kv_row;
-                        const float k_sc = bw_kvr::load_scale<HD_PAD, ROT_BITS>(rp, 0);
-                        const float v_sc = bw_kvr::load_scale<HD_PAD, ROT_BITS>(rp, 1);
+                        const float k_sc = bw_kvr::load_scale_kv<HD_PAD, K_BITS, V_BITS, 0>(rp);
+                        const float v_sc = bw_kvr::load_scale_kv<HD_PAD, K_BITS, V_BITS, 1>(rp);
                         if (lane == 0) {
                             s_ksc[n] = k_sc;
                             s_vsc[n] = v_sc;
                             if (!isfinite(v_sc)) warp_v_nf = true;
                         }
                         uint16_t kb[VPL], vb[VPL];
-                        bw_kvr::unpack_lane_bf16_unscaled<HD_PAD, ROT_BITS>(rp, 0, lane, k_sc, kb);
-                        bw_kvr::unpack_lane_bf16_unscaled<HD_PAD, ROT_BITS>(rp, 1, lane, v_sc, vb);
+                        bw_kvr::unpack_lane_bf16_unscaled_kv<HD_PAD, K_BITS, V_BITS, 0>(rp, lane, k_sc, kb);
+                        bw_kvr::unpack_lane_bf16_unscaled_kv<HD_PAD, K_BITS, V_BITS, 1>(rp, lane, v_sc, vb);
 #pragma unroll
                         for (int j = 0; j < VPL; ++j) {
                             const int d = lane * VPL + j;
@@ -1862,13 +1864,14 @@ __global__ __launch_bounds__(128, 2) void bw_attn_paged_tc_kernel(
  *   - Warp-pair (2*qg, 2*qg+1) owns D-halves [0..127] and [128..255] -> 64 o_acc + 32 q_frag regs!
  *   - Sequential sK / sV_T / wht SMEM union <= 27 KiB static SMEM -> 0 B spills, 0 local-mem!
  */
-template <int ROT_BITS, bool BS16>
+template <int K_BITS, int V_BITS, bool BS16>
 __global__ __launch_bounds__(128, 2) void bw_attn_paged_tc256_kernel(
     const void* q, const void* kv,
     const int32_t* block_table, const void* seqused,
     const void* k_descale, const void* v_descale,
     const void* cu_seqlens, const void* tpar,
     const void* sinks, void* out, void* lse_out, AttnPagedCfg cfg) {
+    constexpr int ROT_BITS   = K_BITS;
     constexpr int BM         = bw_attn::kTc256BlockM; /* 32 */
     constexpr int BN         = bw_attn::kTc256BlockN; /* 32 */
     constexpr int HALF_D     = 128;
@@ -2067,10 +2070,10 @@ __global__ __launch_bounds__(128, 2) void bw_attn_paged_tc256_kernel(
                     const int64_t kv_row = static_cast<int64_t>(phys_blk) * cfg.kv_sb + kvh * cfg.kv_sh + blk_off * cfg.kv_so;
                     if constexpr (ROT_BITS != 0) {
                         const uint8_t* rp = static_cast<const uint8_t*>(kv) + kv_row;
-                        const float k_sc = bw_kvr::load_scale<256, ROT_BITS>(rp, 0);
+                        const float k_sc = bw_kvr::load_scale_kv<256, K_BITS, V_BITS, 0>(rp);
                         if (lane == 0) s_ksc[n] = k_sc;
                         uint16_t kb[8];
-                        bw_kvr::unpack_lane_bf16_unscaled<256, ROT_BITS>(rp, 0, lane, k_sc, kb);
+                        bw_kvr::unpack_lane_bf16_unscaled_kv<256, K_BITS, V_BITS, 0>(rp, lane, k_sc, kb);
 #pragma unroll
                         for (int j = 0; j < 8; ++j) smem.run.kv.sK[n][lane * 8 + j] = kb[j];
                     } else if (cfg.kv_dt == RAD_BF16) {
@@ -2161,10 +2164,10 @@ __global__ __launch_bounds__(128, 2) void bw_attn_paged_tc256_kernel(
                     const int64_t kv_row = static_cast<int64_t>(phys_blk) * cfg.kv_sb + kvh * cfg.kv_sh + blk_off * cfg.kv_so;
                     if constexpr (ROT_BITS != 0) {
                         const uint8_t* rp = static_cast<const uint8_t*>(kv) + kv_row;
-                        const float v_sc = bw_kvr::load_scale<256, ROT_BITS>(rp, 1);
+                        const float v_sc = bw_kvr::load_scale_kv<256, K_BITS, V_BITS, 1>(rp);
                         if (lane == 0) { s_vsc[n] = v_sc; if (!isfinite(v_sc)) warp_v_nf = true; }
                         uint16_t vb[8];
-                        bw_kvr::unpack_lane_bf16_unscaled<256, ROT_BITS>(rp, 1, lane, v_sc, vb);
+                        bw_kvr::unpack_lane_bf16_unscaled_kv<256, K_BITS, V_BITS, 1>(rp, lane, v_sc, vb);
 #pragma unroll
                         for (int j = 0; j < 8; ++j) {
                             const int d = lane * 8 + j;
@@ -2493,13 +2496,14 @@ __global__ __launch_bounds__(128, 2) void bw_attn_paged_tc256_kernel(
  *   - Q stays in sQ[16][520] SMEM (4 scalar MMA regs), s_partial[4][16][16] = 4 KiB.
  *   - Total static SMEM <= 46 KiB (zero cudaFuncSetAttribute, 100% CUDA-Graph safe, 0 B spills!).
  */
-template <int ROT_BITS, bool BS16>
+template <int K_BITS, int V_BITS, bool BS16>
 __global__ __launch_bounds__(128, 2) void bw_attn_paged_tc512_kernel(
     const void* q, const void* kv,
     const int32_t* block_table, const void* seqused,
     const void* k_descale, const void* v_descale,
     const void* cu_seqlens, const void* tpar,
     const void* sinks, void* out, void* lse_out, AttnPagedCfg cfg) {
+    constexpr int ROT_BITS   = K_BITS;
     constexpr int BM         = bw_attn::kTc512BlockM;  /* 16 */
     constexpr int BN         = bw_attn::kTc512BlockN;  /* 16 */
     constexpr int QUARTER_D  = 128;
@@ -2695,10 +2699,10 @@ __global__ __launch_bounds__(128, 2) void bw_attn_paged_tc512_kernel(
                     const int64_t kv_row = static_cast<int64_t>(phys_blk) * cfg.kv_sb + kvh * cfg.kv_sh + blk_off * cfg.kv_so;
                     if constexpr (ROT_BITS != 0) {
                         const uint8_t* rp = static_cast<const uint8_t*>(kv) + kv_row;
-                        const float k_sc = bw_kvr::load_scale<512, ROT_BITS>(rp, 0);
+                        const float k_sc = bw_kvr::load_scale_kv<512, K_BITS, V_BITS, 0>(rp);
                         if (lane == 0) s_ksc[n] = k_sc;
                         uint16_t kb[16];
-                        bw_kvr::unpack_lane_bf16_unscaled<512, ROT_BITS>(rp, 0, lane, k_sc, kb);
+                        bw_kvr::unpack_lane_bf16_unscaled_kv<512, K_BITS, V_BITS, 0>(rp, lane, k_sc, kb);
 #pragma unroll
                         for (int j = 0; j < 16; ++j) smem.run.kv.sK[n][lane * 16 + j] = kb[j];
                     } else if (cfg.kv_dt == RAD_BF16) {
@@ -2772,10 +2776,10 @@ __global__ __launch_bounds__(128, 2) void bw_attn_paged_tc512_kernel(
                     const int64_t kv_row = static_cast<int64_t>(phys_blk) * cfg.kv_sb + kvh * cfg.kv_sh + blk_off * cfg.kv_so;
                     if constexpr (ROT_BITS != 0) {
                         const uint8_t* rp = static_cast<const uint8_t*>(kv) + kv_row;
-                        const float v_sc = bw_kvr::load_scale<512, ROT_BITS>(rp, 1);
+                        const float v_sc = bw_kvr::load_scale_kv<512, K_BITS, V_BITS, 1>(rp);
                         if (lane == 0) { s_vsc[n] = v_sc; if (!isfinite(v_sc)) warp_v_nf = true; }
                         uint16_t vb[16];
-                        bw_kvr::unpack_lane_bf16_unscaled<512, ROT_BITS>(rp, 1, lane, v_sc, vb);
+                        bw_kvr::unpack_lane_bf16_unscaled_kv<512, K_BITS, V_BITS, 1>(rp, lane, v_sc, vb);
 #pragma unroll
                         for (int j = 0; j < 16; ++j) {
                             const int d = lane * 16 + j;
@@ -3090,7 +3094,7 @@ __global__ __launch_bounds__(128, 2) void bw_attn_paged_tc512_kernel(
     }
 }
 
-template <int HD_PAD, int ROT_BITS>
+template <int HD_PAD, int K_BITS, int V_BITS>
 int launch_attn_paged_tc(const RadTensor* q, const RadTensor* kv,
                          const RadTensor* bt, const RadTensor* su,
                          const RadTensor* kd, const RadTensor* vd,
@@ -3118,13 +3122,13 @@ int launch_attn_paged_tc(const RadTensor* q, const RadTensor* kv,
     void* lse_p = lse ? lse->data : nullptr;
     if constexpr (HD_PAD == 512) {
         if (bs16) {
-            bw_attn_paged_tc512_kernel<ROT_BITS, true><<<grid, 128, 0, cs>>>(
+            bw_attn_paged_tc512_kernel<K_BITS, V_BITS, true><<<grid, 128, 0, cs>>>(
                 q->data, kv->data, static_cast<const int32_t*>(bt->data), su->data,
                 kd ? kd->data : nullptr, vd ? vd->data : nullptr,
                 cus ? cus->data : nullptr, tpar ? tpar->data : nullptr,
                 sinks ? sinks->data : nullptr, out->data, lse_p, cfg);
         } else {
-            bw_attn_paged_tc512_kernel<ROT_BITS, false><<<grid, 128, 0, cs>>>(
+            bw_attn_paged_tc512_kernel<K_BITS, V_BITS, false><<<grid, 128, 0, cs>>>(
                 q->data, kv->data, static_cast<const int32_t*>(bt->data), su->data,
                 kd ? kd->data : nullptr, vd ? vd->data : nullptr,
                 cus ? cus->data : nullptr, tpar ? tpar->data : nullptr,
@@ -3132,13 +3136,13 @@ int launch_attn_paged_tc(const RadTensor* q, const RadTensor* kv,
         }
     } else if constexpr (HD_PAD == 256) {
         if (bs16) {
-            bw_attn_paged_tc256_kernel<ROT_BITS, true><<<grid, 128, 0, cs>>>(
+            bw_attn_paged_tc256_kernel<K_BITS, V_BITS, true><<<grid, 128, 0, cs>>>(
                 q->data, kv->data, static_cast<const int32_t*>(bt->data), su->data,
                 kd ? kd->data : nullptr, vd ? vd->data : nullptr,
                 cus ? cus->data : nullptr, tpar ? tpar->data : nullptr,
                 sinks ? sinks->data : nullptr, out->data, lse_p, cfg);
         } else {
-            bw_attn_paged_tc256_kernel<ROT_BITS, false><<<grid, 128, 0, cs>>>(
+            bw_attn_paged_tc256_kernel<K_BITS, V_BITS, false><<<grid, 128, 0, cs>>>(
                 q->data, kv->data, static_cast<const int32_t*>(bt->data), su->data,
                 kd ? kd->data : nullptr, vd ? vd->data : nullptr,
                 cus ? cus->data : nullptr, tpar ? tpar->data : nullptr,
@@ -3146,13 +3150,13 @@ int launch_attn_paged_tc(const RadTensor* q, const RadTensor* kv,
         }
     } else {
         if (bs16) {
-            bw_attn_paged_tc_kernel<HD_PAD, ROT_BITS, true><<<grid, 128, 0, cs>>>(
+            bw_attn_paged_tc_kernel<HD_PAD, K_BITS, V_BITS, true><<<grid, 128, 0, cs>>>(
                 q->data, kv->data, static_cast<const int32_t*>(bt->data), su->data,
                 kd ? kd->data : nullptr, vd ? vd->data : nullptr,
                 cus ? cus->data : nullptr, tpar ? tpar->data : nullptr,
                 sinks ? sinks->data : nullptr, out->data, lse_p, cfg);
         } else {
-            bw_attn_paged_tc_kernel<HD_PAD, ROT_BITS, false><<<grid, 128, 0, cs>>>(
+            bw_attn_paged_tc_kernel<HD_PAD, K_BITS, V_BITS, false><<<grid, 128, 0, cs>>>(
                 q->data, kv->data, static_cast<const int32_t*>(bt->data), su->data,
                 kd ? kd->data : nullptr, vd ? vd->data : nullptr,
                 cus ? cus->data : nullptr, tpar ? tpar->data : nullptr,
@@ -3162,7 +3166,7 @@ int launch_attn_paged_tc(const RadTensor* q, const RadTensor* kv,
     return bw::check_cuda(cudaGetLastError());
 }
 
-template <int HD, int BITS>
+template <int HD, int K_BITS, int V_BITS>
 int launch_attn_paged_rot_hd(const RadArgs* a, const RadTensor* q, const RadTensor* kv,
                              const RadTensor* bt, const RadTensor* su,
                              const RadTensor* cus, const RadTensor* tpar,
@@ -3180,13 +3184,13 @@ int launch_attn_paged_rot_hd(const RadArgs* a, const RadTensor* q, const RadTens
         const unsigned gqa_grid = static_cast<unsigned>(gqa_grid_i64);
         const unsigned gqa_blk  = static_cast<unsigned>(cfg.gqa * 32);
         if (bs16) {
-            bw_attn_paged_gqa_rot_kernel<HD, BITS, true><<<gqa_grid, gqa_blk, 0, cs>>>(
+            bw_attn_paged_gqa_rot_kernel<HD, K_BITS, V_BITS, true><<<gqa_grid, gqa_blk, 0, cs>>>(
                 q->data, kv_u8, static_cast<const int32_t*>(bt->data), su->data,
                 cus ? cus->data : nullptr, tpar ? tpar->data : nullptr,
                 sinks ? sinks->data : nullptr, out->data, lse_p,
                 (cfg.n_splits > 1) ? static_cast<float*>(a->scratch) : nullptr, cfg);
         } else {
-            bw_attn_paged_gqa_rot_kernel<HD, BITS, false><<<gqa_grid, gqa_blk, 0, cs>>>(
+            bw_attn_paged_gqa_rot_kernel<HD, K_BITS, V_BITS, false><<<gqa_grid, gqa_blk, 0, cs>>>(
                 q->data, kv_u8, static_cast<const int32_t*>(bt->data), su->data,
                 cus ? cus->data : nullptr, tpar ? tpar->data : nullptr,
                 sinks ? sinks->data : nullptr, out->data, lse_p,
@@ -3210,12 +3214,12 @@ int launch_attn_paged_rot_hd(const RadArgs* a, const RadTensor* q, const RadTens
         if (!bw::grid_fits_1d(grid1_i64)) return RAD_E_SHAPE;
         const unsigned grid1    = static_cast<unsigned>(grid1_i64);
         if (bs16) {
-            bw_attn_paged_splitk_rot_kernel<HD, BITS, true><<<grid1, kThreads, 0, cs>>>(
+            bw_attn_paged_splitk_rot_kernel<HD, K_BITS, V_BITS, true><<<grid1, kThreads, 0, cs>>>(
                 q->data, kv_u8, static_cast<const int32_t*>(bt->data), su->data,
                 cus ? cus->data : nullptr, tpar ? tpar->data : nullptr,
                 static_cast<float*>(a->scratch), cfg);
         } else {
-            bw_attn_paged_splitk_rot_kernel<HD, BITS, false><<<grid1, kThreads, 0, cs>>>(
+            bw_attn_paged_splitk_rot_kernel<HD, K_BITS, V_BITS, false><<<grid1, kThreads, 0, cs>>>(
                 q->data, kv_u8, static_cast<const int32_t*>(bt->data), su->data,
                 cus ? cus->data : nullptr, tpar ? tpar->data : nullptr,
                 static_cast<float*>(a->scratch), cfg);
@@ -3237,12 +3241,12 @@ int launch_attn_paged_rot_hd(const RadArgs* a, const RadTensor* q, const RadTens
     if (!bw::grid_fits_1d(grid_i64)) return RAD_E_SHAPE;
     const unsigned grid    = static_cast<unsigned>(grid_i64);
     if (bs16) {
-        bw_attn_paged_rot_kernel<HD, BITS, true><<<grid, kThreads, 0, cs>>>(
+        bw_attn_paged_rot_kernel<HD, K_BITS, V_BITS, true><<<grid, kThreads, 0, cs>>>(
             q->data, kv_u8, static_cast<const int32_t*>(bt->data), su->data,
             cus ? cus->data : nullptr, tpar ? tpar->data : nullptr,
             sinks ? sinks->data : nullptr, out->data, lse_p, cfg);
     } else {
-        bw_attn_paged_rot_kernel<HD, BITS, false><<<grid, kThreads, 0, cs>>>(
+        bw_attn_paged_rot_kernel<HD, K_BITS, V_BITS, false><<<grid, kThreads, 0, cs>>>(
             q->data, kv_u8, static_cast<const int32_t*>(bt->data), su->data,
             cus ? cus->data : nullptr, tpar ? tpar->data : nullptr,
             sinks ? sinks->data : nullptr, out->data, lse_p, cfg);
@@ -3368,11 +3372,25 @@ int bw_attn_paged_impl(const RadArgs* a, RadStream s, bool is_tree, bool has_sin
     if (!bw::is_float_dt(q->dtype) || !bw::is_float_dt(out->dtype)) return RAD_E_DTYPE;
     if (has_sink && !bw::is_float_dt(sinks->dtype)) return RAD_E_DTYPE;
     if (has_lse && lse->dtype != RAD_F32) return RAD_E_DTYPE;
-    const int rot_bits = rad_kvr_bits(kv->dtype);
-    if (rot_bits != 0 && rot_bits != 4 && rot_bits != 6) return RAD_E_DTYPE;
+    const int k_bits = rad_kvr_k_bits(kv->dtype);
+    const int v_bits = rad_kvr_v_bits(kv->dtype);
+    const bool is_rot = (k_bits != 0);
+    const bool rot_ok = (k_bits == 4 && v_bits == 4) || (k_bits == 6 && v_bits == 6)
+#ifdef RAD_OMNI_ONLY
+                        /* OMNI-ONLY — DO NOT UPSTREAM: asymmetric 6-bit K / 4-bit V rotated KV (i6-4r). */
+                        || (k_bits == 6 && v_bits == 4)
+#endif
+                        ;
+    if (is_rot && !rot_ok) return RAD_E_DTYPE;
     if (kv->dtype != RAD_BF16 && kv->dtype != RAD_F16 && kv->dtype != RAD_F32 &&
-        kv->dtype != RAD_F8E4M3 && kv->dtype != RAD_I8 && rot_bits == 0)
+        kv->dtype != RAD_F8E4M3 && kv->dtype != RAD_I8 && !is_rot)
         return RAD_E_DTYPE;
+    if (const char* kvd = rad_args_gets_or(a, "kv_dtype", nullptr)) {
+        if (*kvd) {
+            const uint32_t want = rad_dtype_parse(kvd);
+            if (want == static_cast<uint32_t>(RAD_DT_INVALID) || want != kv->dtype) return RAD_E_DTYPE;
+        }
+    }
     if (bt->dtype != RAD_I32 || !bw::is_int_dt(su->dtype)) return RAD_E_DTYPE;
     if ((cus && !bw::is_int_dt(cus->dtype)) || (tpar && !bw::is_int_dt(tpar->dtype))) return RAD_E_DTYPE;
     if ((kd && !bw::is_float_dt(kd->dtype)) || (vd && !bw::is_float_dt(vd->dtype))) return RAD_E_DTYPE;
@@ -3389,14 +3407,14 @@ int bw_attn_paged_impl(const RadArgs* a, RadStream s, bool is_tree, bool has_sin
     if (is_ahead && (cfg.causal != 0 || cfg.window <= 0)) return RAD_E_SHAPE;
     if (cfg.head_dim <= 0 || cfg.head_dim > kMaxHd || cfg.gqa <= 0 || cfg.block_size <= 0 || cfg.window < 0)
         return RAD_E_SHAPE;
-    if (rot_bits != 0 && !rad_kv_i4r_hd_ok(cfg.head_dim)) return RAD_E_SHAPE;
+    if (is_rot && !rad_kv_i4r_hd_ok(cfg.head_dim)) return RAD_E_SHAPE;
 
     if (kv->rank != 4 || kv->shape[0] <= 0 || kv->shape[1] <= 0 || kv->shape[2] != cfg.block_size)
         return RAD_E_SHAPE;
-    const int64_t kv_min_dim3 = (rot_bits != 0) ? rad_kvr_row_bytes(cfg.head_dim, rot_bits)
+    const int64_t kv_min_dim3 = is_rot ? rad_kvr_row_bytes_kv(cfg.head_dim, k_bits, v_bits)
                               : ((kv->dtype == RAD_I8) ? (2 * cfg.head_dim + 4) : (2 * cfg.head_dim));
     if (kv->shape[3] < kv_min_dim3) return RAD_E_SHAPE;
-    if ((kv->dtype == RAD_I8 || rot_bits != 0) && kv->stride[3] != 1) return RAD_E_SHAPE;
+    if ((kv->dtype == RAD_I8 || is_rot) && kv->stride[3] != 1) return RAD_E_SHAPE;
     cfg.kv_blocks = kv->shape[0];
     cfg.kv_heads  = kv->shape[1];
     cfg.q_heads = cfg.gqa * cfg.kv_heads;
@@ -3429,8 +3447,8 @@ int bw_attn_paged_impl(const RadArgs* a, RadStream s, bool is_tree, bool has_sin
     cfg.kv_so = (kv->rank == 4) ? kv->stride[2] : kv_min_dim3;
     cfg.kv_sh = (kv->rank == 4) ? kv->stride[1] : cfg.block_size * cfg.kv_so;
     cfg.kv_sb = (kv->rank == 4) ? kv->stride[0] : cfg.kv_heads * cfg.kv_sh;
-    if (rot_bits != 0 && ((cfg.kv_so & 3) != 0 || (cfg.kv_sh & 3) != 0 || (cfg.kv_sb & 3) != 0 ||
-                          (reinterpret_cast<uintptr_t>(kv->data) & 3u) != 0u))
+    if (is_rot && ((cfg.kv_so & 3) != 0 || (cfg.kv_sh & 3) != 0 || (cfg.kv_sb & 3) != 0 ||
+                   (reinterpret_cast<uintptr_t>(kv->data) & 3u) != 0u))
         return RAD_E_STRIDE;
 
     cfg.scale = static_cast<float>(rad_args_getf_or(a, "scale", 1.0 / std::sqrt(static_cast<double>(cfg.head_dim))));
@@ -3446,8 +3464,8 @@ int bw_attn_paged_impl(const RadArgs* a, RadStream s, bool is_tree, bool has_sin
     cfg.has_sinks = sinks ? 1 : 0;
     if (sinks && rad_tensor_numel(sinks) < cfg.q_heads) return RAD_E_SHAPE;
 
-    cfg.rot_mask = (rot_bits != 0) ? rad_kv_i4r_rot_mask() : 0;
-    cfg.wht_norm = (rot_bits != 0) ? rad_kv_i4r_norm(static_cast<int>(cfg.head_dim)) : 1.0f;
+    cfg.rot_mask = is_rot ? rad_kv_i4r_rot_mask() : 0;
+    cfg.wht_norm = is_rot ? rad_kv_i4r_norm(static_cast<int>(cfg.head_dim)) : 1.0f;
 
     cfg.has_lse = has_lse ? 1 : 0;
     cfg.lse_rs  = (has_lse && lse->rank >= 2) ? lse->stride[lse->rank - 2] : cfg.q_heads;
@@ -3484,30 +3502,44 @@ int bw_attn_paged_impl(const RadArgs* a, RadStream s, bool is_tree, bool has_sin
         const int hd_bkt = bw_attn::tc_hd_bucket(cfg.head_dim);
         /* Defensive belt-and-suspenders: rotated TC kernels require exact head_dim == hd_bkt
          * so HD=32 (hd_bkt=64) can never enter the 64-wide rotated WHT/unpack path. */
-        if (rot_bits == 0 || cfg.head_dim == hd_bkt) {
-            if (rot_bits == 6) {
-                if (hd_bkt == 64)       return launch_attn_paged_tc<64, 6>(q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
-                else if (hd_bkt == 128) return launch_attn_paged_tc<128, 6>(q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
-                else if (hd_bkt == 256) return launch_attn_paged_tc<256, 6>(q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
-                else if (hd_bkt == 512) return launch_attn_paged_tc<512, 6>(q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
-            } else if (rot_bits == 4) {
-                if (hd_bkt == 64)       return launch_attn_paged_tc<64, 4>(q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
-                else if (hd_bkt == 128) return launch_attn_paged_tc<128, 4>(q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
-                else if (hd_bkt == 256) return launch_attn_paged_tc<256, 4>(q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
-                else if (hd_bkt == 512) return launch_attn_paged_tc<512, 4>(q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
+        if (!is_rot || cfg.head_dim == hd_bkt) {
+            if (k_bits == 6 && v_bits == 6) {
+                if (hd_bkt == 64)       return launch_attn_paged_tc<64, 6, 6>(q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
+                else if (hd_bkt == 128) return launch_attn_paged_tc<128, 6, 6>(q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
+                else if (hd_bkt == 256) return launch_attn_paged_tc<256, 6, 6>(q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
+                else if (hd_bkt == 512) return launch_attn_paged_tc<512, 6, 6>(q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
+#ifdef RAD_OMNI_ONLY
+            } else if (k_bits == 6 && v_bits == 4) {
+                if (hd_bkt == 64)       return launch_attn_paged_tc<64, 6, 4>(q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
+                else if (hd_bkt == 128) return launch_attn_paged_tc<128, 6, 4>(q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
+                else if (hd_bkt == 256) return launch_attn_paged_tc<256, 6, 4>(q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
+                else if (hd_bkt == 512) return launch_attn_paged_tc<512, 6, 4>(q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
+#endif
+            } else if (k_bits == 4 && v_bits == 4) {
+                if (hd_bkt == 64)       return launch_attn_paged_tc<64, 4, 4>(q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
+                else if (hd_bkt == 128) return launch_attn_paged_tc<128, 4, 4>(q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
+                else if (hd_bkt == 256) return launch_attn_paged_tc<256, 4, 4>(q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
+                else if (hd_bkt == 512) return launch_attn_paged_tc<512, 4, 4>(q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
             } else {
-                if (hd_bkt == 64)       return launch_attn_paged_tc<64, 0>(q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
-                else if (hd_bkt == 128) return launch_attn_paged_tc<128, 0>(q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
-                else if (hd_bkt == 256) return launch_attn_paged_tc<256, 0>(q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
-                else if (hd_bkt == 512) return launch_attn_paged_tc<512, 0>(q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
+                if (hd_bkt == 64)       return launch_attn_paged_tc<64, 0, 0>(q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
+                else if (hd_bkt == 128) return launch_attn_paged_tc<128, 0, 0>(q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
+                else if (hd_bkt == 256) return launch_attn_paged_tc<256, 0, 0>(q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
+                else if (hd_bkt == 512) return launch_attn_paged_tc<512, 0, 0>(q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
             }
         }
     }
 
-    if (rot_bits != 0) {
+    if (is_rot) {
+#ifdef RAD_OMNI_ONLY
+#define BW_DISP_ROT_ATTN_OMNI(H) \
+        else if (k_bits == 6 && v_bits == 4) return launch_attn_paged_rot_hd<H, 6, 4>(a, q, kv, bt, su, cus, tpar, sinks, out, lse, cfg, cs);
+#else
+#define BW_DISP_ROT_ATTN_OMNI(H)
+#endif
 #define BW_DISP_ROT_ATTN(H) \
-        return (rot_bits == 6) ? launch_attn_paged_rot_hd<H, 6>(a, q, kv, bt, su, cus, tpar, sinks, out, lse, cfg, cs) \
-                               : launch_attn_paged_rot_hd<H, 4>(a, q, kv, bt, su, cus, tpar, sinks, out, lse, cfg, cs);
+        if (k_bits == 6 && v_bits == 6) return launch_attn_paged_rot_hd<H, 6, 6>(a, q, kv, bt, su, cus, tpar, sinks, out, lse, cfg, cs); \
+        BW_DISP_ROT_ATTN_OMNI(H) \
+        else return launch_attn_paged_rot_hd<H, 4, 4>(a, q, kv, bt, su, cus, tpar, sinks, out, lse, cfg, cs);
         switch (cfg.head_dim) {
             case 32:  BW_DISP_ROT_ATTN(32);
             case 64:  BW_DISP_ROT_ATTN(64);
@@ -3517,6 +3549,7 @@ int bw_attn_paged_impl(const RadArgs* a, RadStream s, bool is_tree, bool has_sin
             default:  return RAD_E_SHAPE;
         }
 #undef BW_DISP_ROT_ATTN
+#undef BW_DISP_ROT_ATTN_OMNI
     }
 
     if (cfg.head_dim <= 64)       return launch_attn_paged_hd<2>(a, q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
