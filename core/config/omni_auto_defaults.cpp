@@ -2670,7 +2670,8 @@ void resolve_model_sampling(const ModelDefaultProfile* profile,
  * atoi != 0, logical-AND for WREAD + WRITE_READ) and strictly gates `"on"` on real backend/model
  * eligibility so no feature is ever reported ON where it cannot execute (even when a process-wide
  * env var is exported for another model in a multi-model fleet). */
-void resolve_kernel_and_hw_defaults(const AutoPolicyContext& ctx,
+void resolve_kernel_and_hw_defaults(const ModelDefaultProfile* profile,
+                                    const AutoPolicyContext& ctx,
                                     const Config& cfg,
                                     bool cvec_capture,
                                     const EnvLookup& env_fn,
@@ -3337,8 +3338,9 @@ void resolve_kernel_and_hw_defaults(const AutoPolicyContext& ctx,
         e.opt_out_hint = "--omni-tools off";
 
         if (cfg.omni_tools_mode == "auto") {
-            const ModelDefaultProfile* prof =
-                match_model_profile(ctx.model_arch, ctx.model_name, ctx.model_gqa);
+            const ModelDefaultProfile* prof = profile
+                ? profile
+                : match_model_profile(ctx.model_arch, ctx.model_name, ctx.model_gqa);
             const std::string resolved_mode =
                 (prof && !prof->omni_tools_default.empty()) ? prof->omni_tools_default : "off";
             e.value             = resolved_mode;
@@ -4064,7 +4066,7 @@ void resolve_auto_defaults(const AutoPolicyContext& ctx,
     resolve_kv_prefix_defaults(out->ctx, out->master_disabled, cvec_capture, cfg, out);
     resolve_ngram_placement(out->ctx, out->master_disabled, cfg, out);
     resolve_model_sampling(profile, out->ctx, out->master_disabled, *cfg, out);
-    resolve_kernel_and_hw_defaults(out->ctx, *cfg, cvec_capture, env_fn, out);
+    resolve_kernel_and_hw_defaults(profile, out->ctx, *cfg, cvec_capture, env_fn, out);
     resolve_lossy_and_optin_guardrails(out->ctx, *cfg, env_fn, out);
 
     out->model_profile.kv_cache_dtype = cfg->kv_cache_dtype.empty() ? "bf16" : cfg->kv_cache_dtype;

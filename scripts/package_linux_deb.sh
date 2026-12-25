@@ -90,7 +90,7 @@ else
 fi
 
 # Symlink primary user-facing binaries into /usr/bin -> /opt/radiance-omni/bin/*
-for b in radiance radiance-omni omni-cvec omni-pack rad-info rad-convert cos_exec_cli; do
+for b in radiance radiance-omni omni-cvec omni-pack rad-graft-dflash2 rad-info rad-convert cos_exec_cli; do
   if [ -e "${DEB_ROOT}/opt/radiance-omni/bin/${b}" ]; then
     ln -sf "/opt/radiance-omni/bin/${b}" "${DEB_ROOT}/usr/bin/${b}"
   fi

@@ -86,7 +86,7 @@ mkdir -p "${PREFIX}/bin" "${PREFIX}/lib" "${PREFIX}/libexec/radiance" \
          "${PREFIX}/share/radiance" "${PREFIX}/share/doc/ffmpeg" "${PREFIX}/share/doc/third_party"
 
 # 1. Copy core binaries & smart CLI wrapper.
-for b in radiance cos_exec_cli omni-cvec omni-pack rad-info rad-convert rad-schemas rad-tokcheck rad-yaml; do
+for b in radiance cos_exec_cli omni-cvec omni-pack rad-graft-dflash2 rad-info rad-convert rad-schemas rad-tokcheck rad-yaml; do
   if [ -f "${STAGE_DIR}/bin/${b}" ]; then
     cp -L "${STAGE_DIR}/bin/${b}" "${PREFIX}/bin/${b}"
     chmod 0755 "${PREFIX}/bin/${b}"

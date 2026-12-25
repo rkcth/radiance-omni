@@ -1856,6 +1856,56 @@ class TestNativeRuntimeAndDeltaPatch(unittest.TestCase):
             self.assertEqual(res_safe.returncode, 0, msg=res_safe.stderr)
             self.assertTrue((unmarked / "keep.txt").is_file())
 
+    def test_native_heterogeneous_nvidia_env_and_tools_port_noop(self) -> None:
+        # Mixed RTX 3090 (sm_86, unsupported) + RTX 4090 (sm_89, supported) with native bundle
+        probe = MockProbe(
+            files={
+                "/etc/os-release": 'ID=ubuntu\nPRETTY_NAME="Ubuntu 22.04.5 LTS"\nVERSION_CODENAME=jammy\n',
+                "/proc/meminfo": "MemTotal:       67108864 kB\n",
+            },
+            existing_paths={
+                "/opt/radiance-omni/bin/radiance",
+                "/opt/radiance-omni/bin/omni-cvec",
+                "/opt/radiance-omni/share/radiance/kernels/libbw.so",
+            },
+            binaries={"nvidia-smi"},
+            cmd_outputs={
+                "nvidia-smi": cli.CmdResult(
+                    0,
+                    "NVIDIA GeForce RTX 3090, 24576, 570.124, 8.6\n"
+                    "NVIDIA GeForce RTX 4090, 24576, 570.124, 8.9\n",
+                ),
+            },
+        )
+        # 1. _build_native_env preserves PCI_BUS_ID ordering and explicit/auto CUDA_VISIBLE_DEVICES
+        env_nv = cli._build_native_env(
+            Path("/opt/radiance-omni/bin/radiance"),
+            backend="nvidia",
+            cuda_visible_devices="1",
+        )
+        self.assertEqual(env_nv.get("CUDA_DEVICE_ORDER"), "PCI_BUS_ID")
+        self.assertEqual(env_nv.get("CUDA_VISIBLE_DEVICES"), "1")
+
+        env_empty = cli._build_native_env(
+            Path("/opt/radiance-omni/bin/radiance"),
+            backend="nvidia",
+            cuda_visible_devices="",
+        )
+        self.assertEqual(env_empty.get("CUDA_VISIBLE_DEVICES"), "")
+
+        # 2. Native --dry-run displays CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1
+        #    and accepts deprecated --tools-port as a no-op (exit 0 + stderr notice, not exit 2!)
+        with tempfile.TemporaryDirectory() as td:
+            rc, out, err = _run_cli(
+                ["run", "muse", "--dry-run", "--with-tools", "--tools-port", "8011", "--models-dir", td],
+                probe,
+            )
+            self.assertEqual(rc, 0, msg=err)
+            self.assertIn("native (zero-Docker)", out)
+            self.assertIn("CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1", out)
+            self.assertIn("--omni-tools omni_5", out)
+            self.assertIn("--tools-port is deprecated", err)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

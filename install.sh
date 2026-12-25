@@ -31,7 +31,7 @@ ROLLBACK=0
 FORCE=0
 UNINSTALL=0
 RUN_DOCTOR=1
-MANAGED_BINS="radiance radiance-omni omni-cvec omni-pack rad-info rad-convert cos_exec_cli"
+MANAGED_BINS="radiance radiance-omni omni-cvec omni-pack rad-graft-dflash2 rad-info rad-convert cos_exec_cli"
 
 usage() {
   cat <<'EOF'

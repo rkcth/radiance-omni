@@ -207,7 +207,7 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
      * max_spec >= rmax (e.g. DFlash2 d=15 -> 16 verify rows), use 2-factor-copy `gdp_update`. */
     const int64_t gdp_rlen = 1 + n * (cfg.head_k + cfg.head_v + 1);
     const int64_t gdp_rmax = gdp_rlen > 0 ? (cfg.head_v * cfg.head_k) / gdp_rlen : 0;
-    const bool rsplit_fits = (gdp_rmax <= 0) || (1 + g.max_spec <= gdp_rmax);
+    const bool rsplit_fits = (gdp_rmax > 0) && (1 + g.max_spec <= gdp_rmax);
     const char* gdp_upd_op = (rsplit_fits && rad_op_declared(b, "nemo_gdp_update_rsplit"))
                                  ? "nemo_gdp_update_rsplit"
                                  : "gdp_update";

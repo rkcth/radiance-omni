@@ -329,26 +329,22 @@ HttpResponse Server::serve_chat_json(
         return fallback_stock();
     }
 
-    /* Validate max_completion_tokens / max_tokens matching stock oai.cpp: reject 0 and non-int
-     * with HTTP 400; treat negative values (-1 unlimited sentinel) as std::nullopt! */
+    /* Validate all five stock oai.cpp token-budget aliases in parity with get_any(): reject 0
+     * and non-integers with HTTP 400; treat negative values (-1 unlimited sentinel) as nullopt! */
     std::optional<int64_t> parsed_total_max_tokens;
-    if (b.contains("max_completion_tokens") && !b["max_completion_tokens"].is_null()) {
-        if (!b["max_completion_tokens"].is_number_integer() ||
-            b["max_completion_tokens"].get<int64_t>() == 0) {
+    for (const char* mt_key : { "max_tokens", "max_completion_tokens", "max_output_tokens",
+                                "max_new_tokens", "n_predict" }) {
+        if (!b.contains(mt_key) || b[mt_key].is_null()) continue;
+        if (!b[mt_key].is_number_integer() || b[mt_key].get<int64_t>() == 0) {
             return error_response(
-                err_bad("max_completion_tokens", "max_completion_tokens must be a positive integer or -1"),
+                err_bad(mt_key, std::string(mt_key) + " must be a positive integer or -1"),
                 req.peer, shape);
         }
-        const int64_t v = b["max_completion_tokens"].get<int64_t>();
-        if (v > 0) parsed_total_max_tokens = v;
-    } else if (b.contains("max_tokens") && !b["max_tokens"].is_null()) {
-        if (!b["max_tokens"].is_number_integer() || b["max_tokens"].get<int64_t>() == 0) {
-            return error_response(
-                err_bad("max_tokens", "max_tokens must be a positive integer or -1"),
-                req.peer, shape);
+        if (!parsed_total_max_tokens.has_value()) {
+            const int64_t v = b[mt_key].get<int64_t>();
+            if (v > 0) parsed_total_max_tokens = v;
         }
-        const int64_t v = b["max_tokens"].get<int64_t>();
-        if (v > 0) parsed_total_max_tokens = v;
+        break;
     }
 
     /* Step 3: Build OmniLoopState and run SYNCHRONOUS Round-0 parse BEFORE HTTP 200 OK! */
@@ -398,6 +394,9 @@ HttpResponse Server::serve_chat_json(
         }
     }
     st->base_req_json.erase("max_completion_tokens");
+    st->base_req_json.erase("max_output_tokens");
+    st->base_req_json.erase("max_new_tokens");
+    st->base_req_json.erase("n_predict");
     st->base_req_json.erase("functions");
     st->base_req_json.erase("function_call");
     if (used_legacy_functions) {
@@ -846,19 +845,28 @@ HttpResponse Server::serve_omni_tool_loop(const HttpRequest& req,
                     return out;
                 }
             } else {
-                /* Round 0: pin CAST context & enforce full remaining budget if total_max_tokens set */
-                if (cur_max_tokens > 0) cur_req.max_tokens = (int32_t)std::min<int64_t>(cur_max_tokens, INT32_MAX);
+                /* Round 0: pin CAST context & preserve clamp_max_tokens() (never exceed max_tokens_cap or max_ctx - n_prompt) */
+                if (cur_max_tokens > 0) {
+                    const int64_t capped = (cur_req.max_tokens > 0)
+                        ? std::min<int64_t>(cur_req.max_tokens, cur_max_tokens)
+                        : cur_max_tokens;
+                    cur_req.max_tokens = (int32_t)std::min<int64_t>(capped, INT32_MAX);
+                }
                 cur_req.cast_turn_ctx = st->pinned_cast_turn_ctx;
                 cur_req.cast_last_user_hash = st->pinned_cast_user_hash;
             }
 
             /* Dynamic reserve cutoff for pump(): active ONLY when caller set max_tokens, not yet
-             * in synthesis mode, and rem > reserve_floor. Fires ONLY on unclosed <think> or
-             * in-progress `omni_*` calls — NEVER on visible prose/code or client tool calls! */
+             * in synthesis mode, and effective round cap > reserve_floor. Fires ONLY on unclosed
+             * <think> or in-progress `omni_*` calls — NEVER on visible prose/code or client tools! */
+            const int64_t eff_round_cap =
+                (cur_req.max_tokens > 0 && cur_max_tokens > 0)
+                    ? std::min<int64_t>(cur_max_tokens, cur_req.max_tokens)
+                    : (cur_max_tokens > 0 ? cur_max_tokens : (int64_t)cur_req.max_tokens);
             const int64_t soft_cutoff =
                 (st->total_max_tokens.has_value() && !st->synthesis_mode &&
-                 st->reserve_floor > 0 && cur_max_tokens > st->reserve_floor)
-                    ? (cur_max_tokens - st->reserve_floor)
+                 st->reserve_floor > 0 && eff_round_cap > st->reserve_floor)
+                    ? (eff_round_cap - st->reserve_floor)
                     : 0;
 
             std::vector<Generation> gens;
@@ -1253,7 +1261,10 @@ HttpResponse Server::serve_omni_tool_loop(const HttpRequest& req,
      * LoRA/control_vector/npack, stopping_, KV full, or unsupported sampling parameters. */
     auto pre_slot = std::make_unique<AdmissionGuard>(this, 1);
     if (st->total_max_tokens.has_value()) {
-        round0_req.max_tokens = (int32_t)std::min<int64_t>(*st->total_max_tokens, INT32_MAX);
+        const int64_t capped = (round0_req.max_tokens > 0)
+            ? std::min<int64_t>(round0_req.max_tokens, *st->total_max_tokens)
+            : *st->total_max_tokens;
+        round0_req.max_tokens = (int32_t)std::min<int64_t>(capped, INT32_MAX);
     }
     round0_req.cast_turn_ctx = st->pinned_cast_turn_ctx;
     round0_req.cast_last_user_hash = st->pinned_cast_user_hash;

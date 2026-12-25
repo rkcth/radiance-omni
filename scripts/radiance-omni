@@ -869,12 +869,20 @@ def _discover_native_engine(probe: SystemProbe) -> Optional[Dict[str, Any]]:
 def _build_native_env(
     bin_path: Optional[Any] = None,
     keep_ld_library_path: bool = False,
+    backend: str = "auto",
+    cuda_visible_devices: Optional[str] = None,
 ) -> Dict[str, str]:
     """Construct hardened environment for native zero-Docker radiance / omni-cvec launch."""
     env = dict(os.environ)
     env["HSA_ENABLE_COREDUMP"] = "0"
     env["GPU_MAX_ALLOC_PERCENT"] = "100"
     env["GPU_MAX_HEAP_SIZE"] = "100"
+    if backend == "nvidia":
+        # Always enforce PCI_BUS_ID ordering so CUDA_VISIBLE_DEVICES integer indices match
+        # nvidia-smi NVML / PCI Bus ID enumeration 1:1 on heterogeneous rigs (e.g. 3090 + 4090).
+        env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+        if cuda_visible_devices is not None:
+            env["CUDA_VISIBLE_DEVICES"] = cuda_visible_devices
     if not keep_ld_library_path:
         env.pop("LD_LIBRARY_PATH", None)
     if bin_path is not None and not env.get("AMDGPU_IDS_PATH"):
@@ -3324,13 +3332,6 @@ def cmd_run(args: argparse.Namespace, probe: SystemProbe) -> int:
             file=sys.stderr,
         )
         return 2
-    if use_native and args.tools_port is not None:
-        print(
-            "radiance-omni run: error: --tools-port is only used with --runtime docker "
-            "(native --with-tools serves tools directly on --port).",
-            file=sys.stderr,
-        )
-        return 2
 
     # On heterogeneous NVIDIA hosts (e.g. RTX 3090 + RTX 4090), auto-filter CUDA_VISIBLE_DEVICES
     # to supported Ada/Blackwell indices unless the user explicitly set CUDA_VISIBLE_DEVICES
@@ -3425,7 +3426,13 @@ def cmd_run(args: argparse.Namespace, probe: SystemProbe) -> int:
         print("\nResolved command:")
         if use_native:
             assert native_cmd is not None
-            print("  " + shlex.join(native_cmd))
+            env_prefix = ""
+            if backend == "nvidia":
+                env_parts = ["CUDA_DEVICE_ORDER=PCI_BUS_ID"]
+                if cuda_visible_devices is not None:
+                    env_parts.append(f"CUDA_VISIBLE_DEVICES={shlex.quote(cuda_visible_devices)}")
+                env_prefix = " ".join(env_parts) + " "
+            print("  " + env_prefix + shlex.join(native_cmd))
         else:
             assert docker_cmd is not None
             if not args.no_pull:
@@ -3471,6 +3478,8 @@ def cmd_run(args: argparse.Namespace, probe: SystemProbe) -> int:
         native_env = _build_native_env(
             native_eng["radiance"],
             keep_ld_library_path=bool(getattr(args, "keep_ld_library_path", False)),
+            backend=backend,
+            cuda_visible_devices=cuda_visible_devices,
         )
         if bool(args.with_tools):
             hprobe = _run_probe_cmd_hardened(
@@ -3480,7 +3489,7 @@ def cmd_run(args: argparse.Namespace, probe: SystemProbe) -> int:
                 env=native_env,
                 preexec_fn=_native_preexec_limits,
             )
-            if "--omni-tools" not in (hprobe.stdout + hprobe.stderr):
+            if "omni-tools" not in (hprobe.stdout + hprobe.stderr):
                 print(
                     "radiance-omni run: error: installed native `radiance` binary does not support "
                     "`--omni-tools` yet (upgrade to a build with in-runtime omni_5 support, or run "

@@ -132,8 +132,9 @@ std::vector<std::string> tokenize_model_name(const std::string& raw) {
 
 const std::vector<ModelDefaultProfile>& model_default_profiles() {
     static const std::vector<ModelDefaultProfile> kProfiles = {
-        /* 1a. Qwen3.8-Flash-Next (`qwen4exp` narrowed to verified per-rank gqa in {6, 12}:
-         *     TP=1/2 -> 12, TP=4 -> 6; TP=8 gqa=3 falls through to VerifiedI8):
+        /* 1a. Qwen3.8-Flash-Next (`qwen4exp` with per-rank gqa in {12, 6, 3}:
+         *     TP=1/2 -> 12, TP=4 -> 6, TP=8 -> 3; `kv_i6r_requires_h256_gqa6_12=true` falls TP=8
+         *     gqa=3 cleanly back to VerifiedI8 without matching Qwen4-35B-A3B):
          *     - Empirically verified rotated i6r KV cache on AMD RDNA4 (`kBackendR4d` only;
          *       `kBackendBw` stays off until live Blackwell rad-kld + NIAH certification passes):
          *       i6r beat i8 on fidelity (1K KL 0.0129 vs 0.0210), 98.1% Top-1, 12/12 RULER,
