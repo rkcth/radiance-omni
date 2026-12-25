@@ -118,6 +118,7 @@ struct ModelDefaultProfile {
     /* OMNI-ONLY v3.2.0: Default native `--omni-tools` policy when `--omni-tools auto` is active
      * (bare `radiance <model>` always defaults to `off`). `"omni_5"` for Qwen4-35B-A3B, `"off"` elsewhere. */
     std::string                omni_tools_default = "off";
+    int                        dflash2_causal_default_depth = 0;     /* >0 => default num-speculative-tokens on causal DFlash2 when probe.draft_depth > this (e.g. NemoChonk d=3) */
 };
 
 /* Static read-only registry of all known Wave-2 per-model profiles. */

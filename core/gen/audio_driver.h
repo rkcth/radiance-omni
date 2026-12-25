@@ -109,7 +109,7 @@ public:
     int64_t seq_rows(int64_t prompt, int64_t frames) const;
     /* State slots a state_index row holds at most: the state, and the scratch a kernel serving
      * speculation asks for (RadKVGroupBatch::state_index_pitch), which a generator never runs. */
-    static constexpr int64_t kMaxStateWidth = 8;
+    static constexpr int64_t kMaxStateWidth = 12;
 
     /* Queue a request, refused at once with `why` when it can never run. */
     int  submit(std::unique_ptr<AudioRequest> r, std::string* why);

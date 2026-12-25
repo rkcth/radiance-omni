@@ -2741,7 +2741,9 @@ static int bw_gdp_shape_common(const RadParam* p, int n_p, int operand, bool upd
     const bool verify = update && mode && std::strcmp(mode, "verify") == 0;
     const bool anchor = verify && form && std::strcmp(form, "anchor") == 0;
     const int64_t history = verify ? M : 1;
-    const int64_t width   = anchor ? 6 : history;
+    const int64_t rec_len = 1 + n * (K + V + 1);
+    const int64_t rec_max = rec_len > 0 ? (V * K) / rec_len : 0;
+    const int64_t width   = anchor ? (rec_max > 0 && M > rec_max ? 9 : 6) : history;
     const int64_t slots   = ((history + 1) > width) ? (history + 1) : width;
     OpdList o;
     o.t(dt, { M, H, K });

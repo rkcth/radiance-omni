@@ -215,7 +215,7 @@ struct Gdp {
 
 /* Operands: q k v a b A_log dt_bias state state_idx cu [num_accepted] [has_init] o. The chunked
  * op has no num_accepted, so its has_init and o sit one earlier: `acc_at` < 0 says so. */
-int gdp_parse(const RadArgs* a, int acc_at, bool verify, Gdp* g) {
+int gdp_parse(const RadArgs* a, int acc_at, bool verify, bool anchor, Gdp* g) {
     const int n_opd = acc_at < 0 ? 12 : 13;
     if (!a || a->n_t < n_opd) return RAD_E_INVAL;
     const RadTensor* in_x = (acc_at >= 0 && a->n_t > 16) ? rad_arg_in(a, 16) : nullptr;
@@ -324,8 +324,8 @@ int gdp_parse(const RadArgs* a, int acc_at, bool verify, Gdp* g) {
     /* Every address before any write, so a malformed batch leaves no half-committed state. */
     for (int64_t s = 0; s < g->N; ++s) {
         const int64_t b0 = g->begin(s), e0 = g->end(s), na = g->na(s);
-        if (b0 < 0 || e0 < b0 || e0 > T || na < 1 || na > g->width ||
-            (verify && e0 - b0 > g->width))
+        if (b0 < 0 || e0 < b0 || e0 > T ||
+            (!anchor && (na < 1 || na > g->width || (verify && e0 - b0 > g->width))))
             return RAD_E_SHAPE;
         for (int64_t j = 0; j < g->width; ++j)
             if (g->slot(s, j) >= g->slots) return RAD_E_SHAPE;
@@ -401,14 +401,18 @@ void rec_put(const Gdp& g, int64_t slot, int64_t h, int64_t p, float x) {
 }
 
 void anchor_head(const Gdp& g, int64_t s, int64_t h) {
-    const int64_t K = g.K, V = g.V, n = g.n, R = rec_len(g);
+    const int64_t K = g.K, V = g.V, n = g.n, R = rec_len(g), rmax = rec_tmax(g);
     const int64_t b0 = g.begin(s), e0 = g.end(s);
-    const int64_t anc = g.slot(s, 0), fac = g.slot(s, 3);
-    if (anc < 0 || fac < 0 || (g.cw && g.cslot(s) < 0)) {
+    const int64_t slen = e0 - b0;
+    const bool warm = g.warm(s);
+    const int64_t na = g.na(s);
+    const int64_t anc = g.slot(s, 0), fac0 = g.slot(s, 3);
+    const bool need_fac1 = (slen > rmax) || (warm && na > rmax);
+    const int64_t fac1 = (g.width >= 7) ? g.slot(s, 6) : -1;
+    if (anc < 0 || fac0 < 0 || (need_fac1 && fac1 < 0) || (g.cw && g.cslot(s) < 0)) {
         zero_rows(g, h, b0, e0);
         return;
     }
-    const int64_t slen = e0 - b0;
     const int64_t cextra = g.cw ? slen * (K + n * K + n * V) : 0;
     float* S = ws_get((size_t)(V * K + 2 * K + V + cextra));
     float *qn = S + V * K, *kn = qn + K, *vv = kn + K;
@@ -416,21 +420,22 @@ void anchor_head(const Gdp& g, int64_t s, int64_t h) {
     float *kc = g.cw ? qc + slen * K : nullptr;
     float *vc = g.cw ? kc + slen * n * K : nullptr;
     if (g.cw) g.conv_head(s, h, b0, e0, qc, kc, vc);
-    const bool warm = g.warm(s);
     for (int64_t e = 0; e < V; ++e)
         for (int64_t d = 0; d < K; ++d)
             S[e * K + d] = warm ? ldt(g.state, g.soff(anc, h, e, d)) : 0.0f;
     /* Replay the previous step's accepted records. A cold slot starts from zero and replays nothing. */
     if (warm) {
-        for (int64_t i = 0; i < g.na(s); ++i) {
-            const int64_t base = i * R;
-            const float alpha = ref_exp(rec_get(g, fac, h, base));
+        for (int64_t i = 0; i < na; ++i) {
+            const int64_t fslot = (i < rmax) ? fac0 : fac1;
+            const int64_t loc = (i < rmax) ? i : (i - rmax);
+            const int64_t base = loc * R;
+            const float alpha = ref_exp(rec_get(g, fslot, h, base));
             for (int64_t k = 0; k < V * K; ++k) S[k] *= alpha;
             for (int64_t j = 0; j < n; ++j) {
                 const int64_t kb = base + 1 + j * (K + V + 1);
-                for (int64_t d = 0; d < K; ++d) kn[d] = rec_get(g, fac, h, kb + d);
-                for (int64_t e = 0; e < V; ++e) vv[e] = rec_get(g, fac, h, kb + K + e);
-                const float bt = rec_get(g, fac, h, kb + K + V);
+                for (int64_t d = 0; d < K; ++d) kn[d] = rec_get(g, fslot, h, kb + d);
+                for (int64_t e = 0; e < V; ++e) vv[e] = rec_get(g, fslot, h, kb + K + e);
+                const float bt = rec_get(g, fslot, h, kb + K + V);
                 for (int64_t e = 0; e < V; ++e) {
                     float* row = S + e * K;
                     float pred = 0;
@@ -447,10 +452,12 @@ void anchor_head(const Gdp& g, int64_t s, int64_t h) {
         for (int64_t d = 0; d < K; ++d) stt(g.state, g.soff(anc, h, e, d), S[e * K + d]);
     for (int64_t t = b0; t < e0; ++t) {
         const int64_t ti = t - b0;
-        const int64_t base = ti * R;
+        const int64_t fslot = (ti < rmax) ? fac0 : fac1;
+        const int64_t loc = (ti < rmax) ? ti : (ti - rmax);
+        const int64_t base = loc * R;
         const float decay = g.decay(t, h);
         const float alpha = ref_exp(decay);
-        rec_put(g, fac, h, base, decay);
+        rec_put(g, fslot, h, base, decay);
         for (int64_t i = 0; i < V * K; ++i) S[i] *= alpha;
         for (int64_t j = 0; j < n; ++j) {
             if (kc) {
@@ -462,9 +469,9 @@ void anchor_head(const Gdp& g, int64_t s, int64_t h) {
             }
             const float bt = g.beta(t, h, j);
             const int64_t kb = base + 1 + j * (K + V + 1);
-            for (int64_t d = 0; d < K; ++d) rec_put(g, fac, h, kb + d, kn[d]);
-            for (int64_t e = 0; e < V; ++e) rec_put(g, fac, h, kb + K + e, vv[e]);
-            rec_put(g, fac, h, kb + K + V, bt);
+            for (int64_t d = 0; d < K; ++d) rec_put(g, fslot, h, kb + d, kn[d]);
+            for (int64_t e = 0; e < V; ++e) rec_put(g, fslot, h, kb + K + e, vv[e]);
+            rec_put(g, fslot, h, kb + K + V, bt);
             for (int64_t e = 0; e < V; ++e) {
                 float* row = S + e * K;
                 float pred = 0;
@@ -496,14 +503,24 @@ int ref_gdp_update(const RadArgs* a, RadStream) {
     const bool anchor = verify && !std::strcmp(form, "anchor");
     if (verify && !anchor && std::strcmp(form, "per_candidate")) return RAD_E_INVAL;
     Gdp g;
-    const int rc = gdp_parse(a, 10, verify, &g);
+    const int rc = gdp_parse(a, 10, verify, anchor, &g);
     if (rc != RAD_OK) return rc;
-    /* The anchor needs the committed column and the factor column, and every window's records
-     * and replay must fit in one factor block. Checked before any write. */
+    /* The anchor needs the committed column and 1 or 2 factor columns (col 3, and col 6 when
+     * width >= 7); every window's records and replay must fit in factor_copies * rec_tmax. */
     if (anchor) {
-        if (g.width < 4 || rec_tmax(g) < 1) return RAD_E_SHAPE;
-        for (int64_t s = 0; s < g.N; ++s)
-            if (g.end(s) - g.begin(s) > rec_tmax(g) || g.na(s) > rec_tmax(g)) return RAD_E_SHAPE;
+        const int64_t rmax = rec_tmax(g);
+        const int64_t fcopies = g.width >= 7 ? 2 : 1;
+        const int64_t total_max = fcopies * rmax;
+        if (g.width < 4 || rmax < 1) return RAD_E_SHAPE;
+        for (int64_t s = 0; s < g.N; ++s) {
+            const int64_t slen = g.end(s) - g.begin(s);
+            const int64_t na = g.na(s);
+            if (slen > total_max || na < 0 || na > total_max) return RAD_E_SHAPE;
+            if (g.width >= 7 && (slen > rmax || (g.warm(s) && na > rmax))) {
+                const int64_t f1 = g.slot(s, 6);
+                if (f1 >= g.slots) return RAD_E_SHAPE;
+            }
+        }
     }
     const int64_t H = g.H, K = g.K, V = g.V, n = g.n;
 #pragma omp parallel for schedule(static)
@@ -578,7 +595,7 @@ int ref_gdp_update(const RadArgs* a, RadStream) {
 
 int ref_gdp_chunk(const RadArgs* a, RadStream) {
     Gdp g;
-    const int rc = gdp_parse(a, -1, false, &g);
+    const int rc = gdp_parse(a, -1, false, false, &g);
     if (rc != RAD_OK) return rc;
     const int64_t L = p_int(a, "chunk", 64);
     if (L < 1 || L > 1024) return RAD_E_SHAPE;

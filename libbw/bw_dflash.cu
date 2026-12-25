@@ -787,7 +787,12 @@ __global__ __launch_bounds__(32, 16) void bw_dflash_select_kernel(
     const int64_t hps = hp ? bw::laststride(hpv) : 1;
     const int64_t cs  = bw::laststride(cv);
     const int64_t us  = bw::laststride(uv);
-    const int64_t tb  = bw::rowoff(tv, m, steps), ts = bw::laststride(tv);
+    const int64_t tb  = (tv.rank == 2 && tv.shape[1] >= steps)
+                      ? (m * tv.stride[0])
+                      : bw::rowoff(tv, m, steps);
+    const int64_t ts  = (tv.rank == 2 && tv.shape[1] >= steps)
+                      ? tv.stride[1]
+                      : bw::laststride(tv);
 
     for (int64_t s = 0; s < steps; ++s) {
         const bool pid_ok = (pid >= 0 && pid < NV);
@@ -1122,6 +1127,7 @@ extern "C" int bw_rad_dflash_select(const RadArgs* a, RadStream s) {
     const int64_t M = rad_tensor_numel(tcand) / (steps * K);
     if (M <= 0 || rad_tensor_numel(tun) < M * steps * K || rad_tensor_numel(ttok) < M * steps)
         return RAD_E_SHAPE;
+    if (ttok->rank == 2 && (ttok->shape[0] < M || ttok->shape[1] < steps)) return RAD_E_SHAPE;
     if (thp && rad_tensor_numel(thp) < M * steps * R) return RAD_E_SHAPE;
     if (rad_tensor_numel(tanch) < (M - 1) * a_stride + 1) return RAD_E_SHAPE;
     if (rad_tensor_numel(tpred) < NV * R || rad_tensor_numel(tsucc) < NV * R) return RAD_E_SHAPE;
@@ -1159,9 +1165,15 @@ __global__ void bw_markov_tile_kernel(const void* logits, bw::TensorView lv,
 
     const int64_t first = tile * 64;
     const int64_t token = first + threadIdx.x;
+    const int64_t ob    = (ov.rank == 2 && ov.shape[1] >= steps)
+                        ? (m * ov.stride[0])
+                        : bw::rowoff(ov, m, steps);
+    const int64_t os    = (ov.rank == 2 && ov.shape[1] >= steps)
+                        ? ov.stride[1]
+                        : bw::laststride(ov);
     const int64_t pid   = (l == 0)
                         ? bw::ld_int(av.dtype, anchor, bw::offlin(av, m * astr))
-                        : bw::ld_int(ov.dtype, out, bw::rowoff(ov, m, steps) + (l - 1) * bw::laststride(ov));
+                        : bw::ld_int(ov.dtype, out, ob + (l - 1) * os);
     const bool pid_ok   = (pid >= 0 && pid < V);
     const int64_t pb    = pid_ok ? bw::rowoff(pv, pid, R) : 0;
     const int64_t ps    = bw::laststride(pv);
@@ -1252,7 +1264,13 @@ __global__ void bw_markov_reduce_kernel(const void* tscores, bw::TensorView tsv,
             if (oh && (!h || osc > b || (osc == b && otk < k))) { b = osc; k = otk; h = 1; }
         }
         if (lane == 0) {
-            bw::st_int(ov.dtype, out, bw::rowoff(ov, m, steps) + l * bw::laststride(ov), h ? k : 0);
+            const int64_t ob = (ov.rank == 2 && ov.shape[1] >= steps)
+                             ? (m * ov.stride[0])
+                             : bw::rowoff(ov, m, steps);
+            const int64_t os = (ov.rank == 2 && ov.shape[1] >= steps)
+                             ? ov.stride[1]
+                             : bw::laststride(ov);
+            bw::st_int(ov.dtype, out, ob + l * os, h ? k : 0);
         }
     }
 }

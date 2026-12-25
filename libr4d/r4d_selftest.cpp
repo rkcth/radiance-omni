@@ -38484,6 +38484,266 @@ static void device_phase(const Plugin& pl) {
         }
     }
 
+    /* --- gdp_update anchor with 2 factor copies (K=128, V=64, n=3 -> 14 rec/copy, len=16/28) --- */
+    if (sel("gdp_update_k128_bf16")) {
+        if (const RadKernelInfo* r = require_row(pl, "gdp_update_k128_bf16")) {
+            const int64_t H = 2, K = 128, V = 64, nh = 3, N = 1;
+            const int64_t n_slots = 3, idx_w = 9;
+            const double scale = 1.0 / std::sqrt((double)K);
+            auto fill_bf16 = [](size_t n, uint32_t seed, float amp) {
+                std::vector<uint16_t> out(n);
+                uint32_t s = seed;
+                for (size_t i = 0; i < n; ++i) {
+                    s = s * 1664525u + 1013904223u;
+                    const float v = amp * (((float)(s >> 8) / 16777216.0f) * 2.0f - 1.0f);
+                    out[i] = h_to_bf16(v);
+                }
+                return out;
+            };
+            const int64_t maxM = 28;
+            std::vector<float> halog = { -1.2f, -0.7f }, hdtb = { 0.1f, -0.2f };
+            std::vector<float> hst0((size_t)(n_slots * H * V * K), 0.0f);
+            std::vector<float> hst_ref0((size_t)(H * V * K), 0.0f);
+            std::vector<int32_t> hidx9 = { 0, 0, 0, 1, 1, 1, 2, 2, 2 };
+            std::vector<int32_t> hidx6 = { 0, 0, 0, 1, 1, 1 };
+            std::vector<int32_t> hidx1 = { 0 };
+
+            void *dq = dalloc((size_t)(maxM * H * K) * 2),
+                 *dk = dalloc((size_t)(maxM * H * nh * K) * 2),
+                 *dv = dalloc((size_t)(maxM * H * nh * V) * 2),
+                 *da = dalloc((size_t)(maxM * H) * 2),
+                 *db = dalloc((size_t)(maxM * H * nh) * 2),
+                 *dalog = dput(halog), *ddtb = dput(hdtb),
+                 *dst_anc = dput(hst0), *dst_ref = dput(hst_ref0), *dst_tmp = dput(hst_ref0),
+                 *didx9 = dput(hidx9), *didx6 = dput(hidx6), *didx1 = dput(hidx1),
+                 *dcu = dalloc(8), *dna = dalloc(4), *dinit = dalloc(4),
+                 *d_o = dalloc((size_t)(maxM * H * V) * 2),
+                 *d_oref = dalloc((size_t)(maxM * H * V) * 2);
+            if (!dq || !dk || !dv || !da || !db || !dalog || !ddtb || !dst_anc || !dst_ref ||
+                !dst_tmp || !didx9 || !didx6 || !didx1 || !dcu || !dna || !dinit || !d_o || !d_oref) {
+                ok("gdp_update_k128_bf16 16-row anchor alloc", false, "hipMalloc failed");
+            } else {
+                /* Width=6 at M=16 (> 14 records) must return RAD_E_SHAPE host-side. */
+                {
+                    const int64_t M = 16;
+                    std::vector<int32_t> hcu = { 0, (int32_t)M }, hna = { 1 }, hinit = { 0 };
+                    st_memcpy(dcu, hcu.data(), 8, hipMemcpyHostToDevice);
+                    st_memcpy(dna, hna.data(), 4, hipMemcpyHostToDevice);
+                    st_memcpy(dinit, hinit.data(), 4, hipMemcpyHostToDevice);
+                    std::vector<RadParam> ps6 = {
+                        PI("M", M), PI("heads", H), PI("head_k", K), PI("head_v", V),
+                        PI("householder", nh), PF("scale", scale), PF("l2_eps", 1e-6),
+                        PS("mode", "verify"), PS("state_form", "anchor"), PS("dtype", "bf16")
+                    };
+                    std::vector<RadTensor> ts6 = {
+                        T(dq, RAD_BF16, {M, H, K}), T(dk, RAD_BF16, {M, H, nh, K}),
+                        T(dv, RAD_BF16, {M, H, nh, V}), T(da, RAD_BF16, {M, H}),
+                        T(db, RAD_BF16, {M, H, nh}), T(dalog, RAD_F32, {H}),
+                        T(ddtb, RAD_F32, {H}), T(dst_anc, RAD_F32, {n_slots, H, V, K}),
+                        T(didx6, RAD_I32, {N, 6}), T(dcu, RAD_I32, {N + 1}),
+                        T(dna, RAD_I32, {N}), T(dinit, RAD_I32, {N}),
+                        T(d_o, RAD_BF16, {M, H, V})
+                    };
+                    RadArgs a6{}; a6.t = ts6.data(); a6.n_t = (int)ts6.size();
+                    a6.p = ps6.data(); a6.n_p = (int)ps6.size();
+                    ok("gdp_update_k128_bf16 anchor width=6 rejects M=16",
+                       r->launch(&a6, nullptr) == RAD_E_SHAPE);
+                }
+
+                /* True parity against non-anchor sequential prefill across 4 steps:
+                 * (M=16, na=0 cold -> commit 14), (M=16, na=14 boundary -> commit 15),
+                 * (M=16, na=15 straddle -> commit 16), (M=28, na=16 straddle + full 28). */
+                struct StepSpec { int64_t M; int32_t na; int32_t init; int64_t commit_next; uint32_t seed; const char* tag; };
+                const StepSpec specs[4] = {
+                    { 16,  0, 0, 14, 100, "M=16 cold" },
+                    { 16, 14, 1, 15, 200, "M=16 na=14" },
+                    { 16, 15, 1, 16, 300, "M=16 na=15" },
+                    { 28, 16, 1,  0, 400, "M=28 na=16" },
+                };
+                for (const auto& sp : specs) {
+                    const int64_t M = sp.M;
+                    auto hq = fill_bf16((size_t)(M * H * K), sp.seed + 1, 0.35f);
+                    auto hk = fill_bf16((size_t)(M * H * nh * K), sp.seed + 2, 0.35f);
+                    auto hv = fill_bf16((size_t)(M * H * nh * V), sp.seed + 3, 0.35f);
+                    auto ha = fill_bf16((size_t)(M * H), sp.seed + 4, 0.25f);
+                    auto hb = fill_bf16((size_t)(M * H * nh), sp.seed + 5, 0.25f);
+                    st_memcpy(dq, hq.data(), hq.size() * 2, hipMemcpyHostToDevice);
+                    st_memcpy(dk, hk.data(), hk.size() * 2, hipMemcpyHostToDevice);
+                    st_memcpy(dv, hv.data(), hv.size() * 2, hipMemcpyHostToDevice);
+                    st_memcpy(da, ha.data(), ha.size() * 2, hipMemcpyHostToDevice);
+                    st_memcpy(db, hb.data(), hb.size() * 2, hipMemcpyHostToDevice);
+
+                    std::vector<int32_t> hcu = { 0, (int32_t)M }, hna = { sp.na }, hinit = { sp.init };
+                    st_memcpy(dcu, hcu.data(), 8, hipMemcpyHostToDevice);
+                    st_memcpy(dna, hna.data(), 4, hipMemcpyHostToDevice);
+                    st_memcpy(dinit, hinit.data(), 4, hipMemcpyHostToDevice);
+
+                    std::vector<RadParam> ps_anc = {
+                        PI("M", M), PI("heads", H), PI("head_k", K), PI("head_v", V),
+                        PI("householder", nh), PF("scale", scale), PF("l2_eps", 1e-6),
+                        PS("mode", "verify"), PS("state_form", "anchor"), PS("dtype", "bf16")
+                    };
+                    std::vector<RadTensor> ts_anc = {
+                        T(dq, RAD_BF16, {M, H, K}), T(dk, RAD_BF16, {M, H, nh, K}),
+                        T(dv, RAD_BF16, {M, H, nh, V}), T(da, RAD_BF16, {M, H}),
+                        T(db, RAD_BF16, {M, H, nh}), T(dalog, RAD_F32, {H}),
+                        T(ddtb, RAD_F32, {H}), T(dst_anc, RAD_F32, {n_slots, H, V, K}),
+                        T(didx9, RAD_I32, {N, idx_w}), T(dcu, RAD_I32, {N + 1}),
+                        T(dna, RAD_I32, {N}), T(dinit, RAD_I32, {N}),
+                        T(d_o, RAD_BF16, {M, H, V})
+                    };
+                    run_case(r, ts_anc, ps_anc);
+
+                    /* Run non-anchor prefill reference on scratch copy of committed dst_ref. */
+                    st_memcpy(dst_tmp, dst_ref, (size_t)(H * V * K) * 4, hipMemcpyDeviceToDevice);
+                    std::vector<int32_t> hna1 = { 1 };
+                    st_memcpy(dna, hna1.data(), 4, hipMemcpyHostToDevice);
+                    std::vector<RadParam> ps_ref = {
+                        PI("M", M), PI("heads", H), PI("head_k", K), PI("head_v", V),
+                        PI("householder", nh), PF("scale", scale), PF("l2_eps", 1e-6),
+                        PS("mode", "prefill"), PS("state_form", "per_candidate"), PS("dtype", "bf16")
+                    };
+                    std::vector<RadTensor> ts_ref = {
+                        T(dq, RAD_BF16, {M, H, K}), T(dk, RAD_BF16, {M, H, nh, K}),
+                        T(dv, RAD_BF16, {M, H, nh, V}), T(da, RAD_BF16, {M, H}),
+                        T(db, RAD_BF16, {M, H, nh}), T(dalog, RAD_F32, {H}),
+                        T(ddtb, RAD_F32, {H}), T(dst_tmp, RAD_F32, {1, H, V, K}),
+                        T(didx1, RAD_I32, {N, 1}), T(dcu, RAD_I32, {N + 1}),
+                        T(dna, RAD_I32, {N}), T(dinit, RAD_I32, {N}),
+                        T(d_oref, RAD_BF16, {M, H, V})
+                    };
+                    run_case(r, ts_ref, ps_ref);
+
+                    std::vector<uint16_t> o_got((size_t)(M * H * V)), o_ref((size_t)(M * H * V));
+                    std::vector<float> s_got((size_t)(H * V * K)), s_ref((size_t)(H * V * K));
+                    st_memcpy(o_got.data(), d_o, o_got.size() * 2, hipMemcpyDeviceToHost);
+                    st_memcpy(o_ref.data(), d_oref, o_ref.size() * 2, hipMemcpyDeviceToHost);
+                    st_memcpy(s_got.data(), dst_anc, s_got.size() * 4, hipMemcpyDeviceToHost);
+                    st_memcpy(s_ref.data(), dst_ref, s_ref.size() * 4, hipMemcpyDeviceToHost);
+                    float max_o = 0.0f, max_s = 0.0f;
+                    for (size_t i = 0; i < o_got.size(); ++i)
+                        max_o = std::max(max_o, std::fabs(h_bf16(o_got[i]) - h_bf16(o_ref[i])));
+                    for (size_t i = 0; i < s_got.size(); ++i)
+                        max_s = std::max(max_s, std::fabs(s_got[i] - s_ref[i]));
+                    char label[128];
+                    std::snprintf(label, sizeof label,
+                                  "gdp_update_k128_bf16 anchor width=9 parity (%s, o=%.2e s=%.2e)",
+                                  sp.tag, (double)max_o, (double)max_s);
+                    ok(label, max_o <= 2e-3f && max_s <= 1e-4f);
+
+                    if (sp.commit_next > 0) {
+                        std::vector<int32_t> hcu_c = { 0, (int32_t)sp.commit_next };
+                        st_memcpy(dcu, hcu_c.data(), 8, hipMemcpyHostToDevice);
+                        std::vector<RadParam> ps_c = ps_ref;
+                        ps_c[0] = PI("M", sp.commit_next);
+                        std::vector<RadTensor> ts_c = {
+                            T(dq, RAD_BF16, {sp.commit_next, H, K}),
+                            T(dk, RAD_BF16, {sp.commit_next, H, nh, K}),
+                            T(dv, RAD_BF16, {sp.commit_next, H, nh, V}),
+                            T(da, RAD_BF16, {sp.commit_next, H}),
+                            T(db, RAD_BF16, {sp.commit_next, H, nh}),
+                            T(dalog, RAD_F32, {H}), T(ddtb, RAD_F32, {H}),
+                            T(dst_ref, RAD_F32, {1, H, V, K}), T(didx1, RAD_I32, {N, 1}),
+                            T(dcu, RAD_I32, {N + 1}), T(dna, RAD_I32, {N}),
+                            T(dinit, RAD_I32, {N}), T(d_oref, RAD_BF16, {sp.commit_next, H, V})
+                        };
+                        run_case(r, ts_c, ps_c);
+                    }
+                }
+
+                /* Fused-conv (FUSE_CONV, cslen=18) 16-row anchor parity at na=15 straddling fac0/fac1. */
+                {
+                    const int64_t M = 16, conv_dim = H * K + H * nh * K + H * nh * V, cslen = 18;
+                    auto hq = fill_bf16((size_t)(M * H * K), 501, 0.3f);
+                    auto hk = fill_bf16((size_t)(M * H * nh * K), 502, 0.3f);
+                    auto hv = fill_bf16((size_t)(M * H * nh * V), 503, 0.3f);
+                    auto ha = fill_bf16((size_t)(M * H), 504, 0.2f);
+                    auto hb = fill_bf16((size_t)(M * H * nh), 505, 0.2f);
+                    auto hcw = fill_bf16((size_t)(conv_dim * 4), 506, 0.25f);
+                    std::vector<uint16_t> hcs0((size_t)(conv_dim * cslen), 0);
+                    void *dcw = dput(hcw), *dcs_anc = dput(hcs0), *dcs_ref = dput(hcs0);
+                    if (dcw && dcs_anc && dcs_ref) {
+                        st_memcpy(dst_anc, hst0.data(), hst0.size() * 4, hipMemcpyHostToDevice);
+                        st_memcpy(dst_ref, hst_ref0.data(), hst_ref0.size() * 4, hipMemcpyHostToDevice);
+                        st_memcpy(dq, hq.data(), hq.size() * 2, hipMemcpyHostToDevice);
+                        st_memcpy(dk, hk.data(), hk.size() * 2, hipMemcpyHostToDevice);
+                        st_memcpy(dv, hv.data(), hv.size() * 2, hipMemcpyHostToDevice);
+                        st_memcpy(da, ha.data(), ha.size() * 2, hipMemcpyHostToDevice);
+                        st_memcpy(db, hb.data(), hb.size() * 2, hipMemcpyHostToDevice);
+                        std::vector<int32_t> hcu = { 0, (int32_t)M }, hna1 = { 1 }, hna15 = { 15 },
+                                             hinit0 = { 0 }, hinit1 = { 1 };
+                        st_memcpy(dcu, hcu.data(), 8, hipMemcpyHostToDevice);
+                        st_memcpy(dna, hna1.data(), 4, hipMemcpyHostToDevice);
+                        st_memcpy(dinit, hinit0.data(), 4, hipMemcpyHostToDevice);
+                        std::vector<RadParam> ps_fa = {
+                            PI("M", M), PI("heads", H), PI("head_k", K), PI("head_v", V),
+                            PI("householder", nh), PF("scale", scale), PF("l2_eps", 1e-6),
+                            PS("mode", "verify"), PS("state_form", "anchor"), PS("dtype", "bf16")
+                        };
+                        std::vector<RadTensor> ts_fa = {
+                            T(dq, RAD_BF16, {M, H, K}), T(dk, RAD_BF16, {M, H, nh, K}),
+                            T(dv, RAD_BF16, {M, H, nh, V}), T(da, RAD_BF16, {M, H}),
+                            T(db, RAD_BF16, {M, H, nh}), T(dalog, RAD_F32, {H}),
+                            T(ddtb, RAD_F32, {H}), T(dst_anc, RAD_F32, {n_slots, H, V, K}),
+                            T(didx9, RAD_I32, {N, idx_w}), T(dcu, RAD_I32, {N + 1}),
+                            T(dna, RAD_I32, {N}), T(dinit, RAD_I32, {N}),
+                            T(d_o, RAD_BF16, {M, H, V}), T(dcw, RAD_BF16, {conv_dim, 4}),
+                            T(dcs_anc, RAD_BF16, {1, conv_dim, cslen}), T(didx1, RAD_I32, {N})
+                        };
+                        /* Step 1 cold + Step 2 warm replay na=15 (conv read offset 14 <= 18-3=15). */
+                        run_case(r, ts_fa, ps_fa);
+                        st_memcpy(dna, hna15.data(), 4, hipMemcpyHostToDevice);
+                        st_memcpy(dinit, hinit1.data(), 4, hipMemcpyHostToDevice);
+                        run_case(r, ts_fa, ps_fa);
+
+                        /* Sequential reference: commit 15 tokens in prefill, then run 16 tokens. */
+                        std::vector<int32_t> hcu15 = { 0, 15 };
+                        st_memcpy(dcu, hcu15.data(), 8, hipMemcpyHostToDevice);
+                        st_memcpy(dna, hna1.data(), 4, hipMemcpyHostToDevice);
+                        st_memcpy(dinit, hinit0.data(), 4, hipMemcpyHostToDevice);
+                        std::vector<RadParam> ps_fr = ps_fa;
+                        ps_fr[0] = PI("M", 15);
+                        ps_fr[7] = PS("mode", "prefill");
+                        ps_fr[8] = PS("state_form", "per_candidate");
+                        std::vector<RadTensor> ts_fr = {
+                            T(dq, RAD_BF16, {15, H, K}), T(dk, RAD_BF16, {15, H, nh, K}),
+                            T(dv, RAD_BF16, {15, H, nh, V}), T(da, RAD_BF16, {15, H}),
+                            T(db, RAD_BF16, {15, H, nh}), T(dalog, RAD_F32, {H}),
+                            T(ddtb, RAD_F32, {H}), T(dst_ref, RAD_F32, {1, H, V, K}),
+                            T(didx1, RAD_I32, {N, 1}), T(dcu, RAD_I32, {N + 1}),
+                            T(dna, RAD_I32, {N}), T(dinit, RAD_I32, {N}),
+                            T(d_oref, RAD_BF16, {15, H, V}), T(dcw, RAD_BF16, {conv_dim, 4}),
+                            T(dcs_ref, RAD_BF16, {1, conv_dim, cslen}), T(didx1, RAD_I32, {N})
+                        };
+                        run_case(r, ts_fr, ps_fr);
+                        st_memcpy(dcu, hcu.data(), 8, hipMemcpyHostToDevice);
+                        st_memcpy(dinit, hinit1.data(), 4, hipMemcpyHostToDevice);
+                        ps_fr[0] = PI("M", M);
+                        ts_fr[0] = T(dq, RAD_BF16, {M, H, K});
+                        ts_fr[1] = T(dk, RAD_BF16, {M, H, nh, K});
+                        ts_fr[2] = T(dv, RAD_BF16, {M, H, nh, V});
+                        ts_fr[3] = T(da, RAD_BF16, {M, H});
+                        ts_fr[4] = T(db, RAD_BF16, {M, H, nh});
+                        ts_fr[12] = T(d_oref, RAD_BF16, {M, H, V});
+                        run_case(r, ts_fr, ps_fr);
+
+                        std::vector<uint16_t> o_got((size_t)(M * H * V)), o_ref((size_t)(M * H * V));
+                        st_memcpy(o_got.data(), d_o, o_got.size() * 2, hipMemcpyDeviceToHost);
+                        st_memcpy(o_ref.data(), d_oref, o_ref.size() * 2, hipMemcpyDeviceToHost);
+                        float max_o = 0.0f;
+                        for (size_t i = 0; i < o_got.size(); ++i)
+                            max_o = std::max(max_o, std::fabs(h_bf16(o_got[i]) - h_bf16(o_ref[i])));
+                        char label[128];
+                        std::snprintf(label, sizeof label,
+                                      "gdp_update_k128_bf16 anchor fused-conv M=16 na=15 parity (o=%.2e)",
+                                      (double)max_o);
+                        ok(label, max_o <= 2e-3f);
+                    }
+                }
+            }
+        }
+    }
+
     /* --- the full-vocabulary DSpark walk on vocabulary shards, against a host walk */
     if (sel("dspark_walk_step_f32")) {
         dspark_walk_case(pl);

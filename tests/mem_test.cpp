@@ -6632,6 +6632,74 @@ TEST(a_handed_out_state_slot_is_named_for_clearing_once_per_copy) {
     CHECK_EQ(wrong, 0ll);
 }
 
+TEST(gdp_anchor_uses_three_state_copies_at_n_spec_14_while_gdn_stays_two) {
+    /* Verify per-group anchor capacity isolation: GDP (14 records/copy, max 2 factor copies)
+     * stays at state_copies = 2 for n_spec <= 13 and upgrades to state_copies = 3 (width = 9)
+     * at n_spec >= 14, while GDN (max 1 factor copy) ALWAYS stays at state_copies = 2 (width = 6)
+     * so GDN tree compaction is untouched. */
+    enum : int32_t { G_GDP = 3 };
+    auto make_groups = []() {
+        std::vector<KVGroupInfo> g = hybrid_groups();
+        g[G_GDN].anchor_rec_per_slot = 16;
+        g[G_GDN].anchor_max_factor_copies = 1;
+        KVGroupInfo gdp;
+        gdp.name = "gdp";
+        gdp.decl.kind = RAD_KV_LINEAR;
+        gdp.decl.dtype = RAD_F32;
+        gdp.decl.n_head_kv = 2;
+        gdp.decl.state_dim[0] = 4;
+        gdp.decl.state_dim[1] = 8;
+        gdp.layers = { 6 };
+        gdp.anchor_rec_per_slot = 14;
+        gdp.anchor_max_factor_copies = 2;
+        g.push_back(gdp);
+        return g;
+    };
+
+    for (int n_spec : { 7, 13 }) {
+        Fixture f;
+        f.cfg.n_spec = n_spec;
+        REQUIRE_EQ(f.build_groups(make_groups()), RAD_OK);
+        CHECK_EQ(f.kv.plan(G_GDN)->state_copies, 2ll);
+        CHECK_EQ(f.kv.plan(G_GDP)->state_copies, 2ll);
+        CHECK_EQ(f.kv.state_index_width(G_GDN), 6ll);
+        CHECK_EQ(f.kv.state_index_width(G_GDP), 6ll);
+    }
+
+    for (int n_spec : { 14, 15, 20 }) {
+        Fixture f;
+        f.cfg.n_spec = n_spec;
+        REQUIRE_EQ(f.build_groups(make_groups()), RAD_OK);
+        const KVGroupPlan* gdn = f.kv.plan(G_GDN);
+        const KVGroupPlan* gdp = f.kv.plan(G_GDP);
+        REQUIRE(gdn && gdp);
+        CHECK_EQ(gdn->state_copies, 2ll);
+        CHECK_EQ(gdp->state_copies, 3ll);
+        CHECK_EQ(f.kv.state_index_width(G_GDN), 6ll);
+        CHECK_EQ(f.kv.state_index_width(G_GDP), 9ll);
+
+        CHECK_OK(f.kv.add_sequence(1));
+        CHECK_OK(f.kv.ensure(1, 16));
+        const int32_t s_gdp = f.kv.state_slot(1, G_GDP);
+        const int32_t span = (int32_t)gdp->n_seq_states();
+        int32_t row[12];
+        std::fill(row, row + 12, -9);
+        CHECK_EQ(f.kv.state_index_row(1, G_GDP, row, 12), 9);
+        for (int j = 0; j < 9; ++j)
+            CHECK_EQ(row[j], s_gdp + (j / 3) * span);
+        CHECK_EQ(row[9], -9);
+
+        /* All 3 copies of the handed-out GDP slot are queued for clearing; GDN queues 2. */
+        int gdn_clears = 0, gdp_clears = 0;
+        for (const StateClear& c : f.kv.state_clears()) {
+            if (c.group == G_GDN) ++gdn_clears;
+            if (c.group == G_GDP) ++gdp_clears;
+        }
+        CHECK_EQ(gdn_clears, 2);
+        CHECK_EQ(gdp_clears, 3);
+    }
+}
+
 /* ------------------------------------------------------------------ the model-based run
  *
  * The KV invariants hold over any interleaving of the manager's mutations: every block's refcount

@@ -2861,6 +2861,285 @@ TEST(v310_museglimmer_and_nemochonk_verified_profiles) {
         omni::resolve_auto_defaults(ctx, &c_cap, &rd_cap,
                                     map_env({ { "RADIANCE_CVEC_CAPTURE_FILE", "/tmp/cap.bin" } }));
         CHECK_EQ(c_cap.kv_cache_dtype, std::string("bf16"));
+
+        /* 5b. NemoChonk DFlash2 vs MTP-3 draft defaults:
+         *     - MTP-3 (has_dflash2 == false) keeps draft-coupling=off, draft-verify=token.
+         *     - Non-causal DFlash2 (dflash2_is_causal == false) keeps trained depth (15) while
+         *       auto-enabling lossless --draft-coupling on + --draft-verify block.
+         *     - Causal DFlash2 (dflash2_is_causal == true, tlwu) resolves num-speculative-tokens
+         *       to d=3 (block=4) + draft-coupling=on + draft-verify=block, while explicit
+         *       --num-speculative-tokens 7|15|0, --draft-verify token, and --no-omni-defaults
+         *       all behave cleanly. */
+        CHECK(!c_fp8.draft_coupling);
+        CHECK(!c_fp8.draft_verify_block);
+
+        auto df2_ctx = make_nemochonk_ctx("mistrallarge5");
+        df2_ctx.has_dflash2 = true;
+        df2_ctx.dflash2_is_causal = false;
+        df2_ctx.has_dflash_couple_ops = true;
+        df2_ctx.probe.draft_depth = 15;
+        df2_ctx.probe.draft_depth_fixed = 1;
+        df2_ctx.probe.tree_pays = 0;
+
+        Config c_df2;
+        REQUIRE_EQ(parse_cli({}, &c_df2), RAD_OK);
+        omni::ResolvedDefaults rd_df2;
+        omni::resolve_auto_defaults(df2_ctx, &c_df2, &rd_df2, empty_env);
+        CHECK_EQ(c_df2.n_spec, -1);  /* non-causal stays at trained probe.draft_depth (15) */
+        CHECK_EQ(rd_df2.effective_n_spec, 15);
+        CHECK(rd_df2.find("num-speculative-tokens") == nullptr);
+        CHECK(c_df2.draft_coupling);
+        CHECK(c_df2.draft_verify_block);
+        REQUIRE(rd_df2.find("draft-coupling") != nullptr);
+        CHECK_EQ(rd_df2.find("draft-coupling")->source, omni::DefaultSource::AutoModel);
+        REQUIRE(rd_df2.find("draft-verify") != nullptr);
+        CHECK_EQ(rd_df2.find("draft-verify")->value, std::string("block"));
+        CHECK_EQ(rd_df2.find("draft-verify")->source, omni::DefaultSource::AutoModel);
+
+        /* Opt-out via --draft-verify token keeps draft-coupling off and verify=token. */
+        Config c_df2_tok;
+        REQUIRE_EQ(parse_cli({ "--draft-verify", "token" }, &c_df2_tok), RAD_OK);
+        omni::ResolvedDefaults rd_df2_tok;
+        omni::resolve_auto_defaults(df2_ctx, &c_df2_tok, &rd_df2_tok, empty_env);
+        CHECK(!c_df2_tok.draft_verify_block);
+        CHECK(!c_df2_tok.draft_coupling);
+
+        /* 5c. Causal tlwu NemoChonk DFlash2 (mistrallarge5 & nemochonk_ktq):
+         *     Auto-default resolves to d=3 (block=4) + lossless draft-coupling=on +
+         *     draft-verify=block, transparent in startup banner and /server_info JSON. */
+        for (const char* arch : { "mistrallarge5", "nemochonk_ktq" }) {
+            auto cdf2 = make_nemochonk_ctx(arch);
+            cdf2.has_dflash2 = true;
+            cdf2.dflash2_is_causal = true;
+            cdf2.has_dflash_couple_ops = true;
+            cdf2.probe.draft_depth = 15;
+            cdf2.probe.draft_depth_fixed = 1;
+            cdf2.probe.tree_pays = 0;
+
+            Config c_c3;
+            REQUIRE_EQ(parse_cli({}, &c_c3), RAD_OK);
+            omni::ResolvedDefaults rd_c3;
+            omni::resolve_auto_defaults(cdf2, &c_c3, &rd_c3, empty_env);
+            CHECK_EQ(c_c3.n_spec, 3);
+            CHECK_EQ(rd_c3.effective_n_spec, 3);
+            CHECK(c_c3.draft_coupling);
+            CHECK(c_c3.draft_verify_block);
+            REQUIRE(rd_c3.find("num-speculative-tokens") != nullptr);
+            CHECK_EQ(rd_c3.find("num-speculative-tokens")->value, std::string("3"));
+            CHECK_EQ(rd_c3.find("num-speculative-tokens")->base_value, std::string("15"));
+            CHECK_EQ(rd_c3.find("num-speculative-tokens")->source, omni::DefaultSource::AutoModel);
+            CHECK_EQ(rd_c3.find("num-speculative-tokens")->opt_out_hint,
+                     std::string("--num-speculative-tokens 15"));
+            const std::string blk = rd_c3.format_startup_block();
+            CHECK(blk.find("DFlash2 d=3") != std::string::npos);
+            CHECK(blk.find("num-speculative-tokens=3 [auto-model]") != std::string::npos);
+            const json j = json::parse(rd_c3.to_json());
+            CHECK_EQ(j["settings"]["num-speculative-tokens"].value("value", ""), std::string("3"));
+            CHECK_EQ(j["settings"]["num-speculative-tokens"].value("base", ""), std::string("15"));
+            CHECK_EQ(j["settings"]["num-speculative-tokens"].value("source", ""), std::string("auto-model"));
+
+            /* Idempotency: re-resolving the same Config keeps d=3 [auto-model]. */
+            omni::ResolvedDefaults rd_c3_again;
+            omni::resolve_auto_defaults(cdf2, &c_c3, &rd_c3_again, empty_env);
+            CHECK_EQ(c_c3.n_spec, 3);
+            CHECK_EQ(rd_c3_again.effective_n_spec, 3);
+            REQUIRE(rd_c3_again.find("num-speculative-tokens") != nullptr);
+            CHECK_EQ(rd_c3_again.find("num-speculative-tokens")->source, omni::DefaultSource::AutoModel);
+        }
+
+        /* Explicit user overrides on causal tlwu NemoChonk DFlash2:
+         * --num-speculative-tokens 7 (2x32GB c=1 prose) and 15 (trained block, GDP state_copies=3)
+         * both remain 100% overridable while keeping lossless draft-coupling=on + block verify. */
+        auto cdf2 = make_nemochonk_ctx("mistrallarge5");
+        cdf2.has_dflash2 = true;
+        cdf2.dflash2_is_causal = true;
+        cdf2.has_dflash_couple_ops = true;
+        cdf2.probe.draft_depth = 15;
+        cdf2.probe.draft_depth_fixed = 1;
+        cdf2.probe.tree_pays = 0;
+
+        {
+            Config c7;
+            REQUIRE_EQ(parse_cli({ "--num-speculative-tokens", "7" }, &c7), RAD_OK);
+            omni::ResolvedDefaults rd7;
+            omni::resolve_auto_defaults(cdf2, &c7, &rd7, empty_env);
+            CHECK_EQ(c7.n_spec, 7);
+            CHECK_EQ(rd7.effective_n_spec, 7);
+            CHECK(c7.draft_coupling);
+            CHECK(c7.draft_verify_block);
+            REQUIRE(rd7.find("num-speculative-tokens") != nullptr);
+            CHECK_EQ(rd7.find("num-speculative-tokens")->value, std::string("7"));
+            CHECK_EQ(rd7.find("num-speculative-tokens")->source, omni::DefaultSource::UserOverride);
+        }
+        {
+            Config c15;
+            REQUIRE_EQ(parse_cli({ "--num-speculative-tokens", "15" }, &c15), RAD_OK);
+            omni::ResolvedDefaults rd15;
+            omni::resolve_auto_defaults(cdf2, &c15, &rd15, empty_env);
+            CHECK_EQ(c15.n_spec, 15);
+            CHECK_EQ(rd15.effective_n_spec, 15);
+            CHECK(c15.draft_coupling);
+            CHECK(c15.draft_verify_block);
+            REQUIRE(rd15.find("num-speculative-tokens") != nullptr);
+            CHECK_EQ(rd15.find("num-speculative-tokens")->value, std::string("15"));
+            CHECK_EQ(rd15.find("num-speculative-tokens")->source, omni::DefaultSource::OptOut);
+        }
+        {
+            /* Explicit --num-speculative-tokens 3 -> LegacyOptinIgnored. */
+            Config c3_exp;
+            REQUIRE_EQ(parse_cli({ "--num-speculative-tokens", "3" }, &c3_exp), RAD_OK);
+            omni::ResolvedDefaults rd3_exp;
+            omni::resolve_auto_defaults(cdf2, &c3_exp, &rd3_exp, empty_env);
+            CHECK_EQ(c3_exp.n_spec, 3);
+            CHECK_EQ(rd3_exp.effective_n_spec, 3);
+            REQUIRE(rd3_exp.find("num-speculative-tokens") != nullptr);
+            CHECK_EQ(rd3_exp.find("num-speculative-tokens")->source,
+                     omni::DefaultSource::LegacyOptinIgnored);
+        }
+        {
+            /* Explicit --num-speculative-tokens 0 disables speculation and block-verify. */
+            Config c0;
+            REQUIRE_EQ(parse_cli({ "--num-speculative-tokens", "0" }, &c0), RAD_OK);
+            omni::ResolvedDefaults rd0;
+            omni::resolve_auto_defaults(cdf2, &c0, &rd0, empty_env);
+            CHECK_EQ(c0.n_spec, 0);
+            CHECK_EQ(rd0.effective_n_spec, 0);
+            CHECK(!c0.draft_coupling);
+            CHECK(!c0.draft_verify_block);
+            REQUIRE(rd0.find("num-speculative-tokens") != nullptr);
+            CHECK_EQ(rd0.find("num-speculative-tokens")->source, omni::DefaultSource::OptOut);
+        }
+        {
+            /* --num-speculative-tokens auto resolves cleanly to causal d=3. */
+            Config cauto;
+            REQUIRE_EQ(parse_cli({ "--num-speculative-tokens", "auto" }, &cauto), RAD_OK);
+            omni::ResolvedDefaults rdauto;
+            omni::resolve_auto_defaults(cdf2, &cauto, &rdauto, empty_env);
+            CHECK_EQ(cauto.n_spec, 3);
+            CHECK_EQ(rdauto.effective_n_spec, 3);
+            REQUIRE(rdauto.find("num-speculative-tokens") != nullptr);
+            CHECK_EQ(rdauto.find("num-speculative-tokens")->source, omni::DefaultSource::AutoModel);
+        }
+        {
+            /* Opting out of block verify (--draft-verify token) still gets causal d=3! */
+            Config ctok;
+            REQUIRE_EQ(parse_cli({ "--draft-verify", "token" }, &ctok), RAD_OK);
+            omni::ResolvedDefaults rdtok;
+            omni::resolve_auto_defaults(cdf2, &ctok, &rdtok, empty_env);
+            CHECK_EQ(ctok.n_spec, 3);
+            CHECK_EQ(rdtok.effective_n_spec, 3);
+            CHECK(!ctok.draft_verify_block);
+            CHECK(!ctok.draft_coupling);
+        }
+        {
+            /* --no-omni-defaults reverts causal depth back to stock trained 15 + token verify. */
+            Config coff;
+            REQUIRE_EQ(parse_cli({ "--no-omni-defaults" }, &coff), RAD_OK);
+            omni::ResolvedDefaults rdoff;
+            omni::resolve_auto_defaults(cdf2, &coff, &rdoff, empty_env);
+            CHECK_EQ(coff.n_spec, -1);
+            CHECK_EQ(rdoff.effective_n_spec, 15);
+            CHECK(!coff.draft_coupling);
+            CHECK(!coff.draft_verify_block);
+            REQUIRE(rdoff.find("num-speculative-tokens") != nullptr);
+            CHECK_EQ(rdoff.find("num-speculative-tokens")->value, std::string("15"));
+            CHECK_EQ(rdoff.find("num-speculative-tokens")->source, omni::DefaultSource::OptOut);
+        }
+        {
+            /* --deterministic keeps stock trained depth (15) and token verify. */
+            Config cdet;
+            REQUIRE_EQ(parse_cli({ "--deterministic" }, &cdet), RAD_OK);
+            omni::ResolvedDefaults rddet;
+            omni::resolve_auto_defaults(cdf2, &cdet, &rddet, empty_env);
+            CHECK_EQ(cdet.n_spec, -1);
+            CHECK_EQ(rddet.effective_n_spec, 15);
+            CHECK(!cdet.draft_coupling);
+            CHECK(!cdet.draft_verify_block);
+        }
+        {
+            /* KLD / calib / cvec-capture force effective_n_spec=0 and disable block verify. */
+            Config ckld;
+            REQUIRE_EQ(parse_cli({ "--kld-record", "/tmp/ref", "--kld-corpus", "/tmp/c.jsonl" }, &ckld), RAD_OK);
+            omni::ResolvedDefaults rdkld;
+            omni::resolve_auto_defaults(cdf2, &ckld, &rdkld, empty_env);
+            CHECK_EQ(rdkld.effective_n_spec, 0);
+            REQUIRE(rdkld.find("num-speculative-tokens") != nullptr);
+            CHECK_EQ(rdkld.find("num-speculative-tokens")->value, std::string("0"));
+            CHECK(!ckld.draft_coupling);
+            CHECK(!ckld.draft_verify_block);
+
+            Config ccap;
+            REQUIRE_EQ(parse_cli({}, &ccap), RAD_OK);
+            omni::ResolvedDefaults rdcap;
+            omni::resolve_auto_defaults(cdf2, &ccap, &rdcap,
+                                        map_env({ { "RADIANCE_CVEC_CAPTURE_FILE", "/tmp/cap.bin" } }));
+            CHECK_EQ(rdcap.effective_n_spec, 0);
+            REQUIRE(rdcap.find("num-speculative-tokens") != nullptr);
+            CHECK_EQ(rdcap.find("num-speculative-tokens")->value, std::string("0"));
+            CHECK(!ccap.draft_coupling);
+            CHECK(!ccap.draft_verify_block);
+        }
+        {
+            /* --draft-coupling off and missing couple ops still get causal d=3 while keeping
+             * draft-coupling=off and draft-verify=token. */
+            Config ccoff;
+            REQUIRE_EQ(parse_cli({ "--draft-coupling", "off" }, &ccoff), RAD_OK);
+            omni::ResolvedDefaults rdcoff;
+            omni::resolve_auto_defaults(cdf2, &ccoff, &rdcoff, empty_env);
+            CHECK_EQ(ccoff.n_spec, 3);
+            CHECK_EQ(rdcoff.effective_n_spec, 3);
+            CHECK(!ccoff.draft_coupling);
+            CHECK(!ccoff.draft_verify_block);
+
+            auto nocouple = cdf2;
+            nocouple.has_dflash_couple_ops = false;
+            Config cnc;
+            REQUIRE_EQ(parse_cli({}, &cnc), RAD_OK);
+            omni::ResolvedDefaults rdnc;
+            omni::resolve_auto_defaults(nocouple, &cnc, &rdnc, empty_env);
+            CHECK_EQ(cnc.n_spec, 3);
+            CHECK_EQ(rdnc.effective_n_spec, 3);
+            CHECK(!cnc.draft_coupling);
+            CHECK(!cnc.draft_verify_block);
+        }
+        {
+            /* --grammar-jump-forward on keeps causal d=3 and does not enable incompatible
+             * block-verify; --draft-depth adaptive keeps trained ceiling (15). */
+            Config cgjf;
+            REQUIRE_EQ(parse_cli({ "--grammar-jump-forward", "on" }, &cgjf), RAD_OK);
+            omni::ResolvedDefaults rdgjf;
+            omni::resolve_auto_defaults(cdf2, &cgjf, &rdgjf, empty_env);
+            CHECK_EQ(cgjf.n_spec, 3);
+            CHECK_EQ(rdgjf.effective_n_spec, 3);
+            CHECK(!cgjf.draft_verify_block);
+
+            Config cadapt;
+            REQUIRE_EQ(parse_cli({ "--draft-depth", "adaptive" }, &cadapt), RAD_OK);
+            omni::ResolvedDefaults rdadapt;
+            omni::resolve_auto_defaults(cdf2, &cadapt, &rdadapt, empty_env);
+            CHECK_EQ(cadapt.n_spec, -1);
+            CHECK_EQ(rdadapt.effective_n_spec, 15);
+        }
+        {
+            /* MTP-3 NemoChonk (has_dflash2 == false, probe.draft_depth == 3, unfixed) stays
+             * 100% unchanged: no num-speculative-tokens mutation, no draft-coupling/block-verify. */
+            auto mtp_ctx = make_nemochonk_ctx("mistrallarge5");
+            mtp_ctx.has_dflash2 = false;
+            mtp_ctx.dflash2_is_causal = false;
+            mtp_ctx.probe.draft_depth = 3;
+            mtp_ctx.probe.draft_depth_fixed = 0;
+            Config cmtp;
+            REQUIRE_EQ(parse_cli({}, &cmtp), RAD_OK);
+            omni::ResolvedDefaults rdmtp;
+            omni::resolve_auto_defaults(mtp_ctx, &cmtp, &rdmtp, empty_env);
+            CHECK_EQ(cmtp.n_spec, -1);
+            CHECK_EQ(rdmtp.effective_n_spec, 3);
+            CHECK(!cmtp.draft_coupling);
+            CHECK(!cmtp.draft_verify_block);
+            CHECK(rdmtp.find("num-speculative-tokens") == nullptr);
+            CHECK(rdmtp.find("draft-coupling") == nullptr);
+            CHECK(rdmtp.find("draft-verify") == nullptr);
+        }
     }
 
     /* 6. Token-fallback safety: unknown arch_id MUST NEVER match VerifiedI8/VerifiedFp8/MuseBlockVerify! */

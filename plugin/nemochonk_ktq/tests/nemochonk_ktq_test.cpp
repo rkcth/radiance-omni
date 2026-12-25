@@ -1424,6 +1424,164 @@ void test_prefill_overlap_gating() {
     std::printf("  -> prefill overlap gating (default=0 zero concurrent; =1 dual-lane window + lint_step) OK\n");
 }
 
+void test_dflash2_tlwu_probe_and_declare() {
+    auto make_meta = []() {
+        RadModelMeta m{};
+        m.arch_id = "mistrallarge5";
+        m.name = "test-nemochonk-ktq-df2";
+        m.quant = "ktq";
+        m.n_layers = 9;
+        m.n_embd = 3072;
+        m.n_head = 16;
+        m.n_head_kv = 1;
+        m.head_dim = 256;
+        m.n_ff = 12288;
+        m.n_vocab = 262144;
+        m.n_ctx_train = 32768;
+        m.rms_eps = 1e-5f;
+        m.rope_theta = 10000.0f;
+        return m;
+    };
+    const std::vector<std::pair<std::string, std::string>> kvs = {
+        { "hybrid_layer_pattern", "M-M*EMEM-" },
+        { "layer_naming_convention", "megatron" },
+        { "tied_embeddings", "0" },
+        { "nope", "nope" },
+        { "ffn_type", "squared_relu" },
+        { "squared_relu_tanh_clamp_scale", "16" },
+        { "dsa.topk", "2048" },
+        { "dsa.n_heads", "4" },
+        { "dsa.head_dim", "128" },
+        { "dsa.rope_head_dim", "0" },
+        { "dsa.norm_eps", "9.9999999999999995e-07" },
+        { "dsa.sharing", "off off off full off off off off off" },
+        { "moe.num_experts", "512" },
+        { "moe.num_experts_per_tok", "10" },
+        { "moe.routed_scale", "3.16" },
+        { "moe.expert_hidden_dim", "4096" },
+        { "moe.num_shared_experts", "1" },
+        { "moe.expert_latent_dim", "768" },
+        { "moe.expert_latent_rms_norm", "1" },
+        { "moe.shortcut_moe_pos1", "1" },
+        { "moe.renorm_strategy", "NORMALIZED_SIGMOID" },
+        { "moe.use_load_balancing_bias", "1" },
+        { "moe.router_bias_space", "score" },
+        { "gdp.n_qk_heads", "24" },
+        { "gdp.n_v_heads", "24" },
+        { "gdp.qk_head_dim", "128" },
+        { "gdp.v_head_dim", "64" },
+        { "gdp.conv_kernel_size", "4" },
+        { "gdp.output_gate", "mamba2" },
+        { "gdp.decay.activation", "softplus" },
+        { "gdp.num_householder", "3" },
+        { "residual.wide_residual.num_residuals", "3" },
+        { "residual.wide_residual.wide_embedding", "0" },
+        { "residual.wide_residual.retention.max_forget", "0.1" },
+        { "draft.architectures", "DFlash2DraftModel" },
+        { "draft.num_hidden_layers", "5" },
+        { "draft.hidden_size", "3072" },
+        { "draft.intermediate_size", "6144" },
+        { "draft.num_attention_heads", "16" },
+        { "draft.num_key_value_heads", "2" },
+        { "draft.head_dim", "128" },
+        { "draft.sliding_window", "2048" },
+        { "draft.use_sliding_window", "1" },
+        { "draft.layer_types",
+          "sliding_attention,sliding_attention,sliding_attention,sliding_attention,sliding_attention" },
+        { "draft.is_causal", "1" },
+        { "draft.rms_norm_eps", "1e-6" },
+        { "draft.rope_theta", "10000.0" },
+        { "draft.dflash_config.block_size", "16" },
+        { "draft.dflash_config.mask_token_id", "999" },
+        { "draft.dflash_config.conv_kernel_size", "2" },
+        { "draft.dflash_config.conv_group_size", "16" },
+        { "draft.dflash_config.selector_rank", "256" },
+        { "draft.dflash_config.selector_top_k", "32" },
+        { "draft.dflash_config.tap_mode", "readout" },
+        { "draft.dflash_config.target_layer_ids", "3,5,9" },
+    };
+    std::vector<const char*> ks, vs;
+    for (const auto& p : kvs) { ks.push_back(p.first.c_str()); vs.push_back(p.second.c_str()); }
+    RadModelMeta meta = make_meta();
+    meta.kv_key = ks.data();
+    meta.kv_val = vs.data();
+    meta.n_kv = (int)kvs.size();
+
+    RadArchProbe p{};
+    assert(nemochonk_ktq::probe(&meta, &p) == RAD_OK);
+    assert(p.draft_depth == 15);
+    assert(p.draft_depth_fixed == 1);
+    assert(p.tree_pays == 0);
+
+    RadEncoding i8_lm{};
+    rad_enc_clear(&i8_lm);
+    rad_enc_copy_str(i8_lm.scheme, "affine");
+    rad_enc_add_plane(&i8_lm, "codes", RAD_I8, 1, 1);
+    rad_enc_add_plane(&i8_lm, "scale", RAD_BF16, 1, 128);
+
+    for (bool u2_mode : { true, false }) {
+        for (int max_spec : { 0, 3, 7, 15 }) {
+            for (bool repl : { false, true }) {
+                if (repl && max_spec == 0) continue;
+                if (repl) setenv("RADIANCE_DFLASH2_REPL_LAYERS", "1", 1);
+                else      unsetenv("RADIANCE_DFLASH2_REPL_LAYERS");
+                RadBuilder b{};
+                b.encs = {
+                    { "gdp_in.weight", mk_iq8r(128) },
+                    { "gdp_out.weight", mk_iq8r(128) },
+                    { "attn_qkv.weight", mk_iq8r(128) },
+                    { "attn_output.weight", mk_iq8r(128) },
+                    { "attn_idx_wq_b.weight", mk_iq8r(128) },
+                    { "ffn_up.weight", mk_iq8r(128) },
+                    { "ffn_down.weight", mk_iq8r(128) },
+                    { "ffn_latent_in.weight", mk_iq8r(128) },
+                    { "ffn_latent_out.weight", mk_iq8r(128) },
+                    { "ffn_up_shexp.weight", mk_iq8r(128) },
+                    { "ffn_down_shexp.weight", mk_iq8r(128) },
+                    { "ffn_up_exps.weight", mk_mxfp4() },
+                    { "ffn_down_exps.weight", mk_mxfp4() },
+                    { "dflash.fc.weight", mk_iq8r(128) },
+                    { "dflash.blk.", mk_iq8r(128) },
+                    { "output.weight", i8_lm },
+                };
+                if (u2_mode) b.encs.push_back({ "dflash.draft_head.weight", mk_u2_head() });
+                b.encs.push_back({ "", mk_bf16() });
+
+                RadBuildCtx ctx{};
+                ctx.rank = 0;
+                ctx.world_size = repl ? 2 : 1;
+                ctx.max_tok = 256;
+                ctx.max_seqs = 4;
+                ctx.max_ctx = 4096;
+                ctx.max_spec = max_spec;
+                ctx.kv_dtype = RAD_F8E4M3;
+                ctx.draft_coupling = max_spec > 0 ? 1 : 0;
+                ctx.scope = "";
+                assert(nemochonk_ktq::declare(&b, &meta, &ctx) == RAD_OK);
+                const auto& m = *nemochonk_ktq::models[0];
+                if (max_spec == 0) {
+                    assert(!m.have_df && !m.have_mtp);
+                } else {
+                    assert(m.have_df && !m.have_mtp);
+                    assert(m.df.cfg.block == max_spec + 1);
+                    assert(m.df.cfg.causal == 1);
+                    assert(m.df.cfg.window == 2048);
+                    assert(std::strcmp(m.df.g.kv_dtype, "bf16") == 0);
+                    assert(m.df.cfg.repl_layers == repl);
+                    assert(u2_mode ? (m.df.w_thead == 0 && m.df.w_lm == m.head)
+                                   : (m.df.w_thead == m.head && m.df.w_lm == 0));
+                    assert(m.layers[2].op_tap > 0 && m.layers[3].op_tap > 0 && m.op_tap_final > 0);
+                    assert(m.layers[2].op_tap < m.layers[3].op_tap);
+                    assert(m.layers[3].op_tap < m.op_tap_final);
+                    assert(m.op_tap_final < m.head_op);
+                }
+            }
+        }
+    }
+    unsetenv("RADIANCE_DFLASH2_REPL_LAYERS");
+    std::printf("  -> nemochonk_ktq tlwu DFlash2 probe, taps, Mode A/B, BF16 SWA KV, and repl_layers OK\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1439,6 +1597,7 @@ int main() {
     test_allg128_and_pack_ar3840();
     test_sdsa_tp2_row_shard();
     test_prefill_overlap_gating();
+    test_dflash2_tlwu_probe_and_declare();
     std::printf("nemochonk_ktq_test: ALL PASS\n");
     return 0;
 }

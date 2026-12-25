@@ -2251,16 +2251,104 @@ void resolve_qwen4_dflash2(const ModelDefaultProfile* profile,
             out->entries.push_back(std::move(e));
         }
 
-        /* Muse Glimmer 1.5 DFlash2: lossless --draft-coupling on + --draft-verify block
-         * (+15.0% overall / +17.5% code, 4.172 tok/step across N=1,324, 0 leaks).
-         * Strictly respects user --draft-coupling / --draft-verify / incompatible drafting flags,
-         * --no-omni-defaults, --deterministic/KLD/calib/capture, and couple_ops_ready. */
+        /* Muse Glimmer 1.5 & NemoChonk DFlash2: lossless --draft-coupling on + --draft-verify block,
+         * plus optional causal operating-point depth override (e.g. NemoChonk tlwu causal DFlash2
+         * d=3 / block=4: undefeated strict win across 2x32GB c=1/c=8, 1x32GB, 1x16GB).
+         * Strictly respects user --num-speculative-tokens / --draft-coupling / --draft-verify /
+         * incompatible drafting flags, --no-omni-defaults, --deterministic/KLD/calib/capture, and
+         * couple_ops_ready. */
         const bool profile_auto_muse =
             profile && (profile->draft_policy == ModelDraftPolicy::MuseBlockVerify) &&
             (ctx.probe.draft_depth > 0);
         if (profile_auto_muse) {
+            const std::string p_tag  = profile->profile_id + " DFlash2";
+            const std::string p_name = profile->display_name + " DFlash2";
+
+            /* 0. Optional causal DFlash2 default depth (e.g. NemoChonk tlwu is_causal=1 -> d=3).
+             *    Independent of couple_ops_ready and --draft-verify/--draft-coupling so opting
+             *    out of block-verify still gets the proven causal d=3 operating point, while
+             *    explicit --num-speculative-tokens 7|15|0 or --no-omni-defaults override cleanly. */
+            const bool profile_causal_depth =
+                (profile->dflash2_causal_default_depth > 0) &&
+                ctx.dflash2_is_causal &&
+                (ctx.probe.draft_depth > profile->dflash2_causal_default_depth);
+            if (profile_causal_depth) {
+                const int causal_target = profile->dflash2_causal_default_depth;
+                const std::string causal_target_s = std::to_string(causal_target);
+                const auto nspec_git = cfg->given.find("--num-speculative-tokens");
+                const bool nspec_was_omni_auto =
+                    (nspec_git != cfg->given.end() &&
+                     nspec_git->second.rfind("omni-auto", 0) == 0);
+                const bool mode_blocks_causal_depth =
+                    cfg->deterministic || forced_spec_zero ||
+                    cfg->spec_ngram > 0 ||
+                    cfg->draft_depth_adaptive ||
+                    cfg->draft_window != DraftWindow::Fixed ||
+                    ctx.probe.tree_pays != 0;
+                const bool causal_depth_policy_active =
+                    !master_disabled && !mode_blocks_causal_depth;
+                const bool causal_depth_auto_apply =
+                    causal_depth_policy_active && !user_nspec_explicit;
+
+                ResolvedDefault e;
+                e.key          = "num-speculative-tokens";
+                e.base_value   = base_nspec;
+                e.opt_out_hint = "--num-speculative-tokens " + base_nspec;
+                if (forced_spec_zero) {
+                    if (nspec_was_omni_auto) {
+                        cfg->n_spec = -1;
+                        cfg->given.erase("--num-speculative-tokens");
+                    }
+                    e.value             = "0";
+                    e.source            = DefaultSource::BaseDefault;
+                    e.reason            = "speculation disabled by execution mode (KLD/calib/capture/generator)";
+                    e.changed_from_base = (e.value != e.base_value);
+                } else if (user_nspec_explicit) {
+                    e.value = std::to_string(cfg->n_spec);
+                    if (cfg->n_spec == 0) {
+                        e.source = DefaultSource::OptOut;
+                        e.reason = "speculation explicitly disabled by user";
+                    } else if (causal_depth_policy_active && cfg->n_spec == causal_target) {
+                        e.source = DefaultSource::LegacyOptinIgnored;
+                        e.reason = "matches " + p_name + " causal default depth (d=" + causal_target_s + ")";
+                    } else if (causal_depth_policy_active && cfg->n_spec == base_depth) {
+                        e.source = DefaultSource::OptOut;
+                        e.reason = "explicitly opted out of " + p_name +
+                                   " causal default depth (--num-speculative-tokens " + base_nspec + ")";
+                    } else {
+                        e.source = DefaultSource::UserOverride;
+                        e.reason = "explicit user drafting depth";
+                    }
+                    e.changed_from_base = (e.value != e.base_value);
+                } else if (causal_depth_auto_apply) {
+                    cfg->n_spec = causal_target;
+                    cfg->given["--num-speculative-tokens"] = "omni-auto (" + p_tag + ")";
+                    e.value             = causal_target_s;
+                    e.source            = DefaultSource::AutoModel;
+                    e.reason            = p_name + " causal operating point (d=" + causal_target_s +
+                                          ", block=" + std::to_string(causal_target + 1) +
+                                          "; --num-speculative-tokens 7|15 overrides)";
+                    e.changed_from_base = (e.value != e.base_value);
+                } else {
+                    if (nspec_was_omni_auto) {
+                        cfg->n_spec = -1;
+                        cfg->given.erase("--num-speculative-tokens");
+                    }
+                    e.value             = cfg->n_spec < 0 ? base_nspec : std::to_string(cfg->n_spec);
+                    e.source            = (master_disabled && !mode_blocks_causal_depth)
+                                              ? DefaultSource::OptOut
+                                              : DefaultSource::BaseDefault;
+                    e.reason            = (e.source == DefaultSource::OptOut)
+                                              ? "reverted to drafter operating point via --no-omni-defaults"
+                                              : "drafter operating point (auto-depth inactive for current execution mode)";
+                    e.changed_from_base = false;
+                }
+                out->entries.push_back(std::move(e));
+            }
+
             const bool user_verify = has_user_flag(*cfg, "--draft-verify");
-            const int eff_muse_n_spec = user_nspec_explicit ? cfg->n_spec : ctx.probe.draft_depth;
+            const int eff_muse_n_spec =
+                (cfg->n_spec >= 0) ? cfg->n_spec : ctx.probe.draft_depth;
             const bool muse_depth_supported =
                 eff_muse_n_spec > 0 && eff_muse_n_spec <= (int)RAD_MTP_COUPLE_MAX_ROUNDS;
             const bool mode_blocks_block_verify =
@@ -2287,9 +2375,9 @@ void resolve_qwen4_dflash2(const ModelDefaultProfile* profile,
 
             if (muse_auto_apply) {
                 cfg->draft_coupling = true;
-                cfg->given["--draft-coupling"] = "omni-auto (museglimmer-1.5 DFlash2)";
+                cfg->given["--draft-coupling"] = "omni-auto (" + p_tag + ")";
                 cfg->draft_verify_block = true;
-                cfg->given["--draft-verify"] = "omni-auto (museglimmer-1.5 DFlash2)";
+                cfg->given["--draft-verify"] = "omni-auto (" + p_tag + ")";
             }
 
             /* 1. draft-coupling */
@@ -2312,13 +2400,13 @@ void resolve_qwen4_dflash2(const ModelDefaultProfile* profile,
                                               ? DefaultSource::LegacyOptinIgnored
                                               : DefaultSource::UserOverride;
                     e.reason            = (muse_policy_active && muse_user_matches_auto)
-                                              ? "matches Muse Glimmer 1.5 DFlash2 lossless coupled block-verify default"
+                                              ? ("matches " + p_name + " lossless coupled block-verify default")
                                               : "explicitly enabled by user";
                     e.changed_from_base = true;
                 } else if (muse_auto_apply) {
                     e.value             = "on";
                     e.source            = DefaultSource::AutoModel;
-                    e.reason            = "Muse Glimmer 1.5 DFlash2 lossless coupled block verify (+15.0% overall / +17.5% code, 4.172 tok/step)";
+                    e.reason            = p_name + " lossless coupled block verify";
                     e.changed_from_base = true;
                 } else if (cfg->draft_coupling) {
                     e.value             = "on";
@@ -2326,7 +2414,7 @@ void resolve_qwen4_dflash2(const ModelDefaultProfile* profile,
                                               ? DefaultSource::LegacyOptinIgnored
                                               : DefaultSource::UserOverride;
                     e.reason            = (muse_policy_active && muse_user_matches_auto)
-                                              ? "matches Muse Glimmer 1.5 DFlash2 lossless coupled block-verify default"
+                                              ? ("matches " + p_name + " lossless coupled block-verify default")
                                               : "implied by user --draft-verify / --draft-depth adaptive / --spec-online-estimator on";
                     e.changed_from_base = true;
                 } else if (master_disabled && !mode_blocks_block_verify && !muse_user_blocks) {
@@ -2362,7 +2450,7 @@ void resolve_qwen4_dflash2(const ModelDefaultProfile* profile,
                                               ? DefaultSource::LegacyOptinIgnored
                                               : DefaultSource::UserOverride;
                     e.reason            = (muse_policy_active && muse_user_matches_auto)
-                                              ? "matches Muse Glimmer 1.5 DFlash2 lossless block-verify default (+15.0% overall / +17.5% code)"
+                                              ? ("matches " + p_name + " lossless block-verify default")
                                               : "explicitly enabled by user";
                     e.changed_from_base = true;
                 } else if (user_verify && cfg->draft_verify_traversal) {
@@ -2375,13 +2463,13 @@ void resolve_qwen4_dflash2(const ModelDefaultProfile* profile,
                     e.source            = muse_policy_active ? DefaultSource::OptOut
                                                              : DefaultSource::LegacyOptinIgnored;
                     e.reason            = muse_policy_active
-                                              ? "explicitly opted out of Muse Glimmer 1.5 block verify (--draft-verify token)"
+                                              ? ("explicitly opted out of " + p_name + " block verify (--draft-verify token)")
                                               : "matches base token verify default";
                     e.changed_from_base = false;
                 } else if (muse_auto_apply) {
                     e.value             = "block";
                     e.source            = DefaultSource::AutoModel;
-                    e.reason            = "Muse Glimmer 1.5 DFlash2 lossless block verification (+15.0% overall / +17.5% code, 4.172 tok/step, 0 leaks)";
+                    e.reason            = p_name + " lossless block verification";
                     e.changed_from_base = true;
                 } else if (master_disabled && !mode_blocks_block_verify && !muse_user_blocks) {
                     e.value             = "token";

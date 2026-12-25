@@ -2113,11 +2113,14 @@ inline int drafter_geom(Geom& dg, const Geom& target, const RadModelMeta* meta, 
  * dg.kv_dtype. Under a rotated trunk (i4r / i6r) the drafter keeps the int8 cache: the rotated
  * rows are at the trunk's geometry only, and the drafter's few layers hold little of the pool. */
 inline int drafter_kv_group(RadBuilder* b, Names& nm, const RadBuildCtx* ctx, Geom& dg,
-                            int64_t window, int base_layer, rad_kvgroup* out) {
+                            int64_t window, int base_layer, rad_kvgroup* out,
+                            uint32_t kv_dtype_override = 0) {
     RadKVGroupDecl d{};
     d.kind      = window > 0 ? RAD_KV_WINDOW : RAD_KV_FULL;
-    d.dtype     = (ctx && rad_kvr_is_rot_kv((uint32_t)ctx->kv_dtype))
-                      ? (uint32_t)RAD_I8 : rad_kv_cache_dtype(ctx, RAD_BF16);
+    d.dtype     = kv_dtype_override
+                      ? kv_dtype_override
+                      : ((ctx && rad_kvr_is_rot_kv((uint32_t)ctx->kv_dtype))
+                             ? (uint32_t)RAD_I8 : rad_kv_cache_dtype(ctx, RAD_BF16));
     d.window    = window;
     d.n_head_kv = dg.n_head_kv;
     d.head_dim  = dg.head_dim;

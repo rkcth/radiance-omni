@@ -875,6 +875,16 @@ if(TARGET generator_lora_engine_test)
   add_dependencies(generator_lora_engine_test rad-convert libref libquant qwenimage21)
   set_tests_properties(generator_lora_engine_test PROPERTIES LABELS "e2e" TIMEOUT 90)
 endif()
+if(TARGET graft_dflash2_test)
+  target_compile_definitions(graft_dflash2_test PRIVATE
+    RAD_GRAFT_DFLASH2_BIN="$<TARGET_FILE:rad-graft-dflash2>" RAD_E2E_HOME="${RAD_PLUGIN_OUT}")
+  add_dependencies(graft_dflash2_test rad-graft-dflash2 libref libquant mistrallarge5)
+  if(TARGET spechub)
+    target_compile_definitions(graft_dflash2_test PRIVATE RAD_TEST_HAS_SPECHUB=1)
+    add_dependencies(graft_dflash2_test spechub)
+  endif()
+  set_tests_properties(graft_dflash2_test PROPERTIES LABELS "unit" TIMEOUT 90)
+endif()
 foreach(_e2e engine_e2e_test convert_test spark25_convert_test
              clef_decision_test laya_decision_test readout_decision_test modernbert_e2e_test)
   if(TEST ${_e2e})
@@ -936,9 +946,9 @@ if(TARGET declare_matrix_test)
     RAD_MATRIX_HOME="${RAD_PLUGIN_OUT}" RAD_MATRIX_RECIPES="${CMAKE_SOURCE_DIR}/data/recipes")
   target_link_libraries(declare_matrix_test PRIVATE ktq_import_headers)
   set_target_properties(declare_matrix_test PROPERTIES ENABLE_EXPORTS ON)
-  foreach(_dm_dep libref libquant libgeneric libr4d libr3d libhalo libbw bw_schema_probe ktqi qwen4exp_fp8 qwen35_fp8
-                  qwen35_bf16 qwen35_ktq qwen4_ktq nemochonk_ktq gemma4 gemma4_bf16 gemma4_ktq
-                  museglimmer museglimmer_ktq ernie55 mistrallarge5)
+  foreach(_dm_dep libref libquant libgeneric libr4d libr3d libhalo libbw bw_schema_probe ktqi
+                  qwen4exp_fp8 qwen35_fp8 qwen35_bf16 qwen35_ktq qwen4_ktq nemochonk_ktq
+                  gemma4 gemma4_bf16 gemma4_ktq museglimmer museglimmer_ktq ernie55 mistrallarge5)
     if(TARGET ${_dm_dep})
       add_dependencies(declare_matrix_test ${_dm_dep})
     endif()

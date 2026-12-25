@@ -15891,3 +15891,150 @@ TEST(gdn_recurrent_f16_sr_is_deterministic_and_slot_invariant) {
     };
     CHECK(run_tp(2, 0) == run_tp(1, 1));
 }
+
+/* GDP anchor two-factor-copy support: at NemoChonk geometry (K=128, V=64, n=3 -> 14 records per
+ * factor copy), width=6 must reject len=15/16 with RAD_E_SHAPE, while width=9 (fac0 at col 3,
+ * fac1 at col 6) must support up to 28 records and match sequential per-token prefill across
+ * multi-step replays straddling the 14-record boundary (na=15, na=16, na=0). */
+TEST(gdp_update_anchor_two_factor_copies_matches_sequential) {
+    const int64_t H = 2, K = 128, V = 64, nh = 3;
+    const double scale = 1.0 / std::sqrt((double)K);
+    auto fill_det = [](std::vector<float>& v, uint32_t seed, float amp) {
+        uint32_t s = seed;
+        for (float& x : v) {
+            s = s * 1664525u + 1013904223u;
+            x = amp * (((float)(s >> 8) / 16777216.0f) * 2.0f - 1.0f);
+        }
+    };
+
+    auto make_step = [&](int64_t len, uint32_t seed) {
+        struct StepData {
+            std::vector<float> q, k, v, a, b;
+        } d;
+        d.q.resize((size_t)(len * H * K));
+        d.k.resize((size_t)(len * H * nh * K));
+        d.v.resize((size_t)(len * H * nh * V));
+        d.a.resize((size_t)(len * H));
+        d.b.resize((size_t)(len * H * nh));
+        fill_det(d.q, seed + 1, 0.4f);
+        fill_det(d.k, seed + 2, 0.4f);
+        fill_det(d.v, seed + 3, 0.4f);
+        fill_det(d.a, seed + 4, 0.3f);
+        fill_det(d.b, seed + 5, 0.3f);
+        return d;
+    };
+
+    T alog(RAD_F32, {H}), dtb(RAD_F32, {H});
+    alog.f({ -1.2f, -0.7f });
+    dtb.f({ 0.1f, -0.2f });
+
+    /* Width=6 (1 factor copy -> max 14 records) must reject len=15 with RAD_E_SHAPE. */
+    {
+        const int64_t len = 15;
+        auto d = make_step(len, 100);
+        T q(RAD_BF16, {len, H, K}), k(RAD_BF16, {len, H, nh, K}), v(RAD_BF16, {len, H, nh, V});
+        T av(RAD_BF16, {len, H}), bv(RAD_BF16, {len, H, nh}), o(RAD_BF16, {len, H, V});
+        q.f(d.q); k.f(d.k); v.f(d.v); av.f(d.a); bv.f(d.b);
+        T st(RAD_F32, {2, H, V, K});
+        st.f(std::vector<float>((size_t)(2 * H * V * K), 0.0f));
+        T idx(RAD_I32, {1, 6}); idx.n({0, 0, 0, 1, 1, 1});
+        T cu(RAD_I32, {2}); cu.n({0, len});
+        T na(RAD_I32, {1}); na.n({1});
+        T init(RAD_I32, {1}); init.n({0});
+        A args;
+        args.t(q).t(k).t(v).t(av).t(bv).t(alog).t(dtb).t(st).t(idx).t(cu).t(na).t(init).t(o)
+            .i("M", len).i("heads", H).i("head_k", K).i("head_v", V).i("householder", nh)
+            .d("scale", scale).d("l2_eps", 1e-6).s("mode", "verify").s("state_form", "anchor")
+            .s("dtype", "bf16");
+        CHECK_EQ(run("gdp_update", args), RAD_E_SHAPE);
+    }
+
+    /* Width=9 (2 factor copies -> max 28 records): run 4 steps with len=16/16/16/28 and replays
+     * na=0 (cold), na=15 (straddles 14), na=16 (straddles 14), na=0 (zero-replay warm), checking
+     * every output row and committed anchor state against sequential prefill reference. */
+    T st_anc(RAD_F32, {3, H, V, K});
+    st_anc.f(std::vector<float>((size_t)(3 * H * V * K), 0.0f));
+    T st_ref(RAD_F32, {1, H, V, K});
+    st_ref.f(std::vector<float>((size_t)(H * V * K), 0.0f));
+
+    auto step1 = make_step(16, 200);
+    auto step2 = make_step(16, 300);
+    auto step3 = make_step(16, 400);
+    auto step4 = make_step(28, 500);
+
+    auto run_anchor = [&](const decltype(step1)& d, int64_t len, int64_t na_v, int64_t init_v) {
+        T q(RAD_BF16, {len, H, K}), k(RAD_BF16, {len, H, nh, K}), v(RAD_BF16, {len, H, nh, V});
+        T av(RAD_BF16, {len, H}), bv(RAD_BF16, {len, H, nh}), o(RAD_BF16, {len, H, V});
+        q.f(d.q); k.f(d.k); v.f(d.v); av.f(d.a); bv.f(d.b);
+        T idx(RAD_I32, {1, 9}); idx.n({0, 0, 0, 1, 1, 1, 2, 2, 2});
+        T cu(RAD_I32, {2}); cu.n({0, len});
+        T na(RAD_I32, {1}); na.n({na_v});
+        T init(RAD_I32, {1}); init.n({init_v});
+        A args;
+        args.t(q).t(k).t(v).t(av).t(bv).t(alog).t(dtb).t(st_anc).t(idx).t(cu).t(na).t(init).t(o)
+            .i("M", len).i("heads", H).i("head_k", K).i("head_v", V).i("householder", nh)
+            .d("scale", scale).d("l2_eps", 1e-6).s("mode", "verify").s("state_form", "anchor")
+            .s("dtype", "bf16");
+        CHECK_EQ(run("gdp_update", args), RAD_OK);
+        std::vector<float> out((size_t)(len * H * V));
+        for (size_t i = 0; i < out.size(); ++i) out[i] = o.at((int64_t)i);
+        return out;
+    };
+
+    auto run_seq = [&](const decltype(step1)& d, int64_t len, int64_t commit_n, int64_t init_v) {
+        /* Copy committed state before speculative tokens; run full window on a scratch copy for
+         * output, and advance st_ref by commit_n accepted tokens. */
+        T st_tmp(RAD_F32, {1, H, V, K});
+        std::memcpy(st_tmp.t.data, st_ref.t.data, (size_t)(H * V * K) * sizeof(float));
+        T q(RAD_BF16, {len, H, K}), k(RAD_BF16, {len, H, nh, K}), v(RAD_BF16, {len, H, nh, V});
+        T av(RAD_BF16, {len, H}), bv(RAD_BF16, {len, H, nh}), o(RAD_BF16, {len, H, V});
+        q.f(d.q); k.f(d.k); v.f(d.v); av.f(d.a); bv.f(d.b);
+        T idx(RAD_I32, {1, 1}); idx.n({0});
+        T cu(RAD_I32, {2}); cu.n({0, len});
+        T na(RAD_I32, {1}); na.n({1});
+        T init(RAD_I32, {1}); init.n({init_v});
+        A args;
+        args.t(q).t(k).t(v).t(av).t(bv).t(alog).t(dtb).t(st_tmp).t(idx).t(cu).t(na).t(init).t(o)
+            .i("M", len).i("heads", H).i("head_k", K).i("head_v", V).i("householder", nh)
+            .d("scale", scale).d("l2_eps", 1e-6).s("mode", "prefill").s("state_form", "per_candidate")
+            .s("dtype", "bf16");
+        CHECK_EQ(run("gdp_update", args), RAD_OK);
+        if (commit_n > 0) {
+            T q2(RAD_BF16, {commit_n, H, K}), k2(RAD_BF16, {commit_n, H, nh, K}),
+              v2(RAD_BF16, {commit_n, H, nh, V}), a2(RAD_BF16, {commit_n, H}),
+              b2(RAD_BF16, {commit_n, H, nh}), o2(RAD_BF16, {commit_n, H, V});
+            q2.f(std::vector<float>(d.q.begin(), d.q.begin() + commit_n * H * K));
+            k2.f(std::vector<float>(d.k.begin(), d.k.begin() + commit_n * H * nh * K));
+            v2.f(std::vector<float>(d.v.begin(), d.v.begin() + commit_n * H * nh * V));
+            a2.f(std::vector<float>(d.a.begin(), d.a.begin() + commit_n * H));
+            b2.f(std::vector<float>(d.b.begin(), d.b.begin() + commit_n * H * nh));
+            T cu2(RAD_I32, {2}); cu2.n({0, commit_n});
+            A a_c;
+            a_c.t(q2).t(k2).t(v2).t(a2).t(b2).t(alog).t(dtb).t(st_ref).t(idx).t(cu2).t(na)
+               .t(init).t(o2)
+               .i("M", commit_n).i("heads", H).i("head_k", K).i("head_v", V).i("householder", nh)
+               .d("scale", scale).d("l2_eps", 1e-6).s("mode", "prefill")
+               .s("state_form", "per_candidate").s("dtype", "bf16");
+            CHECK_EQ(run("gdp_update", a_c), RAD_OK);
+        }
+        std::vector<float> out((size_t)(len * H * V));
+        for (size_t i = 0; i < out.size(); ++i) out[i] = o.at((int64_t)i);
+        return out;
+    };
+
+    auto check_close = [](const std::vector<float>& got, const std::vector<float>& want) {
+        REQUIRE_EQ(got.size(), want.size());
+        float md = 0.0f;
+        for (size_t i = 0; i < got.size(); ++i) md = std::max(md, std::fabs(got[i] - want[i]));
+        CHECK(md <= 1e-4f);
+    };
+
+    /* Step 1: cold start, 16 rows written (0..13 -> fac0, 14..15 -> fac1), 15 accepted next. */
+    check_close(run_anchor(step1, 16, 0, 0), run_seq(step1, 16, 15, 0));
+    /* Step 2: warm replay na=15 (straddles fac0/fac1), 16 rows written, 16 accepted next. */
+    check_close(run_anchor(step2, 16, 15, 1), run_seq(step2, 16, 16, 1));
+    /* Step 3: warm replay na=16 (all 16 replayed across fac0/fac1), 16 rows written, 0 accepted. */
+    check_close(run_anchor(step3, 16, 16, 1), run_seq(step3, 16, 0, 1));
+    /* Step 4: warm replay na=0 (zero replay), full 28-row capacity (14 in fac0 + 14 in fac1). */
+    check_close(run_anchor(step4, 28, 0, 1), run_seq(step4, 28, 0, 1));
+}

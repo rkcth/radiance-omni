@@ -63,6 +63,7 @@
  * nulls are absent (core/format/checkpoint.cpp). */
 #include <arch/rad_linear.h>
 #include <arch/rad_block_hc.h>
+#include <arch/rad_block_dflash2.h>
 
 #include "rad_block_wide_resid.h"
 #include "rad_block_gdp.h"
@@ -363,6 +364,8 @@ struct Layer {
     HcProject      mix_proj{}, ffn_proj{};
     HcCastRoute    mix_cast_route{}, ffn_cast_route{};
     HcCastAdd      mix_cast_add{}, ffn_cast_add{};
+    int            tap_slot = -1;
+    rad_op         op_tap = 0;
 };
 
 struct Model {
@@ -388,24 +391,30 @@ struct Model {
     bool    immediate_writes = false;
     int64_t trunk_g8 = RAD_SCALE_GROUP;
     rad_buf embd = 0, S = 0, rd = 0, y = 0, final_hidden = 0, logit_input = 0, logits = 0;
-    rad_buf b_proj_on = 0, b_cast_on = 0;
+    rad_buf b_proj_on = 0, b_cast_on = 0, b_dfsrc = 0;
     mutable HcCaptureState cap_state{};
     ActQ    act{}, route{};
     rad_weight token = 0, head = 0;
-    rad_op  embed = 0, embed_ar = 0, gather = 0, head_op = 0;
+    rad_op  embed = 0, embed_ar = 0, gather = 0, head_op = 0, op_tap_final = 0;
     /* The vision tower and the scatter of its rows into the embedding (0 when not declared). */
     PixtralNative vision{};
     ImageRows     inject{};
     WideEnter        enter{};
     const WideWrite* tail_write = nullptr;
     WideReadout      readout{};
-    /* The draft head and its layer (index n_sub), declared only when the deployment speculates. */
-    bool         want_mtp = false, have_mtp = false;
-    Ml5Mtp       mtp{};
-    Sdsa         mtp_sdsa{};
-    Sdsa::Config mtp_sdsa_cfg{};
-    Sdsa::Caches mtp_caches{};   /* its own core group when its row differs from the trunk's */
-    NemoChonkMoe mtp_moe{};
+    /* The draft head: either the serial MTP layer (index n_sub) or a DFlash2 drafter (layers
+     * n_sub .. n_sub + L_D - 1), mutually exclusive and declared only when speculating. */
+    bool          want_mtp = false, have_mtp = false;
+    bool          want_df = false, have_df = false;
+    int           n_taps = 0, tap_final_slot = -1;
+    Dflash2       df{};
+    Dflash2::Wire dfw{};
+    rad_kvgroup   kv_draft = 0;
+    Ml5Mtp        mtp{};
+    Sdsa          mtp_sdsa{};
+    Sdsa::Config  mtp_sdsa_cfg{};
+    Sdsa::Caches  mtp_caches{};   /* its own core group when its row differs from the trunk's */
+    NemoChonkMoe  mtp_moe{};
 };
 static std::unique_ptr<Model> models[MAX_SLOTS];
 static thread_local std::unique_ptr<Model> probe_model;
@@ -482,6 +491,10 @@ static int buffers(RadBuilder* b, Model& m) {
                                           "rmsnorm_had_quant_i8g"));
     }
     m.final_hidden = decl_b(b, nm.f("final_hidden"), RAD_BF16, { T, E }, RAD_BUF_PERSIST);
+    if (m.want_df) {
+        m.b_dfsrc = bf("dflash_src", { T, (int64_t)m.n_taps * E });
+        if (!m.b_dfsrc) return RAD_E_INVAL;
+    }
     m.logit_input = bf("logit_input", { g.max_logit_rows, E });
     m.logits = decl_b(b, nm.f("logits"), RAD_F32, { g.max_logit_rows, g.n_vocab });
     RAD_ARCH_TRY(rad_declare_logits(b, m.logits));
@@ -641,14 +654,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         "ranks\n", world);
         return RAD_E_UNSUPPORTED;
     }
+    const bool has_df2 = dflash_kind(meta) == 2;
     if ((s.n_gdp && s.gdp.n_head_all % world) ||
-        ((s.n_moe || (s.n_mtp && rad_ctx_draft_head(ctx))) && s.moe.experts % world)) {
+        ((s.n_moe || (!has_df2 && s.n_mtp && rad_ctx_draft_head(ctx))) && s.moe.experts % world)) {
         fprintf(stderr, "radiance: mistrallarge5: %lld GDP heads or %lld routed experts do not "
                         "split over %d ranks\n", (long long)s.gdp.n_head_all,
                 (long long)s.moe.experts, world);
         return RAD_E_UNSUPPORTED;
     }
-    m.want_mtp = rad_ctx_draft_head(ctx) != 0;
+    m.want_df = rad_ctx_draft_head(ctx) != 0 && has_df2;
+    m.want_mtp = rad_ctx_draft_head(ctx) != 0 && !has_df2;
     if (m.want_mtp) {
         if (s.n_mtp == 0) {
             fprintf(stderr, "radiance: mistrallarge5: --num-speculative-tokens %d and the checkpoint "
@@ -684,6 +699,64 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     m.layers.resize(s.blocks.size());
     for (size_t k = 0; k < s.blocks.size(); ++k) m.layers[k].bl = s.blocks[k];
+    if (m.want_df) {
+        const char* tap_mode = rad_meta_gets(meta, "draft.dflash_config.tap_mode",
+                                             rad_meta_gets(meta, "draft.tap_mode", "readout"));
+        if (std::strcmp(tap_mode, "readout") != 0) {
+            fprintf(stderr, "radiance: mistrallarge5: DFlash2 tap_mode '%s' is not supported "
+                            "(only tap_mode='readout' is wired)\n", tap_mode);
+            return RAD_E_UNSUPPORTED;
+        }
+        const char* tids_s = rad_meta_gets(meta, "draft.dflash_config.target_layer_ids",
+                                           rad_meta_gets(meta, "draft.target_layer_ids", ""));
+        std::vector<int> tids;
+        bool parse_ok = true;
+        for_each_token(tids_s, [&](const char* tok, size_t n) {
+            std::string tmp(tok, n);
+            char* end = nullptr;
+            long long v = std::strtoll(tmp.c_str(), &end, 10);
+            if (!end || *end != '\0' || v < 0 || v > s.n_sub) { parse_ok = false; return false; }
+            tids.push_back((int)v);
+            return true;
+        });
+        if (!parse_ok || tids.empty() || tids.size() > 16) {
+            fprintf(stderr, "radiance: mistrallarge5: invalid DFlash2 target_layer_ids '%s'\n",
+                    tids_s);
+            return RAD_E_UNSUPPORTED;
+        }
+        m.n_taps = (int)tids.size();
+        m.tap_final_slot = -1;
+        for (int slot_i = 0; slot_i < m.n_taps; ++slot_i) {
+            const int tid = tids[(size_t)slot_i];
+            if (tid == (int)s.n_sub) {
+                if (m.tap_final_slot >= 0) {
+                    fprintf(stderr, "radiance: mistrallarge5: duplicate DFlash2 tap id %d\n", tid);
+                    return RAD_E_UNSUPPORTED;
+                }
+                m.tap_final_slot = slot_i;
+            } else {
+                bool found = false;
+                for (Layer& lay : m.layers) {
+                    if (lay.bl.mix == tid) {
+                        if (lay.tap_slot >= 0) {
+                            fprintf(stderr, "radiance: mistrallarge5: duplicate DFlash2 tap id %d\n",
+                                    tid);
+                            return RAD_E_UNSUPPORTED;
+                        }
+                        lay.tap_slot = slot_i;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    fprintf(stderr, "radiance: mistrallarge5: DFlash2 target_layer_id %d does not "
+                                    "name a mixer sublayer or final readout (%lld)\n",
+                            tid, (long long)s.n_sub);
+                    return RAD_E_UNSUPPORTED;
+                }
+            }
+        }
+    }
     RAD_ARCH_TRY(probe_trunk(b, m));
     /* A container converted before the head was declared (or with --max-spec 0) has none of its
      * tensors. Only a serve reads a container (rad-convert reads the checkpoint, which has them),
@@ -791,6 +864,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
         RAD_ARCH_TRY(lay.mix_junc.declare(b, g, s.wr, pending, &lay.mix_read, route_rd));
         pending = nullptr;
+        if (lay.tap_slot >= 0) {
+            lay.op_tap = cast_op(b, g.max_tok, g.n_embd, "bf16", "bf16", m.act.x, m.b_dfsrc);
+            if (!lay.op_tap) return RAD_E_INVAL;
+        }
 
         const char* pre = nm.ckpt("layers.%d.attention", i);
         if (bl.mixer == 'M') {
@@ -887,6 +964,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * (skeleton.md §3.6: the reference's torch.mm with out_dtype float32). */
     RAD_ARCH_TRY(m.readout.declare(b, nm, g, s.wr, nm.ckpt("wide_residual_readout.read_logit"),
                                    nm.ckpt("norm.weight"), m.S, m.rd, m.final_hidden));
+    if (m.tap_final_slot >= 0) {
+        m.op_tap_final = cast_op(b, g.max_tok, g.n_embd, "bf16", "bf16", m.final_hidden, m.b_dfsrc);
+        if (!m.op_tap_final) return RAD_E_INVAL;
+    }
     m.gather = rw(b,
                   RAD_OP(b, "gather_rows",
                          RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n", g.n_embd),
@@ -902,19 +983,73 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                    { m.logit_input }, { m.logits });
     if (!m.gather || !m.head_op) return RAD_E_INVAL;
     if (m.want_mtp) RAD_ARCH_TRY(declare_mtp(b, m, meta, ctx));
+    if (m.want_df) {
+        RAD_ARCH_TRY(map_copy(b, nm.f("dflash.draft_head.weight"), nm.ckpt("output.weight")));
+        RadEncoding dhe{};
+        const bool has_dedicated_q_head =
+            weight_enc(b, nm.f("dflash.draft_head.weight"), &dhe) && dhe.n_planes > 0 &&
+            (dhe.plane[0].dtype == RAD_U2 || dhe.plane[0].dtype == RAD_I8);
+        const char* th_env = std::getenv("RADIANCE_DFLASH_TARGET_HEAD");
+        const bool force_target_head = (th_env && th_env[0] == '1' && !th_env[1]);
+        const char* repl_env = std::getenv("RADIANCE_DFLASH2_REPL_LAYERS");
+        const bool repl_on = (repl_env && repl_env[0] == '1' && !repl_env[1]);
+        /* Offset DFlash2 layer groups past Pixtral (n_sub + kMtpLayers .. + vis_layers - 1) so
+         * vision blocks (RAD_ACCESS_PER_REQUEST) never merge with DFlash2 (RAD_ACCESS_PER_TOKEN)
+         * into shared MoveUnits under --vision-tower-placement ram. */
+        const int vis_layers = PixtralNative::present(meta)
+            ? (int)std::max<int64_t>(0, rad_meta_geti(meta, "vision_encoder.num_hidden_layers", 0))
+            : 0;
+
+        Dflash2MetaOpts o{};
+        o.tag               = "NemoChonk DFlash2";
+        o.log_prefix        = "radiance: mistrallarge5";
+        o.ck_head           = "output.weight";
+        o.base_layer        = (int)s.n_sub + kMtpLayers + vis_layers;
+        o.n_taps            = m.n_taps;
+        o.prefetch          = (int64_t)12 << 20;
+        o.src_buf           = m.b_dfsrc;
+        o.tok_embd          = m.token;
+        o.head_w            = m.head;
+        o.use_target_head   = force_target_head || !has_dedicated_q_head;
+        o.head_mapped       = true;
+        o.kv_dtype_override = RAD_BF16;
+        o.rerank_bf16       = true;
+        o.kv_repl_ok        = true;
+        o.repl_layers       = (world > 1 && repl_on);
+        o.check_embd        = true;
+        o.speculators       = true;
+        o.short_block       = true;
+        o.allow_couple      = true;
+        RAD_ARCH_TRY(declare_dflash2_from_meta(b, nm, meta, ctx, g, o,
+                                               &m.df, &m.dfw, &m.kv_draft));
+        if (m.df.cfg.window <= 0 || !m.df.g.kv_dtype || std::strcmp(m.df.g.kv_dtype, "bf16") != 0) {
+            fprintf(stderr, "radiance: mistrallarge5: DFlash2 requires a bounded sliding window "
+                            "(window=%lld) with bf16 draft KV (got %s)\n",
+                    (long long)m.df.cfg.window, m.df.g.kv_dtype ? m.df.g.kv_dtype : "");
+            return RAD_E_UNSUPPORTED;
+        }
+        m.have_df = true;
+    }
     rad_note(b,
              "NemoChonk-Nano (mistrallarge5): TP%d, %zu blocks over %lld sublayers: %d GDP, %d "
              "sparse attention, %d dense FFN, %d shortcut MoE; a %lld-stream wide residual; %s trunk; "
-             "MTP draft head %s; Pixtral tower %s",
+             "draft head %s; Pixtral tower %s",
              world, s.blocks.size(), (long long)s.n_sub, s.n_gdp, s.n_sdsa, s.n_dense, s.n_moe,
              (long long)s.wr.streams, g.w_bf16 ? "bf16" : "int8",
-             m.have_mtp ? "enabled" : "disabled", m.vision.on ? "on" : "off");
+             m.have_df ? (m.df.w_thead ? "dflash2(shared-head)" : "dflash2(u2+rerank)")
+                       : (m.have_mtp ? "mtp" : "disabled"),
+             m.vision.on ? "on" : "off");
     return RAD_OK;
 }
 
 /* One draft pass (RadBatch::draft_pass): a history pass (< 0) over every row of the trunk step,
  * its MoE and head at the proposal rows, or round r > 1 at one row a sequence. */
 static void draft_pass(RadCtx* c, Model& m, const RadBatch* batch) {
+    if (m.have_df) {
+        if (batch->draft_pass > 0) m.df.step(c, batch);
+        else                       m.df.context(c, batch);
+        return;
+    }
     if (!m.have_mtp || batch->draft_pass == 1) {
         rad_step_fail(c, "mistrallarge5: no MTP draft head is declared, or a draft round 1 pass "
                          "(the history pass carries round 1)");
@@ -972,6 +1107,9 @@ static void step(RadCtx* c, const RadBatch* batch) {
     for (const Layer& l : m.layers) {
         /* Both reads of a shortcut block see the block input (skeleton.md §3.5). */
         l.mix_junc.step(c, T);
+        if (l.op_tap)
+            RAD_ISSUE_N(c, l.op_tap, T, brows(m.act.x, T),
+                        bcol(m.b_dfsrc, (int64_t)l.tap_slot * E, E, T));
         if (l.bl.mixer == 'M') l.gdp.step(c, batch);
         else                   l.sdsa.step(c, batch);
         if (m.immediate_writes) {
@@ -1017,6 +1155,9 @@ static void step(RadCtx* c, const RadBatch* batch) {
     }
     if (m.tail_write) m.tail_write->step(c, T);
     m.readout.step(c, T);
+    if (m.op_tap_final)
+        RAD_ISSUE_N(c, m.op_tap_final, T, brows(m.final_hidden, T),
+                    bcol(m.b_dfsrc, (int64_t)m.tap_final_slot * E, E, T));
     if (batch->n_out > 0) {
         RAD_ISSUE_N(c, m.gather, batch->n_out, brows(m.final_hidden, T),
                     praw(batch->out_ids, RAD_I32, batch->n_out),
@@ -1035,8 +1176,14 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     out->shape_probe_ok = 1;
     out->kv_fp8_ok = 1;
     out->control_vector_ok = 1;
-    if (rad_meta_geti(meta, "mtp.n_layers", 0) == 1)
+    if (dflash_kind(meta) == 2) {
+        const long long bs = dflash_block(meta);
+        out->draft_depth = bs > 1 ? (int)(bs - 1) : 15;
+        out->draft_depth_fixed = 1;
+        out->tree_pays = 0;
+    } else if (rad_meta_geti(meta, "mtp.n_layers", 0) == 1) {
         out->draft_depth = rad_meta_geti(meta, "mtp.depth", 3);
+    }
     /* Chained launches (RadArchProbe::chain_pays): the IQ8R decode's narrow GEMM, its activation
      * quantisers and fused norms have chained forms in libr4d. On 2 R9700 TP2 the greedy decode
      * went 74.2 -> 80.4 tok/s with no drafter and 110.4 -> 116.1 with the MTP head (greedy text
