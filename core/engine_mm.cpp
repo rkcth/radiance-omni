@@ -38,8 +38,16 @@ void* Engine::PinnedBytes::reserve(int64_t want) {
     return p;
 }
 
+void Engine::PinnedBytes::reset() {
+    if (p) {
+        rad_dev_free(p, RAD_MEM_HOST_PINNED);
+        p = nullptr;
+        bytes = 0;
+    }
+}
+
 Engine::PinnedBytes::~PinnedBytes() {
-    if (p) rad_dev_free(p, RAD_MEM_HOST_PINNED);
+    reset();
 }
 
 int Engine::run_encodes() {

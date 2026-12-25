@@ -15277,6 +15277,11 @@ void test_v320_kv_rot_and_parity(const LoadedPlugin& bw, const LoadedPlugin& ref
         { "attn_tc512_q8_bf16",                8,  20, 512,  4, 1,  4, RAD_BF16, "bf16",  0, true  },
         { "attn_rot_splitk_ctx544_i6r",        1, 544, 128,  4, 1, 16, RAD_I6R,  "i6r",   0, true  },
         { "attn_rot_gqa16_splitk_ctx544_i6r",  1, 544, 128, 16, 1, 16, RAD_I6R,  "i6r",   0, true  },
+        { "attn_tc128_splitk_q16_ctx1056_i6r", 16, 1056, 128, 16, 2, 16, RAD_I6R, "i6r",  0, true  },
+        { "attn_tc128_splitk_q16_ctx1056_i4r", 16, 1056, 128, 16, 2, 16, RAD_I4R, "i4r",  0, false },
+        { "attn_tc128_splitk_q16_ctx1056_bf16",16, 1056, 128, 16, 2, 16, RAD_BF16,"bf16", 0, true  },
+        { "attn_tc128_splitk_q16_ctx1030_bf16",16, 1030, 128, 16, 2, 16, RAD_BF16,"bf16", 0, true  },
+        { "attn_tc256_splitk_q8_ctx1056_bf16",  8, 1056, 256,  8, 2,  4, RAD_BF16,"bf16", 0, true  },
         { "attn_rot_allzero_hd128_tc",         8,  16, 128,  2, 1, 16, RAD_I6R,  "i6r",   1, false },
         { "attn_rot_mixedzero_hd512_tc",       8,  16, 512,  2, 1,  4, RAD_I4R,  "i4r",   2, false },
 #ifdef RAD_OMNI_ONLY
@@ -15290,6 +15295,8 @@ void test_v320_kv_rot_and_parity(const LoadedPlugin& bw, const LoadedPlugin& ref
         { "attn_tc256_q8_i64r",                8,  32, 256,  4, 1,  4, RAD_I6_4R, "i6-4r", 0, false },
         { "attn_tc512_q8_i64r",                8,  24, 512,  4, 1,  4, RAD_I6_4R, "i6-4r", 0, true  },
         { "attn_rot_gqa16_splitk_ctx544_i64r", 1, 544, 128, 16, 1, 16, RAD_I6_4R, "i6-4r", 0, true  },
+        { "attn_tc128_splitk_q16_ctx1056_i64r",16, 1056, 128, 16, 2, 16, RAD_I6_4R, "i6-4r", 0, true },
+        { "attn_tc256_splitk_q8_ctx1056_i64r",  8, 1056, 256,  8, 2,  4, RAD_I6_4R, "i6-4r", 0, true },
         { "attn_rot_mixedzero_hd256_tc_i64r",  8,  16, 256,  2, 1,  4, RAD_I6_4R, "i6-4r", 2, false },
 #endif
     };
@@ -16464,6 +16471,7 @@ void test_v320_kv_streaming(const LoadedPlugin& bw, const LoadedPlugin& ref, cud
                            hko_ref(static_cast<size_t>(M * NK * HD), 0.0f),
                            hgo_ref(static_cast<size_t>(M * NH * HD), 0.0f);
         std::vector<uint16_t> hko_ref_bf16(static_cast<size_t>(M * NK * HD), 0);
+        std::vector<uint8_t>  hko_ref_q(static_cast<size_t>(M * NK * HD) * q_eb, 0);
         std::vector<uint8_t>  hqo_bw(static_cast<size_t>(M * NH * HD) * q_eb, 0),
                               hko_bw(static_cast<size_t>(M * NK * HD) * q_eb, 0),
                               hgo_bw(static_cast<size_t>(M * NH * HD) * q_eb, 0);
@@ -16517,6 +16525,7 @@ void test_v320_kv_streaming(const LoadedPlugin& bw, const LoadedPlugin& ref, cud
                     const float kf = round_q(tmp[d]);
                     hko_ref[kb + d] = kf;
                     hko_ref_bf16[kb + d] = rad_f32_to_bf16(kf);
+                    f32_to_q(fc.qdt, kf, hko_ref_q.data(), static_cast<size_t>(kb + d));
                 }
             }
         }
@@ -16528,14 +16537,40 @@ void test_v320_kv_streaming(const LoadedPlugin& bw, const LoadedPlugin& ref, cud
         std::vector<uint8_t> hhost_ref(host_bytes, 0x5A), hhost_bw(host_bytes + pad4, 0x5A);
         RadParam pkv[] = { P_I("M", M), P_I("head_dim", HD), P_I("n_head_kv", NK),
                            P_I("block_size", BS), P_S("kv_dtype", fc.kdt_s) };
-        RadTensor rtkv[] = { make_3d(hko_ref_bf16.data(), RAD_BF16, M, NK, HD),
-                             make_3d(hv_bf16.data(), RAD_BF16, M, NK, HD),
-                             make_1d(hsmap.data(), RAD_I32, M),
-                             make_4d(hkv_ref.data(), fc.kdt, SLOTS, NK, BS, row_el),
-                             make_1d(hres_ref.data(), RAD_I32, BLOCKS),
-                             make_2d(hhost_ref.data(), RAD_U8, BLOCKS, row_bytes) };
-        RadArgs rakv { rtkv, 6, pkv, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
-        bool ok = launch_ref_ok(ref, "kv_store_streamed", rakv);
+        bool ok = true;
+        if (fc.qdt == RAD_BF16) {
+            RadTensor rtkv[] = { make_3d(hko_ref_bf16.data(), RAD_BF16, M, NK, HD),
+                                 make_3d(hv_bf16.data(), RAD_BF16, M, NK, HD),
+                                 make_1d(hsmap.data(), RAD_I32, M),
+                                 make_4d(hkv_ref.data(), fc.kdt, SLOTS, NK, BS, row_el),
+                                 make_1d(hres_ref.data(), RAD_I32, BLOCKS),
+                                 make_2d(hhost_ref.data(), RAD_U8, BLOCKS, row_bytes) };
+            RadArgs rakv { rtkv, 6, pkv, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            ok = launch_ref_ok(ref, "kv_store_streamed", rakv);
+        } else {
+            /* libref's kv_store_streamed restricts k/v inputs to RAD_BF16, which would truncate
+             * f16/f32 inputs before i8 quantization and introduce +/-1 i8-quantum noise vs GPU.
+             * Use libref's native-precision kv_store directly into the host mirror and mirror
+             * resident rows into hkv_ref so f16/f32 are compared against an exact-dtype oracle. */
+            RadTensor rtkv[] = { make_3d(hko_ref_q.data(), fc.qdt, M, NK, HD),
+                                 make_3d(hv.data(), fc.qdt, M, NK, HD),
+                                 make_1d(hsmap.data(), RAD_I32, M),
+                                 make_4d(hhost_ref.data(), fc.kdt, BLOCKS, NK, BS, row_el) };
+            RadArgs rakv { rtkv, 4, pkv, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            ok = launch_ref_ok(ref, "kv_store", rakv);
+            for (int64_t r = 0; r < M; ++r) {
+                const int64_t sl = hsmap[r];
+                if (sl < 0) continue;
+                const int64_t blk = sl / BS, boff = sl % BS;
+                const int32_t rs = hres_ref[blk];
+                if (rs < 0) continue;
+                for (int64_t kh = 0; kh < NK; ++kh) {
+                    const size_t ho = static_cast<size_t>(blk * row_bytes + (kh * BS + boff) * row_el * elem_b);
+                    const size_t co = static_cast<size_t>(rs  * row_bytes + (kh * BS + boff) * row_el * elem_b);
+                    std::memcpy(hkv_ref.data() + co, hhost_ref.data() + ho, static_cast<size_t>(row_el * elem_b));
+                }
+            }
+        }
 
         DevBuf dqg(hqg.size()), dk(hk.size()), dcs(hcs.size() * 4), dpos(M * 4),
                dqw(HD * 4), dkw(HD * 4), dqo(hqo_bw.size()), dko(hko_bw.size()),

@@ -17,6 +17,7 @@
 #include "util/persist_fs.h"
 #include "util/simd.h"
 #include "device/device.h"
+#include "engine.h"
 #include "plugin/registry.h"
 #include "runtime/tierexec.h"
 #include "sched/mem_iface.h"
@@ -10443,4 +10444,83 @@ TEST(prefix_cache_staged_save_commit_and_raii_cleanup) {
     CHECK_EQ(lst.snapshots, 0ll);
     CHECK_EQ(lst.sessions, 1ll);
     CHECK(::access(path.c_str(), F_OK) != 0);
+}
+
+/* BUG-3 regression: rad_dev_resident_scratch_bytes_for() clamps CUDA 5% VRAM budget against
+ * min(phys_vram, cap_vram_bytes) so 16 GB emulation (--gpu-memory-mib 15360) on a 188-SM / 95 GiB
+ * RTX PRO 6000 reserves 768 MiB instead of 2.94 GiB, while preserving uncapped behavior when
+ * cap_vram_bytes == 0. */
+TEST(resident_scratch_bytes_respects_gpu_memory_cap) {
+    constexpr int64_t kMiB = 1ll << 20;
+    constexpr int64_t kGiB = 1ll << 30;
+
+    RadDeviceProps rtx6000{};
+    std::snprintf(rtx6000.arch, sizeof rtx6000.arch, "sm_120");
+    rtx6000.vram_bytes = 95LL * kGiB;
+    rtx6000.n_cu       = 188;
+
+    /* Uncapped: 188 * 16 MiB = 3008 MiB <= 5% of 95 GiB (4864 MiB). */
+    CHECK_EQ(rad_dev_resident_scratch_bytes(&rtx6000), 3008LL * kMiB);
+    CHECK_EQ(rad_dev_resident_scratch_bytes_for(&rtx6000, 0), 3008LL * kMiB);
+
+    /* --gpu-memory-mib 15360 (15 GiB): capped to 5% of 15 GiB = 768 MiB! */
+    CHECK_EQ(rad_dev_resident_scratch_bytes_for(&rtx6000, 15360LL * kMiB), 768LL * kMiB);
+
+    /* --gpu-memory-mib 18432 (18 GiB): capped to 5% of 18 GiB = 921.6 MiB! */
+    CHECK_EQ(rad_dev_resident_scratch_bytes_for(&rtx6000, 18432LL * kMiB), (18432LL * kMiB) / 20);
+
+    /* Very small cap (8 GiB -> 5% = 409.6 MiB < 512 MiB floor): clamps down to 512 MiB floor. */
+    CHECK_EQ(rad_dev_resident_scratch_bytes_for(&rtx6000, 8192LL * kMiB), 512LL * kMiB);
+
+    /* Uncapped physical card below 10 GiB (e.g. 46-SM 8 GiB): preserves exact legacy SM-scaled
+     * sizing (46 * 16 MiB = 736 MiB) when cap_vram_bytes == 0. */
+    RadDeviceProps card8{};
+    std::snprintf(card8.arch, sizeof card8.arch, "sm_89");
+    card8.vram_bytes = 8LL * kGiB;
+    card8.n_cu       = 46;
+    CHECK_EQ(rad_dev_resident_scratch_bytes(&card8), 736LL * kMiB);
+    CHECK_EQ(rad_dev_resident_scratch_bytes_for(&card8, 0), 736LL * kMiB);
+
+    /* Cap larger than physical VRAM is ignored (min(phys, cap) == phys). */
+    RadDeviceProps card16{};
+    std::snprintf(card16.arch, sizeof card16.arch, "sm_89");
+    card16.vram_bytes = 16LL * kGiB;
+    card16.n_cu       = 70; /* want = 1120 MiB > 5% of 16 GiB (819.2 MiB) */
+    CHECK_EQ(rad_dev_resident_scratch_bytes_for(&card16, 0), (16LL * kGiB) / 20);
+    CHECK_EQ(rad_dev_resident_scratch_bytes_for(&card16, 96LL * kGiB), (16LL * kGiB) / 20);
+
+    /* AMD RDNA4 (gfx1201, 32 CU): 32 * 5 MiB = 160 MiB, unaffected by CUDA cap. */
+    RadDeviceProps r9700{};
+    std::snprintf(r9700.arch, sizeof r9700.arch, "gfx1201");
+    r9700.vram_bytes = 32LL * kGiB;
+    r9700.n_cu       = 32;
+    CHECK_EQ(rad_dev_resident_scratch_bytes_for(&r9700, 15360LL * kMiB), 160LL * kMiB);
+
+    /* Host / unified memory: always 0. */
+    RadDeviceProps uni = rtx6000;
+    uni.unified = 1;
+    CHECK_EQ(rad_dev_resident_scratch_bytes_for(&uni, 15360LL * kMiB), 0ll);
+    CHECK_EQ(rad_dev_resident_scratch_bytes_for(nullptr, 15360LL * kMiB), 0ll);
+}
+
+/* BUG-5 regression: non-FFmpeg build auto-disabling --mm-max-patches to 0 ignores
+ * --vision-tower-placement ram with a warning instead of failing startup, while explicit
+ * --mm-max-patches 0 or decoder-capable builds with a text-only model still reject it. */
+TEST(vision_tower_ram_ignore_no_decoder_policy) {
+    /* Auto-disabled because !mm::decoder_available(), user did NOT pass --mm-max-patches: ignore. */
+    CHECK(vision_tower_ram_ignore_no_decoder(/*mm_max_patches=*/0,
+                                             /*mm_auto_disabled_no_decoder=*/true,
+                                             /*mm_user_explicit=*/false));
+    /* User explicitly passed --mm-max-patches 0: still RAD_E_INVAL. */
+    CHECK(!vision_tower_ram_ignore_no_decoder(/*mm_max_patches=*/0,
+                                              /*mm_auto_disabled_no_decoder=*/true,
+                                              /*mm_user_explicit=*/true));
+    /* Decoder WAS available (model simply has no vision tower): still RAD_E_INVAL. */
+    CHECK(!vision_tower_ram_ignore_no_decoder(/*mm_max_patches=*/0,
+                                              /*mm_auto_disabled_no_decoder=*/false,
+                                              /*mm_user_explicit=*/false));
+    /* Non-zero mm_max_patches: still RAD_E_INVAL if model declares no encoder tower. */
+    CHECK(!vision_tower_ram_ignore_no_decoder(/*mm_max_patches=*/1024,
+                                              /*mm_auto_disabled_no_decoder=*/true,
+                                              /*mm_user_explicit=*/false));
 }

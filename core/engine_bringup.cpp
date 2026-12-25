@@ -555,6 +555,12 @@ bool Engine::ngram_gather_to_host() {
     return true;
 }
 
+bool vision_tower_ram_ignore_no_decoder(int64_t mm_max_patches,
+                                        bool mm_auto_disabled_no_decoder,
+                                        bool mm_user_explicit) {
+    return mm_max_patches == 0 && mm_auto_disabled_no_decoder && !mm_user_explicit;
+}
+
 /* Resolve the lookup-table placements (--embedding-placement, --vision-tower-placement,
  * --ngram-placement) once for every rank before the card is split, into Config for the planner
  * and the load phase.
@@ -647,7 +653,22 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
     TablePlacement tw = cfg_.tower_placement;
     if (tw == TablePlacement::Ram) {
         if (tower_max == 0) {
+            const auto mm_git = cfg_.given.find("--mm-max-patches");
+            const bool mm_user_explicit =
+                mm_git != cfg_.given.end() && mm_git->second.rfind("omni-auto", 0) != 0;
             if (tower_is_omni_auto) {
+                tw = TablePlacement::Vram;
+                cfg_.tower_placement = TablePlacement::Vram;
+                cfg_.given.erase("--vision-tower-placement");
+#ifdef RAD_OMNI_ONLY
+                rad::omni::refresh_post_plan_defaults(cfg_, /*vision_fell_back_to_vram=*/true,
+                                                      /*final_max_ctx=*/0, &resolved_defaults_);
+#endif
+            } else if (vision_tower_ram_ignore_no_decoder(
+                           cfg_.mm_max_patches, mm_auto_disabled_no_decoder_, mm_user_explicit)) {
+                RAD_WARN("--vision-tower-placement ram ignored: this build has no media decoder "
+                         "(RAD_WITH_FFMPEG), so --mm-max-patches auto-resolved to 0 and no "
+                         "encoder tower was loaded");
                 tw = TablePlacement::Vram;
                 cfg_.tower_placement = TablePlacement::Vram;
                 cfg_.given.erase("--vision-tower-placement");
@@ -3314,7 +3335,10 @@ int Engine::declare() {
          * units a rank that the routed GEMMs then read from the pinned pool over the link instead
          * of from the card. An explicit --mm-max-patches still loads the tower. */
         const bool undecodable = cfg_.mm_max_patches > 0 && !mm::decoder_available();
-        if (undecodable) cfg_.mm_max_patches = 0;
+        if (undecodable) {
+            cfg_.mm_max_patches = 0;
+            mm_auto_disabled_no_decoder_ = true;
+        }
         /* Whole output rows a pass: the plugin's merge, when it states one. */
         RadArchProbe pb{};
         (void)rad_tools_probe(plugins_, meta_, &pb, cfg_.image_gen_max_pixels, cfg_.image_gen_max_refs);
@@ -4879,7 +4903,13 @@ int Engine::plan() {
             }
             RadDeviceProps props{};
             rad_dev_props(r->device, &props);
-            f.queue_scratch = rad_dev_resident_scratch_bytes(&props);
+            int64_t eff_vram_cap = 0;
+            if (cfg_.vram_claim > 0) eff_vram_cap = cfg_.vram_claim;
+            if (cfg_.gpu_memory_mib > 0) {
+                const int64_t gmem_bytes = cfg_.gpu_memory_mib * ((int64_t)1 << 20);
+                if (eff_vram_cap <= 0 || gmem_bytes < eff_vram_cap) eff_vram_cap = gmem_bytes;
+            }
+            f.queue_scratch = rad_dev_resident_scratch_bytes_for(&props, eff_vram_cap);
             f.capacity = props.vram_bytes;
             f.free     = props.vram_free;
             /* Unified memory: the pinned host pool is the same RAM as the card, so the
@@ -5999,7 +6029,9 @@ int Engine::start() {
     /* Overlap ~220 ms offline KB snapshot indexing with vocab/plugin/GPU weight loading for BOTH
      * explicit (`omni_5`, `omni_4_nolua`) and `--omni-tools auto` when the model profile defaults
      * to an active mode (e.g. Qwen4-35B-A3B -> `omni_5`). */
-    if (!cfg_.omni_no_kb && !omni_kb_load_fut_.valid()) {
+    if (!cfg_.omni_no_kb && !omni_kb_load_fut_.valid() &&
+        !cfg_.kld() && !cfg_.calib() && !cfg_.diagnose_mode() && !cfg_.autodiagnose_mode() &&
+        !cfg_.debug_graph) {
         std::string preload_mode = cfg_.omni_tools_mode;
         if (preload_mode == "auto") {
             if (const rad::omni::ModelDefaultProfile* prof = rad::omni::match_model_profile(

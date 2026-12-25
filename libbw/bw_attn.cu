@@ -1194,13 +1194,14 @@ __device__ __forceinline__ int bw_sv_swiz16(int d, int col) {
     return col ^ (((d >> 3) & 7) << 1);
 }
 
-template <int HD_PAD, int K_BITS, int V_BITS, bool BS16>
+template <int HD_PAD, int K_BITS, int V_BITS, bool BS16, bool SPLIT_KV = false>
 __global__ __launch_bounds__(128, 2) void bw_attn_paged_tc_kernel(
     const void* q, const void* kv,
     const int32_t* block_table, const void* seqused,
     const void* k_descale, const void* v_descale,
     const void* cu_seqlens, const void* tpar,
-    const void* sinks, void* out, void* lse_out, AttnPagedCfg cfg) {
+    const void* sinks, void* out, void* lse_out,
+    float* __restrict__ scratch, AttnPagedCfg cfg) {
     constexpr int ROT_BITS   = K_BITS;
     constexpr int BM         = bw_attn::kTcBlockM;   /* 64 */
     constexpr int BN         = bw_attn::kTcBlockN;   /* 32 */
@@ -1246,7 +1247,9 @@ __global__ __launch_bounds__(128, 2) void bw_attn_paged_tc_kernel(
     const int grp  = lane >> 2;      /* 0..7 */
     const int tg   = lane & 3;       /* 0..3 */
 
-    const int64_t blk = static_cast<int64_t>(blockIdx.x);
+    const int64_t raw_blk = static_cast<int64_t>(blockIdx.x);
+    const int64_t sp      = SPLIT_KV ? (raw_blk % cfg.n_splits) : 0;
+    const int64_t blk     = SPLIT_KV ? (raw_blk / cfg.n_splits) : raw_blk;
     int64_t kvh = 0;
     int64_t item_base = 0;
     int64_t item_limit = 0;
@@ -1385,8 +1388,19 @@ __global__ __launch_bounds__(128, 2) void bw_attn_paged_tc_kernel(
                     if (s_khi[m] > khi) khi = s_khi[m];
                 }
             }
-            s_tile_klo = (klo == INT64_MAX) ? 0 : klo;
-            s_tile_khi = (klo == INT64_MAX) ? 0 : khi;
+            int64_t t_klo = (klo == INT64_MAX) ? 0 : klo;
+            int64_t t_khi = (klo == INT64_MAX) ? 0 : khi;
+            if constexpr (SPLIT_KV) {
+                if (t_klo < t_khi) {
+                    const int64_t sp_loc   = static_cast<int64_t>(blockIdx.x) % cfg.n_splits;
+                    const int64_t n_ktiles = (t_khi - t_klo + BN - 1) / BN;
+                    const int64_t c_tiles  = (n_ktiles + cfg.n_splits - 1) / cfg.n_splits;
+                    t_klo = t_klo + sp_loc * c_tiles * BN;
+                    t_khi = (t_klo + c_tiles * BN < t_khi) ? (t_klo + c_tiles * BN) : t_khi;
+                }
+            }
+            s_tile_klo = t_klo;
+            s_tile_khi = t_khi;
             const float kd = (ROT_BITS == 0 && cfg.kv_dt != RAD_I8 && cfg.has_kdes)
                            ? bw_load_descale(k_descale, cfg.kdes_v, cfg.kdes_nel, cur_seq, cfg.kv_heads, kvh)
                            : 1.0f;
@@ -1740,7 +1754,54 @@ __global__ __launch_bounds__(128, 2) void bw_attn_paged_tc_kernel(
         }
     }
 
-    /* 4. Epilogue: optional sinks, LSE, v_descale, normalization, and optional rotated O WHT. */
+    /* 4. Epilogue: Split-KV partial scratch write OR full sinks/LSE/norm/WHT store. */
+    if constexpr (SPLIT_KV) {
+        auto store_split_row = [&](bool valid, int r_idx, float m_max, float l_sum, int half_idx) {
+            if (!valid) return;
+            const int64_t row      = s_row[r_idx];
+            const int64_t qh       = s_qh[r_idx];
+            const int64_t seq      = s_seq[r_idx];
+            const int64_t head_idx = row * cfg.q_heads + qh;
+            const int64_t stride_f = (ROT_BITS != 0) ? (HD_PAD + 2) : (cfg.head_dim + 2);
+            float* dst = scratch + (head_idx * cfg.n_splits + sp) * stride_f;
+            const float vd = (ROT_BITS == 0 && cfg.kv_dt != RAD_I8 && cfg.has_vdes)
+                           ? bw_load_descale(v_descale, cfg.vdes_v, cfg.vdes_nel, seq, cfg.kv_heads, kvh)
+                           : 1.0f;
+            if constexpr (ROT_BITS != 0) {
+                constexpr int VPL = HD_PAD / 32;
+#pragma unroll
+                for (int db = 0; db < D_BLKS; ++db) {
+                    const int d0 = db * 8 + tg * 2;
+                    const int d1 = d0 + 1;
+                    const float v0 = (half_idx == 0) ? o_acc[db][0] : o_acc[db][2];
+                    const float v1 = (half_idx == 0) ? o_acc[db][1] : o_acc[db][3];
+                    dst[(d0 & (VPL - 1)) * 32 + (d0 / VPL)] = v0;
+                    dst[(d1 & (VPL - 1)) * 32 + (d1 / VPL)] = v1;
+                }
+                if (tg == 0) {
+                    dst[HD_PAD]     = m_max;
+                    dst[HD_PAD + 1] = l_sum;
+                }
+            } else {
+#pragma unroll
+                for (int db = 0; db < D_BLKS; ++db) {
+                    const int d0 = db * 8 + tg * 2;
+                    const float v0 = ((half_idx == 0) ? o_acc[db][0] : o_acc[db][2]) * vd;
+                    const float v1 = ((half_idx == 0) ? o_acc[db][1] : o_acc[db][3]) * vd;
+                    if (d0 < cfg.head_dim)     dst[d0]     = v0;
+                    if (d0 + 1 < cfg.head_dim) dst[d0 + 1] = v1;
+                }
+                if (tg == 0) {
+                    dst[cfg.head_dim]     = m_max;
+                    dst[cfg.head_dim + 1] = l_sum;
+                }
+            }
+        };
+        store_split_row(valid0, r0, m_max0, l_sum0, 0);
+        store_split_row(valid1, r1, m_max1, l_sum1, 1);
+        return;
+    }
+
     auto prep_row = [&](bool valid, int r_idx, float& m_max, float& l_sum, int half_idx, bool& bad_out) {
         bad_out = false;
         if (!valid) return;
@@ -1864,13 +1925,14 @@ __global__ __launch_bounds__(128, 2) void bw_attn_paged_tc_kernel(
  *   - Warp-pair (2*qg, 2*qg+1) owns D-halves [0..127] and [128..255] -> 64 o_acc + 32 q_frag regs!
  *   - Sequential sK / sV_T / wht SMEM union <= 27 KiB static SMEM -> 0 B spills, 0 local-mem!
  */
-template <int K_BITS, int V_BITS, bool BS16>
+template <int K_BITS, int V_BITS, bool BS16, bool SPLIT_KV = false>
 __global__ __launch_bounds__(128, 2) void bw_attn_paged_tc256_kernel(
     const void* q, const void* kv,
     const int32_t* block_table, const void* seqused,
     const void* k_descale, const void* v_descale,
     const void* cu_seqlens, const void* tpar,
-    const void* sinks, void* out, void* lse_out, AttnPagedCfg cfg) {
+    const void* sinks, void* out, void* lse_out,
+    float* __restrict__ scratch, AttnPagedCfg cfg) {
     constexpr int ROT_BITS   = K_BITS;
     constexpr int BM         = bw_attn::kTc256BlockM; /* 32 */
     constexpr int BN         = bw_attn::kTc256BlockN; /* 32 */
@@ -1922,7 +1984,8 @@ __global__ __launch_bounds__(128, 2) void bw_attn_paged_tc256_kernel(
     const int grp    = lane >> 2;
     const int tg     = lane & 3;
 
-    const int64_t blk = static_cast<int64_t>(blockIdx.x);
+    const int64_t blk     = SPLIT_KV ? (static_cast<int64_t>(blockIdx.x) / cfg.n_splits)
+                                     : static_cast<int64_t>(blockIdx.x);
     int64_t kvh = 0, item_base = 0, item_limit = 0, row_base = 0;
     if (!cu_seqlens) {
         const int64_t items_per_seq = cfg.fixed_q_len * cfg.gqa;
@@ -2036,8 +2099,19 @@ __global__ __launch_bounds__(128, 2) void bw_attn_paged_tc256_kernel(
                     if (s_khi[m] > khi) khi = s_khi[m];
                 }
             }
-            s_tile_klo = (klo == INT64_MAX) ? 0 : klo;
-            s_tile_khi = (klo == INT64_MAX) ? 0 : khi;
+            int64_t t_klo = (klo == INT64_MAX) ? 0 : klo;
+            int64_t t_khi = (klo == INT64_MAX) ? 0 : khi;
+            if constexpr (SPLIT_KV) {
+                if (t_klo < t_khi) {
+                    const int64_t sp_loc   = static_cast<int64_t>(blockIdx.x) % cfg.n_splits;
+                    const int64_t n_ktiles = (t_khi - t_klo + BN - 1) / BN;
+                    const int64_t c_tiles  = (n_ktiles + cfg.n_splits - 1) / cfg.n_splits;
+                    t_klo = t_klo + sp_loc * c_tiles * BN;
+                    t_khi = (t_klo + c_tiles * BN < t_khi) ? (t_klo + c_tiles * BN) : t_khi;
+                }
+            }
+            s_tile_klo = t_klo;
+            s_tile_khi = t_khi;
             const float kd = (ROT_BITS == 0 && cfg.kv_dt != RAD_I8 && cfg.has_kdes)
                            ? bw_load_descale(k_descale, cfg.kdes_v, cfg.kdes_nel, cur_seq, cfg.kv_heads, kvh) : 1.0f;
             s_eff_scale = cfg.scale * kd;
@@ -2392,6 +2466,80 @@ __global__ __launch_bounds__(128, 2) void bw_attn_paged_tc256_kernel(
             }
             __syncthreads();
         }
+    }
+
+    if constexpr (SPLIT_KV) {
+        if constexpr (ROT_BITS != 0) {
+            constexpr int VPL = 8;
+            __syncthreads();
+#pragma unroll 1
+            for (int g = 0; g < 2; ++g) {
+                if (qg == g) {
+                    if (d_half == 0 && tg == 0) {
+                        smem.wht[grp][256]     = m_max0;
+                        smem.wht[grp][257]     = l_sum0;
+                        smem.wht[grp + 8][256] = m_max1;
+                        smem.wht[grp + 8][257] = l_sum1;
+                    }
+#pragma unroll
+                    for (int db = 0; db < D_BLKS_H; ++db) {
+                        const int d0 = d_base + db * 8 + tg * 2;
+                        smem.wht[grp][d0]         = o_acc[db][0];
+                        smem.wht[grp][d0 + 1]     = o_acc[db][1];
+                        smem.wht[grp + 8][d0]     = o_acc[db][2];
+                        smem.wht[grp + 8][d0 + 1] = o_acc[db][3];
+                    }
+                }
+                __syncthreads();
+                const int64_t sp_epi = static_cast<int64_t>(blockIdx.x) % cfg.n_splits;
+#pragma unroll 1
+                for (int pass = 0; pass < 4; ++pass) {
+                    const int r_loc = wid + 4 * pass;
+                    const int r_idx = g * 16 + r_loc;
+                    if (s_valid_q[r_idx]) {
+                        const int64_t head_idx = s_row[r_idx] * cfg.q_heads + s_qh[r_idx];
+                        float* dst = scratch + (head_idx * cfg.n_splits + sp_epi) * (256 + 2);
+#pragma unroll
+                        for (int j = 0; j < VPL; ++j)
+                            dst[j * 32 + lane] = smem.wht[r_loc][lane * VPL + j];
+                        if (lane == 0) {
+                            dst[256]     = smem.wht[r_loc][256];
+                            dst[256 + 1] = smem.wht[r_loc][257];
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+            return;
+        }
+        const int64_t sp_epi = static_cast<int64_t>(blockIdx.x) % cfg.n_splits;
+        auto store_split_row = [&](bool valid, int r_idx, float m_max, float l_sum, int half_idx) {
+            if (!valid) return;
+            const int64_t row      = s_row[r_idx];
+            const int64_t qh       = s_qh[r_idx];
+            const int64_t seq      = s_seq[r_idx];
+            const int64_t head_idx = row * cfg.q_heads + qh;
+            const int64_t stride_f = cfg.head_dim + 2;
+            float* dst = scratch + (head_idx * cfg.n_splits + sp_epi) * stride_f;
+            const float vd = (cfg.kv_dt != RAD_I8 && cfg.has_vdes)
+                           ? bw_load_descale(v_descale, cfg.vdes_v, cfg.vdes_nel, seq, cfg.kv_heads, kvh)
+                           : 1.0f;
+#pragma unroll
+            for (int db = 0; db < D_BLKS_H; ++db) {
+                const int d0 = d_base + db * 8 + tg * 2;
+                const float v0 = ((half_idx == 0) ? o_acc[db][0] : o_acc[db][2]) * vd;
+                const float v1 = ((half_idx == 0) ? o_acc[db][1] : o_acc[db][3]) * vd;
+                if (d0 < cfg.head_dim)     dst[d0]     = v0;
+                if (d0 + 1 < cfg.head_dim) dst[d0 + 1] = v1;
+            }
+            if (d_half == 0 && tg == 0) {
+                dst[cfg.head_dim]     = m_max;
+                dst[cfg.head_dim + 1] = l_sum;
+            }
+        };
+        store_split_row(valid0, r0, m_max0, l_sum0, 0);
+        store_split_row(valid1, r1, m_max1, l_sum1, 1);
+        return;
     }
 
     auto prep_row = [&](bool valid, int r_idx, float& m_max, float& l_sum, int half_idx, bool& bad_out) {
@@ -3095,7 +3243,7 @@ __global__ __launch_bounds__(128, 2) void bw_attn_paged_tc512_kernel(
 }
 
 template <int HD_PAD, int K_BITS, int V_BITS>
-int launch_attn_paged_tc(const RadTensor* q, const RadTensor* kv,
+int launch_attn_paged_tc(const RadArgs* a, const RadTensor* q, const RadTensor* kv,
                          const RadTensor* bt, const RadTensor* su,
                          const RadTensor* kd, const RadTensor* vd,
                          const RadTensor* cus, const RadTensor* tpar,
@@ -3117,9 +3265,12 @@ int launch_attn_paged_tc(const RadTensor* q, const RadTensor* kv,
         n_blocks = n_tiles * cfg.kv_heads;
     }
     if (n_blocks <= 0) return RAD_OK;
-    if (!bw::grid_fits_1d(n_blocks)) return RAD_E_SHAPE;
-    const unsigned grid = static_cast<unsigned>(n_blocks);
+    const bool split_kv = (HD_PAD <= 256) && (cfg.n_splits > 1) && (a && a->scratch);
+    const int64_t total_blocks = split_kv ? (n_blocks * cfg.n_splits) : n_blocks;
+    if (!bw::grid_fits_1d(total_blocks)) return RAD_E_SHAPE;
+    const unsigned grid = static_cast<unsigned>(total_blocks);
     void* lse_p = lse ? lse->data : nullptr;
+    float* sc_p = split_kv ? static_cast<float*>(a->scratch) : nullptr;
     if constexpr (HD_PAD == 512) {
         if (bs16) {
             bw_attn_paged_tc512_kernel<K_BITS, V_BITS, true><<<grid, 128, 0, cs>>>(
@@ -3135,33 +3286,75 @@ int launch_attn_paged_tc(const RadTensor* q, const RadTensor* kv,
                 sinks ? sinks->data : nullptr, out->data, lse_p, cfg);
         }
     } else if constexpr (HD_PAD == 256) {
-        if (bs16) {
-            bw_attn_paged_tc256_kernel<K_BITS, V_BITS, true><<<grid, 128, 0, cs>>>(
+        if (split_kv) {
+            if (bs16) {
+                bw_attn_paged_tc256_kernel<K_BITS, V_BITS, true, true><<<grid, 128, 0, cs>>>(
+                    q->data, kv->data, static_cast<const int32_t*>(bt->data), su->data,
+                    kd ? kd->data : nullptr, vd ? vd->data : nullptr,
+                    cus ? cus->data : nullptr, tpar ? tpar->data : nullptr,
+                    sinks ? sinks->data : nullptr, out->data, lse_p, sc_p, cfg);
+            } else {
+                bw_attn_paged_tc256_kernel<K_BITS, V_BITS, false, true><<<grid, 128, 0, cs>>>(
+                    q->data, kv->data, static_cast<const int32_t*>(bt->data), su->data,
+                    kd ? kd->data : nullptr, vd ? vd->data : nullptr,
+                    cus ? cus->data : nullptr, tpar ? tpar->data : nullptr,
+                    sinks ? sinks->data : nullptr, out->data, lse_p, sc_p, cfg);
+            }
+        } else if (bs16) {
+            bw_attn_paged_tc256_kernel<K_BITS, V_BITS, true, false><<<grid, 128, 0, cs>>>(
                 q->data, kv->data, static_cast<const int32_t*>(bt->data), su->data,
                 kd ? kd->data : nullptr, vd ? vd->data : nullptr,
                 cus ? cus->data : nullptr, tpar ? tpar->data : nullptr,
-                sinks ? sinks->data : nullptr, out->data, lse_p, cfg);
+                sinks ? sinks->data : nullptr, out->data, lse_p, nullptr, cfg);
         } else {
-            bw_attn_paged_tc256_kernel<K_BITS, V_BITS, false><<<grid, 128, 0, cs>>>(
+            bw_attn_paged_tc256_kernel<K_BITS, V_BITS, false, false><<<grid, 128, 0, cs>>>(
                 q->data, kv->data, static_cast<const int32_t*>(bt->data), su->data,
                 kd ? kd->data : nullptr, vd ? vd->data : nullptr,
                 cus ? cus->data : nullptr, tpar ? tpar->data : nullptr,
-                sinks ? sinks->data : nullptr, out->data, lse_p, cfg);
+                sinks ? sinks->data : nullptr, out->data, lse_p, nullptr, cfg);
         }
     } else {
-        if (bs16) {
-            bw_attn_paged_tc_kernel<HD_PAD, K_BITS, V_BITS, true><<<grid, 128, 0, cs>>>(
+        if (split_kv) {
+            if (bs16) {
+                bw_attn_paged_tc_kernel<HD_PAD, K_BITS, V_BITS, true, true><<<grid, 128, 0, cs>>>(
+                    q->data, kv->data, static_cast<const int32_t*>(bt->data), su->data,
+                    kd ? kd->data : nullptr, vd ? vd->data : nullptr,
+                    cus ? cus->data : nullptr, tpar ? tpar->data : nullptr,
+                    sinks ? sinks->data : nullptr, out->data, lse_p, sc_p, cfg);
+            } else {
+                bw_attn_paged_tc_kernel<HD_PAD, K_BITS, V_BITS, false, true><<<grid, 128, 0, cs>>>(
+                    q->data, kv->data, static_cast<const int32_t*>(bt->data), su->data,
+                    kd ? kd->data : nullptr, vd ? vd->data : nullptr,
+                    cus ? cus->data : nullptr, tpar ? tpar->data : nullptr,
+                    sinks ? sinks->data : nullptr, out->data, lse_p, sc_p, cfg);
+            }
+        } else if (bs16) {
+            bw_attn_paged_tc_kernel<HD_PAD, K_BITS, V_BITS, true, false><<<grid, 128, 0, cs>>>(
                 q->data, kv->data, static_cast<const int32_t*>(bt->data), su->data,
                 kd ? kd->data : nullptr, vd ? vd->data : nullptr,
                 cus ? cus->data : nullptr, tpar ? tpar->data : nullptr,
-                sinks ? sinks->data : nullptr, out->data, lse_p, cfg);
+                sinks ? sinks->data : nullptr, out->data, lse_p, nullptr, cfg);
         } else {
-            bw_attn_paged_tc_kernel<HD_PAD, K_BITS, V_BITS, false><<<grid, 128, 0, cs>>>(
+            bw_attn_paged_tc_kernel<HD_PAD, K_BITS, V_BITS, false, false><<<grid, 128, 0, cs>>>(
                 q->data, kv->data, static_cast<const int32_t*>(bt->data), su->data,
                 kd ? kd->data : nullptr, vd ? vd->data : nullptr,
                 cus ? cus->data : nullptr, tpar ? tpar->data : nullptr,
-                sinks ? sinks->data : nullptr, out->data, lse_p, cfg);
+                sinks ? sinks->data : nullptr, out->data, lse_p, nullptr, cfg);
         }
+    }
+    const int rc1 = bw::check_cuda(cudaGetLastError());
+    if (rc1 != RAD_OK || !split_kv) return rc1;
+    constexpr int kCombineThreads = 256;
+    const int64_t n_warps2  = cfg.rows * cfg.q_heads;
+    const int64_t grid2_i64 = (n_warps2 * 32 + kCombineThreads - 1) / kCombineThreads;
+    if (!bw::grid_fits_1d(grid2_i64)) return RAD_E_SHAPE;
+    const unsigned grid2 = static_cast<unsigned>(grid2_i64);
+    if constexpr (K_BITS != 0) {
+        bw_attn_paged_combine_rot_kernel<HD_PAD><<<grid2, kCombineThreads, 0, cs>>>(
+            sc_p, cus ? cus->data : nullptr, sinks ? sinks->data : nullptr, out->data, lse_p, cfg);
+    } else {
+        bw_attn_paged_combine_kernel<HD_PAD / 32><<<grid2, kCombineThreads, 0, cs>>>(
+            sc_p, cus ? cus->data : nullptr, sinks ? sinks->data : nullptr, out->data, lse_p, cfg);
     }
     return bw::check_cuda(cudaGetLastError());
 }
@@ -3489,8 +3682,11 @@ int bw_attn_paged_impl(const RadArgs* a, RadStream s, bool is_tree, bool has_sin
     const bool use_tc = bw_attn::use_tensor_core_path(q_len_eff, cfg.gqa, cfg.head_dim,
                                                       q->dtype, kv->dtype);
 
-    cfg.n_splits = bw_attn::choose_launch_splits(cfg.rows, cfg.q_heads, max_ctx, cfg.head_dim,
-                                                 avail_sc, use_tc);
+    cfg.n_splits = use_tc
+        ? bw_attn::choose_tc_splits(cfg.rows, cfg.n_seq, cfg.kv_heads, cfg.q_heads, cfg.gqa,
+                                    cfg.head_dim, max_ctx, avail_sc, cus != nullptr)
+        : bw_attn::choose_launch_splits(cfg.rows, cfg.q_heads, max_ctx, cfg.head_dim,
+                                        avail_sc, false, cfg.kv_heads);
 
     bw::drain_stale_error(has_lse ? "bw_attn_paged_lse"
                         : (is_ahead ? "bw_attn_paged_ahead"
@@ -3504,27 +3700,27 @@ int bw_attn_paged_impl(const RadArgs* a, RadStream s, bool is_tree, bool has_sin
          * so HD=32 (hd_bkt=64) can never enter the 64-wide rotated WHT/unpack path. */
         if (!is_rot || cfg.head_dim == hd_bkt) {
             if (k_bits == 6 && v_bits == 6) {
-                if (hd_bkt == 64)       return launch_attn_paged_tc<64, 6, 6>(q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
-                else if (hd_bkt == 128) return launch_attn_paged_tc<128, 6, 6>(q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
-                else if (hd_bkt == 256) return launch_attn_paged_tc<256, 6, 6>(q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
-                else if (hd_bkt == 512) return launch_attn_paged_tc<512, 6, 6>(q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
+                if (hd_bkt == 64)       return launch_attn_paged_tc<64, 6, 6>(a, q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
+                else if (hd_bkt == 128) return launch_attn_paged_tc<128, 6, 6>(a, q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
+                else if (hd_bkt == 256) return launch_attn_paged_tc<256, 6, 6>(a, q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
+                else if (hd_bkt == 512) return launch_attn_paged_tc<512, 6, 6>(a, q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
 #ifdef RAD_OMNI_ONLY
             } else if (k_bits == 6 && v_bits == 4) {
-                if (hd_bkt == 64)       return launch_attn_paged_tc<64, 6, 4>(q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
-                else if (hd_bkt == 128) return launch_attn_paged_tc<128, 6, 4>(q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
-                else if (hd_bkt == 256) return launch_attn_paged_tc<256, 6, 4>(q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
-                else if (hd_bkt == 512) return launch_attn_paged_tc<512, 6, 4>(q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
+                if (hd_bkt == 64)       return launch_attn_paged_tc<64, 6, 4>(a, q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
+                else if (hd_bkt == 128) return launch_attn_paged_tc<128, 6, 4>(a, q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
+                else if (hd_bkt == 256) return launch_attn_paged_tc<256, 6, 4>(a, q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
+                else if (hd_bkt == 512) return launch_attn_paged_tc<512, 6, 4>(a, q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
 #endif
             } else if (k_bits == 4 && v_bits == 4) {
-                if (hd_bkt == 64)       return launch_attn_paged_tc<64, 4, 4>(q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
-                else if (hd_bkt == 128) return launch_attn_paged_tc<128, 4, 4>(q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
-                else if (hd_bkt == 256) return launch_attn_paged_tc<256, 4, 4>(q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
-                else if (hd_bkt == 512) return launch_attn_paged_tc<512, 4, 4>(q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
+                if (hd_bkt == 64)       return launch_attn_paged_tc<64, 4, 4>(a, q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
+                else if (hd_bkt == 128) return launch_attn_paged_tc<128, 4, 4>(a, q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
+                else if (hd_bkt == 256) return launch_attn_paged_tc<256, 4, 4>(a, q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
+                else if (hd_bkt == 512) return launch_attn_paged_tc<512, 4, 4>(a, q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
             } else {
-                if (hd_bkt == 64)       return launch_attn_paged_tc<64, 0, 0>(q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
-                else if (hd_bkt == 128) return launch_attn_paged_tc<128, 0, 0>(q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
-                else if (hd_bkt == 256) return launch_attn_paged_tc<256, 0, 0>(q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
-                else if (hd_bkt == 512) return launch_attn_paged_tc<512, 0, 0>(q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
+                if (hd_bkt == 64)       return launch_attn_paged_tc<64, 0, 0>(a, q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
+                else if (hd_bkt == 128) return launch_attn_paged_tc<128, 0, 0>(a, q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
+                else if (hd_bkt == 256) return launch_attn_paged_tc<256, 0, 0>(a, q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
+                else if (hd_bkt == 512) return launch_attn_paged_tc<512, 0, 0>(a, q, kv, bt, su, kd, vd, cus, tpar, sinks, out, lse, cfg, cs);
             }
         }
     }

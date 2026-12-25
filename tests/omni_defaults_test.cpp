@@ -3412,9 +3412,9 @@ TEST(v310_vram_tiered_i6r_i4r_and_16gb_arena_guard) {
 
         /* Qwen4-35B-A3B (gqa=8 at TP=1/2, gqa=4 at TP=4, head_dim=256):
          *   - On certified RDNA4 (`kBackendR4d`) with ample VRAM: promotes to VerifiedI6_4r ("i6-4r").
-         *   - On certified RDNA4 with tight VRAM (<=18 GiB or 32 GB tp=1 <6 GiB headroom):
-         *     promotes to VerifiedI4rTight ("i4r").
-         *   - On uncertified Blackwell (`sm_120`, `kBackendBw`): stays safely on VerifiedI8 ("i8")
+         *   - On certified RDNA4/Blackwell/Ada (`r4d,bw,bw_ada`) with tight VRAM (<=18 GiB or
+         *     32 GB tp=1 <6 GiB headroom): promotes to VerifiedI4rTight ("i4r").
+         *   - On uncertified backend (`sm_90`, `kBackendNone`): stays safely on VerifiedI8 ("i8")
          *     even if ops report i6-4r/i6r/i4r support!
          *   - On non-256 head_dim: falls back cleanly to VerifiedI8 ("i8"). */
         for (int64_t gqa : { (int64_t)8, (int64_t)4 }) {
@@ -3434,9 +3434,9 @@ TEST(v310_vram_tiered_i6r_i4r_and_16gb_arena_guard) {
             CHECK_EQ(rd.model_profile.profile_id, std::string("qwen4-35b-a3b"));
             CHECK_EQ(c.kv_cache_dtype, std::string("i6-4r"));
             CHECK_EQ(rd.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI6_4r);
-            CHECK_EQ(rd.model_profile.verified_i64r_backends, std::string("r4d"));
-            CHECK_EQ(rd.model_profile.verified_i6r_backends, std::string("r4d"));
-            CHECK_EQ(rd.model_profile.verified_i4r_backends, std::string("r4d"));
+            CHECK_EQ(rd.model_profile.verified_i64r_backends, std::string("r4d,bw,bw_ada"));
+            CHECK_EQ(rd.model_profile.verified_i6r_backends, std::string("r4d,bw,bw_ada"));
+            CHECK_EQ(rd.model_profile.verified_i4r_backends, std::string("r4d,bw,bw_ada"));
             CHECK(rd.model_profile.kv_fallback_reason.empty());
 
             /* Tight VRAM (32 GB tp=1 with <6 GiB headroom) -> VerifiedI4rTight ("i4r") on RDNA4. */
@@ -3455,20 +3455,46 @@ TEST(v310_vram_tiered_i6r_i4r_and_16gb_arena_guard) {
             CHECK_EQ(c_t.kv_cache_dtype, std::string("i4r"));
             CHECK_EQ(rd_t.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI4rTight);
 
-            /* Uncertified Blackwell (`sm_120`, `kBackendBw`) -> falls back to VerifiedI8 ("i8")
-             * under both ample VRAM (i6r gate) and tight VRAM (i4r gate). */
-            for (const auto& base_ctx : { q4, q4_tight }) {
-                auto q4_bw = base_ctx;
-                q4_bw.gpu_arch       = "sm_120";
+            /* Certified Blackwell (`sm_120`, `kBackendBw`) & Ada (`sm_89`, `kBackendBwAda`) ->
+             * roomy promotes to i6-4r (VerifiedI6_4r) and tight promotes to i4r (VerifiedI4rTight). */
+            for (const char* nv_arch : { "sm_120", "sm_89" }) {
+                auto q4_bw = q4;
+                q4_bw.gpu_arch       = nv_arch;
                 q4_bw.device_backend = "cuda";
                 Config c_bw;
                 REQUIRE_EQ(parse_cli({}, &c_bw), RAD_OK);
                 omni::ResolvedDefaults rd_bw;
                 omni::resolve_auto_defaults(q4_bw, &c_bw, &rd_bw, empty_env);
                 CHECK_EQ(rd_bw.model_profile.profile_id, std::string("qwen4-35b-a3b"));
-                CHECK_EQ(c_bw.kv_cache_dtype, std::string("i8"));
-                CHECK_EQ(rd_bw.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI8);
-                CHECK(rd_bw.model_profile.kv_fallback_reason.find("not yet certified") != std::string::npos);
+                CHECK_EQ(c_bw.kv_cache_dtype, std::string("i6-4r"));
+                CHECK_EQ(rd_bw.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI6_4r);
+                CHECK(rd_bw.model_profile.kv_fallback_reason.empty());
+
+                auto q4_bwt = q4_tight;
+                q4_bwt.gpu_arch       = nv_arch;
+                q4_bwt.device_backend = "cuda";
+                Config c_bwt;
+                REQUIRE_EQ(parse_cli({}, &c_bwt), RAD_OK);
+                omni::ResolvedDefaults rd_bwt;
+                omni::resolve_auto_defaults(q4_bwt, &c_bwt, &rd_bwt, empty_env);
+                CHECK_EQ(c_bwt.kv_cache_dtype, std::string("i4r"));
+                CHECK_EQ(rd_bwt.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI4rTight);
+            }
+
+            /* Uncertified Hopper (`sm_90`, `kBackendNone`) -> falls back to VerifiedI8 ("i8")
+             * under both ample VRAM (i6-4r gate) and tight VRAM (i4r gate). */
+            for (const auto& base_ctx : { q4, q4_tight }) {
+                auto q4_unc = base_ctx;
+                q4_unc.gpu_arch       = "sm_90";
+                q4_unc.device_backend = "cuda";
+                Config c_unc;
+                REQUIRE_EQ(parse_cli({}, &c_unc), RAD_OK);
+                omni::ResolvedDefaults rd_unc;
+                omni::resolve_auto_defaults(q4_unc, &c_unc, &rd_unc, empty_env);
+                CHECK_EQ(rd_unc.model_profile.profile_id, std::string("qwen4-35b-a3b"));
+                CHECK_EQ(c_unc.kv_cache_dtype, std::string("i8"));
+                CHECK_EQ(rd_unc.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI8);
+                CHECK(rd_unc.model_profile.kv_fallback_reason.find("not yet certified") != std::string::npos);
             }
 
             /* Non-256 head_dim -> falls back to VerifiedI8 ("i8") under both ample and tight VRAM. */
@@ -5230,9 +5256,11 @@ TEST(v320_phase5_per_backend_kv_cert_narrowed_profiles_and_telemetry) {
     constexpr int64_t kGiB = 1ll << 30;
     const auto empty_env = map_env({});
 
-    /* 1. Per-backend certification gate: even when Blackwell (sm_120) advertises i6r/i4r ops,
-     *    Qwen3.8-27B and Qwen3.8-Flash-Next MUST NOT auto-promote to i6r/i4r because kBackendBw
-     *    is not yet certified; they fall back cleanly to i8 with explicit /server_info telemetry! */
+    /* 1. Per-backend certification gate:
+     *    - Qwen3.8-27B IS certified on Blackwell (`sm_120`) & Ada (`sm_89`) for i6r (roomy) & i4r
+     *      (tight 16 GB), so tight 16 GB sm_120/sm_89 promotes to i4r and roomy 32 GB promotes to i6r!
+     *    - On uncertified backends (e.g. Hopper `sm_90`, `kBackendNone`), Qwen3.8-27B MUST NOT
+     *      auto-promote to i6r/i4r; it falls back cleanly to i8 with explicit /server_info telemetry! */
     {
         omni::AutoPolicyContext bw{};
         bw.gpu_arch                     = "sm_120";
@@ -5251,24 +5279,53 @@ TEST(v320_phase5_per_backend_kv_cert_narrowed_profiles_and_telemetry) {
         bw.has_kv_i4r_ops               = true;
         bw.container_kind               = "omni";
 
-        Config c;
-        REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
-        omni::ResolvedDefaults rd;
-        omni::resolve_auto_defaults(bw, &c, &rd, empty_env);
-        CHECK_EQ(rd.model_profile.profile_id, std::string("qwen3.8-27b"));
-        CHECK_EQ(c.kv_cache_dtype, std::string("i8"));
-        CHECK_EQ(rd.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI8);
-        CHECK_EQ(rd.model_profile.active_backend, std::string("bw"));
-        CHECK_EQ(rd.model_profile.verified_i6r_backends, std::string("r4d"));
-        CHECK_EQ(rd.model_profile.verified_i4r_backends, std::string("r4d"));
-        CHECK(rd.model_profile.kv_fallback_reason.find("not yet certified") != std::string::npos);
+        for (const char* nv_arch : { "sm_120", "sm_89" }) {
+            auto nv_tight = bw;
+            nv_tight.gpu_arch = nv_arch;
+            Config c;
+            REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
+            omni::ResolvedDefaults rd;
+            omni::resolve_auto_defaults(nv_tight, &c, &rd, empty_env);
+            CHECK_EQ(rd.model_profile.profile_id, std::string("qwen3.8-27b"));
+            CHECK_EQ(c.kv_cache_dtype, std::string("i4r"));
+            CHECK_EQ(rd.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI4rTight);
+            CHECK_EQ(rd.model_profile.verified_i6r_backends, std::string("r4d,bw,bw_ada"));
+            CHECK_EQ(rd.model_profile.verified_i4r_backends, std::string("r4d,bw,bw_ada"));
+            CHECK(rd.model_profile.kv_fallback_reason.empty());
 
-        const json j = json::parse(rd.to_json());
+            auto nv_roomy = nv_tight;
+            nv_roomy.min_card_vram_bytes      = 32LL * kGiB;
+            nv_roomy.min_card_free_vram_bytes = 30LL * kGiB;
+            Config cr;
+            REQUIRE_EQ(parse_cli({}, &cr), RAD_OK);
+            omni::ResolvedDefaults rdr;
+            omni::resolve_auto_defaults(nv_roomy, &cr, &rdr, empty_env);
+            CHECK_EQ(cr.kv_cache_dtype, std::string("i6r"));
+            CHECK_EQ(rdr.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI6r);
+            CHECK(rdr.model_profile.kv_fallback_reason.empty());
+        }
+
+        /* Uncertified backend (`sm_90`, `kBackendNone`) falls back cleanly to i8! */
+        auto unc = bw;
+        unc.gpu_arch = "sm_90";
+        Config c_unc;
+        REQUIRE_EQ(parse_cli({}, &c_unc), RAD_OK);
+        omni::ResolvedDefaults rd_unc;
+        omni::resolve_auto_defaults(unc, &c_unc, &rd_unc, empty_env);
+        CHECK_EQ(rd_unc.model_profile.profile_id, std::string("qwen3.8-27b"));
+        CHECK_EQ(c_unc.kv_cache_dtype, std::string("i8"));
+        CHECK_EQ(rd_unc.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI8);
+        CHECK_EQ(rd_unc.model_profile.active_backend, std::string("none"));
+        CHECK_EQ(rd_unc.model_profile.verified_i6r_backends, std::string("r4d,bw,bw_ada"));
+        CHECK_EQ(rd_unc.model_profile.verified_i4r_backends, std::string("r4d,bw,bw_ada"));
+        CHECK(rd_unc.model_profile.kv_fallback_reason.find("not yet certified") != std::string::npos);
+
+        const json j = json::parse(rd_unc.to_json());
         const json& mp = j.at("model_profile");
         CHECK_EQ(mp.at("kv_cache_dtype").get<std::string>(), std::string("i8"));
-        CHECK_EQ(mp.at("active_backend").get<std::string>(), std::string("bw"));
-        CHECK_EQ(mp.at("verified_i6r_backends").get<std::string>(), std::string("r4d"));
-        CHECK_EQ(mp.at("verified_i4r_backends").get<std::string>(), std::string("r4d"));
+        CHECK_EQ(mp.at("active_backend").get<std::string>(), std::string("none"));
+        CHECK_EQ(mp.at("verified_i6r_backends").get<std::string>(), std::string("r4d,bw,bw_ada"));
+        CHECK_EQ(mp.at("verified_i4r_backends").get<std::string>(), std::string("r4d,bw,bw_ada"));
         REQUIRE(mp.contains("kv_fallback_reason"));
         CHECK(mp.at("kv_fallback_reason").get<std::string>().find("not yet certified") !=
               std::string::npos);
@@ -5335,9 +5392,10 @@ TEST(v320_phase5_per_backend_kv_cert_narrowed_profiles_and_telemetry) {
     }
 
     /* 4. No lossy defaults (AGENTS.md):
-     *    - Muse Glimmer 1.5 (Option A VerifiedI6_4r on RDNA4) MUST NOT promote to i6r even when
-     *      has_kv_i6r_ops=true; when has_kv_i64r_ops=false it falls back to i8, and when
-     *      has_kv_i64r_ops=true it promotes to i6-4r (never i6r or i4r!).
+     *    - Muse Glimmer 1.5 (Option A VerifiedI6_4r on RDNA4; VerifiedI6r fallback on RDNA4/BW/Ada;
+     *      NEVER drops to i4r!): when has_kv_i64r_ops=false and has_kv_i6r_ops=true it falls back
+     *      cleanly to certified i6r, when has_kv_i6r_ops=false it falls back to i8, and when
+     *      has_kv_i64r_ops=true on RDNA4 it promotes to i6-4r!
      *    - Gemma-4-31B-it (UntestedSafeBf16) stays lossless bf16 even when all rotated ops exist! */
     {
         omni::AutoPolicyContext muse{};
@@ -5356,10 +5414,20 @@ TEST(v320_phase5_per_backend_kv_cert_narrowed_profiles_and_telemetry) {
         REQUIRE_EQ(parse_cli({}, &cm), RAD_OK);
         omni::ResolvedDefaults rdm;
         omni::resolve_auto_defaults(muse, &cm, &rdm, empty_env);
-        CHECK_EQ(cm.kv_cache_dtype, std::string("i8"));
-        CHECK_EQ(rdm.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI8);
-        CHECK(rdm.model_profile.kv_fallback_reason.find("i6-4r -> i8") != std::string::npos);
+        CHECK_EQ(cm.kv_cache_dtype, std::string("i6r"));
+        CHECK_EQ(rdm.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI6r);
+        CHECK(rdm.model_profile.kv_fallback_reason.find("i6-4r -> i6r") != std::string::npos);
 
+        muse.has_kv_i6r_ops = false;
+        Config cm8;
+        REQUIRE_EQ(parse_cli({}, &cm8), RAD_OK);
+        omni::ResolvedDefaults rdm8;
+        omni::resolve_auto_defaults(muse, &cm8, &rdm8, empty_env);
+        CHECK_EQ(cm8.kv_cache_dtype, std::string("i8"));
+        CHECK_EQ(rdm8.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI8);
+        CHECK(rdm8.model_profile.kv_fallback_reason.find("i6-4r -> i8") != std::string::npos);
+
+        muse.has_kv_i6r_ops  = true;
         muse.has_kv_i64r_ops = true;
         Config cm64;
         REQUIRE_EQ(parse_cli({}, &cm64), RAD_OK);
@@ -5470,17 +5538,17 @@ TEST(v320_option_a_verified_i64r_auto_defaults) {
         CHECK_EQ(rd.model_profile.profile_id, std::string("qwen4-35b-a3b"));
         CHECK_EQ(c.kv_cache_dtype, std::string("i6-4r"));
         CHECK_EQ(rd.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI6_4r);
-        CHECK_EQ(rd.model_profile.verified_i64r_backends, std::string("r4d"));
-        CHECK_EQ(rd.model_profile.verified_i6r_backends, std::string("r4d"));
-        CHECK_EQ(rd.model_profile.verified_i4r_backends, std::string("r4d"));
+        CHECK_EQ(rd.model_profile.verified_i64r_backends, std::string("r4d,bw,bw_ada"));
+        CHECK_EQ(rd.model_profile.verified_i6r_backends, std::string("r4d,bw,bw_ada"));
+        CHECK_EQ(rd.model_profile.verified_i4r_backends, std::string("r4d,bw,bw_ada"));
         CHECK(rd.model_profile.kv_fallback_reason.empty());
         const json j = json::parse(rd.to_json());
         const json& mp = j.at("model_profile");
         CHECK_EQ(mp.at("kv_test_status").get<std::string>(), std::string("verified-i6-4r"));
         CHECK_EQ(mp.at("kv_cache_dtype").get<std::string>(), std::string("i6-4r"));
-        CHECK_EQ(mp.at("verified_i64r_backends").get<std::string>(), std::string("r4d"));
-        CHECK_EQ(mp.at("verified_i6r_backends").get<std::string>(), std::string("r4d"));
-        CHECK_EQ(mp.at("verified_i4r_backends").get<std::string>(), std::string("r4d"));
+        CHECK_EQ(mp.at("verified_i64r_backends").get<std::string>(), std::string("r4d,bw,bw_ada"));
+        CHECK_EQ(mp.at("verified_i6r_backends").get<std::string>(), std::string("r4d,bw,bw_ada"));
+        CHECK_EQ(mp.at("verified_i4r_backends").get<std::string>(), std::string("r4d,bw,bw_ada"));
 
         /* 1b. Tight-VRAM 32 GB tp=1 (< 6 GiB post-weight headroom) -> i4r */
         auto q4_tight = q4;
@@ -5519,7 +5587,8 @@ TEST(v320_option_a_verified_i64r_auto_defaults) {
         CHECK_EQ(rd_noi64r.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI6r);
         CHECK(rd_noi64r.model_profile.kv_fallback_reason.find("i6-4r -> i6r") != std::string::npos);
 
-        /* 1e. Uncertified NVIDIA libbw (sm_120 & sm_89) -> conservative fallback to i8 (NOT bf16!) */
+        /* 1e. Certified NVIDIA libbw (sm_120 & sm_89) -> roomy promotes to i6-4r, tight to i4r;
+         *     uncertified backend (sm_90) -> conservative fallback to i8 (NOT bf16!). */
         for (const char* nv_arch : { "sm_120", "sm_89" }) {
             auto q4_nv = q4;
             q4_nv.gpu_arch = nv_arch;
@@ -5528,16 +5597,28 @@ TEST(v320_option_a_verified_i64r_auto_defaults) {
             REQUIRE_EQ(parse_cli({}, &cnv), RAD_OK);
             omni::ResolvedDefaults rdnv;
             omni::resolve_auto_defaults(q4_nv, &cnv, &rdnv, empty_env);
-            CHECK_EQ(cnv.kv_cache_dtype, std::string("i8"));
-            CHECK_EQ(rdnv.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI8);
-            CHECK(rdnv.model_profile.kv_fallback_reason.find("i6-4r -> i8") != std::string::npos);
+            CHECK_EQ(cnv.kv_cache_dtype, std::string("i6-4r"));
+            CHECK_EQ(rdnv.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI6_4r);
+            CHECK(rdnv.model_profile.kv_fallback_reason.empty());
+        }
+        {
+            auto q4_unc = q4;
+            q4_unc.gpu_arch = "sm_90";
+            q4_unc.device_backend = "cuda";
+            Config cunc;
+            REQUIRE_EQ(parse_cli({}, &cunc), RAD_OK);
+            omni::ResolvedDefaults rdunc;
+            omni::resolve_auto_defaults(q4_unc, &cunc, &rdunc, empty_env);
+            CHECK_EQ(cunc.kv_cache_dtype, std::string("i8"));
+            CHECK_EQ(rdunc.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI8);
+            CHECK(rdunc.model_profile.kv_fallback_reason.find("i6-4r -> i8") != std::string::npos);
         }
     }
 
     /* 2. Muse Glimmer 1.5 (museglimmer & museglimmer_ktq):
      *    - RDNA4 32 GB AND tight 16 GB -> STAYS on i6-4r (allow_tight_vram_i4r=false; NEVER drops to i4r!)
-     *    - NVIDIA libbw (sm_120 & sm_89) -> falls back to i8 (NOT bf16!)
-     *    - Missing i6-4r ops on RDNA4 -> falls back to i8 (verified_i6r_backends=none) */
+     *    - NVIDIA libbw (sm_120 & sm_89) -> certified i6r via i6-4r -> i6r fallback (NEVER i4r!)
+     *    - Uncertified backend (sm_90) -> falls back to i8 (NOT bf16!) */
     for (const char* march : { "museglimmer", "museglimmer_ktq" }) {
         omni::AutoPolicyContext m16{};
         m16.gpu_arch                     = "gfx1201";
@@ -5565,6 +5646,7 @@ TEST(v320_option_a_verified_i64r_auto_defaults) {
         CHECK_EQ(c16.kv_cache_dtype, std::string("i6-4r"));
         CHECK_EQ(rd16.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI6_4r);
         CHECK_EQ(rd16.model_profile.verified_i64r_backends, std::string("r4d"));
+        CHECK_EQ(rd16.model_profile.verified_i6r_backends, std::string("r4d,bw,bw_ada"));
         CHECK_EQ(rd16.model_profile.verified_i4r_backends, std::string("none"));
         CHECK(rd16.model_profile.kv_fallback_reason.empty());
 
@@ -5578,7 +5660,8 @@ TEST(v320_option_a_verified_i64r_auto_defaults) {
         CHECK_EQ(c32.kv_cache_dtype, std::string("i6-4r"));
         CHECK_EQ(rd32.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI6_4r);
 
-        /* NVIDIA libbw (sm_120 & sm_89) before Modal cert -> i8 (NOT bf16!) */
+        /* NVIDIA libbw (sm_120 & sm_89): i6r certified (i6-4r held pending post-fix re-check) ->
+         * automatically selects i6r via i6-4r -> i6r fallback, NEVER i4r! */
         for (const char* nv_arch : { "sm_120", "sm_89" }) {
             auto mnv = m16;
             mnv.gpu_arch = nv_arch;
@@ -5587,9 +5670,22 @@ TEST(v320_option_a_verified_i64r_auto_defaults) {
             REQUIRE_EQ(parse_cli({}, &cnv), RAD_OK);
             omni::ResolvedDefaults rdnv;
             omni::resolve_auto_defaults(mnv, &cnv, &rdnv, empty_env);
-            CHECK_EQ(cnv.kv_cache_dtype, std::string("i8"));
-            CHECK_EQ(rdnv.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI8);
-            CHECK(rdnv.model_profile.kv_fallback_reason.find("i6-4r -> i8") != std::string::npos);
+            CHECK_EQ(cnv.kv_cache_dtype, std::string("i6r"));
+            CHECK_EQ(rdnv.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI6r);
+            CHECK(rdnv.model_profile.kv_fallback_reason.find("i6-4r -> i6r") != std::string::npos);
+        }
+        /* Uncertified backend (sm_90) -> falls back to i8 (NOT bf16!) */
+        {
+            auto munc = m16;
+            munc.gpu_arch = "sm_90";
+            munc.device_backend = "cuda";
+            Config cunc;
+            REQUIRE_EQ(parse_cli({}, &cunc), RAD_OK);
+            omni::ResolvedDefaults rdunc;
+            omni::resolve_auto_defaults(munc, &cunc, &rdunc, empty_env);
+            CHECK_EQ(cunc.kv_cache_dtype, std::string("i8"));
+            CHECK_EQ(rdunc.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI8);
+            CHECK(rdunc.model_profile.kv_fallback_reason.find("i6-4r -> i8") != std::string::npos);
         }
 
         /* Explicit overrides, --no-omni-defaults, --deterministic, KLD, calib, cvec-capture */
@@ -5707,16 +5803,18 @@ TEST(v320_option_a_verified_i64r_auto_defaults) {
             return c;
         };
 
-        /* NVIDIA Ada sm_89 reports active_backend="bw_ada" (never "none") and falls back to i8! */
+        /* NVIDIA Ada sm_89 reports active_backend="bw_ada" (never "none") and promotes to certified
+         * i6r via i6-4r -> i6r fallback (until NVIDIA i6-4r re-certification completes)! */
         auto ada = make_ctx("sm_89", "cuda", "museglimmer", 128, 16, 24LL * kGiB, 10LL * kGiB);
         Config cada;
         REQUIRE_EQ(parse_cli({}, &cada), RAD_OK);
         omni::ResolvedDefaults rdada;
         omni::resolve_auto_defaults(ada, &cada, &rdada, empty_env);
-        CHECK_EQ(cada.kv_cache_dtype, std::string("i8"));
+        CHECK_EQ(cada.kv_cache_dtype, std::string("i6r"));
         CHECK_EQ(rdada.model_profile.active_backend, std::string("bw_ada"));
-        CHECK_EQ(rdada.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI8);
+        CHECK_EQ(rdada.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI6r);
         CHECK(rdada.model_profile.kv_fallback_reason.find("bw_ada") != std::string::npos);
+        CHECK(rdada.model_profile.kv_fallback_reason.find("i6-4r -> i6r") != std::string::npos);
 
         /* Explicit --kv-cache-dtype i6-4r on uncertified libbw, --no-omni-defaults, and
          * --deterministic MUST clear kv_fallback_reason (no contradictory fallback message)! */

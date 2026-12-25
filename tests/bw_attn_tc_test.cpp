@@ -779,12 +779,33 @@ TEST(routing_and_static_split_kv_envelope) {
 
     /* Static declare-time split-KV envelope is deterministic and bounded. */
     const auto env = bw_attn::compute_split_kv_envelope(4, 1, 32, 128, 8192);
-    CHECK(env.max_splits >= 8 && env.max_splits <= bw_attn::kMaxKvSplits);
+    CHECK(env.max_splits >= 24 && env.max_splits <= bw_attn::kMaxKvSplits);
     CHECK(env.scratch_bytes > 0 && (env.scratch_bytes % 256) == 0);
-    /* TC path always requests 1 split (0 scratch); decode uses static splits bounded by envelope. */
+    /* choose_launch_splits returns 1 when tc_active=true; decode uses static splits bounded by
+     * envelope and scales up for high-GQA low-kv_heads models (e.g. Muse gqa=16, kv_heads=2). */
     CHECK_EQ(bw_attn::choose_launch_splits(4, 32, 8192, 128, env.scratch_bytes, true), 1);
     const int sp = bw_attn::choose_launch_splits(4, 32, 8192, 128, env.scratch_bytes, false);
     CHECK(sp >= 2 && sp <= env.max_splits);
+    const auto env_muse = bw_attn::compute_split_kv_envelope(32, 1, 32, 128, 32768);
+    const int sp_gqa16 = bw_attn::choose_launch_splits(1, 32, 32768, 128, env_muse.scratch_bytes, false, 2);
+    CHECK(sp_gqa16 >= 32 && sp_gqa16 <= bw_attn::kMaxKvSplits);
+
+    /* BUG-4: choose_tc_splits() splits low-grid long-context TC verify launches across SMs while
+     * leaving large prefills, short contexts, and HD=512 at 1 split (zero combine overhead). */
+    /* Muse 1.5 DFlash2 verify (q_len=16, gqa=16, kv_heads=2, HD=128, ctx=32768): 8 base tiles -> >= 16 splits. */
+    const int tc_muse = bw_attn::choose_tc_splits(16, 1, 2, 32, 16, 128, 32768, env_muse.scratch_bytes, false);
+    CHECK(tc_muse >= 16 && tc_muse <= bw_attn::kMaxKvSplits);
+    /* Qwen4 DFlash2 verify (q_len=8, gqa=8, kv_heads=2, HD=256, ctx=32768): 4 base tiles -> >= 24 splits. */
+    const auto env_q4 = bw_attn::compute_split_kv_envelope(32, 1, 16, 256, 32768);
+    const int tc_q4 = bw_attn::choose_tc_splits(8, 1, 2, 16, 8, 256, 32768, env_q4.scratch_bytes, false);
+    CHECK(tc_q4 >= 24 && tc_q4 <= bw_attn::kMaxKvSplits);
+    /* Ragged mixed batch (has_cu=true, rows=16, ctx=4096) also splits cleanly. */
+    CHECK(bw_attn::choose_tc_splits(16, 2, 2, 32, 16, 128, 4096, env_muse.scratch_bytes, true) >= 2);
+    /* Large prefill (rows=512), short context (ctx=512), HD=512, and zero scratch stay at 1 split. */
+    CHECK_EQ(bw_attn::choose_tc_splits(512, 1, 2, 32, 16, 128, 32768, env_muse.scratch_bytes, false), 1);
+    CHECK_EQ(bw_attn::choose_tc_splits(16, 1, 2, 32, 16, 128, 512, env_muse.scratch_bytes, false), 1);
+    CHECK_EQ(bw_attn::choose_tc_splits(16, 1, 2, 32, 16, 512, 32768, env_muse.scratch_bytes, false), 1);
+    CHECK_EQ(bw_attn::choose_tc_splits(16, 1, 2, 32, 16, 128, 32768, 0, false), 1);
 }
 
 TEST(exact_e4m3_and_i8_to_bf16_conversion_all_256_codes) {

@@ -1288,11 +1288,18 @@ void Registry::close() {
     }
     for (const QuantRow& q : set_->quants)
         if (q.info && q.info->decode) enc_remove_decoder(q.info->decode);
+    const char* const active_be = device_backend_name_if_initialized();
+    const bool cuda_live = (active_be && std::strcmp(active_be, "cuda") == 0);
     /* Reverse load order: a later plugin may depend on state an earlier one established. */
     for (auto it = set_->plugins.rbegin(); it != set_->plugins.rend(); ++it) {
         if (it->freed) rad_dev_off_free(it->freed);
         if (it->close) it->close();
-        if (it->handle) dlclose(it->handle);
+        /* On a live CUDA process, never dlclose() a non-reference GPU kernel plugin (e.g. libbw.so):
+         * unloading a CUDA / libcublasLt DSO out from under active libcudart / libcuda driver state
+         * triggers deterministic SIGSEGV (rc=-11) during teardown (--kld-record / --kld-ref).
+         * rad_plugin_close() above has already freed all CUDA workspaces and cuBLASLt handles. */
+        const bool keep_cuda_dso = cuda_live && it->kind == RAD_PLUGIN_KERNEL && !it->reference;
+        if (it->handle && !keep_cuda_dso) dlclose(it->handle);
     }
     set_->plugins.clear();
     set_->plugin_idx.clear();
