@@ -9,6 +9,7 @@
 #include "util/json.h"
 #ifdef RAD_OMNI_ONLY
 #include "format/omni.h"
+#include "hf_model.h"
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -1492,7 +1493,25 @@ bool valid_direct_host(const std::string& host) {
     return true;
 }
 
+bool is_direct_omni_target(const std::string& s) {
+    return has_omni_extension(s) || omni_hf_parse_spec(s);
+}
+
 std::string derive_omni_model_name(const std::string& path) {
+    OmniHfSpec hf_spec{};
+    if (omni_hf_parse_spec(path, &hf_spec)) {
+        if (hf_spec.kind == OmniHfSpec::Kind::AutoHardware) return "auto";
+        if (hf_spec.kind == OmniHfSpec::Kind::CatalogAlias && !hf_spec.alias.empty() &&
+            valid_name(hf_spec.alias)) {
+            return hf_spec.alias;
+        }
+        if (hf_spec.kind == OmniHfSpec::Kind::RepoTag) {
+            const size_t sl = hf_spec.repo.rfind('/');
+            std::string base = (sl == std::string::npos) ? hf_spec.repo : hf_spec.repo.substr(sl + 1);
+            if (!base.empty() && base[0] != '-' && valid_name(base)) return base;
+        }
+        return "default";
+    }
     const size_t slash = path.rfind('/');
     std::string base = (slash == std::string::npos) ? path : path.substr(slash + 1);
     if (base.size() > 5 && has_omni_extension(base)) base.resize(base.size() - 5);
@@ -1610,10 +1629,13 @@ CliRequest parse_cli(int argc, const char* const* argv) {
     std::vector<std::string> omni_cli_args;
     std::set<std::string> seen_omni_flags;
     std::string dup_omni_flag;
+    bool has_download_dir = false, dup_download_dir = false;
+    bool has_revision = false, dup_revision = false;
     bool has_unknown = false;
     bool check = false;
     std::string config_path, model_path, port_raw, host_raw, tp_raw;
-    std::string max_model_len_raw, max_num_seqs_raw, gpu_memory_mib_raw, missing_val;
+    std::string max_model_len_raw, max_num_seqs_raw, gpu_memory_mib_raw;
+    std::string download_dir_raw, revision_raw, missing_val;
 
     for (int i = 1; i < argc; ++i) {
         if (!argv[i]) { has_unknown = true; continue; }
@@ -1701,6 +1723,20 @@ CliRequest parse_cli(int argc, const char* const* argv) {
             omni_cli_args.push_back(argv[++i]);
             continue;
         }
+        if (a == "--download-dir") {
+            if (i + 1 >= argc || !argv[i + 1]) { missing_val = "--download-dir"; break; }
+            if (has_download_dir) dup_download_dir = true;
+            has_download_dir = true;
+            download_dir_raw = argv[++i];
+            continue;
+        }
+        if (a == "--revision" || a == "--model-revision") {
+            if (i + 1 >= argc || !argv[i + 1]) { missing_val = a; break; }
+            if (has_revision) dup_revision = true;
+            has_revision = true;
+            revision_raw = argv[++i];
+            continue;
+        }
         if (a.empty() || a[0] == '-') {
             has_unknown = true;
             continue;
@@ -1714,7 +1750,7 @@ CliRequest parse_cli(int argc, const char* const* argv) {
         return req;
     }
     if (!missing_val.empty()) {
-        if (!has_config && has_model && has_omni_extension(model_path)) {
+        if (!has_config && has_model && is_direct_omni_target(model_path)) {
             if (missing_val == "--config") {
                 RAD_ERR("--config cannot be combined with direct .omni launch (%s); use either "
                         "--config FILE or a .omni model path",
@@ -1735,8 +1771,9 @@ CliRequest parse_cli(int argc, const char* const* argv) {
             return req;
         }
         if (has_model || has_port || has_host || has_tp ||
-            has_max_model_len || has_max_num_seqs || has_gpu_memory_mib || has_omni_flags) {
-            if (has_model && has_omni_extension(model_path)) {
+            has_max_model_len || has_max_num_seqs || has_gpu_memory_mib ||
+            has_omni_flags || has_download_dir || has_revision) {
+            if (has_model && is_direct_omni_target(model_path)) {
                 RAD_ERR("--config cannot be combined with direct .omni launch (%s); use either "
                         "--config FILE or a .omni model path",
                         sanitize_log_str(model_path).c_str());
@@ -1752,7 +1789,7 @@ CliRequest parse_cli(int argc, const char* const* argv) {
         return req;
     }
 
-    if (!has_model || !has_omni_extension(model_path)) {
+    if (!has_model || !is_direct_omni_target(model_path)) {
         req.action = CliAction::RefuseFlags;
         return req;
     }
@@ -1850,6 +1887,31 @@ CliRequest parse_cli(int argc, const char* const* argv) {
         return req;
     }
 
+    if (dup_download_dir) {
+        RAD_ERR("--download-dir may only be given once");
+        req.action = CliAction::InvalidDirect;
+        return req;
+    }
+    if (has_download_dir && (download_dir_raw.empty() || download_dir_raw[0] == '-' ||
+                             download_dir_raw.find('\0') != std::string::npos)) {
+        RAD_ERR("--download-dir must be a non-empty directory path, not '%s'",
+                sanitize_log_str(download_dir_raw).c_str());
+        req.action = CliAction::InvalidDirect;
+        return req;
+    }
+
+    if (dup_revision) {
+        RAD_ERR("--revision may only be given once");
+        req.action = CliAction::InvalidDirect;
+        return req;
+    }
+    if (has_revision && !omni_hf_valid_revision(revision_raw)) {
+        RAD_ERR("--revision '%s' is invalid or unsafe",
+                sanitize_log_str(revision_raw).c_str());
+        req.action = CliAction::InvalidDirect;
+        return req;
+    }
+
     req.action             = CliAction::DirectOmni;
     req.omni_cli_args      = std::move(omni_cli_args);
     req.model_path         = std::move(model_path);
@@ -1866,13 +1928,17 @@ CliRequest parse_cli(int argc, const char* const* argv) {
     req.max_num_seqs       = max_num_seqs;
     req.has_gpu_memory_mib = has_gpu_memory_mib;
     req.gpu_memory_mib     = gpu_memory_mib;
+    req.has_download_dir   = has_download_dir;
+    req.download_dir       = std::move(download_dir_raw);
+    req.has_revision       = has_revision;
+    req.revision           = std::move(revision_raw);
     return req;
 }
 
 int load_direct_omni(const CliRequest& req, FleetConfig* out) {
     if (!out || req.action != CliAction::DirectOmni || req.model_path.empty() ||
-        !has_omni_extension(req.model_path)) {
-        RAD_ERR("direct .omni launch requires a valid .omni model path");
+        !is_direct_omni_target(req.model_path)) {
+        RAD_ERR("direct .omni launch requires a valid .omni path, HF owner/repo:tag, alias, or 'auto'");
         return RAD_E_INVAL;
     }
     if (req.has_port && (req.port < 1 || req.port > 65535)) {
@@ -1904,7 +1970,18 @@ int load_direct_omni(const CliRequest& req, FleetConfig* out) {
                 (long long)kMaxMib, (long long)req.gpu_memory_mib);
         return RAD_E_INVAL;
     }
-    if (int s = verify_omni_magic_if_present(req.model_path); s != RAD_OK) return s;
+    if (req.has_download_dir && (req.download_dir.empty() || req.download_dir[0] == '-' ||
+                                 req.download_dir.find('\0') != std::string::npos)) {
+        RAD_ERR("--download-dir must be a non-empty directory path");
+        return RAD_E_INVAL;
+    }
+    if (req.has_revision && !omni_hf_valid_revision(req.revision)) {
+        RAD_ERR("--revision is invalid or unsafe");
+        return RAD_E_INVAL;
+    }
+    if (has_omni_extension(req.model_path)) {
+        if (int s = verify_omni_magic_if_present(req.model_path); s != RAD_OK) return s;
+    }
 
     FleetConfig fc;
     fc.path = req.model_path;
@@ -1947,6 +2024,14 @@ int load_direct_omni(const CliRequest& req, FleetConfig* out) {
     }
     for (const std::string& oa : req.omni_cli_args) {
         args.push_back(oa);
+    }
+    if (req.has_download_dir) {
+        args.push_back("--download-dir");
+        args.push_back(req.download_dir);
+    }
+    if (req.has_revision) {
+        args.push_back("--model-revision");
+        args.push_back(req.revision);
     }
 
     std::vector<std::string> argv_store{ "radiance" };

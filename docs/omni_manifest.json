@@ -36,7 +36,8 @@
           "min_vram_gb": 32,
           "min_ram_gb": 16,
           "default_tp": 1,
-          "available_on_hf": true
+          "available_on_hf": true,
+          "patches": []
         }
       }
     },
@@ -66,7 +67,8 @@
           "recommended_vram_gb": 64,
           "min_ram_gb": 64,
           "default_tp": 1,
-          "available_on_hf": true
+          "available_on_hf": true,
+          "patches": []
         }
       }
     },
@@ -95,7 +97,8 @@
           "min_vram_gb": 16,
           "min_ram_gb": 16,
           "default_tp": 1,
-          "available_on_hf": true
+          "available_on_hf": true,
+          "patches": []
         },
         "32gb": {
           "label": "IQ8R + DFlash2 (32 GB)",
@@ -113,7 +116,8 @@
           "min_vram_gb": 32,
           "min_ram_gb": 32,
           "default_tp": 1,
-          "available_on_hf": true
+          "available_on_hf": true,
+          "patches": []
         }
       }
     },
@@ -141,7 +145,8 @@
           "min_vram_gb": 32,
           "min_ram_gb": 16,
           "default_tp": 1,
-          "available_on_hf": true
+          "available_on_hf": true,
+          "patches": []
         },
         "fp8ple": {
           "label": "SuperQuant RCO4.3 FP8-PLE (16 GB / compact disk)",
@@ -159,7 +164,8 @@
           "min_vram_gb": 16,
           "min_ram_gb": 32,
           "default_tp": 1,
-          "available_on_hf": true
+          "available_on_hf": true,
+          "patches": []
         }
       }
     },
@@ -187,7 +193,8 @@
           "min_vram_gb": 64,
           "min_ram_gb": 128,
           "default_tp": 2,
-          "available_on_hf": true
+          "available_on_hf": true,
+          "patches": []
         }
       }
     },
@@ -216,7 +223,8 @@
           "min_ram_gb": 32,
           "default_tp": 1,
           "available_on_hf": false,
-          "status": "upcoming_v3.2.0"
+          "status": "upcoming_v3.2.0",
+          "patches": []
         }
       }
     }

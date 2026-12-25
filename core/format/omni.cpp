@@ -1,5 +1,6 @@
 /* omni.cpp -- Native C++ reader and append-only writer for .omni v1.0 containers. */
 #include "omni.h"
+#include "omni_canonical.h"
 #include "crypto_hash.h"
 #include "hats.h"
 #include "npack.h"
@@ -10,6 +11,7 @@
 #include <cstring>
 #include <ctime>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -19,102 +21,38 @@ namespace {
 constexpr size_t kStreamChunkBytes = 4u << 20; /* 4 MiB streaming I/O buffer */
 
 inline uint64_t align_up_u64(uint64_t x, uint64_t a) {
-    return (x + (a - 1ull)) & ~(a - 1ull);
+    return omni_align_up(x, a);
 }
 
 int pread_exact(int fd, void* dst, size_t n, uint64_t off, const std::string& path,
                 std::string* err) {
-    uint8_t* p = static_cast<uint8_t*>(dst);
-    size_t rem = n;
-    uint64_t cur = off;
-    while (rem > 0) {
-        const ssize_t got = ::pread(fd, p, rem, (off_t)cur);
-        if (got < 0) {
-            if (errno == EINTR) continue;
-            if (err) *err = path + ": pread failed (" + std::strerror(errno) + ")";
-            return RAD_E_IO;
-        }
-        if (got == 0) {
-            if (err) *err = path + ": unexpected EOF";
-            return RAD_E_FORMAT;
-        }
-        p += got;
-        cur += (uint64_t)got;
-        rem -= (size_t)got;
-    }
-    return RAD_OK;
+    return omni_pread_exact(fd, dst, n, off, path, err);
 }
 
 int pwrite_exact(int fd, const void* src, size_t n, uint64_t off, const std::string& path,
                  std::string* err) {
-    const uint8_t* p = static_cast<const uint8_t*>(src);
-    size_t rem = n;
-    uint64_t cur = off;
-    while (rem > 0) {
-        const ssize_t put = ::pwrite(fd, p, rem, (off_t)cur);
-        if (put < 0) {
-            if (errno == EINTR) continue;
-            if (err) *err = path + ": pwrite failed (" + std::strerror(errno) + ")";
-            return RAD_E_IO;
-        }
-        p += put;
-        cur += (uint64_t)put;
-        rem -= (size_t)put;
-    }
-    return RAD_OK;
+    return omni_pwrite_exact(fd, src, n, off, path, err);
 }
 
 int write_zeros_at(int fd, uint64_t from, uint64_t to, const std::string& path, std::string* err) {
-    if (to <= from) return RAD_OK;
-    static const uint8_t kZero[65536] = {0};
-    uint64_t cur = from;
-    while (cur < to) {
-        const size_t n = (size_t)std::min<uint64_t>(to - cur, sizeof(kZero));
-        RAD_TRY(pwrite_exact(fd, kZero, n, cur, path, err));
-        cur += n;
-    }
-    return RAD_OK;
+    return omni_write_zeros_at(fd, from, to, path, err);
 }
 
 uint32_t compute_header_crc32(const OmniHeader& h) {
-    return crc32_ieee(&h, 56u); /* bytes [0x00 .. 0x38) */
+    return omni_compute_header_crc32(h);
 }
 
 std::array<uint8_t, 32> compute_footer_merkle(const OmniFooter& f, const void* dir_bytes,
                                               size_t dir_size) {
-    Sha256 sha;
-    sha.update(&f, 32u); /* footer[0..32) */
-    sha.update(dir_bytes, dir_size);
-    return sha.finish();
+    return omni_compute_footer_merkle(f, dir_bytes, dir_size);
 }
 
 void pack_section_entry(const OmniSectionInfo& s, OmniSectionEntry* out) {
-    *out = OmniSectionEntry{};
-    out->section_type             = s.section_type;
-    out->flags                    = s.flags;
-    const size_t nlen = std::min<size_t>(s.name.size(), sizeof(out->name) - 1);
-    std::memcpy(out->name, s.name.data(), nlen);
-    out->section_artifact_version = s.section_artifact_version;
-    out->reserved                 = 0;
-    out->offset                   = s.offset;
-    out->size                     = s.size;
-    out->padded_size              = s.padded_size;
-    out->generation               = s.generation;
-    std::memcpy(out->sha256, s.sha256, 32);
+    omni_pack_section_entry(s, out);
 }
 
 uint32_t compute_header_flags(const std::vector<OmniSectionInfo>& sections) {
-    uint32_t flags = 0;
-    for (const auto& s : sections) {
-        if (s.is_tombstone()) continue;
-        if (s.section_type == OMNI_SEC_WEIGHTS)        flags |= OMNI_FLAG_HAS_WEIGHTS;
-        else if (s.section_type == OMNI_SEC_TOKENIZER) flags |= OMNI_FLAG_HAS_TOKENIZER;
-        else if (s.section_type == OMNI_SEC_DRAFTER)   flags |= OMNI_FLAG_HAS_DRAFTER;
-        else if (s.section_type == OMNI_SEC_HATS)      flags |= OMNI_FLAG_HAS_HATS;
-        else if (s.section_type == OMNI_SEC_NPACK)     flags |= OMNI_FLAG_HAS_NPACK;
-        else if (s.section_type == OMNI_SEC_NSOCK)     flags |= OMNI_FLAG_HAS_NSOCK;
-    }
-    return flags;
+    return omni_compute_header_flags(sections);
 }
 
 int read_whole_file(const std::string& path, std::vector<uint8_t>* out, std::string* err) {
@@ -298,9 +236,22 @@ const char* omni_section_type_name(uint32_t section_type) {
 
 OmniFile::~OmniFile() { close(); }
 
+std::string OmniFile::rollback_journal_path(const std::string& path) {
+    return path + ".omnipatch-rollback";
+}
+
 void OmniFile::close() {
-    if (fd_ >= 0) ::close(fd_);
+    if (fd_ >= 0) {
+        if (locked_sh_) {
+            (void)::flock(fd_, LOCK_UN);
+        }
+        if (owns_fd_) {
+            ::close(fd_);
+        }
+    }
     fd_ = -1;
+    owns_fd_ = false;
+    locked_sh_ = false;
     path_.clear();
     file_size_ = 0;
     hdr_ = OmniHeader{};
@@ -314,19 +265,94 @@ void OmniFile::close() {
 
 int OmniFile::open(const std::string& path, bool verify_all_sections, std::string* err) {
     close();
+    if (path.empty()) {
+        if (err) *err = ": empty .omni path";
+        return RAD_E_INVAL;
+    }
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) {
+        if (err) *err = path + ": cannot open (" + std::strerror(errno) + ")";
+        return RAD_E_IO;
+    }
+    const int rc = open_fd(fd, path, verify_all_sections, err,
+                           /*take_shared_lock=*/true, /*check_rollback_journal=*/true);
+    if (rc != RAD_OK) {
+        ::close(fd);
+        return rc;
+    }
+    owns_fd_ = true;
+    return RAD_OK;
+}
+
+int OmniFile::open_fd(int fd, const std::string& path, bool verify_all_sections,
+                      std::string* err, bool take_shared_lock, bool check_rollback_journal) {
+    close();
     auto fail = [&](int code, const std::string& why) {
         if (err) *err = path + ": " + why;
         close();
         return code;
     };
+    if (fd < 0) return fail(RAD_E_INVAL, "invalid file descriptor");
     if (path.empty()) return fail(RAD_E_INVAL, "empty .omni path");
-    path_ = path;
-    fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd_ < 0) return fail(RAD_E_IO, std::string("cannot open (") + std::strerror(errno) + ")");
 
+    path_ = path;
+    fd_ = fd;
+    owns_fd_ = false;
+    locked_sh_ = false;
+
+    /* 1. Verify regular file BEFORE locking or reading. */
     struct stat st{};
     if (::fstat(fd_, &st) != 0 || !S_ISREG(st.st_mode))
         return fail(RAD_E_IO, "not a regular file");
+
+    /* 2. Acquire shared lock FIRST (eliminating pre-lock rollback-journal TOCTOU). */
+    if (take_shared_lock) {
+        bool got_lock = false;
+        for (;;) {
+            if (::flock(fd_, LOCK_SH | LOCK_NB) == 0) {
+                got_lock = true;
+                break;
+            }
+            if (errno == EINTR) continue;
+            if (errno == EOPNOTSUPP || errno == ENOSYS) {
+                /* Filesystem without flock support: non-fatal for read-only open. */
+                break;
+            }
+            if (errno == EWOULDBLOCK || errno == EAGAIN) {
+                return fail(RAD_E_IO, "container is exclusively locked by an active .omnipatch update");
+            }
+            return fail(RAD_E_IO, std::string("flock(LOCK_SH) failed (") + std::strerror(errno) + ")");
+        }
+        locked_sh_ = got_lock;
+    }
+
+    /* 3. Fail-closed rollback journal check AFTER acquiring LOCK_SH, covering BOTH the supplied
+     * path AND the canonical inode path resolved via /proc/self/fd/<fd> (blocks symlink bypass!). */
+    if (check_rollback_journal) {
+        auto check_rb = [&](const std::string& p) -> bool {
+            const std::string rb_path = rollback_journal_path(p);
+            struct stat rb_st{};
+            return (::lstat(rb_path.c_str(), &rb_st) == 0 || errno != ENOENT);
+        };
+        if (check_rb(path)) {
+            return fail(RAD_E_STATE,
+                        "Interrupted .omnipatch update detected (" + rollback_journal_path(path) +
+                        "); run 'omni-cvec recover " + path + "'");
+        }
+        char fd_link[64];
+        std::snprintf(fd_link, sizeof(fd_link), "/proc/self/fd/%d", fd_);
+        char resolved_buf[4096];
+        const ssize_t rlen = ::readlink(fd_link, resolved_buf, sizeof(resolved_buf) - 1);
+        if (rlen > 0) {
+            resolved_buf[rlen] = '\0';
+            const std::string real_path(resolved_buf, (size_t)rlen);
+            if (real_path != path && check_rb(real_path)) {
+                return fail(RAD_E_STATE,
+                            "Interrupted .omnipatch update detected (" + rollback_journal_path(real_path) +
+                            "); run 'omni-cvec recover " + real_path + "'");
+            }
+        }
+    }
     file_size_ = (uint64_t)st.st_size;
     if (file_size_ < sizeof(OmniHeader) + sizeof(OmniFooter))
         return fail(RAD_E_FORMAT, "file shorter than OmniHeader + OmniFooter (128 B)");
@@ -343,7 +369,7 @@ int OmniFile::open(const std::string& path, bool verify_all_sections, std::strin
                                        std::to_string(hdr_.format_major));
     if (hdr_.artifact_version < 1)
         return fail(RAD_E_FORMAT, "invalid OMNI header artifact_version 0 (must be >= 1)");
-    if (hdr_.section_align < OMNI_SECTION_ALIGN ||
+    if (hdr_.section_align < OMNI_SECTION_ALIGN || hdr_.section_align > OMNI_ALIGN_2M ||
         (hdr_.section_align & (hdr_.section_align - 1u)) != 0)
         return fail(RAD_E_FORMAT, "invalid OMNI section_align " + std::to_string(hdr_.section_align));
     const uint32_t expected_crc = compute_header_crc32(hdr_);
@@ -398,6 +424,13 @@ int OmniFile::open(const std::string& path, bool verify_all_sections, std::strin
         if (e.offset > ftr_.directory_offset || e.size > ftr_.directory_offset - e.offset)
             return fail(RAD_E_FORMAT, "OMNI section '" + std::string(e.name, nlen) +
                                       "' lies outside container bounds");
+        uint64_t expected_padded = 0;
+        if (!omni_align_up_checked(e.size, hdr_.section_align, &expected_padded) ||
+            e.padded_size != expected_padded ||
+            e.padded_size > ftr_.directory_offset - e.offset) {
+            return fail(RAD_E_FORMAT, "OMNI section '" + std::string(e.name, nlen) +
+                                      "' has invalid or out-of-bounds padded_size");
+        }
 
         OmniSectionInfo info{};
         info.section_type             = e.section_type;
@@ -575,6 +608,22 @@ int OmniFile::read_section_bytes(const OmniSectionInfo& sec, std::vector<uint8_t
             return RAD_E_FORMAT;
         }
     }
+    return RAD_OK;
+}
+
+int OmniFile::hash_whole_file(std::string* hex_out, std::string* err) const {
+    if (!hex_out || fd_ < 0) return RAD_E_INVAL;
+    Sha256 sha;
+    std::vector<uint8_t> buf(kStreamChunkBytes);
+    uint64_t pos = 0;
+    while (pos < file_size_) {
+        const size_t n = (size_t)std::min<uint64_t>(file_size_ - pos, buf.size());
+        RAD_TRY(pread_exact(fd_, buf.data(), n, pos, path_, err));
+        sha.update(buf.data(), n);
+        pos += n;
+    }
+    const auto d = sha.finish();
+    *hex_out = sha256_to_hex(d.data());
     return RAD_OK;
 }
 
@@ -777,19 +826,9 @@ int omni_pack(const OmniPackOptions& opts, std::string* err) {
     }
 
     /* Write 64 B OmniHeader with IEEE CRC32 at offset 0. */
-    OmniHeader hdr{};
-    std::memcpy(hdr.magic, OMNI_MAGIC_STR, 8);
-    hdr.format_major         = OMNI_FORMAT_MAJOR_V1;
-    hdr.format_minor         = OMNI_FORMAT_MINOR_V0;
-    hdr.artifact_version     = opts.artifact_version;
-    hdr.flags                = compute_header_flags(sections);
-    hdr.section_align        = align;
-    hdr.created_epoch        = (uint64_t)std::time(nullptr);
-    hdr.weights_offset       = weights_off;
-    hdr.weights_size         = weights_size;
-    hdr.latest_footer_offset = footer_off;
-    hdr.header_crc32         = compute_header_crc32(hdr);
-    hdr.reserved             = 0;
+    const uint64_t epoch = opts.created_epoch ? opts.created_epoch : (uint64_t)std::time(nullptr);
+    const OmniHeader hdr = omni_build_canonical_header(
+        opts.artifact_version, align, epoch, weights_off, weights_size, footer_off, sections);
     if (pwrite_exact(fd, &hdr, sizeof(OmniHeader), 0, opts.out_path, err) != RAD_OK) {
         ::close(fd);
         return RAD_E_IO;

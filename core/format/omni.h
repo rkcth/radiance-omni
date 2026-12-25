@@ -61,8 +61,19 @@ public:
 
     /* Open and verify header CRC32, footer Merkle SHA-256, section bounds/alignment, and metadata
      * sections (MANIFEST + HATS SHA-256). Set `verify_all_sections=true` to also stream-hash the
-     * full WEIGHTS section (used by `omni-cvec verify` and tests). */
+     * full WEIGHTS section (used by `omni-cvec verify` and tests).
+     * Fails closed if a sibling `<path>.omnipatch-rollback` transaction journal exists. */
     int open(const std::string& path, bool verify_all_sections = false, std::string* err = nullptr);
+
+    /* Open and verify from an already-open caller-owned file descriptor (never closed by OmniFile).
+     * Used by lock-first `omni-cvec patch` and `omni-cvec recover` while holding `LOCK_EX`. */
+    int open_fd(int fd, const std::string& path, bool verify_all_sections = false,
+                std::string* err = nullptr, bool take_shared_lock = false,
+                bool check_rollback_journal = true);
+
+    /* Canonical sibling rollback journal path for an .omni container (`<path>.omnipatch-rollback`). */
+    static std::string rollback_journal_path(const std::string& path);
+
     void close();
 
     bool is_open() const { return fd_ >= 0; }
@@ -95,11 +106,19 @@ public:
     int read_section_bytes(const OmniSectionInfo& sec, std::vector<uint8_t>* out,
                            bool verify_sha256 = true, std::string* err = nullptr) const;
 
+    /* Compute whole-file SHA-256 directly over this open, locked file descriptor (zero reopen TOCTOU). */
+    int hash_whole_file(std::string* hex_out, std::string* err = nullptr) const;
+
+    /* Access raw underlying fd (read-only consumers & same-fd stat/identity checks). */
+    int fd() const { return fd_; }
+
 private:
     int verify_section_sha256(const OmniSectionInfo& sec, std::string* err) const;
 
     std::string                      path_;
     int                              fd_        = -1;
+    bool                             owns_fd_   = false;
+    bool                             locked_sh_ = false;
     uint64_t                         file_size_ = 0;
     OmniHeader                       hdr_{};
     OmniFooter                       ftr_{};
@@ -138,6 +157,7 @@ struct OmniPackOptions {
     std::string                 quant;
     Json                        hardware;          /* optional JSON object with profiles[] */
     uint32_t                    section_align    = OMNI_SECTION_ALIGN;
+    uint64_t                    created_epoch    = 0; /* 0 = current UTC epoch */
 };
 
 /* Stream-pack a .rad container + optional .hats bundles + manifest into a verified .omni v1.0 file. */
