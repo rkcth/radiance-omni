@@ -2233,7 +2233,7 @@ static bool spells_media_marker(const json& v, bool allow_content_markers = fals
  * `media` as (kind, bytes) in the order the markers appear in the rendered prompt. */
 static int lower_content_parts(json& messages, const OaiDeps& d, const OaiLimits& lim,
                                std::vector<std::pair<MediaKind, std::vector<uint8_t>>>* media,
-                               ApiError* err) {
+                               ApiError* err, bool allow_existing_markers = false) {
     if (!messages.is_array()) { *err = err_bad("messages", "expected an array"); return RAD_E_INVAL; }
     if (messages.empty()) { *err = err_bad("messages", "must not be empty"); return RAD_E_INVAL; }
 
@@ -2305,6 +2305,10 @@ static int lower_content_parts(json& messages, const OaiDeps& d, const OaiLimits
                 part["type"] = "text";
                 continue;
             }
+            if (allow_existing_markers && type == "media_marker" && part.size() == 2 &&
+                str_or(part, "text") == RAD_MEDIA_MARKER) {
+                continue;
+            }
             /* Reasoning carried as a part is moved onto the message by the chat layer
              * (core/text/chat.cpp); it is admitted here and left for that pass. */
             if (type == "thinking" || type == "reasoning" || type == "reasoning_text" ||
@@ -2347,7 +2351,8 @@ static int lower_content_parts(json& messages, const OaiDeps& d, const OaiLimits
     /* Beside media, text that spells the marker would be taken for a media part's place in the
      * rendered prompt (tokenize_with_media); refused, as the embeddings endpoint refuses it. With
      * no media the marker is plain text. */
-    if (!media->empty() && spells_media_marker(messages, /*allow_content_markers=*/true)) {
+    if ((!media->empty() || allow_existing_markers) &&
+        spells_media_marker(messages, /*allow_content_markers=*/true)) {
         *err = err_bad("messages", std::string("a message contains \"") + RAD_MEDIA_MARKER +
                                        "\", which this server reserves for the place of a media "
                                        "part, in a request that carries media");
@@ -3149,7 +3154,11 @@ uint8_t cast_compute_turn_context(const json& messages, bool continue_final,
 }
 
 int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
-                       OaiRequest* out, ApiError* err) {
+                       OaiRequest* out, ApiError* err
+#ifdef RAD_OMNI_ONLY
+                       , OmniParseMediaBridge* media_bridge
+#endif
+) {
     json b;
     RAD_TRY(parse_request_object(body, lim, &b, err));
     RAD_TRY(vet_keys(b, Endpoint::Chat, lim, &out->ignored_fields, err));
@@ -3514,7 +3523,24 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
     if (!rfmt.empty()) opt.reasoning_format = rfmt;
 
     std::vector<std::pair<MediaKind, std::vector<uint8_t>>> media;
+#ifdef RAD_OMNI_ONLY
+    const bool reuse_media = media_bridge && media_bridge->reuse &&
+                             media_bridge->media_cache && !media_bridge->media_cache->empty();
+    RAD_TRY(lower_content_parts(messages, d, lim, &media, err, reuse_media));
+    if (reuse_media) {
+        if (!media.empty()) {
+            *err = err_bad("messages", "unexpected new media attachment during internal tool round");
+            return RAD_E_INVAL;
+        }
+        media = *media_bridge->media_cache;
+    } else if (media_bridge && media_bridge->capture) {
+        media_bridge->lowered_messages = messages;
+        media_bridge->media_cache =
+            std::make_shared<std::vector<std::pair<MediaKind, std::vector<uint8_t>>>>(media);
+    }
+#else
     RAD_TRY(lower_content_parts(messages, d, lim, &media, err));
+#endif
     if (!media.empty() && (spells_media_marker(tools) ||
                            (b.contains("chat_template_kwargs") &&
                             spells_media_marker(b["chat_template_kwargs"])))) {

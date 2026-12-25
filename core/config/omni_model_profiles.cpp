@@ -189,6 +189,7 @@ const std::vector<ModelDefaultProfile>& model_default_profiles() {
             /*verified_i6r_backends=*/kBackendR4d,
             /*verified_i4r_backends=*/kBackendR4d,
             /*verified_i64r_backends=*/kBackendR4d,
+            /*omni_tools_default=*/"omni_5",
         },
 
         /* 2. Inkling 2 (`inkling2`):

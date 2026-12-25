@@ -26,6 +26,7 @@
 #include "cvec_softshield.h"
 #include "npack_runtime.h"
 #include "coproc_runtime.h"
+#include <future>
 #include <map>
 #include <set>
 #include "build/startup.h"
@@ -65,6 +66,10 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+
+#ifdef RAD_OMNI_ONLY
+namespace coproc { class KbCoprocessor; }
+#endif
 
 namespace rad {
 
@@ -1637,6 +1642,10 @@ private:
     int  xstats_open();
     void xstats_close();
     void rank_loop(int rank);
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY — DO NOT UPSTREAM: Async offline KB snapshot load overlapped with GPU init. */
+    std::future<std::shared_ptr<coproc::KbCoprocessor>> omni_kb_load_fut_;
+#endif
 };
 
 /* Returns true iff a multi-rank TP Program guarantees bitwise-identical pre-lm_head `hidden`

@@ -766,6 +766,19 @@ static const Flag g_flags[] = {
     { "--hats-tools-neutral",  "MODE", "off (default) | on | auto -- strictly opt-in: neutralize HATS task steering\n"
     "                                    on requests with non-empty client tools unless a named control_vector\n"
     "                                    is given (OMNI-ONLY; default/auto is off; preserves auto_refusal)" },
+    { "--omni-tools",          "MODE", "off (default) | auto | omni_5 | omni_4_nolua -- native C++ in-runtime\n"
+    "                                    offline omni_* tool loop (OMNI-ONLY; aliases: on, omni_5_scoped_v3)" },
+    { "--omni-kb-path",        "DIR",  "override offline coproc_kb/ directory for --omni-tools (OMNI-ONLY)" },
+    { "--omni-skillpacks-dir", "DIR",  "override offline skillpacks/ directory for --omni-tools (OMNI-ONLY)" },
+    { "--omni-no-kb",          nullptr, "disable offline KB tools and skip KB snapshot load (OMNI-ONLY)" },
+    { "--omni-enable-packs",   "LIST", "allowlist of KB bundles/packs/regions for --omni-tools (OMNI-ONLY)" },
+    { "--omni-disable-packs",  "LIST", "denylist of KB bundles/packs/regions for --omni-tools (OMNI-ONLY)" },
+    { "--omni-disable-tools",  "LIST", "suppress specific omni_* tools or domains (e.g. omni_lua or lua,sym)" },
+    { "--omni-drop-prior-think","MODE","auto (default) | always | never -- prior-round <think> context hygiene" },
+    { "--omni-max-tool-rounds","N",    "cap on internal omni_* tool rounds per request (default 8, range 1..32)" },
+    { "--omni-lua-timeout-ms", "MS",   "hard per-call OS timeout for omni_lua sandbox workers (default 10000, 100..30000)" },
+    { "--omni-lua-workers",    "WORKERS", "isolated cos_exec_cli --sandbox-worker pool size (auto or 1..16)" },
+    { "--omni-cos-cli",        "PATH", "override cos_exec_cli executable path for omni_lua worker pool (OMNI-ONLY)" },
 #endif
     { "-v",                   nullptr,  "verbose" },
     { "-vv",                  nullptr,  "very verbose" },
@@ -2265,6 +2278,83 @@ int config_parse(int argc, char** argv, Config* c) {
                 return RAD_E_INVAL;
             }
         }
+        else if (S("--omni-tools")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            std::string lo = v;
+            for (char& ch : lo) ch = (char)std::tolower((unsigned char)ch);
+            if      (lo == "off" || lo == "false" || lo == "0" || lo == "none") c->omni_tools_mode = "off";
+            else if (lo == "auto")                                               c->omni_tools_mode = "auto";
+            else if (lo == "omni_5" || lo == "omni5" || lo == "on" || lo == "true" ||
+                     lo == "1" || lo == "omni_5_scoped_v3" || lo == "core5_scoped_v3")
+                                                                                 c->omni_tools_mode = "omni_5";
+            else if (lo == "omni_4_nolua" || lo == "omni4_nolua" || lo == "omni4")
+                                                                                 c->omni_tools_mode = "omni_4_nolua";
+            else {
+                RAD_ERR("--omni-tools takes off, auto, omni_5, or omni_4_nolua -- got '%s'", v);
+                return RAD_E_INVAL;
+            }
+        }
+        else if (S("--omni-kb-path")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            c->omni_kb_path = v;
+        }
+        else if (S("--omni-skillpacks-dir")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            c->omni_skillpacks_dir = v;
+        }
+        else if (S("--omni-no-kb")) {
+            c->omni_no_kb = true;
+        }
+        else if (S("--omni-enable-packs")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            c->omni_enable_packs = v;
+        }
+        else if (S("--omni-disable-packs")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            c->omni_disable_packs = v;
+        }
+        else if (S("--omni-disable-tools")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            c->omni_disable_tools = v;
+        }
+        else if (S("--omni-drop-prior-think")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            std::string lo = v;
+            for (char& ch : lo) ch = (char)std::tolower((unsigned char)ch);
+            if      (lo == "auto")                                             c->omni_drop_prior_think = "auto";
+            else if (lo == "always" || lo == "on" || lo == "true" || lo == "1") c->omni_drop_prior_think = "always";
+            else if (lo == "never" || lo == "off" || lo == "false" || lo == "0") c->omni_drop_prior_think = "never";
+            else {
+                RAD_ERR("--omni-drop-prior-think takes auto, always, or never -- got '%s'", v);
+                return RAD_E_INVAL;
+            }
+        }
+        else if (S("--omni-max-tool-rounds")) {
+            if (!num(1, 32, &c->omni_max_tool_rounds)) return RAD_E_INVAL;
+        }
+        else if (S("--omni-lua-timeout-ms")) {
+            if (!num(100, 30000, &c->omni_lua_timeout_ms)) return RAD_E_INVAL;
+        }
+        else if (S("--omni-lua-workers")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            std::string lo = v;
+            for (char& ch : lo) ch = (char)std::tolower((unsigned char)ch);
+            if (lo == "auto" || lo == "0") {
+                c->omni_lua_workers = 0;
+            } else {
+                char* endp = nullptr;
+                const long n = std::strtol(v, &endp, 10);
+                if (!endp || *endp != '\0' || n < 1 || n > 16) {
+                    RAD_ERR("--omni-lua-workers takes auto or an integer in 1..16 -- got '%s'", v);
+                    return RAD_E_INVAL;
+                }
+                c->omni_lua_workers = (int)n;
+            }
+        }
+        else if (S("--omni-cos-cli")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            c->omni_cos_cli = v;
+        }
 #endif
         else {
             RAD_ERR("unknown option '%s'", a.c_str());
@@ -3083,6 +3173,18 @@ const ShowRow kShow[] = {
     { "--hats-think-loop-exit", [](const Config& c) { return onoff(c.hats_think_loop_exit); } },
     { "--hats-route-sampling", [](const Config& c) { return c.hats_route_sampling; } },
     { "--hats-tools-neutral",  [](const Config& c) { return c.hats_tools_neutral; } },
+    { "--omni-tools",          [](const Config& c) { return c.omni_tools_mode; } },
+    { "--omni-kb-path",        [](const Config& c) { return or_none(c.omni_kb_path, "auto"); } },
+    { "--omni-skillpacks-dir", [](const Config& c) { return or_none(c.omni_skillpacks_dir, "auto"); } },
+    { "--omni-no-kb",          [](const Config& c) { return onoff(c.omni_no_kb); } },
+    { "--omni-enable-packs",   [](const Config& c) { return or_none(c.omni_enable_packs, "all"); } },
+    { "--omni-disable-packs",  [](const Config& c) { return or_none(c.omni_disable_packs, "none"); } },
+    { "--omni-disable-tools",  [](const Config& c) { return or_none(c.omni_disable_tools, "none"); } },
+    { "--omni-drop-prior-think",[](const Config& c) { return c.omni_drop_prior_think; } },
+    { "--omni-max-tool-rounds",[](const Config& c) { return std::to_string(c.omni_max_tool_rounds); } },
+    { "--omni-lua-timeout-ms", [](const Config& c) { return std::to_string(c.omni_lua_timeout_ms); } },
+    { "--omni-lua-workers",    [](const Config& c) { return c.omni_lua_workers > 0 ? std::to_string(c.omni_lua_workers) : "auto"; } },
+    { "--omni-cos-cli",        [](const Config& c) { return or_none(c.omni_cos_cli, "auto"); } },
 #endif
     { "-v",                   [](const Config& c) { return onoff(c.given.count("-v") > 0); } },
     { "-vv",                  [](const Config& c) { return onoff(c.given.count("-vv") > 0); } },

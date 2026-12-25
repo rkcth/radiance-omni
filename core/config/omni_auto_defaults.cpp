@@ -3239,6 +3239,44 @@ void resolve_kernel_and_hw_defaults(const AutoPolicyContext& ctx,
         }
         out->entries.push_back(std::move(e));
     }
+
+    /* 15. Native C++ In-Runtime `omni_5` Tool Loop (--omni-tools off|auto|omni_5|omni_4_nolua) */
+    {
+        const bool user_given = has_user_flag(cfg, "--omni-tools");
+        ResolvedDefault e;
+        e.key          = "omni-tools";
+        e.base_value   = "off";
+        e.opt_out_hint = "--omni-tools off";
+
+        if (cfg.omni_tools_mode == "auto") {
+            const ModelDefaultProfile* prof =
+                match_model_profile(ctx.model_arch, ctx.model_name, ctx.model_gqa);
+            const std::string resolved_mode =
+                (prof && !prof->omni_tools_default.empty()) ? prof->omni_tools_default : "off";
+            e.value             = resolved_mode;
+            e.source            = (resolved_mode != "off") ? DefaultSource::AutoModel : DefaultSource::UserOverride;
+            e.reason            = (resolved_mode != "off")
+                                      ? ("--omni-tools auto resolved via profile '" + prof->profile_id + "'")
+                                      : "--omni-tools auto resolved to off for this model profile";
+            e.changed_from_base = (resolved_mode != "off");
+        } else if (cfg.omni_tools_mode != "off") {
+            e.value             = cfg.omni_tools_mode;
+            e.source            = DefaultSource::UserOverride;
+            e.reason            = "explicit native C++ in-runtime omni_* tool loop enabled on main server port";
+            e.changed_from_base = true;
+        } else if (user_given) {
+            e.value             = "off";
+            e.source            = DefaultSource::OptOut;
+            e.reason            = "explicitly disabled (--omni-tools off)";
+            e.changed_from_base = false;
+        } else {
+            e.value             = "off";
+            e.source            = DefaultSource::BaseDefault;
+            e.reason            = "off by default on bare radiance (pass --omni-tools omni_5 or --omni-tools auto)";
+            e.changed_from_base = false;
+        }
+        out->entries.push_back(std::move(e));
+    }
 }
 
 /* ---- Strict No-Lossy-Defaults & Trade-Off Guardrails (Bucket D — NEVER Auto-Enabled!) ----

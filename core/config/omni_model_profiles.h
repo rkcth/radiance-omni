@@ -114,6 +114,10 @@ struct ModelDefaultProfile {
     uint32_t                   verified_i6r_backends = kBackendNone; /* per-backend KLD+NIAH cert bitmask for auto i6r */
     uint32_t                   verified_i4r_backends = kBackendNone; /* per-backend KLD+NIAH cert bitmask for tight-VRAM auto i4r */
     uint32_t                   verified_i64r_backends = kBackendNone; /* per-backend KLD+NIAH cert bitmask for auto i6-4r (OMNI-ONLY) */
+
+    /* OMNI-ONLY v3.2.0: Default native `--omni-tools` policy when `--omni-tools auto` is active
+     * (bare `radiance <model>` always defaults to `off`). `"omni_5"` for Qwen4-35B-A3B, `"off"` elsewhere. */
+    std::string                omni_tools_default = "off";
 };
 
 /* Static read-only registry of all known Wave-2 per-model profiles. */

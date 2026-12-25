@@ -910,10 +910,12 @@ class TestListAndDryRun(unittest.TestCase):
             self.assertIn("requires at least 128 GiB system RAM", err2)
             mock_dl2.assert_not_called()
 
-        # Custom --host IP propagates to proxy --upstream when --with-tools is set; bad quote rejected!
+        # Custom --host IP propagates directly to radiance --host with native --omni-tools omni_5; bad quote rejected!
         rc3, out3, _ = _run_cli(["run", "muse", "--with-tools", "--host", "192.168.1.50", "--dry-run"], probe_64ram)
         self.assertEqual(rc3, 0)
-        self.assertIn("--upstream http://192.168.1.50:8000", out3)
+        self.assertIn("--host 192.168.1.50", out3)
+        self.assertIn("--omni-tools omni_5", out3)
+        self.assertNotIn("radiance-omni-proxy", out3)
 
         rc_bad_host, _, err_bh = _run_cli(["run", "muse", "--with-tools", "--host", "127.0.0.1';id;'", "--dry-run"], probe_64ram)
         self.assertEqual(rc_bad_host, 2)
@@ -939,16 +941,26 @@ class TestListAndDryRun(unittest.TestCase):
 
     def test_dry_run_2x32gb_amd_with_tools_and_gemma4_staged_label(self) -> None:
         probe = TestDoctorProbes()._ubuntu_2x_r9700_probe()
-        rc, out, _ = _run_cli(["run", "nemochonk", "--with-tools", "--dry-run", "--port", "8010"], probe)
+        rc, out, err = _run_cli(["run", "nemochonk", "--with-tools", "--dry-run", "--port", "8010"], probe)
         self.assertEqual(rc, 0)
         self.assertIn("TP=2", out)
         self.assertIn("--tp 2", out)
-        self.assertIn("--entrypoint /bin/sh", out)
-        self.assertIn("radiance-omni-proxy", out)
-        self.assertIn("--mode omni_5", out)
-        self.assertIn("--port 8011", out)
+        self.assertNotIn("--entrypoint /bin/sh", out)
+        self.assertNotIn("radiance-omni-proxy", out)
+        self.assertIn("--omni-tools omni_5", out)
+        self.assertIn("--port 8010", out)
         self.assertNotIn("--hats-tools-neutral on", out)
         self.assertNotIn("--client-tools-exclusive", out)
+        self.assertEqual(err, "")
+
+        # Deprecated --tools-port is accepted as a no-op with a clear stderr migration notice!
+        rc_tp, out_tp, err_tp = _run_cli(
+            ["run", "nemochonk", "--with-tools", "--dry-run", "--port", "8010", "--tools-port", "8011"], probe
+        )
+        self.assertEqual(rc_tp, 0)
+        self.assertIn("--tools-port is deprecated", err_tp)
+        self.assertIn("--omni-tools omni_5", out_tp)
+        self.assertNotIn("8011", out_tp)
 
         rc_g, out_g, _ = _run_cli(["run", "gemma4", "--dry-run"], probe)
         self.assertEqual(rc_g, 0)
@@ -1053,7 +1065,7 @@ class TestSecurityDownloadAndPreflight(unittest.TestCase):
                 cli.ensure_model_downloaded(resolved, probe, mdir, refresh=True)
             self.assertEqual(target.read_bytes(), new_bytes)
 
-    def test_preflight_blocks_download_when_docker_missing_and_with_tools_probes_python3(self) -> None:
+    def test_preflight_blocks_download_when_docker_missing_and_with_tools_needs_no_python3(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             probe_nodocker = TestDoctorProbes()._ubuntu_2x_r9700_probe(has_docker=False)
             with mock.patch.object(cli, "ensure_model_downloaded") as mock_dl:
@@ -1062,19 +1074,29 @@ class TestSecurityDownloadAndPreflight(unittest.TestCase):
                 self.assertIn("Environment prerequisites are not ready", err)
                 mock_dl.assert_not_called()
 
-            # When --with-tools runs against a pythonless slim image, probe fails BEFORE download!
+            # In v3.2.0, --with-tools runs natively inside `radiance` on FROM scratch slim images
+            # with ZERO python3 / radiance-omni-proxy probe!
             probe_slim = TestDoctorProbes()._ubuntu_2x_r9700_probe()
-            probe_slim._cmds[("docker", "image", "inspect", "ghcr.io/rkcth/radiance-omni:v3.1.1")] = cli.CmdResult(0, "[]")
-            with mock.patch.object(cli, "ensure_model_downloaded") as mock_dl2:
-                with mock.patch.object(subprocess, "call") as mock_call:
-                    rc2, _, err2 = _run_cli(
+            model_file = Path(td) / "muse.omni"
+            model_file.write_bytes(b"fake")
+            captured_cmds: List[List[str]] = []
+
+            def fake_call(cmd: List[str], **kwargs: Any) -> int:
+                captured_cmds.append(list(cmd))
+                return 0
+
+            with mock.patch.object(cli, "ensure_model_downloaded", return_value=model_file):
+                with mock.patch.object(subprocess, "call", side_effect=fake_call):
+                    rc2, out2, err2 = _run_cli(
                         ["run", "muse", "--with-tools", "--no-pull", "--no-update-check", "--models-dir", td],
                         probe_slim,
                     )
-                    self.assertEqual(rc2, 1)
-                    self.assertIn("does not bundle python3 + radiance-omni-proxy", err2)
-                    mock_dl2.assert_not_called()  # failed BEFORE downloading!
-                    mock_call.assert_not_called()
+                    self.assertEqual(rc2, 0, msg=err2)
+                    self.assertIn("Native C++ omni_5", out2)
+                    self.assertEqual(len(captured_cmds), 1)
+                    self.assertIn("--omni-tools", captured_cmds[0])
+                    self.assertIn("omni_5", captured_cmds[0])
+                    self.assertNotIn("radiance-omni-proxy", " ".join(captured_cmds[0]))
 
 
 class TestOmniBinaryAndUpdateChecker(unittest.TestCase):
