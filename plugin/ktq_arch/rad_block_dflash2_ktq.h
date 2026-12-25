@@ -1919,9 +1919,10 @@ inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMet
     if (o.probe_i8) {
         RAD_ARCH_TRY(Dflash2::probe_i8(b, nm, "draft", &dc.act_i8, &dc.act_g8));
         dc.fc_mapped = true;
-        RadEncoding fce{};
-        if (rad_weight_encoding(b, nm.f("dflash.fc.weight"), &fce, nullptr, nullptr) ==
-            RAD_E_NOTFOUND) {
+        RadEncoding te{}, fce{};
+        if (rad_weight_encoding(b, nm.f("token_embd.weight"), &te, nullptr, nullptr) == RAD_OK &&
+            rad_weight_encoding(b, nm.f("dflash.fc.weight"), &fce, nullptr, nullptr) ==
+                RAD_E_NOTFOUND) {
             fprintf(stderr, "%s: --num-speculative-tokens %d and the container has no DFlash2 "
                             "weights (dflash.fc.weight); serve with --num-speculative-tokens 0\n",
                     o.log_prefix, ctx->max_spec);
