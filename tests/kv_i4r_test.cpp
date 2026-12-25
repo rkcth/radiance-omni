@@ -759,4 +759,85 @@ TEST(wht512_orthogonality_determinism_isotropy_odd_slot_and_old_reader) {
     CHECK_EQ(rad_kv_i4r_hd_ok(1024), 0);
 }
 
+#ifdef RAD_OMNI_ONLY
+/* OMNI-ONLY — DO NOT UPSTREAM: Asymmetric 6/4-bit Hadamard-rotated KV (`i6-4r`, `RAD_I6_4R`). */
+TEST(i64r_layout_roundtrip_odd_slot_zero_scale_and_isolation) {
+    /* 1. Exact ABI row byte sizes across HD = 32..512 and odd-slot invariant (row % 8 == 4). */
+    const int64_t hds[]  = { 32, 64, 128, 256, 512 };
+    const int64_t rows[] = { 44, 84, 164, 324, 644 };
+    for (int i = 0; i < 5; ++i) {
+        CHECK_EQ(rad_kv_row_elems(RAD_I6_4R, hds[i]), rows[i]);
+        CHECK_EQ(rad_kvr_row_bytes_dt(hds[i], RAD_I6_4R), rows[i]);
+        CHECK_EQ(rad_dtype_bytes(RAD_I6_4R, rows[i]), rows[i]);
+        CHECK_EQ(rows[i] % 8, (int64_t)4);
+        CHECK_EQ(rad_kvr_scale_off_kv(hds[i], 6, 4, 0), hds[i] * 5 / 4);
+        CHECK_EQ(rad_kvr_scale_off_kv(hds[i], 6, 4, 1), hds[i] * 5 / 4 + 2);
+    }
+    CHECK(std::strcmp(rad_dtype_name(RAD_I6_4R), "i6-4r") == 0);
+    CHECK_EQ(rad_dtype_parse("i6-4r"), (uint32_t)RAD_I6_4R);
+    CHECK_EQ(rad_dtype_parse("i64r"),  (uint32_t)RAD_I6_4R);
+    /* Symmetric MLA helper must keep returning 0 for asymmetric i6-4r! */
+    CHECK_EQ(rad_kvr_bits(RAD_I6_4R), 0);
+    CHECK_EQ(rad_kvr_k_bits(RAD_I6_4R), 6);
+    CHECK_EQ(rad_kvr_v_bits(RAD_I6_4R), 4);
+    CHECK_EQ(rad_kvr_is_rot_kv(RAD_I6_4R), 1);
+
+    /* 2. Exact byte-level isolation & cross-format parity:
+     *    - K bytes ([0, HD/2) lo, [HD, HD+HD/4) hi, scale @ 5*HD/4) MUST match i6r K bytes identically.
+     *    - V bytes ([HD/2, HD) lo, scale @ 5*HD/4+2) MUST match i4r V bytes identically.
+     *    - Writing V must NEVER touch K's lo/hi/scale bytes; writing K must NEVER touch V's bytes.
+     *    - Odd slots (addr % 8 == 4) roundtrip cleanly for all HD = 32..512 and all rot masks. */
+    std::mt19937 g(6401);
+    for (int i = 0; i < 5; ++i) {
+        const int64_t hd = hds[i];
+        const int64_t rb = rows[i];
+        const std::vector<float> k = head(g, (int)hd, 3, 18.0f, 4.0f);
+        const std::vector<float> v = head(g, (int)hd, 2, 10.0f, -2.0f);
+
+        std::vector<uint8_t> r6((size_t)rad_kvr_row_bytes(hd, 6), 0xA5);
+        std::vector<uint8_t> r4((size_t)rad_kvr_row_bytes(hd, 4), 0xA5);
+        rad_kvr_put_rot(r6.data(), (int)hd, 6, 0, k.data(), 1);
+        rad_kvr_put_rot(r4.data(), (int)hd, 4, 1, v.data(), 1);
+
+        alignas(16) uint8_t slab[4 * 644];
+        std::memset(slab, 0xCC, sizeof slab);
+        for (int slot = 0; slot < 4; ++slot) {
+            uint8_t* rp = slab + (size_t)slot * (size_t)rb;
+            CHECK_EQ(reinterpret_cast<uintptr_t>(rp) % 8, (uintptr_t)((slot & 1) ? 4 : 0));
+            /* Write K first, verify V's bytes stay sentinel 0xCC. */
+            rad_kvr_put_rot_kv(rp, (int)hd, 6, 4, 0, k.data(), 1);
+            for (int64_t b = hd / 2; b < hd; ++b) CHECK_EQ((int)rp[b], 0xCC);
+            CHECK_EQ((int)rp[hd * 5 / 4 + 2], 0xCC);
+            CHECK_EQ((int)rp[hd * 5 / 4 + 3], 0xCC);
+            /* Write V next, verify K bytes match i6r K and V bytes match i4r V byte-for-byte. */
+            rad_kvr_put_rot_kv(rp, (int)hd, 6, 4, 1, v.data(), 1);
+            CHECK(std::memcmp(rp, r6.data(), (size_t)(hd / 2)) == 0);
+            CHECK(std::memcmp(rp + hd / 2, r4.data() + hd / 2, (size_t)(hd / 2)) == 0);
+            CHECK(std::memcmp(rp + hd, r6.data() + hd, (size_t)(hd / 4)) == 0);
+            CHECK(std::memcmp(rp + hd * 5 / 4, r6.data() + hd * 3 / 2, 2) == 0);
+            CHECK(std::memcmp(rp + hd * 5 / 4 + 2, r4.data() + hd + 2, 2) == 0);
+
+            /* Roundtrip check: K has 6-bit precision (< 1.5e-3), V has 4-bit precision (< 2.5e-2). */
+            std::vector<float> ko((size_t)hd), vo((size_t)hd);
+            rad_kvr_get_mode_kv(rp, (int)hd, 6, 4, 0, ko.data(), 1);
+            rad_kvr_get_mode_kv(rp, (int)hd, 6, 4, 1, vo.data(), 1);
+            CHECK(sqerr(k, ko) / sq(k) < 1.5e-3);
+            CHECK(sqerr(v, vo) / sq(v) < 2.5e-2);
+        }
+
+        /* 3. Zero-scale exactness on odd slot 1 (addr % 8 == 4). */
+        uint8_t* zp = slab + (size_t)rb;
+        std::vector<float> z((size_t)hd, 0.0f), out((size_t)hd, 1.0f);
+        rad_kvr_put_rot_kv(zp, (int)hd, 6, 4, 0, z.data(), 1);
+        rad_kvr_put_rot_kv(zp, (int)hd, 6, 4, 1, z.data(), 1);
+        CHECK_EQ(rad_kvr_scale_kv(zp, (int)hd, 6, 4, 0), 0.0f);
+        CHECK_EQ(rad_kvr_scale_kv(zp, (int)hd, 6, 4, 1), 0.0f);
+        for (int half = 0; half < 2; ++half) {
+            rad_kvr_get_mode_kv(zp, (int)hd, 6, 4, half, out.data(), 1);
+            for (float x : out) CHECK_EQ(x, 0.0f);
+        }
+    }
+}
+#endif
+
 RAD_TEST_MAIN()

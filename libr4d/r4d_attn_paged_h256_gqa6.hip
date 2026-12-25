@@ -24,6 +24,7 @@ using std::max;
 #include "r4d_attn_prefill_h256_gqa6.hip"
 #include "r4d_attn_decode_h256_gqa6.hip"
 #include "r4d_attn_prefill_split.h"
+#include "rad_kv_i4r.h"
 
 #define CHK() do { hipError_t e_ = hipGetLastError(); if (e_ != hipSuccess) return -100 - (int)e_; } while (0)
 
@@ -370,6 +371,15 @@ static int decode_common(const RadArgs* a, R4DArgs* r, int head_dim, int which, 
         const int rc = decode_common(a, &r, __VA_ARGS__);                                          \
         return rc != RAD_OK ? rc : fn(&r, (hipStream_t)s);                                         \
     }
+#define DEF_DEC_ROT(name, fn, chk, ...)                                                            \
+    extern "C" int name(const RadArgs* a, RadStream s) {                                           \
+        if ((chk) && check_dims_once() != RAD_OK) return R4D_NO(RAD_E_SHAPE);                      \
+        R4DArgs r;                                                                                 \
+        const int rc = decode_common(a, &r, __VA_ARGS__);                                          \
+        if (rc != RAD_OK) return rc;                                                               \
+        r.i4r_rot = rad_kv_i4r_rot_mask();                                                         \
+        return fn(&r, (hipStream_t)s);                                                             \
+    }
 
 /* The i8 cache: a token's row is 2 * 256 + 4 = 516 bytes (int8 K and V, an f16 scale each). */
 extern "C" int r4d_rad_attn_prefill_h256_i8(const RadArgs* a, RadStream s) {
@@ -391,7 +401,17 @@ DEF_DEC(r4d_rad_attn_decode_h128_i8, r4d_attn_decode_h128_gqa4_i8kv, false, 128,
 /* Gemma 4 dense sliding window (head_dim 256, gqa 2, window 1024) decode. */
 DEF_SCR(r4d_rad_attn_decode_h256_gqa2_scratch, 256, 2)
 DEF_SCR(r4d_rad_attn_decode_h256_gqa2_i8_scratch, 256, 2, 516)
+DEF_SCR(r4d_rad_attn_decode_h256_gqa2_i4r_scratch, 256, 2, 260)
+DEF_SCR(r4d_rad_attn_decode_h256_gqa2_i6r_scratch, 256, 2, 388)
+#ifdef RAD_OMNI_ONLY
+DEF_SCR(r4d_rad_attn_decode_h256_gqa2_i64r_scratch, 256, 2, 324)
+#endif
 DEF_DEC(r4d_rad_attn_decode_h256_gqa2_i8, r4d_attn_decode_h256_gqa2_i8kv, false, 256, 2, 516)
+DEF_DEC_ROT(r4d_rad_attn_decode_h256_gqa2_i4r, r4d_attn_decode_h256_gqa2_i4rkv, false, 256, 2, 260)
+DEF_DEC_ROT(r4d_rad_attn_decode_h256_gqa2_i6r, r4d_attn_decode_h256_gqa2_i6rkv, false, 256, 2, 388)
+#ifdef RAD_OMNI_ONLY
+DEF_DEC_ROT(r4d_rad_attn_decode_h256_gqa2_i64r, r4d_attn_decode_h256_gqa2_i64rkv, false, 256, 2, 324)
+#endif
 DEF_DEC(r4d_rad_attn_decode_h256_gqa2_bf16, r4d_attn_decode_h256_gqa2_bf16kv, false, 256, 2)
 
 /* Gemma 3 sliding window (head_dim 128, gqa 2, window 1024) decode. */
@@ -410,7 +430,17 @@ DEF_DEC(r4d_rad_attn_decode_h128_gqa8w_bf16, r4d_attn_decode_h128_gqa8w_bf16kv, 
 /* attn_paged_qrow: q read at its own row pitch (R4DArgs::q_ld). */
 DEF_SCR(r4d_rad_attn_qrow_decode_h256_gqa2_scratch, 256, 2, 0, 1, true)
 DEF_SCR(r4d_rad_attn_qrow_decode_h256_gqa2_i8_scratch, 256, 2, 516, 1, true)
+DEF_SCR(r4d_rad_attn_qrow_decode_h256_gqa2_i4r_scratch, 256, 2, 260, 1, true)
+DEF_SCR(r4d_rad_attn_qrow_decode_h256_gqa2_i6r_scratch, 256, 2, 388, 1, true)
+#ifdef RAD_OMNI_ONLY
+DEF_SCR(r4d_rad_attn_qrow_decode_h256_gqa2_i64r_scratch, 256, 2, 324, 1, true)
+#endif
 DEF_DEC(r4d_rad_attn_qrow_decode_h256_gqa2_i8, r4d_attn_decode_h256_gqa2_qld_i8kv, false, 256, 2, 516, 1, true)
+DEF_DEC_ROT(r4d_rad_attn_qrow_decode_h256_gqa2_i4r, r4d_attn_decode_h256_gqa2_qld_i4rkv, false, 256, 2, 260, 1, true)
+DEF_DEC_ROT(r4d_rad_attn_qrow_decode_h256_gqa2_i6r, r4d_attn_decode_h256_gqa2_qld_i6rkv, false, 256, 2, 388, 1, true)
+#ifdef RAD_OMNI_ONLY
+DEF_DEC_ROT(r4d_rad_attn_qrow_decode_h256_gqa2_i64r, r4d_attn_decode_h256_gqa2_qld_i64rkv, false, 256, 2, 324, 1, true)
+#endif
 DEF_DEC(r4d_rad_attn_qrow_decode_h256_gqa2_bf16, r4d_attn_decode_h256_gqa2_qld_bf16kv, false, 256, 2, 0, 1, true)
 
 /* ...under attn_paged_qrow_tree: the same, with the tree verify's mask from `spec_parent`. */
@@ -430,9 +460,25 @@ static int tree_operand(const RadArgs* a, R4DArgs* r) {
         if (rc == RAD_OK) rc = tree_operand(a, &r);                                                \
         return rc != RAD_OK ? rc : fn(&r, (hipStream_t)s);                                         \
     }
+#define DEF_TREE_DEC_ROT(name, fn, ...)                                                            \
+    extern "C" int name(const RadArgs* a, RadStream s) {                                           \
+        R4DArgs r;                                                                                 \
+        int rc = decode_common(a, &r, __VA_ARGS__);                                                \
+        if (rc == RAD_OK) rc = tree_operand(a, &r);                                                \
+        if (rc != RAD_OK) return rc;                                                               \
+        r.i4r_rot = rad_kv_i4r_rot_mask();                                                         \
+        return fn(&r, (hipStream_t)s);                                                             \
+    }
 DEF_TREE_DEC(r4d_rad_attn_qrow_tree_decode_h256_gqa2_i8, r4d_attn_decode_h256_gqa2_qld_tree_i8kv, 256, 2, 516, 1, true)
+DEF_TREE_DEC_ROT(r4d_rad_attn_qrow_tree_decode_h256_gqa2_i4r, r4d_attn_decode_h256_gqa2_qld_tree_i4rkv, 256, 2, 260, 1, true)
+DEF_TREE_DEC_ROT(r4d_rad_attn_qrow_tree_decode_h256_gqa2_i6r, r4d_attn_decode_h256_gqa2_qld_tree_i6rkv, 256, 2, 388, 1, true)
+#ifdef RAD_OMNI_ONLY
+DEF_TREE_DEC_ROT(r4d_rad_attn_qrow_tree_decode_h256_gqa2_i64r, r4d_attn_decode_h256_gqa2_qld_tree_i64rkv, 256, 2, 324, 1, true)
+#endif
 DEF_TREE_DEC(r4d_rad_attn_qrow_tree_decode_h256_gqa2_bf16, r4d_attn_decode_h256_gqa2_qld_tree_bf16kv, 256, 2, 0, 1, true)
+#undef DEF_TREE_DEC_ROT
 #undef DEF_TREE_DEC
+#undef DEF_DEC_ROT
 
 /* attn_paged_tree at this unit's own geometry (h256, gqa 6, dense q). */
 template <int KVP, int XOPT>

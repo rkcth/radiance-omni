@@ -22,6 +22,7 @@
 #include "format/recipe.h"
 #include "plugin/registry.h"
 #include "ktqi_encoding.h"
+#include "rad_kv_i4r.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -263,7 +264,9 @@ void check_declare_case(BackendEnv& env, const std::string& case_name,
     if (rc != RAD_OK || frc != RAD_OK || !b2.errors().empty() || !misses.empty()) {
         std::ostringstream os;
         os << "[" << env.lib_stem << "] " << case_name << " (arch=" << arch_stem
-           << " tp=" << tp << " kv=" << (kv_dtype == RAD_I8 ? "i8" : "bf16") << "): ";
+           << " tp=" << tp << " kv="
+           << rad_dtype_name(kv_dtype)
+           << "): ";
         if (rc != RAD_OK) os << "declare=" << rad_strerror(rc) << " ";
         if (frc != RAD_OK && frc != rc) os << "finish=" << rad_strerror(frc) << " ";
         if (!b2.errors().empty()) os << "err='" << b2.errors().front() << "' ";
@@ -690,7 +693,14 @@ TEST(declare_matrix_qwen4_35b_a3b) {
         REQUIRE(iq8r.load_text(kQwen4PlainAuxRecipe, "inline:qwen4-aux", env.reg, &why));
 
         const bool audit_all = std::getenv("RAD_DECLARE_MATRIX_ALL_ARCHS") != nullptr;
-        for (uint32_t kv : { (uint32_t)RAD_BF16, (uint32_t)RAD_I8 }) {
+        const std::vector<uint32_t> kvs = {
+            (uint32_t)RAD_BF16, (uint32_t)RAD_I8, (uint32_t)RAD_I6R, (uint32_t)RAD_I4R
+#ifdef RAD_OMNI_ONLY
+            , (uint32_t)RAD_I6_4R
+#endif
+        };
+        for (uint32_t kv : kvs) {
+            if (rad_kvr_is_rot_kv(kv) && lib != "libr4d") continue;
             for (int tp : { 1, 2 }) {
                 /* On libbw (v3.2.0 Phase 0C audit):
                  *   - qwen4-35b-a3b-iq5r-df2 tp=1 (bf16 & i8 KV) passes 100% today!
@@ -740,7 +750,14 @@ TEST(declare_matrix_qwen35_dense_and_moe) {
         REQUIRE(iqr_moe.load_text(kQwen35IqrV4MoeRecipe, "inline:q35-iqr-v4", env.reg, &why));
 
         const bool audit_all = std::getenv("RAD_DECLARE_MATRIX_ALL_ARCHS") != nullptr;
-        for (uint32_t kv : { (uint32_t)RAD_BF16, (uint32_t)RAD_I8 }) {
+        const std::vector<uint32_t> kvs = {
+            (uint32_t)RAD_BF16, (uint32_t)RAD_I8, (uint32_t)RAD_I6R, (uint32_t)RAD_I4R
+#ifdef RAD_OMNI_ONLY
+            , (uint32_t)RAD_I6_4R
+#endif
+        };
+        for (uint32_t kv : kvs) {
+            if (rad_kvr_is_rot_kv(kv) && lib != "libr4d") continue;
             for (int tp : { 1, 2 }) {
                 /* On libbw (v3.2.0 Phase 0C audit):
                  *   - qwen35-27b-iq8r-df2 tp=1, qwen35-27b-iq4r-v4 tp=1, and qwen35-35b-moe-iq8r tp=1
@@ -778,7 +795,14 @@ TEST(declare_matrix_gemma4) {
         REQUIRE(gem4_i8g.load_file("gemma4-12b-i8g.recipe", env.reg, &why));
         REQUIRE(gem4_moe_iq8r.load_file("gemma4-26b-a4b-iq8r-v4-i8e.recipe", env.reg, &why));
 
-        for (uint32_t kv : { (uint32_t)RAD_BF16, (uint32_t)RAD_I8 }) {
+        const std::vector<uint32_t> kvs = {
+            (uint32_t)RAD_BF16, (uint32_t)RAD_I8, (uint32_t)RAD_I6R, (uint32_t)RAD_I4R
+#ifdef RAD_OMNI_ONLY
+            , (uint32_t)RAD_I6_4R
+#endif
+        };
+        for (uint32_t kv : kvs) {
+            if (rad_kvr_is_rot_kv(kv) && lib != "libr4d") continue;
             check_declare_case(env, "gemma4-31b-bf16", "gemma4_bf16",
                                gemma4_31b_meta("bf16"), empty_r, kv, 1);
             check_declare_case(env, "gemma4-31b-i8g", "gemma4_bf16",
@@ -973,7 +997,14 @@ TEST(declare_matrix_gemma4_ktq) {
             }
         };
 
-        for (uint32_t kv : { (uint32_t)RAD_BF16, (uint32_t)RAD_I8 }) {
+        const std::vector<uint32_t> kvs = {
+            (uint32_t)RAD_BF16, (uint32_t)RAD_I8, (uint32_t)RAD_I6R, (uint32_t)RAD_I4R
+#ifdef RAD_OMNI_ONLY
+            , (uint32_t)RAD_I6_4R
+#endif
+        };
+        for (uint32_t kv : kvs) {
+            if (rad_kvr_is_rot_kv(kv) && lib != "libr4d") continue;
             run_ktq_case("gemma4-31b-ktq-base", kv, 1, nullptr);
         }
         /* HATS/CAST v3+ active (dir == nullptr -> b_proj_on == 0, b_cast_on != 0). */
@@ -1114,7 +1145,8 @@ TEST(declare_matrix_museglimmer) {
         REQUIRE(ap != nullptr && ap->arch_declare != nullptr);
 
         auto run_case = [&](const char* label, const char* recipe_file, int tp,
-                            bool vision, bool df2, const RadControlVector* cvec) {
+                            bool vision, bool df2, const RadControlVector* cvec,
+                            uint32_t kv_dt = RAD_I8) {
             std::string why;
             CompiledRecipe cr;
             REQUIRE(cr.load_file(recipe_file, env.reg, &why));
@@ -1125,7 +1157,7 @@ TEST(declare_matrix_museglimmer) {
             c2.max_tok = 2048; c2.max_seqs = 8; c2.max_ctx = 32768;
             c2.max_spec = df2 ? 15 : 0;
             c2.max_enc_patches = vision ? 4096 : 0;
-            c2.kv_dtype = RAD_I8;
+            c2.kv_dtype = kv_dt;
             c2.cvec = cvec;
 
             Builder b2(env.reg, *meta, c2);
@@ -1171,6 +1203,14 @@ TEST(declare_matrix_museglimmer) {
         run_case("muse15-iq8r-vis-tp2",           "museglimmer-30b-iq8r.recipe",               2, true, false, nullptr);
         run_case("muse15-iq4r-s-v4-i8vis-cast-1", "museglimmer-30b-iq4r-s-v4-i8vision.recipe", 1, true, true,  &cv);
         run_case("muse15-iq4r-s-v4-i8vis-cast-2", "museglimmer-30b-iq4r-s-v4-i8vision.recipe", 2, true, true,  &cv);
+        if (lib == "libr4d") {
+            run_case("muse15-iq4r-vis-dflash-tp1-i6r", "museglimmer-30b-iq4r-s-v4-i8vision.recipe", 1, true, true, &cv, RAD_I6R);
+            run_case("muse15-iq4r-vis-dflash-tp2-i4r", "museglimmer-30b-iq4r-s-v4-i8vision.recipe", 2, true, true, &cv, RAD_I4R);
+#ifdef RAD_OMNI_ONLY
+            run_case("muse15-iq4r-vis-dflash-tp1-i64r", "museglimmer-30b-iq4r-s-v4-i8vision.recipe", 1, true, true, &cv, RAD_I6_4R);
+            run_case("muse15-iq4r-vis-dflash-tp2-i64r", "museglimmer-30b-iq4r-s-v4-i8vision.recipe", 2, true, true, &cv, RAD_I6_4R);
+#endif
+        }
     }
     if (tested == 0) SKIP("no libr4d or libbw kernel library found in %s", kdir.c_str());
 }
@@ -1204,7 +1244,7 @@ TEST(declare_matrix_museglimmer_ktq) {
         REQUIRE(ap != nullptr && ap->arch_declare != nullptr);
 
         auto run_ktq_case = [&](const char* label, int tp, bool vision, bool df2,
-                                const RadControlVector* cvec) {
+                                const RadControlVector* cvec, uint32_t kv_dt = RAD_I8) {
             std::string why;
             CompiledRecipe aux_cr;
             REQUIRE(aux_cr.load_text(
@@ -1231,7 +1271,7 @@ TEST(declare_matrix_museglimmer_ktq) {
             c2.max_tok = 2048; c2.max_seqs = 8; c2.max_ctx = 32768;
             c2.max_spec = df2 ? 15 : 0;
             c2.max_enc_patches = vision ? 4096 : 0;
-            c2.kv_dtype = RAD_I8;
+            c2.kv_dtype = kv_dt;
             c2.cvec = cvec;
 
             Builder b2(env.reg, *meta, c2);
@@ -1338,6 +1378,14 @@ TEST(declare_matrix_museglimmer_ktq) {
         run_ktq_case("muse15-ktq-vis-df2-tp2", 2, true, true, nullptr);
         run_ktq_case("muse15-ktq-cast-tp1",    1, true, true, &cv);
         run_ktq_case("muse15-ktq-cast-tp2",    2, true, true, &cv);
+        if (lib == "libr4d") {
+            run_ktq_case("muse15-ktq-vis-df2-tp1-i6r", 1, true, true, nullptr, RAD_I6R);
+            run_ktq_case("muse15-ktq-vis-df2-tp2-i4r", 2, true, true, nullptr, RAD_I4R);
+#ifdef RAD_OMNI_ONLY
+            run_ktq_case("muse15-ktq-vis-df2-tp1-i64r", 1, true, true, nullptr, RAD_I6_4R);
+            run_ktq_case("muse15-ktq-vis-df2-tp2-i64r", 2, true, true, nullptr, RAD_I6_4R);
+#endif
+        }
     }
     if (tested == 0) SKIP("no libr4d+ktqi or libbw kernel library found in %s", kdir.c_str());
 }

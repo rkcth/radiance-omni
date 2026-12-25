@@ -530,15 +530,17 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
      * steps. */
     const bool rope_neox = !std::strcmp(mode, "neox") || !std::strcmp(mode, "mrope") || g.rope_mc;
     fused_rows = qk_fuse_rows(g);
-    if (w.cos_sin && rope_neox && fused_rows > 0 && rad_op_declared(b, "qk_norm_rope_gate"))
-        op_fused = rw(b, RAD_OP(b, "qk_norm_rope_gate",
+    if (w.cos_sin && rope_neox && fused_rows > 0 && rad_op_declared(b, "qk_norm_rope_gate")) {
+        const rad_op cand = RAD_OP_OPT(b, "qk_norm_rope_gate",
                          RAD_PARAMS(RAD_RANGE("M", 1, fused_rows), RAD_INT("head_dim", g.head_dim),
                                     RAD_INT("n_head", g.n_head),
                                     RAD_INT("n_head_kv", g.n_head_kv), RAD_INT("rot", n_rot),
                                     RAD_STR("q_dtype", g.dtype), RAD_F64("eps", g.eps),
                                     RAD_F64("wadd", g.wadd_qk), RAD_INT("cs_f32", 1)),
-                         RAD_WEIGHTS(w_q_norm, w_k_norm)),
-                     {w.qg, w.k, w.cos_sin}, {w.q, w.k});
+                         RAD_WEIGHTS(w_q_norm, w_k_norm));
+        if (cand && rad_op_resolved(b, cand))
+            op_fused = rw(b, cand, {w.qg, w.k, w.cos_sin}, {w.q, w.k});
+    }
 
     op_q_norm = rw(b, RAD_OP(b, "rmsnorm",
                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * g.n_head),
@@ -636,8 +638,9 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
      * token's rotated k, so it also writes k and v into the cache, byte-identical to kv_store.
      * Declared here because the cache block size is read back from the attention op above.
      * Resolves for either cache. */
-    if (op_fused && rad_op_declared(b, "qk_norm_rope_gate_kv_store"))
-        op_fused_kv = rw(b, RAD_OP(b, "qk_norm_rope_gate_kv_store",
+    if (w.cos_sin && rope_neox && fused_rows > 0 &&
+        rad_op_declared(b, "qk_norm_rope_gate_kv_store")) {
+        const rad_op cand = RAD_OP_OPT(b, "qk_norm_rope_gate_kv_store",
                             RAD_PARAMS(RAD_RANGE("M", 1, fused_rows),
                                        RAD_INT("head_dim", g.head_dim), RAD_INT("n_head", g.n_head),
                                        RAD_INT("n_head_kv", g.n_head_kv), RAD_INT("rot", n_rot),
@@ -645,13 +648,16 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
                                        RAD_F64("wadd", g.wadd_qk), RAD_INT("cs_f32", 1),
                                        RAD_INT("block_size", rad_kv_block_size(b, kv)),
                                        RAD_STR("kv_dtype", g.kv_dtype)),
-                            RAD_WEIGHTS(w_q_norm, w_k_norm)),
-                         {w.qg, w.k, w.cos_sin, w.v}, {w.q, w.k});
+                            RAD_WEIGHTS(w_q_norm, w_k_norm));
+        if (cand && rad_op_resolved(b, cand))
+            op_fused_kv = rw(b, cand, {w.qg, w.k, w.cos_sin, w.v}, {w.q, w.k});
+    }
 
     /* The fold for a streamed group: also writes the mirror and consults the residency map, whose
      * operands are added at issue. */
-    if (op_fused && rad_op_declared(b, "qk_norm_rope_gate_kv_store_streamed"))
-        op_fused_stream = rw(b, RAD_OP(b, "qk_norm_rope_gate_kv_store_streamed",
+    if (w.cos_sin && rope_neox && fused_rows > 0 &&
+        rad_op_declared(b, "qk_norm_rope_gate_kv_store_streamed")) {
+        const rad_op cand = RAD_OP_OPT(b, "qk_norm_rope_gate_kv_store_streamed",
                             RAD_PARAMS(RAD_RANGE("M", 1, fused_rows),
                                        RAD_INT("head_dim", g.head_dim), RAD_INT("n_head", g.n_head),
                                        RAD_INT("n_head_kv", g.n_head_kv), RAD_INT("rot", n_rot),
@@ -659,8 +665,10 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
                                        RAD_F64("wadd", g.wadd_qk), RAD_INT("cs_f32", 1),
                                        RAD_INT("block_size", rad_kv_block_size(b, kv)),
                                        RAD_STR("kv_dtype", g.kv_dtype)),
-                            RAD_WEIGHTS(w_q_norm, w_k_norm)),
-                         {w.qg, w.k, w.cos_sin, w.v}, {w.q, w.k});
+                            RAD_WEIGHTS(w_q_norm, w_k_norm));
+        if (cand && rad_op_resolved(b, cand))
+            op_fused_stream = rw(b, cand, {w.qg, w.k, w.cos_sin, w.v}, {w.q, w.k});
+    }
 
     /* Output gate, multiply and quantiser in one pass (`gate_quant_fp8`); at decode the dispatch
      * gaps between three small ops are comparable to the work. Each row is a (token, head) pair:

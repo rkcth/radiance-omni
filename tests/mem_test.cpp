@@ -9164,7 +9164,13 @@ TEST(the_dense_read_floor_runs_out_at_the_host_token_budget) {
  * group's page (rad_kv_row_elems at its dtype) is all the budget prices. A dtype the streamed
  * store has no row for is still refused, by name. */
 TEST(the_rotated_caches_stream_under_a_host_token_budget) {
-    for (const uint32_t dt : { (uint32_t)RAD_I8, (uint32_t)RAD_I4R, (uint32_t)RAD_I6R }) {
+    const uint32_t dts[] = {
+        (uint32_t)RAD_I8, (uint32_t)RAD_I4R, (uint32_t)RAD_I6R
+#ifdef RAD_OMNI_ONLY
+        , (uint32_t)RAD_I6_4R
+#endif
+    };
+    for (const uint32_t dt : dts) {
         std::vector<KVGroupInfo> groups = hybrid_groups();
         groups[G_FULL].decl.dtype = dt;
         groups[G_FULL].decl.head_dim = 256;

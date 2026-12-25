@@ -812,18 +812,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     fd.kind      = RAD_KV_FULL;
     fd.dtype     = rad_kv_cache_dtype_i4r(ctx, RAD_BF16);
     if (fd.dtype == RAD_DT_INVALID) return RAD_E_UNSUPPORTED;
-    const bool rotated_kv = (fd.dtype == RAD_I4R || fd.dtype == RAD_I6R);
-    if (rotated_kv) {
-        const int64_t gqa = g.gqa();
-        const bool gqa_ok = (gqa == 4 || gqa == 6 || gqa == 8 || gqa == 12);
-        if (g.head_dim != 256 || !gqa_ok) {
-            fprintf(stderr, QWEN35_KTQ_TAG ": --kv-cache-dtype %s requires head_dim=256 and "
-                            "gqa in {4, 6, 8, 12} (got head_dim=%lld, gqa=%lld); use i8 or bf16\n",
-                    rad_dtype_name(fd.dtype), (long long)g.head_dim, (long long)gqa);
-            return RAD_E_UNSUPPORTED;
-        }
+    const bool rotated_kv = rad_kvr_is_rot_kv(fd.dtype);
+    if (rotated_kv && !rad_kv_i4r_hd_ok(g.head_dim)) {
+        fprintf(stderr, QWEN35_KTQ_TAG ": --kv-cache-dtype %s requires power-of-2 head_dim in "
+                        "[32, %d] (got head_dim=%lld); use i8 or bf16\n",
+                rad_dtype_name(fd.dtype), RAD_KV_I4R_MAX_HD, (long long)g.head_dim);
+        return RAD_E_UNSUPPORTED;
     }
-    const int64_t full_kv_block = rotated_kv ? 4 : 0;
+    const int64_t gqa_r = g.gqa();
+    const bool rot_bs4 = rotated_kv && g.head_dim == 256 &&
+                         (gqa_r == 4 || gqa_r == 6 || gqa_r == 8 || gqa_r == 12);
+    const int64_t full_kv_block = rot_bs4 ? 4 : 0;
     fd.n_head_kv = g.n_head_kv;
     fd.head_dim  = g.head_dim;
     m.kv_full = rad_decl_kv_group(b, nm.f("kv_attn"), &fd);

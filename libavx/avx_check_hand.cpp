@@ -1074,6 +1074,41 @@ void format_cases(std::vector<Hand>& hs) {
             .pi("M", M).pi("head_dim", hd).pi("n_head_kv", KVH).pi("block_size", BS)
             .ps("kv_dtype", six ? "i6r" : "i4r");
     }
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY: Asymmetric 6/4-bit rotated KV (`i6-4r`): 5*HD/4 code bytes + 4-byte scales. */
+    for (int64_t HD : { (int64_t)64, (int64_t)512 })
+    for (int64_t ql : { 1, 5 }) {
+        const int64_t S = 2, KVH = 2, G = 2, BS = 16, NB = 4;
+        const int64_t CB = HD * 5 / 4, ROW = CB + 4;
+        const char* tag = HD == 512
+            ? (ql == 1 ? "rotated i6-4r cache HD=512, decode" : "rotated i6-4r cache HD=512, verify of 5")
+            : (ql == 1 ? "rotated i6-4r cache, decode" : "rotated i6-4r cache, verify of 5");
+        add(hs, tag, "attn_paged", 2e-2).df(RAD_BF16, { S * ql, KVH * G, HD }, 81)
+            .dense(RAD_I6_4R, { NB, KVH, BS, ROW }, [=](int64_t i) {
+                const int64_t r = i / ROW, c = i % ROW;
+                if (c < CB) return (float)((i * 37 + r * 11) % 256);
+                static const int hi6[3] = { 0x24, 0x26, 0x25 }, hi4[3] = { 0x2C, 0x2E, 0x2D };
+                const int half = (int)((c - CB) / 2);
+                return (c & 1) ? (float)(half == 0 ? hi6 : hi4)[(r + half) % 3] : 0.0f;
+            })
+            .dense(RAD_I32, { S, 2 }, [](int64_t i) { return (float)((i * 3 + 2) % 4); })
+            .idx({ 20, 9 }).none(3).z(RAD_BF16, { S * ql, KVH * G, HD }).pi("q_len", ql)
+            .pi("head_dim", HD).pi("gqa", G).pi("block_size", BS).pi("causal", 1).pi("window", 0)
+            .ps("q_dtype", "bf16").ps("kv_dtype", "i6-4r").pf("scale", HD == 512 ? 0.04419417f : 0.125f);
+    }
+    for (int64_t hd : { 64, 256, 512 }) {
+        const int64_t M = 5, KVH = 2, BS = 4, NB = 3, ROW = hd * 5 / 4 + 4;
+        add(hs, hd == 64 ? "rotated i6-4r cache store, head_dim 64, outlier channels"
+              : hd == 256 ? "rotated i6-4r cache store, head_dim 256, outlier channels"
+                          : "rotated i6-4r cache store, head_dim 512, outlier channels",
+               "kv_store", 0.0)
+            .dense(RAD_BF16, { M, KVH, hd }, [=](int64_t i) { const int64_t d = i % hd; const float base = (float)((int)((i * 29 + 7) % 23) - 11) * 0.125f; return (d == 3 || d == hd / 2 + 1) ? base * 24.0f + 9.0f : base; })
+            .df(RAD_BF16, { M, KVH, hd }, 82).idx({ 0, 5, 6, 11, -1 })
+            .dense(RAD_I6_4R, { NB, KVH, BS, ROW }, [](int64_t i) { return (float)(i % 251); }, true)
+            .pi("M", M).pi("head_dim", hd).pi("n_head_kv", KVH).pi("block_size", BS)
+            .ps("kv_dtype", "i6-4r");
+    }
+#endif
 
     /* ---- OCP-MXFP4 weights: e2m1 codes, one e8m0 exponent per 32 of K ----------------------- *
      * Exponents 122..130 (scales 2^-5..2^3) and one 0xFF, which is NaN: weight row 5's fourth
@@ -3442,7 +3477,11 @@ namespace kvstream {
 Hand store(const char* name, int64_t blocks, int64_t slots, int64_t bs, int64_t kvh, int64_t hd,
            std::vector<int64_t> sm, std::vector<int64_t> res, uint32_t dt = RAD_I8) {
     const int64_t M    = (int64_t)sm.size(), lane = kvh * hd;
-    const int64_t rowe = dt == RAD_I4R ? hd + 4 : dt == RAD_I6R ? hd * 3 / 2 + 4 : 2 * hd + 4;
+    const int64_t rowe = dt == RAD_I4R ? hd + 4 : dt == RAD_I6R ? hd * 3 / 2 + 4
+#ifdef RAD_OMNI_ONLY
+                       : dt == RAD_I6_4R ? hd * 5 / 4 + 4
+#endif
+                       : 2 * hd + 4;
     const int64_t row  = kvh * bs * rowe, span = M * 2 * lane;
     Hand h(name, "kv_store_streamed", 0.0);
     h.view(RAD_BF16, { M, lane }, { 2 * lane, 1 }, span, [](int64_t i) { return (float)((int)(i % 31) - 15) * 0.5f; })
@@ -3487,6 +3526,18 @@ void kvstream_cases(std::vector<Hand>& hs) {
                        { 1, 3, 6, 2 }, { -1, 0, -1, 1 }, RAD_I6R);
         hs.push_back(std::move(h));
     }
+#ifdef RAD_OMNI_ONLY
+    {
+        Hand h = store("rotated i6-4r: the mirror always, the resident slot too", 4, 2, 2, 2, 64,
+                       { 1, 3, 6, 2 }, { -1, 0, -1, 1 }, RAD_I6_4R);
+        hs.push_back(std::move(h));
+    }
+    {
+        Hand h = store("rotated i6-4r HD=512: the mirror always, the resident slot too", 4, 2, 2, 2, 512,
+                       { 1, 3, 6, 2 }, { -1, 0, -1, 1 }, RAD_I6_4R);
+        hs.push_back(std::move(h));
+    }
+#endif
     /* Nothing resident: the ring must come out untouched and the mirror must hold every row. */
     {
         Hand h = store("a cold ring takes the mirror alone", 4, 2, 2, 2, 4,

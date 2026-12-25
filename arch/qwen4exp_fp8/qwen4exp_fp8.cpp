@@ -689,7 +689,8 @@ static int declare_dfly2(RadBuilder* b, const RadModelMeta* meta, const RadBuild
     if (dc.n_rot <= 0 || dc.n_rot > dg.head_dim || (dc.n_rot & 1)) dc.n_rot = m.n_rot;
     dc.max_block_slots   = rad_meta_geti(meta, "draft.max_block_slots", DFly2::MAX_BLOCK_SLOTS);
     dc.hc_inter          = rad_meta_geti(meta, "draft.hidden_correction_intermediate_size", dg.n_embd);
-    dc.kv_block          = 4;
+    const int64_t trunk_bs = rad_kv_block_size(b, m.kv_full);
+    dc.kv_block          = trunk_bs > 0 ? trunk_bs : 4;
     dc.qsa_topk          = m.qsacfg.topk;
     dc.wadd              = rad_meta_geti(meta, "draft.gguf_source", 0) ? 0.0 : 1.0;
     dc.mtp_fusion        = rad_meta_geti(meta, "draft.mtp_fusion", 1) != 0;
@@ -1225,10 +1226,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * 256, 4-token page rows at six and twelve queries a KV head read them, and so do libref
          * and libavx. */
         fd.dtype     = rad_kv_cache_dtype_i4r(ctx, RAD_BF16);
-        if ((fd.dtype == RAD_I4R || fd.dtype == RAD_I6R) && g.head_dim != 256) {
-            fprintf(stderr, "radiance: --kv-cache-dtype %s: the rotated cache's attention rows "
-                            "are at head_dim 256, this model's is %lld; i8 is the 8-bit cache\n",
-                    fd.dtype == RAD_I6R ? "i6r" : "i4r", (long long)g.head_dim);
+        if (fd.dtype == RAD_DT_INVALID) return RAD_E_UNSUPPORTED;
+        const bool rotated_kv = rad_kvr_is_rot_kv(fd.dtype);
+        if (rotated_kv && !rad_kv_i4r_hd_ok(g.head_dim)) {
+            fprintf(stderr, "radiance: --kv-cache-dtype %s requires power-of-2 head_dim in "
+                            "[32, %d] (got %lld); i8 is the 8-bit cache\n",
+                    rad_dtype_name(fd.dtype), RAD_KV_I4R_MAX_HD, (long long)g.head_dim);
+            return RAD_E_UNSUPPORTED;
+        }
+        if (rotated_kv && m.qsacfg.heads > 0 && m.qsacfg.head_dim > 0 && m.qsacfg.ratio != 4) {
+            fprintf(stderr, "radiance: --kv-cache-dtype %s with QSA requires ratio 4 (got %lld)\n",
+                    rad_dtype_name(fd.dtype), (long long)m.qsacfg.ratio);
             return RAD_E_UNSUPPORTED;
         }
         fd.n_head_kv = g.n_head_kv;
@@ -1856,11 +1864,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                               "attn_k_norm.weight");
             as.o      = src_l(nm, m.gguf, pre, (long long)l, "self_attn.o_proj.weight",
                               "attn_output.weight");
-            /* The KV page is the QSA compress block, so the indexer's selection is a paged block
-             * table rather than a new attention kernel (docs/QSA.md); the attention rows must
-             * declare the same 4 or nothing resolves. Page size only affects the block-table walk:
-             * pages of 4 and 16 cost the same at long context and give identical text. */
-            lay.attn.kv_block = 4;
+            /* QSA uses ratio-token pages; non-QSA keeps 4-token pages on rotated h256 gqa in
+             * {4, 6, 8, 12} (fast bs=4 path) and default 16-token pages elsewhere. */
+            const bool is_rot_kv = rad_kvr_is_rot_kv(rad_dtype_parse(g.kv_dtype)) != 0;
+            const int64_t gqa_l = g.gqa();
+            const bool rot_bs4 = is_rot_kv && g.head_dim == 256 &&
+                                 (gqa_l == 4 || gqa_l == 6 || gqa_l == 8 || gqa_l == 12);
+            lay.attn.kv_block = m.qsaw.qk ? m.qsacfg.ratio : (rot_bs4 ? 4 : (int64_t)RAD_KV_BLOCK);
             /* The selection must be set before the attention is declared: `attn_paged` declares
              * `sel` and `seqused` as reads, and a read declared after the op does not count
              * (rad_block_attn_gated_q.h). The indexer itself is declared after the attention
@@ -2329,9 +2339,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             ts.mlp.shared_gate = nm.ckpt("%s.layers.0.mlp.shared_expert_gate.weight", mpre);
         }
 
-        /* Set before declare(), as for the trunk: `attn_paged` declares `sel` and `seqused` as
-         * reads, which must precede the op. */
-        m.mtp.attn.kv_block = 4;
+        /* Set before declare(), using the exact same kv_block predicate as the trunk. */
+        {
+            const bool is_rot_kv = rad_kvr_is_rot_kv(rad_dtype_parse(g.kv_dtype)) != 0;
+            const int64_t gqa_m = g.gqa();
+            const bool rot_bs4 = is_rot_kv && g.head_dim == 256 &&
+                                 (gqa_m == 4 || gqa_m == 6 || gqa_m == 8 || gqa_m == 12);
+            m.mtp.attn.kv_block = m.qsaw.qk ? m.qsacfg.ratio : (rot_bs4 ? 4 : (int64_t)RAD_KV_BLOCK);
+        }
         /* The head's layer takes the trunk's issue order at decode heights (declare, above). */
         m.mtp.attn.kv_first_rows = kPrefetchRows;
         m.mtp.mlp.sh_down_first_lo = kVerifyRows;

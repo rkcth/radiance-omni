@@ -3918,12 +3918,20 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.cg.n_head_kv_all = kv_g_all;
 
     /* ---- the KV groups. */
-    const uint32_t kvdt = rad_kv_cache_dtype(ctx, RAD_BF16);
+    const uint32_t kvdt = rad_kv_cache_dtype_i4r(ctx, RAD_BF16);
     if (kvdt == RAD_DT_INVALID) return RAD_E_UNSUPPORTED;
     bool has_sliding = false, has_global = false;
     for (int64_t l = 0; l < g.n_layer; ++l) {
         if (is_global[(size_t)l]) has_global = true;
         else                      has_sliding = true;
+    }
+    if (rad_kvr_is_rot_kv(kvdt) &&
+        ((has_sliding && !rad_kv_i4r_hd_ok(g.head_dim)) ||
+         (has_global && !rad_kv_i4r_hd_ok(head_g)))) {
+        fprintf(stderr, "radiance: gemma4: --kv-cache-dtype %s requires power-of-2 "
+                        "head_dim in [32, %d] (got sliding=%lld, global=%lld)\n",
+                rad_dtype_name(kvdt), RAD_KV_I4R_MAX_HD, (long long)g.head_dim, (long long)head_g);
+        return RAD_E_UNSUPPORTED;
     }
     if (has_sliding) {
         RadKVGroupDecl sd{};

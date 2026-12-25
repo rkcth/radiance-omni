@@ -37,6 +37,7 @@ enum { QK_KV_NONE = 0, QK_KV_FP8 = 1, QK_KV_BF16 = 2,
 template <int HD, int KV = QK_KV_NONE>
 __device__ __forceinline__ void gen_qk_norm_rope_gate_body(GEN_QK_NORM_ROPE_GATE_PARAMS) {
   constexpr int THR = 256;
+  constexpr int STRIDE_N = (HD + THR - 1) / THR;
   __shared__ float lds[THR / 32];
   const int tok = blockIdx.x, h = blockIdx.y;
   const int t = threadIdx.x;
@@ -59,18 +60,26 @@ __device__ __forceinline__ void gen_qk_norm_rope_gate_body(GEN_QK_NORM_ROPE_GATE
     return __bfloat162float(__float2bfloat16(v * inv * (g + wadd)));
   };
 
-  const int tc = t < HD ? t : HD - 1;
-  const bool rl = t < rot, first = t < half;
-  const int pt = rl ? (first ? t + half : t - half) : tc;
-  const int ci = rl ? (first ? t : t - half) : 0;
   const size_t co = (size_t)(p < 0 ? 0 : (p < cs_rows ? p : cs_rows - 1)) * rot;
-  const float vt = __bfloat162float(in[tc]), gt = gain(tc);
-  const float vp = __bfloat162float(in[pt]), gp = gain(pt);
-  const float c = cs_f32 ? csf[co + ci] : __bfloat162float(csb[co + ci]);
-  const float s = cs_f32 ? csf[co + half + ci] : __bfloat162float(csb[co + half + ci]);
-
+  float vt_s[STRIDE_N], gt_s[STRIDE_N], vp_s[STRIDE_N], gp_s[STRIDE_N], c_s[STRIDE_N], s_s[STRIDE_N];
+  bool rl_s[STRIDE_N], first_s[STRIDE_N];
   float ss = 0.0f;
-  if (t < HD) ss = vt * vt;
+#pragma unroll
+  for (int k = 0; k < STRIDE_N; ++k) {
+    const int d = t + k * THR;
+    const int dc = d < HD ? d : HD - 1;
+    rl_s[k] = d < rot;
+    first_s[k] = d < half;
+    const int pt = rl_s[k] ? (first_s[k] ? d + half : d - half) : dc;
+    const int ci = rl_s[k] ? (first_s[k] ? d : d - half) : 0;
+    vt_s[k] = __bfloat162float(in[dc]);
+    gt_s[k] = gain(dc);
+    vp_s[k] = __bfloat162float(in[pt]);
+    gp_s[k] = gain(pt);
+    c_s[k]  = cs_f32 ? csf[co + ci] : __bfloat162float(csb[co + ci]);
+    s_s[k]  = cs_f32 ? csf[co + half + ci] : __bfloat162float(csb[co + half + ci]);
+    if (d < HD) ss += vt_s[k] * vt_s[k];
+  }
   ss = gen_wave_sum32(ss);
   if ((t & 31) == 0) lds[t >> 5] = ss;
   __syncthreads();
@@ -79,19 +88,30 @@ __device__ __forceinline__ void gen_qk_norm_rope_gate_body(GEN_QK_NORM_ROPE_GATE
   for (int wv = 0; wv < THR / 32; ++wv) sum += lds[wv];
   const float inv = rsqrtf(sum / (float)HD + eps);
 
-  float res = 0.0f;
-  if (t < HD) {
-    res = normed(vt, gt, inv);
-    if (rl) {
-      const float xp = normed(vp, gp, inv);
-      res = first ? (res * c - xp * s) : (xp * s + res * c);
+  float res_s[STRIDE_N];
+#pragma unroll
+  for (int k = 0; k < STRIDE_N; ++k) {
+    const int d = t + k * THR;
+    float r = 0.0f;
+    if (d < HD) {
+      r = normed(vt_s[k], gt_s[k], inv);
+      if (rl_s[k]) {
+        const float xp = normed(vp_s[k], gp_s[k], inv);
+        r = first_s[k] ? (r * c_s[k] - xp * s_s[k]) : (xp * s_s[k] + r * c_s[k]);
+      }
     }
+    res_s[k] = r;
   }
   __syncthreads();
-  if (t < HD) {
-    out[t] = __float2bfloat16(res);
-    if (!isk && GO) GO[((size_t)tok * nq + lh) * HD + t] = in[HD + t];
+#pragma unroll
+  for (int k = 0; k < STRIDE_N; ++k) {
+    const int d = t + k * THR;
+    if (d < HD) {
+      out[d] = __float2bfloat16(res_s[k]);
+      if (!isk && GO) GO[((size_t)tok * nq + lh) * HD + d] = in[HD + d];
+    }
   }
+  const float res = res_s[0];
 
   if constexpr (KV == QK_KV_I8 || KV == QK_KV_STREAMED_I8) {
     if (isk) {
@@ -286,7 +306,8 @@ int qk_body(const RadArgs* args, RadStream stream, const QkKvStore& kvs) {
 
   const long long M = qg ? qg->shape[0] : k->shape[0];
   if (M < 1) return GEN_NO(RAD_E_SHAPE);
-  if (hd != 64 && hd != 128 && hd != 256) return GEN_NO(RAD_E_SHAPE);
+  if (hd != 64 && hd != 128 && hd != 256 && !(KVF == QK_KV_NONE && hd == 512))
+    return GEN_NO(RAD_E_SHAPE);
   if (rot < 2 || (rot & 1) || rot > hd) return GEN_NO(RAD_E_SHAPE);
   const long long cs_rows = gen_numel(cs) / rot;
   if (cs_rows < 1 || gen_numel(cs) % rot) return GEN_NO(RAD_E_SHAPE);
@@ -313,7 +334,11 @@ int qk_body(const RadArgs* args, RadStream stream, const QkKvStore& kvs) {
   switch (hd) {
     case 64:  GEN_QKG_L(64); break;
     case 128: GEN_QKG_L(128); break;
-    default:  GEN_QKG_L(256); break;
+    case 256: GEN_QKG_L(256); break;
+    default:
+      if constexpr (KVF == QK_KV_NONE) { GEN_QKG_L(512); }
+      else                             { return GEN_NO(RAD_E_SHAPE); }
+      break;
   }
 #undef GEN_QKG_L
 #undef GEN_QKG_E

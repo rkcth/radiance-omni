@@ -1154,6 +1154,7 @@ SHAPE_FN(mla_attn) {
     const char* kvs = gs(p, n_p, "kv_dtype");
     const uint32_t kv = kvs && dt_parse(kvs) != (uint32_t)RAD_DT_INVALID ? dt_parse(kvs) : dtype;
     const int bits = rad_kvr_bits(kv);
+    if (rad_kvr_is_rot_kv(kv) && !bits) return RAD_E_UNSUPPORTED;
     if (bits && (D % 2 || !rad_kv_i4r_hd_ok(D / 2))) return RAD_E_UNSUPPORTED;
     if (kv == (uint32_t)RAD_I8 && D % 2) return RAD_E_UNSUPPORTED;
     const int64_t row = bits ? (D / 2) * bits / 4 + 4 : D + (kv == (uint32_t)RAD_I8 ? 4 : 0);
@@ -1564,7 +1565,7 @@ static int ref_attn_paged_shape_impl(const RadParam* p, int n_p, int operand, Ra
     const uint32_t Q  = act_dt(p, n_p);
     const uint32_t kv = dt_parse(gs(p, n_p, "kv_dtype"));
     const uint32_t KV = kv == (uint32_t)RAD_DT_INVALID ? Q : kv;
-    if (KV == (uint32_t)RAD_I8 || KV == (uint32_t)RAD_I4R || KV == (uint32_t)RAD_I6R)
+    if (KV == (uint32_t)RAD_I8 || rad_kvr_is_rot_kv(KV))
         return RAD_E_UNSUPPORTED;
 
     Opd o;

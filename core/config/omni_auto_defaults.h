@@ -111,6 +111,10 @@ struct ResolvedModelProfile {
     KvTestStatus          kv_test_status = KvTestStatus::UntestedSafeBf16;
     std::string           kv_cache_dtype = "bf16";
     std::string           kv_evidence;
+    std::string           active_backend        = "none";
+    std::string           verified_i6r_backends = "none";
+    std::string           verified_i4r_backends = "none";
+    std::string           kv_fallback_reason;
     ModelSamplingDefaults recommended_sampling{};
     std::string           sampling_evidence;
     SamplingParams        effective_sampling{};
@@ -147,9 +151,12 @@ struct AutoPolicyContext {
     int64_t      kv_fixed_bytes_per_seq       = 0;  /* estimated per-card fixed linear/conv state bytes per seq (0 => none/unknown) */
     int64_t      kv_window_bytes_per_seq_bf16 = 0;  /* estimated per-card sliding-window KV bytes per seq at bf16 (scaled by resolved kv_cache_dtype; 0 => none) */
     int64_t      est_overhead_bytes_per_card  = 0;  /* optional fixed card overhead override (arena+staging+queues+drift; <= 0 => tier default) */
-    bool         has_kv_i8_ops                = true;  /* backend supports i8 kv_store + attn_paged */
-    bool         has_kv_i6r_ops               = false; /* backend supports rotated i6r kv_store + attn_paged for this geometry */
-    bool         has_kv_i4r_ops               = false; /* backend supports rotated i4r kv_store + attn_paged for this geometry */
+    bool         has_kv_i8_ops                = true;  /* backend supports i8 kv_store + attn_paged across active KV groups */
+    bool         has_kv_i6r_ops               = false; /* backend supports rotated i6r across active KV groups */
+    bool         has_kv_i4r_ops               = false; /* backend supports rotated i4r across active KV groups */
+    std::string  kv_i8_probe_fail_reason;              /* exact missing op/group reason when !has_kv_i8_ops (zero paths) */
+    std::string  kv_i6r_probe_fail_reason;             /* exact missing op/group reason when !has_kv_i6r_ops (zero paths) */
+    std::string  kv_i4r_probe_fail_reason;             /* exact missing op/group reason when !has_kv_i4r_ops (zero paths) */
     bool         is_embedding_model           = false; /* true for non-causal embedding/reranker/classifier models (never cap max_tok) */
     std::string  container_kind;       /* "rad", "omni", "checkpoint", "unknown" (never a path) */
     bool         is_omni_container     = false;
