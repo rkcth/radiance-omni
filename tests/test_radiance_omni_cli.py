@@ -318,10 +318,11 @@ class TestManifestAndSemver(unittest.TestCase):
         self.assertEqual(disk_manifest, cli.EMBEDDED_MANIFEST)
         cli.validate_manifest(disk_manifest)
 
-    def test_manifest_has_all_six_models_and_eight_verified_omni_files(self) -> None:
+    def test_manifest_has_all_six_models_and_nine_verified_omni_files(self) -> None:
         disk_manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
         self.assertEqual(disk_manifest["schema_version"], 1)
-        self.assertEqual(disk_manifest["latest_engine_semver"], "3.1.1")
+        self.assertEqual(disk_manifest["latest_engine_semver"], "3.2.0")
+        self.assertEqual(disk_manifest["latest_engine_tag"], "v3.2.0")
         self.assertEqual(disk_manifest["container_abi"], 1)
 
         ids = [m["id"] for m in disk_manifest["models"]]
@@ -330,13 +331,29 @@ class TestManifestAndSemver(unittest.TestCase):
             ["muse", "nemochonk", "qwen3.8-27b", "qwen4", "qwen3.8-flash-next", "gemma4"],
         )
         variants = cli.iter_manifest_variants(disk_manifest)
-        self.assertEqual(len(variants), 8)
-        for _model, _vkey, v in variants:
+        self.assertEqual(len(variants), 9)
+        patch_count = 0
+        for model, _vkey, v in variants:
             self.assertRegex(v["sha256"], r"^[0-9a-f]{64}$")
             self.assertRegex(v["directory_sha256"], r"^[0-9a-f]{64}$")
             self.assertGreater(v["size_bytes"], 1024 ** 3)
             self.assertEqual(v["container_abi"], 1)
             self.assertTrue(v["filename"].endswith(".omni"))
+            self.assertTrue(v["available_on_hf"])
+            if model["id"] == "gemma4":
+                self.assertEqual(v["profiles"], ["auto", "auto_uncensored"])
+            else:
+                self.assertEqual(v["profiles"], ["auto", "auto_uncensored", "prose_en", "prose_de"])
+            for p in v.get("patches") or []:
+                self.assertTrue(p["filename"].endswith(".omnipatch"))
+                self.assertRegex(p["sha256"], r"^[0-9a-f]{64}$")
+                self.assertRegex(p["from_dir_sha256"], r"^[0-9a-f]{64}$")
+                self.assertEqual(p["to_dir_sha256"], v["directory_sha256"])
+                self.assertEqual(p["to_artifact_version"], v["artifact_version"])
+                self.assertLess(p["from_artifact_version"], p["to_artifact_version"])
+                self.assertGreater(p["size_bytes"], 0)
+                patch_count += 1
+        self.assertEqual(patch_count, 5)
 
     def test_manifest_rejects_path_traversal_and_malformed_types(self) -> None:
         bad = json.loads(json.dumps(cli.EMBEDDED_MANIFEST))
@@ -660,11 +677,11 @@ class TestDoctorProbes(unittest.TestCase):
     def test_docker_pull_failure_prints_actionable_ghcr_hint(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             probe = self._mint_rtx5070ti_probe(with_ctk=True)
-            model_file = Path(td) / "qwen3.8-27b-exl3-3.50bpw-16gb-v1.omni"
-            model_file.write_bytes(b"ok")
-            sha = hashlib.sha256(b"ok").hexdigest()
             fake_manifest = json.loads(json.dumps(cli.EMBEDDED_MANIFEST))
             q27 = next(m for m in fake_manifest["models"] if m["id"] == "qwen3.8-27b")
+            model_file = Path(td) / q27["variants"]["16gb"]["filename"]
+            model_file.write_bytes(b"ok")
+            sha = hashlib.sha256(b"ok").hexdigest()
             q27["variants"]["16gb"]["size_bytes"] = 2
             q27["variants"]["16gb"]["sha256"] = sha
             with mock.patch.object(cli, "load_local_manifest", return_value=fake_manifest):
@@ -883,7 +900,7 @@ class TestListAndDryRun(unittest.TestCase):
         rc, out, _ = _run_cli(["run", "qwen3.8-27b", "--dry-run", "--models-dir", "relative/models"], probe16)
         self.assertEqual(rc, 0)
         self.assertIn("variant: 16gb", out)
-        self.assertIn("qwen3.8-27b-exl3-3.50bpw-16gb-v1.omni", out)
+        self.assertIn("qwen3.8-27b-exl3-3.50bpw-16gb-v2.omni", out)
         self.assertIn("ghcr.io/rkcth/radiance-omni:cuda-v3.2.0", out)
         self.assertNotIn(":blackwell-latest", out)
         self.assertIn("--host 127.0.0.1", out)
@@ -904,6 +921,17 @@ class TestListAndDryRun(unittest.TestCase):
         rc24, out24, _ = _run_cli(["run", "qwen3.8-27b", "--dry-run"], probe24)
         self.assertEqual(rc24, 0)
         self.assertIn("variant: 16gb", out24)
+
+        # Muse auto variant selection: 16 GB / 24 GB -> 16gb SuperQuant; 32 GB -> 32gb m500
+        rc_m16, out_m16, _ = _run_cli(["run", "muse", "--dry-run"], probe16)
+        self.assertEqual(rc_m16, 0)
+        self.assertIn("variant: 16gb", out_m16)
+        self.assertIn("muse-glimmer-1.5-30b-superquant-16gb-v1.omni", out_m16)
+        probe32 = TestDoctorProbes()._ubuntu_2x_r9700_probe(vram_gib=32, gpu_count=1)
+        rc_m32, out_m32, _ = _run_cli(["run", "muse", "--dry-run"], probe32)
+        self.assertEqual(rc_m32, 0)
+        self.assertIn("variant: 32gb", out_m32)
+        self.assertIn("muse-glimmer-1.5-30b-ktq-m500-tp1-v2.omni", out_m32)
 
         # 2x 16 GB must pick 16gb for qwen3.8-27b (consistent with TP=1) and NOT auto-select TP=2 for 64 GB QFN
         probe_2x16 = TestDoctorProbes()._ubuntu_2x_r9700_probe(vram_gib=16, gpu_count=2)
@@ -944,10 +972,10 @@ class TestListAndDryRun(unittest.TestCase):
         self.assertEqual(rc_bad_host, 2)
         self.assertIn("Invalid --host", err_bh)
 
-        # 2x 16 GB rig running muse (TP=1, 32 GB min) must be blocked BEFORE download!
+        # 2x 16 GB rig running muse --variant 32gb (TP=1, 32 GB min) must be blocked BEFORE download!
         probe_2x16 = TestDoctorProbes()._ubuntu_2x_r9700_probe(vram_gib=16, gpu_count=2)
         with mock.patch.object(cli, "ensure_model_downloaded") as mock_dl_muse:
-            rc_m, _, err_m = _run_cli(["run", "muse", "--no-update-check"], probe_2x16)
+            rc_m, _, err_m = _run_cli(["run", "muse", "--variant", "32gb", "--no-update-check"], probe_2x16)
             self.assertEqual(rc_m, 1)
             self.assertIn("TP=1 only provides 16.0 GiB", err_m)
             mock_dl_muse.assert_not_called()
@@ -955,7 +983,7 @@ class TestListAndDryRun(unittest.TestCase):
     def test_qwen4_cached_bf16ple_preserved_when_free_disk_below_70gib(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             mdir = Path(td)
-            (mdir / "qwen4-35b-a3b-superquant-rco43-bf16ple-df2-v3.omni").write_bytes(b"cached")
+            (mdir / "qwen4-35b-a3b-superquant-rco43-bf16ple-df2-v4.omni").write_bytes(b"cached")
             probe = TestDoctorProbes()._ubuntu_2x_r9700_probe()
             probe._disk_free = 35 * 1024 ** 3  # < 70 GiB remaining after download
             rc, out, _ = _run_cli(["run", "qwen4", "--dry-run", "--models-dir", str(mdir)], probe)
@@ -987,7 +1015,16 @@ class TestListAndDryRun(unittest.TestCase):
 
         rc_g, out_g, _ = _run_cli(["run", "gemma4", "--dry-run"], probe)
         self.assertEqual(rc_g, 0)
-        self.assertIn("STAGED / LOCAL FILE REQUIRED", out_g)
+        self.assertIn("gemma4-31b-it-w4a8-df-v3.omni", out_g)
+        self.assertNotIn("STAGED / LOCAL FILE REQUIRED", out_g)
+
+        # Synthetic unpublished variant still displays STAGED / LOCAL FILE REQUIRED
+        staged_manifest = json.loads(json.dumps(cli.EMBEDDED_MANIFEST))
+        staged_manifest["models"][5]["variants"]["w4a8"]["available_on_hf"] = False
+        with mock.patch.object(cli, "load_local_manifest", return_value=staged_manifest):
+            rc_gs, out_gs, _ = _run_cli(["run", "gemma4", "--dry-run"], probe)
+            self.assertEqual(rc_gs, 0)
+            self.assertIn("STAGED / LOCAL FILE REQUIRED", out_gs)
 
 
 class TestSecurityDownloadAndPreflight(unittest.TestCase):
@@ -1198,6 +1235,7 @@ class TestOmniBinaryAndUpdateChecker(unittest.TestCase):
             make_synthetic_omni(mdir / "gemma4-31b-it-w4a8-df-v2.omni", artifact_version=1, artifact_semver="1.0.0")
 
             remote = json.loads(json.dumps(cli.EMBEDDED_MANIFEST))
+            remote["models"][5]["variants"]["w4a8"]["available_on_hf"] = False
             remote["models"][0]["variants"]["32gb"].update(
                 {
                     "filename": "muse-glimmer-1.5-30b-ktq-m500-tp1-v2.omni",
@@ -1244,11 +1282,18 @@ class TestOmniBinaryAndUpdateChecker(unittest.TestCase):
             )
             make_synthetic_omni(
                 mdir / "nemochonk-nano-95b-a7b-iq8r-v1.omni",
-                artifact_version=1,
-                artifact_semver="3.1.0",
+                artifact_version=2,
+                artifact_semver="3.1.1",
+            )
+            make_synthetic_omni(
+                mdir / "qwen3.8-next-flash-iqr-v4-v2.omni",
+                artifact_version=9,
+                artifact_semver="2.0.0",
             )
             man_311 = json.loads(json.dumps(cli.EMBEDDED_MANIFEST))
-            man_311["models"][1]["variants"]["iq8r"]["min_engine_semver"] = "3.1.1"
+            man_311["models"][0]["variants"]["32gb"]["min_engine_semver"] = "3.1.0"
+            man_311["models"][1]["variants"]["iq8r"]["min_engine_semver"] = "3.2.0"
+            man_311["models"][4]["variants"]["iqr-v4"]["min_engine_semver"] = "3.2.0"
             with _ManifestHTTPServer(man_311) as srv:
                 probe = TestDoctorProbes()._ubuntu_2x_r9700_probe()
                 rc, out, _ = _run_cli(
@@ -1267,6 +1312,22 @@ class TestOmniBinaryAndUpdateChecker(unittest.TestCase):
                 self.assertIn("muse", compat_ids)
                 self.assertNotIn("nemochonk", compat_ids)
                 self.assertIn("nemochonk", gated_ids)
+                self.assertIn("qwen3.8-flash-next", gated_ids)
+
+                # Once upgraded to engine 3.2.0, both v3.1.1 NemoChonk (v2) and v2.0.0 QFN (v9) are detected as compatible upgrades!
+                rc32, out32, _ = _run_cli(
+                    [
+                        "update", "--check", "--json",
+                        "--manifest-url", srv.url,
+                        "--engine-version", "3.2.0",
+                        "--models-dir", str(mdir),
+                    ],
+                    probe,
+                )
+                self.assertEqual(rc32, 0)
+                compat32 = [u["model_id"] for u in json.loads(out32)["compatible_updates"]]
+                self.assertIn("nemochonk", compat32)
+                self.assertIn("qwen3.8-flash-next", compat32)
 
     def test_update_never_suggests_downgrade_and_blocks_non_loopback_http(self) -> None:
         self.assertFalse(
@@ -1351,7 +1412,7 @@ class TestInstallScript(unittest.TestCase):
 
             ver = subprocess.run([str(installed), "--version"], env=env_on_path, capture_output=True, text=True, check=False)
             self.assertEqual(ver.returncode, 0, msg=ver.stderr)
-            self.assertIn("radiance-omni 3.1.1", ver.stdout)
+            self.assertIn("radiance-omni 3.2.0", ver.stdout)
 
             un = subprocess.run(
                 ["sh", str(INSTALL_SH), "--bin-dir", str(bin_dir), "--uninstall"],
@@ -1543,9 +1604,137 @@ class TestNativeRuntimeAndDeltaPatch(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             cli.build_native_run_command(rad_bin, model, "amd", 8000, 1, False, "127.0.0.1", p_notty)
 
-    def test_update_apply_native_and_docker_fallback(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+    def test_update_apply_cross_filename_v1_to_v2_native_and_docker(self) -> None:
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as cache_td:
             mdir = Path(td)
+            v1_path = mdir / "muse-glimmer-1.5-30b-ktq-m500-tp1-v1.omni"
+            v2_path = mdir / "muse-glimmer-1.5-30b-ktq-m500-tp1-v2.omni"
+            v1_dir_sha = make_synthetic_omni(v1_path, artifact_version=2, artifact_semver="3.1.1")
+
+            # Prepare valid v2 target bytes that our mock omni-cvec will emit at the `-o` path
+            v2_stage = Path(cache_td) / "stage_v2.omni"
+            v2_dir_sha = make_synthetic_omni(v2_stage, artifact_version=3, artifact_semver="3.2.0")
+            v2_bytes = v2_stage.read_bytes()
+            v2_whole_sha = hashlib.sha256(v2_bytes).hexdigest()
+
+            patch_bytes = b"OMNIPTC1_CROSS_FILENAME_V1_TO_V2"
+            patch_sha = hashlib.sha256(patch_bytes).hexdigest()
+            patch_url = "https://huggingface.co/rkcth/Muse-Glimmer-1.5-30B-Radiance-Omni/resolve/main/patches/muse-v1_to_v2.omnipatch"
+            manifest_url = "https://raw.githubusercontent.com/rkcth/radiance-omni/main/docs/omni_manifest.json"
+
+            remote_manifest = json.loads(json.dumps(cli.EMBEDDED_MANIFEST))
+            v32 = remote_manifest["models"][0]["variants"]["32gb"]
+            v32["filename"] = v2_path.name
+            v32["artifact_version"] = 3
+            v32["artifact_semver"] = "3.2.0"
+            v32["min_engine_semver"] = "3.2.0"
+            v32["size_bytes"] = len(v2_bytes)
+            v32["sha256"] = v2_whole_sha
+            v32["directory_sha256"] = v2_dir_sha
+            v32["patches"] = [
+                {
+                    "filename": "muse-v1_to_v2.omnipatch",
+                    "url": patch_url,
+                    "size_bytes": len(patch_bytes),
+                    "sha256": patch_sha,
+                    "from_artifact_version": 2,
+                    "to_artifact_version": 3,
+                    "from_dir_sha256": v1_dir_sha,
+                    "to_dir_sha256": v2_dir_sha,
+                    "min_engine_semver": "3.2.0",
+                    "container_abi": 1,
+                }
+            ]
+
+            cvec_json = json.dumps({
+                "ok": True,
+                "final_whole_file_sha256": v2_whole_sha,
+                "final_directory_sha256": v2_dir_sha,
+            })
+
+            class WritingMockProbe(MockProbe):
+                def run_cmd(self, argv, timeout=5.0, *, env=None, preexec_fn=None):
+                    self.recorded_cmds.append(list(argv))
+                    if "-o" in argv:
+                        out_arg = argv[argv.index("-o") + 1]
+                        out_file = mdir / Path(out_arg).name
+                        out_file.write_bytes(v2_bytes)
+                    return cli.CmdResult(0, cvec_json, "")
+
+            probe_native = WritingMockProbe(
+                existing_paths={
+                    "/opt/radiance-omni/bin/radiance",
+                    "/opt/radiance-omni/bin/omni-cvec",
+                    "/opt/radiance-omni/share/radiance/kernels/libbw.so",
+                },
+                fetched_urls={
+                    manifest_url: json.dumps(remote_manifest).encode("utf-8"),
+                    patch_url: patch_bytes,
+                },
+            )
+            with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": cache_td}):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = cli.main(
+                        ["update", "--apply", "--json", "muse", "--manifest-url", manifest_url, "--models-dir", str(mdir)],
+                        probe=probe_native,
+                    )
+                self.assertEqual(rc, 0)
+                jout = json.loads(buf.getvalue())
+                self.assertEqual(len(jout["applied"]), 1)
+                self.assertEqual(jout["applied"][0]["target"], str(v2_path.resolve()))
+                self.assertTrue(v2_path.is_file())
+                self.assertEqual(cli._read_verified_sidecar_sha256(v2_path), v2_whole_sha)
+                # Confirm `-o <v2_path>` was passed to omni-cvec
+                native_cmd = probe_native.recorded_cmds[0]
+                self.assertIn("-o", native_cmd)
+                self.assertEqual(native_cmd[native_cmd.index("-o") + 1], str(v2_path.resolve()))
+
+                # Subsequent update --check --quiet must be silent even with v1 still on disk
+                buf_q = io.StringIO()
+                with redirect_stdout(buf_q):
+                    rc_q = cli.main(
+                        ["update", "--check", "--quiet", "--manifest-url", manifest_url, "--models-dir", str(mdir)],
+                        probe=probe_native,
+                    )
+                self.assertEqual(rc_q, 0)
+                self.assertEqual(buf_q.getvalue(), "")
+
+                # And `run muse --dry-run` on 32 GB GPU resolves the upgraded v2 file directly
+                probe32 = TestDoctorProbes()._ubuntu_2x_r9700_probe(vram_gib=32, gpu_count=1)
+                rc_r, out_r, _ = _run_cli(["run", "muse", "--dry-run", "--models-dir", str(mdir)], probe32)
+                self.assertEqual(rc_r, 0)
+                self.assertIn(v2_path.name, out_r)
+
+                # Also verify Docker fallback passes `-o /models/<v2_name>` when renaming
+                v2_path.unlink()
+                cli._sidecar_path(v2_path).unlink(missing_ok=True)
+                probe_docker = WritingMockProbe(
+                    binaries={"docker"},
+                    fetched_urls={
+                        manifest_url: json.dumps(remote_manifest).encode("utf-8"),
+                        patch_url: patch_bytes,
+                    },
+                )
+                buf_d = io.StringIO()
+                with redirect_stdout(buf_d):
+                    rc_d = cli.main(
+                        ["update", "--apply", "muse", "--runtime", "docker", "--manifest-url", manifest_url, "--models-dir", str(mdir)],
+                        probe=probe_docker,
+                    )
+                self.assertEqual(rc_d, 0)
+                self.assertTrue(v2_path.is_file())
+                dcmd = probe_docker.recorded_cmds[0]
+                self.assertIn("-o", dcmd)
+                self.assertEqual(dcmd[dcmd.index("-o") + 1], f"/models/{v2_path.name}")
+
+    def test_update_apply_native_and_docker_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as cache_td:
+            with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": cache_td}):
+                return self._run_update_apply_native_and_docker_fallback(Path(td))
+
+    def _run_update_apply_native_and_docker_fallback(self, mdir: Path) -> None:
+        if True:
             # Build a minimal valid synthetic local .omni v1 container
             local_omni = mdir / "muse-glimmer-1.5-30b-ktq-m500-tp1-v1.omni"
             man_bytes = json.dumps({
@@ -1594,6 +1783,7 @@ class TestNativeRuntimeAndDeltaPatch(unittest.TestCase):
             remote_manifest = json.loads(json.dumps(cli.EMBEDDED_MANIFEST))
             remote_manifest["latest_engine_semver"] = "3.2.0"
             v32 = remote_manifest["models"][0]["variants"]["32gb"]
+            v32["filename"] = local_omni.name
             v32["artifact_version"] = 2
             v32["artifact_semver"] = "3.2.0"
             v32["min_engine_semver"] = "3.1.0"

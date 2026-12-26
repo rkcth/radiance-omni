@@ -1,67 +1,124 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-24",
-  "latest_engine_semver": "3.1.1",
-  "latest_engine_tag": "v3.1.1",
+  "updated_at": "2026-12-25",
+  "latest_engine_semver": "3.2.0",
+  "latest_engine_tag": "v3.2.0",
   "container_abi": 1,
   "images": {
-    "amd": "ghcr.io/rkcth/radiance-omni:v3.1.1",
+    "amd": "ghcr.io/rkcth/radiance-omni:v3.2.0",
     "nvidia": "ghcr.io/rkcth/radiance-omni:cuda-v3.2.0",
-    "nvidia_blackwell": "ghcr.io/rkcth/radiance-omni:blackwell-v3.1.1",
-    "cpu": "ghcr.io/rkcth/radiance-omni:v3.1.1"
+    "nvidia_blackwell": "ghcr.io/rkcth/radiance-omni:blackwell-v3.2.0",
+    "cpu": "ghcr.io/rkcth/radiance-omni:v3.2.0"
   },
   "models": [
     {
       "id": "muse",
-      "aliases": ["muse", "muse-glimmer", "muse-1.5", "muse-glimmer-1.5"],
+      "aliases": [
+        "muse",
+        "muse-glimmer",
+        "muse-1.5",
+        "muse-glimmer-1.5"
+      ],
       "name": "Muse-Glimmer-1.5-30B",
-      "highlights": "80.16% QualityBench avg (all-time local record: 95.93% IFEval, 84.57% LCB6, 93.33% AIME, 92.50% BFCL; v3.1.1 adds +2.22 pp SWE-60 per-route T=0.6 & 4 profiles), 80-128 tok/s",
-      "recommended_for": "Highest overall benchmark quality on 32 GB GPUs (AMD R9700 / RTX 5090)",
-      "default_variant": "32gb",
+      "highlights": "80.16% QualityBench avg (all-time local record); v3.2.0 adds Hessian-calibrated 16 GB SuperQuant (+29.6% c=1, 219K ctx w/ i6-4r) & 32 GB m500 (+24.8% c=1, 261.7 tok/s c=8), 4 profiles",
+      "recommended_for": "Highest overall benchmark quality on 16 GB (SuperQuant) or 32 GB GPUs (KTQ m500)",
+      "default_variant": "auto",
       "variants": {
-        "32gb": {
-          "label": "KTQ m500 (32 GB)",
-          "filename": "muse-glimmer-1.5-30b-ktq-m500-tp1-v1.omni",
+        "16gb": {
+          "label": "Calibrated SuperQuant + DFlash2 (16 GB)",
+          "filename": "muse-glimmer-1.5-30b-superquant-16gb-v1.omni",
           "hf_repo": "rkcth/Muse-Glimmer-1.5-30B-Radiance-Omni",
-          "url": "https://huggingface.co/rkcth/Muse-Glimmer-1.5-30B-Radiance-Omni/resolve/main/muse-glimmer-1.5-30b-ktq-m500-tp1-v1.omni",
-          "size_bytes": 27054056256,
-          "sha256": "fd4ed5363dd0ef1307d08fcd0e4bdb1d3beee1f7370bd291f3c82a44e452f55b",
-          "directory_sha256": "d6c586dff57da2b7030d27e5354750847d7c5d2f8a2718be383179a2736fd585",
-          "artifact_version": 2,
-          "artifact_semver": "3.1.1",
-          "min_engine_semver": "3.1.0",
+          "url": "https://huggingface.co/rkcth/Muse-Glimmer-1.5-30B-Radiance-Omni/resolve/main/muse-glimmer-1.5-30b-superquant-16gb-v1.omni",
+          "size_bytes": 18506101568,
+          "sha256": "a10dc87457effc05a652fad759dd3786fd0141e6cdedf6da67de2ff2a4d9d5ba",
+          "directory_sha256": "00f20d23646e12e66fc62f33c3a65f1bc5ac4810ae154dd058851a9d770c290d",
+          "artifact_version": 1,
+          "artifact_semver": "3.2.0",
+          "min_engine_semver": "3.2.0",
           "container_abi": 1,
-          "profiles": ["auto", "auto_uncensored", "prose_en", "prose_de"],
+          "profiles": [
+            "auto",
+            "auto_uncensored",
+            "prose_en",
+            "prose_de"
+          ],
+          "hardware_tier": "16 GB",
+          "min_vram_gb": 16,
+          "min_ram_gb": 32,
+          "default_tp": 1,
+          "available_on_hf": true,
+          "patches": []
+        },
+        "32gb": {
+          "label": "KTQ m500 + DFlash2 (32 GB)",
+          "filename": "muse-glimmer-1.5-30b-ktq-m500-tp1-v2.omni",
+          "hf_repo": "rkcth/Muse-Glimmer-1.5-30B-Radiance-Omni",
+          "url": "https://huggingface.co/rkcth/Muse-Glimmer-1.5-30B-Radiance-Omni/resolve/main/muse-glimmer-1.5-30b-ktq-m500-tp1-v2.omni",
+          "size_bytes": 27054056256,
+          "sha256": "671e7cc49cf30f578b9a12c779ab66ef27876903d6ab420b8419b19719bae325",
+          "directory_sha256": "e9dd42d325a3672652963b7bab574dff088b5cdfacb6a807343cbeaa6ae91fa1",
+          "artifact_version": 3,
+          "artifact_semver": "3.2.0",
+          "min_engine_semver": "3.2.0",
+          "container_abi": 1,
+          "profiles": [
+            "auto",
+            "auto_uncensored",
+            "prose_en",
+            "prose_de"
+          ],
           "hardware_tier": "32 GB",
           "min_vram_gb": 32,
           "min_ram_gb": 16,
           "default_tp": 1,
           "available_on_hf": true,
-          "patches": []
+          "patches": [
+            {
+              "filename": "muse-glimmer-1.5-30b-ktq-m500-tp1-v1_to_v2.omnipatch",
+              "url": "https://huggingface.co/rkcth/Muse-Glimmer-1.5-30B-Radiance-Omni/resolve/main/patches/muse-glimmer-1.5-30b-ktq-m500-tp1-v1_to_v2.omnipatch",
+              "size_bytes": 3968,
+              "sha256": "db006c5a6c759947709995b56138d50e9f8c96dc83005999eb1b496499a013b8",
+              "from_artifact_version": 2,
+              "to_artifact_version": 3,
+              "from_dir_sha256": "d6c586dff57da2b7030d27e5354750847d7c5d2f8a2718be383179a2736fd585",
+              "to_dir_sha256": "e9dd42d325a3672652963b7bab574dff088b5cdfacb6a807343cbeaa6ae91fa1",
+              "min_engine_semver": "3.2.0",
+              "container_abi": 1
+            }
+          ]
         }
       }
     },
     {
       "id": "nemochonk",
-      "aliases": ["nemochonk", "nemochonk-95b", "mistral-5-nano"],
+      "aliases": [
+        "nemochonk",
+        "nemochonk-95b",
+        "mistral-5-nano"
+      ],
       "name": "NemoChonk-Nano-95B-A7B",
-      "highlights": "77.79% QualityBench avg (96.67% AIME, 93.72% IFEval, 79.43% LCB6), 677 tok/s TP=2 or 47.3 tok/s tiered on 16 GB + 64 GB RAM",
+      "highlights": "77.79% QualityBench avg (96.67% AIME, 93.72% IFEval, 79.43% LCB6); v3.2.0 tlwu DFlash2 d=3 (-1.01 GiB, +29.2% KV cap, 231.9 tok/s c=1 / 674.7 tok/s c=8 TP=2; 48.8 tok/s 16 GB tiered), 4 profiles",
       "recommended_for": "Ultra-fast reasoning MoE on 2x 32 GB / 96 GB, or max intelligence on 16 GB + 64 GB RAM",
       "default_variant": "iq8r",
       "variants": {
         "iq8r": {
-          "label": "IQ8R + MTP-3 (16 GB tiered / 2x 32 GB / 96 GB)",
-          "filename": "nemochonk-nano-95b-a7b-iq8r-v1.omni",
+          "label": "IQ8R + tlwu DFlash2 d=3 (16 GB tiered / 2x 32 GB / 96 GB)",
+          "filename": "nemochonk-nano-95b-a7b-iq8r-df2-v2.omni",
           "hf_repo": "rkcth/NemoChonk-Nano-95B-A7B-Radiance-Omni",
-          "url": "https://huggingface.co/rkcth/NemoChonk-Nano-95B-A7B-Radiance-Omni/resolve/main/nemochonk-nano-95b-a7b-iq8r-v1.omni",
-          "size_bytes": 59233432384,
-          "sha256": "8db5de9263d7ed027f619653dae1c5c813e11641e1e9a346480e054a3497add7",
-          "directory_sha256": "2ee8a7105eafe332a657bc631cc6d77bd7904797dc57048fa3060f6527caee3c",
+          "url": "https://huggingface.co/rkcth/NemoChonk-Nano-95B-A7B-Radiance-Omni/resolve/main/nemochonk-nano-95b-a7b-iq8r-df2-v2.omni",
+          "size_bytes": 58147722048,
+          "sha256": "1d1930fa5e44e1202587da8638f1f7538aeb4658c3b641f67261eeb49d23c0ea",
+          "directory_sha256": "ebddb565504f0b9f8d6bbd03551882e3e57921bd324ccf829d937e7f72f5ceb1",
           "artifact_version": 2,
-          "artifact_semver": "3.1.1",
-          "min_engine_semver": "3.1.0",
+          "artifact_semver": "3.2.0",
+          "min_engine_semver": "3.2.0",
           "container_abi": 1,
-          "profiles": ["auto", "auto_uncensored", "prose_en", "prose_de"],
+          "profiles": [
+            "auto",
+            "auto_uncensored",
+            "prose_en",
+            "prose_de"
+          ],
           "hardware_tier": "16 GB + 64 GB RAM / 2x 32 GB / 96 GB",
           "min_vram_gb": 16,
           "recommended_vram_gb": 64,
@@ -74,121 +131,214 @@
     },
     {
       "id": "qwen3.8-27b",
-      "aliases": ["qwen3.8-27b", "qwen38-27b", "qwen27b"],
+      "aliases": [
+        "qwen3.8-27b",
+        "qwen38-27b",
+        "qwen27b"
+      ],
       "name": "Qwen3.8-27B",
-      "highlights": "71.75% QualityBench avg (81.67% AIME, 92.24% IFEval, 64.00% LCB6), DFlash2 + Vision; 102 tok/s on 16 GB EXL3",
-      "recommended_for": "Best overall 16 GB GPU model (EXL3 3.50 bpw) or W8A8 dense all-rounder on 32 GB",
+      "highlights": "71.75% QualityBench avg (81.67% AIME, 92.24% IFEval, 64.00% LCB6), DFlash2 + Vision; v3.2.0 i6-4r/i4r KV (+90.9% 16 GB ctx, 130.1 tok/s c=1 / 311.7 tok/s c=8), 4 profiles",
+      "recommended_for": "Fast dense 16 GB GPU model (EXL3 3.50 bpw) or W8A8 dense all-rounder on 32 GB",
       "default_variant": "auto",
       "variants": {
         "16gb": {
-          "label": "EXL3 3.50 bpw QAD (16 GB)",
-          "filename": "qwen3.8-27b-exl3-3.50bpw-16gb-v1.omni",
+          "label": "EXL3 3.50 bpw QAD + DFlash2 (16 GB)",
+          "filename": "qwen3.8-27b-exl3-3.50bpw-16gb-v2.omni",
           "hf_repo": "rkcth/Qwen3.8-27B-Radiance-Omni",
-          "url": "https://huggingface.co/rkcth/Qwen3.8-27B-Radiance-Omni/resolve/main/qwen3.8-27b-exl3-3.50bpw-16gb-v1.omni",
+          "url": "https://huggingface.co/rkcth/Qwen3.8-27B-Radiance-Omni/resolve/main/qwen3.8-27b-exl3-3.50bpw-16gb-v2.omni",
           "size_bytes": 14357881664,
-          "sha256": "f75a34ade6d1bacd4d696b2b3269b499c728e668a6a2d7ba3d2a6d8832f3e898",
-          "directory_sha256": "8543469b094f2c04435510f4df8916333e7ea6ddb616ad945b264627c1d22bc8",
-          "artifact_version": 2,
-          "artifact_semver": "3.1.1",
-          "min_engine_semver": "3.1.0",
+          "sha256": "e8f9c2cfbe490d0a79d10571394352faf619d4701a4a853c1b4f6c11d38f4e42",
+          "directory_sha256": "2a45d05c8126efb790ee1c524996a7e3fc3320942bf638b56b0c7a27a5eade8a",
+          "artifact_version": 3,
+          "artifact_semver": "3.2.0",
+          "min_engine_semver": "3.2.0",
           "container_abi": 1,
-          "profiles": ["auto", "auto_uncensored", "prose_en", "prose_de"],
+          "profiles": [
+            "auto",
+            "auto_uncensored",
+            "prose_en",
+            "prose_de"
+          ],
           "hardware_tier": "16 GB",
           "min_vram_gb": 16,
           "min_ram_gb": 16,
           "default_tp": 1,
           "available_on_hf": true,
-          "patches": []
+          "patches": [
+            {
+              "filename": "qwen3.8-27b-exl3-3.50bpw-16gb-v1_to_v2.omnipatch",
+              "url": "https://huggingface.co/rkcth/Qwen3.8-27B-Radiance-Omni/resolve/main/patches/qwen3.8-27b-exl3-3.50bpw-16gb-v1_to_v2.omnipatch",
+              "size_bytes": 3918,
+              "sha256": "cbadbb38118fca4562b97d8251755283a5b7d633a1c951079838f5f413271bd6",
+              "from_artifact_version": 2,
+              "to_artifact_version": 3,
+              "from_dir_sha256": "8543469b094f2c04435510f4df8916333e7ea6ddb616ad945b264627c1d22bc8",
+              "to_dir_sha256": "2a45d05c8126efb790ee1c524996a7e3fc3320942bf638b56b0c7a27a5eade8a",
+              "min_engine_semver": "3.2.0",
+              "container_abi": 1
+            }
+          ]
         },
         "32gb": {
           "label": "IQ8R + DFlash2 (32 GB)",
-          "filename": "qwen3.8-27b-iq8r-dflash-v2.omni",
+          "filename": "qwen3.8-27b-iq8r-dflash-v3.omni",
           "hf_repo": "rkcth/Qwen3.8-27B-Radiance-Omni",
-          "url": "https://huggingface.co/rkcth/Qwen3.8-27B-Radiance-Omni/resolve/main/qwen3.8-27b-iq8r-dflash-v2.omni",
-          "size_bytes": 30894973504,
-          "sha256": "3f9b5409f4d54cfc8efaf08827af48a1909453a885a79902460ac241b9c91012",
-          "directory_sha256": "acb64fdd7e9f34a30d06ecee5e5e5027812473bdcc461fe0bdb76d434b1ba484",
-          "artifact_version": 6,
-          "artifact_semver": "2.0.0",
-          "min_engine_semver": "3.0.0",
+          "url": "https://huggingface.co/rkcth/Qwen3.8-27B-Radiance-Omni/resolve/main/qwen3.8-27b-iq8r-dflash-v3.omni",
+          "size_bytes": 30885827392,
+          "sha256": "7bc0fa5f2aba0014f90df30f3f0acf547d9ceaf28cfd6d4c531aa9f48fff9210",
+          "directory_sha256": "f01ba78e09e32687649aa3299962def5c2c2ec1c36cd688bf6259efcb8d17762",
+          "artifact_version": 7,
+          "artifact_semver": "3.2.0",
+          "min_engine_semver": "3.2.0",
           "container_abi": 1,
+          "profiles": [
+            "auto",
+            "auto_uncensored",
+            "prose_en",
+            "prose_de"
+          ],
           "hardware_tier": "32 GB",
           "min_vram_gb": 32,
           "min_ram_gb": 32,
           "default_tp": 1,
           "available_on_hf": true,
-          "patches": []
+          "patches": [
+            {
+              "filename": "qwen3.8-27b-iq8r-dflash-v2_to_v3.omnipatch",
+              "url": "https://huggingface.co/rkcth/Qwen3.8-27B-Radiance-Omni/resolve/main/patches/qwen3.8-27b-iq8r-dflash-v2_to_v3.omnipatch",
+              "size_bytes": 1201342,
+              "sha256": "7984e7ca1968ad9fdad5a9ae012dcad49cbea3db5657355b2293befaaa6eb029",
+              "from_artifact_version": 6,
+              "to_artifact_version": 7,
+              "from_dir_sha256": "acb64fdd7e9f34a30d06ecee5e5e5027812473bdcc461fe0bdb76d434b1ba484",
+              "to_dir_sha256": "f01ba78e09e32687649aa3299962def5c2c2ec1c36cd688bf6259efcb8d17762",
+              "min_engine_semver": "3.2.0",
+              "container_abi": 1
+            }
+          ]
         }
       }
     },
     {
       "id": "qwen4",
-      "aliases": ["qwen4", "qwen4-35b", "qwen4-35b-a3b"],
+      "aliases": [
+        "qwen4",
+        "qwen4-35b",
+        "qwen4-35b-a3b"
+      ],
       "name": "Qwen4-35B-A3B",
-      "highlights": "70.46% QualityBench avg (88.33% AIME, 33.11% BCB-Hard, 90.75% BFCL), 757 tok/s batch, lossless 0 B VRAM disk PLE",
-      "recommended_for": "Fastest coding + tools + vision MoE on 32 GB (or 16 GB tiered with fp8ple)",
+      "highlights": "68.80% Macro-5 / 75.60% Micro-5 v3.2.0 Sealed-Vault (0/1,324 truncations, native C++ omni_5 38,416-doc KB, i6-4r KV, 358.3 tok/s c=1 / 984.4 tok/s c=8 TP=2), 4 profiles",
+      "recommended_for": "Fastest coding + native offline tools + vision MoE on 32 GB (or 16 GB tiered with fp8ple)",
       "default_variant": "auto",
       "variants": {
         "bf16ple": {
-          "label": "SuperQuant RCO4.3 BF16-PLE (32 GB, lossless disk PLE)",
-          "filename": "qwen4-35b-a3b-superquant-rco43-bf16ple-df2-v3.omni",
+          "label": "SuperQuant RCO4.3 BF16-PLE (32 GB, lossless RAM/disk PLE)",
+          "filename": "qwen4-35b-a3b-superquant-rco43-bf16ple-df2-v4.omni",
           "hf_repo": "rkcth/Qwen4-35B-A3B-Radiance-Omni",
-          "url": "https://huggingface.co/rkcth/Qwen4-35B-A3B-Radiance-Omni/resolve/main/qwen4-35b-a3b-superquant-rco43-bf16ple-df2-v3.omni",
-          "size_bytes": 65194029632,
-          "sha256": "a1064e7ca53ca81ce9973c6c3a60909c840f686fdadbd9dbbadcb23a1ca5313b",
-          "directory_sha256": "d9bb91a210f3d21b8adb96e7ee4b0c2931b792583c198b545da8313ad4dc08e4",
-          "artifact_version": 10,
-          "artifact_semver": "3.0.0",
-          "min_engine_semver": "3.0.0",
+          "url": "https://huggingface.co/rkcth/Qwen4-35B-A3B-Radiance-Omni/resolve/main/qwen4-35b-a3b-superquant-rco43-bf16ple-df2-v4.omni",
+          "size_bytes": 65190347584,
+          "sha256": "a58e5fa4b67ed7830922868cb06bb5cc633925f246a918caf1f4b2a453c50330",
+          "directory_sha256": "0760718e02f53e23c5a8c7af6c0206d7d5ead407f113ad5ec84abf8d01df8d8f",
+          "artifact_version": 11,
+          "artifact_semver": "3.2.0",
+          "min_engine_semver": "3.2.0",
           "container_abi": 1,
+          "profiles": [
+            "auto",
+            "auto_uncensored",
+            "prose_en",
+            "prose_de"
+          ],
           "hardware_tier": "32 GB",
           "min_vram_gb": 32,
           "min_ram_gb": 16,
           "default_tp": 1,
           "available_on_hf": true,
-          "patches": []
+          "patches": [
+            {
+              "filename": "qwen4-35b-a3b-superquant-rco43-bf16ple-df2-v3_to_v4.omnipatch",
+              "url": "https://huggingface.co/rkcth/Qwen4-35B-A3B-Radiance-Omni/resolve/main/patches/qwen4-35b-a3b-superquant-rco43-bf16ple-df2-v3_to_v4.omnipatch",
+              "size_bytes": 7729125,
+              "sha256": "3718398c06d24ec0459859fdc1d576f491cc55dd1e3f1fb59d5e80d77932e763",
+              "from_artifact_version": 10,
+              "to_artifact_version": 11,
+              "from_dir_sha256": "d9bb91a210f3d21b8adb96e7ee4b0c2931b792583c198b545da8313ad4dc08e4",
+              "to_dir_sha256": "0760718e02f53e23c5a8c7af6c0206d7d5ead407f113ad5ec84abf8d01df8d8f",
+              "min_engine_semver": "3.2.0",
+              "container_abi": 1
+            }
+          ]
         },
         "fp8ple": {
           "label": "SuperQuant RCO4.3 FP8-PLE (16 GB / compact disk)",
-          "filename": "qwen4-35b-a3b-superquant-rco43-df2-v3.omni",
+          "filename": "qwen4-35b-a3b-superquant-rco43-df2-v4.omni",
           "hf_repo": "rkcth/Qwen4-35B-A3B-Radiance-Omni",
-          "url": "https://huggingface.co/rkcth/Qwen4-35B-A3B-Radiance-Omni/resolve/main/qwen4-35b-a3b-superquant-rco43-df2-v3.omni",
-          "size_bytes": 44706562624,
-          "sha256": "af9b1d41371758d3847c61f415ed29e55de375e77ed3c1206a2001339453de55",
-          "directory_sha256": "863df584d23755eab5ee2cc7f57cd5249a1a8f5d0c2317e0c1c15d92e4a97096",
-          "artifact_version": 7,
-          "artifact_semver": "3.0.0",
-          "min_engine_semver": "3.0.0",
+          "url": "https://huggingface.co/rkcth/Qwen4-35B-A3B-Radiance-Omni/resolve/main/qwen4-35b-a3b-superquant-rco43-df2-v4.omni",
+          "size_bytes": 44709892928,
+          "sha256": "730cea995556350606b923c8f50fbb7e0352c86f184b0230a55061ebf050f3b7",
+          "directory_sha256": "9a6795ac1446369115906d2a407b8e7b875f6cda8c1828760f44b52a784262e3",
+          "artifact_version": 8,
+          "artifact_semver": "3.2.0",
+          "min_engine_semver": "3.2.0",
           "container_abi": 1,
+          "profiles": [
+            "auto",
+            "auto_uncensored",
+            "prose_en",
+            "prose_de"
+          ],
           "hardware_tier": "16 GB / 32 GB",
           "min_vram_gb": 16,
           "min_ram_gb": 32,
           "default_tp": 1,
           "available_on_hf": true,
-          "patches": []
+          "patches": [
+            {
+              "filename": "qwen4-35b-a3b-superquant-rco43-df2-v3_to_v4.omnipatch",
+              "url": "https://huggingface.co/rkcth/Qwen4-35B-A3B-Radiance-Omni/resolve/main/patches/qwen4-35b-a3b-superquant-rco43-df2-v3_to_v4.omnipatch",
+              "size_bytes": 7729123,
+              "sha256": "dd9bc0f12ebe848349ed4f07b732d20c54bc73de135fa1fa7ac377eb86bbec1d",
+              "from_artifact_version": 7,
+              "to_artifact_version": 8,
+              "from_dir_sha256": "863df584d23755eab5ee2cc7f57cd5249a1a8f5d0c2317e0c1c15d92e4a97096",
+              "to_dir_sha256": "9a6795ac1446369115906d2a407b8e7b875f6cda8c1828760f44b52a784262e3",
+              "min_engine_semver": "3.2.0",
+              "container_abi": 1
+            }
+          ]
         }
       }
     },
     {
       "id": "qwen3.8-flash-next",
-      "aliases": ["qwen3.8-flash-next", "qfn", "flash-next"],
+      "aliases": [
+        "qwen3.8-flash-next",
+        "qfn",
+        "flash-next"
+      ],
       "name": "Qwen3.8-Flash-Next",
-      "highlights": "76.49% QualityBench avg (95.00% AIME, 91.75% BFCL, 92.61% IFEval), Vision + native MTP + auto i6r KV",
+      "highlights": "76.49% QualityBench avg (95.00% AIME, 91.75% BFCL, 92.61% IFEval); v3.2.0 incoai DFlash2 hc_mean (+18.7% c=1, +54.8% c=4, +37.0% 64K prefill), Vision + auto i6r KV, 4 profiles",
       "recommended_for": "Massive vision + long-context MoE on 2x 32 GB / 96 GB workstations",
       "default_variant": "iqr-v4",
       "variants": {
         "iqr-v4": {
-          "label": "IQR-v4 + MTP (2x 32 GB / 96 GB)",
-          "filename": "qwen3.8-next-flash-iqr-v4-v2.omni",
+          "label": "IQR-v4 + incoai DFlash2 hc_mean (2x 32 GB / 96 GB)",
+          "filename": "qwen3.8-next-flash-iqr-v4-df2-v3.omni",
           "hf_repo": "rkcth/Qwen3.8-Flash-Next-Radiance-Omni",
-          "url": "https://huggingface.co/rkcth/Qwen3.8-Flash-Next-Radiance-Omni/resolve/main/qwen3.8-next-flash-iqr-v4-v2.omni",
-          "size_bytes": 121717682752,
-          "sha256": "8f33f39fe0f125ca79f6406c05f4d35c1af05e0e83ac2a777f57d1828e0a1181",
-          "directory_sha256": "13fa9b12cb7936653e2aa1d002b7e405dadf1b20e1e49e4f6fbe529c366e7d73",
-          "artifact_version": 9,
-          "artifact_semver": "2.0.0",
-          "min_engine_semver": "3.0.0",
+          "url": "https://huggingface.co/rkcth/Qwen3.8-Flash-Next-Radiance-Omni/resolve/main/qwen3.8-next-flash-iqr-v4-df2-v3.omni",
+          "size_bytes": 122410849088,
+          "sha256": "3e6e1670bb64371692a5774799f4aecb26ec4505b450788c90847a18da198259",
+          "directory_sha256": "59ce59c61929cb901183c4b16403b2e8d18fcbf63ba00723f3fca27977aa51a0",
+          "artifact_version": 3,
+          "artifact_semver": "3.2.0",
+          "min_engine_semver": "3.2.0",
           "container_abi": 1,
+          "profiles": [
+            "auto",
+            "auto_uncensored",
+            "prose_en",
+            "prose_de"
+          ],
           "hardware_tier": "2x 32 GB / 96 GB",
           "min_vram_gb": 64,
           "min_ram_gb": 128,
@@ -200,30 +350,38 @@
     },
     {
       "id": "gemma4",
-      "aliases": ["gemma4", "gemma-4", "gemma4-31b", "gemma-4-31b-it"],
+      "aliases": [
+        "gemma4",
+        "gemma-4",
+        "gemma4-31b",
+        "gemma-4-31b-it"
+      ],
       "name": "Gemma-4-31B-it",
-      "highlights": "Dense 31B W4A8 + DFlash (d=15) + Vision (W4A8 runs on engine >= 3.0.0; gemma4_ktq EXL3 engine support starts in v3.1.0); public HF .omni bundle queued for v3.2.0",
-      "recommended_for": "Gemma 4 dense 31B on 32 GB (or 16 GB layer-tiered); pass a local .omni path today",
+      "highlights": "Dense 31B W4A8 + DFlash (d=15) + Vision + lossless bf16 KV; v3.2.0 locked 2-profile HATS (auto +5.00 pp SWE-60 to 70.0%, 96.67% Hard-IF, 0 vis_empty; auto_uncensored 90% lift)",
+      "recommended_for": "Dense 31B Gemma 4 with lossless bf16 KV on 32 GB / 2x 32 GB / 96 GB",
       "default_variant": "w4a8",
       "variants": {
         "w4a8": {
-          "label": "W4A8 + DFlash (32 GB; HF upload queued v3.2.0)",
-          "filename": "gemma4-31b-it-w4a8-df-v2.omni",
+          "label": "W4A8 + DFlash (32 GB / 2x 32 GB / 96 GB)",
+          "filename": "gemma4-31b-it-w4a8-df-v3.omni",
           "hf_repo": "rkcth/Gemma-4-31B-it-Radiance-Omni",
-          "url": "https://huggingface.co/rkcth/Gemma-4-31B-it-Radiance-Omni/resolve/main/gemma4-31b-it-w4a8-df-v2.omni",
-          "size_bytes": 23511626176,
-          "sha256": "ba9ea4661f05d53a779fd393ef1e0bb64ddd9ed1a2f8b92f433e32aab6d982d7",
-          "directory_sha256": "0c00b21ad31f87affcecd94b623da6da505c7113bdd1258bc4d999899f011777",
-          "artifact_version": 2,
-          "artifact_semver": "2.0.0",
-          "min_engine_semver": "3.0.0",
+          "url": "https://huggingface.co/rkcth/Gemma-4-31B-it-Radiance-Omni/resolve/main/gemma4-31b-it-w4a8-df-v3.omni",
+          "size_bytes": 23511585344,
+          "sha256": "c719e12cc02e8fa422486b85664bd532640869345e1d2bbd196ef9940c094b66",
+          "directory_sha256": "d9e4df2ea63f5f4fbad96ad09ee03495a9cb486295b8a4d70841ab1234803ffa",
+          "artifact_version": 3,
+          "artifact_semver": "3.2.0",
+          "min_engine_semver": "3.2.0",
           "container_abi": 1,
-          "hardware_tier": "32 GB",
+          "profiles": [
+            "auto",
+            "auto_uncensored"
+          ],
+          "hardware_tier": "32 GB / 2x 32 GB / 96 GB",
           "min_vram_gb": 32,
           "min_ram_gb": 32,
           "default_tp": 1,
-          "available_on_hf": false,
-          "status": "upcoming_v3.2.0",
+          "available_on_hf": true,
           "patches": []
         }
       }
