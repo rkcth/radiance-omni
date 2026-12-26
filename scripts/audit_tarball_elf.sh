@@ -12,7 +12,7 @@ LC_ALL=C
 export LC_ALL
 ulimit -c 0 2>/dev/null || true
 
-for tool in objdump readelf ldd zstd tar python3 awk; do
+for tool in objdump readelf ldd zstd tar python3 awk readlink; do
   command -v "$tool" >/dev/null 2>&1 || {
     printf 'audit_tarball_elf: required tool not found: %s\n' "$tool" >&2
     exit 1
@@ -74,6 +74,11 @@ if [ "$TOP_COUNT" -ne 1 ]; then
   exit 1
 fi
 PREFIX="$(find "$TMP_ROOT" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+if [ -z "$PREFIX" ] || [ ! -d "$PREFIX" ]; then
+  printf '[FAIL] Top-level archive entry is not a directory\n' >&2
+  exit 1
+fi
+PREFIX="$(readlink -f "$PREFIX")"
 printf '[audit] Relocated prefix: %s\n' "$PREFIX"
 
 # Collect all ELF files inside PREFIX.
@@ -198,11 +203,12 @@ while IFS= read -r elf; do
       *" => /"*)
         LIBNAME="$(printf '%s' "$line" | awk '{print $1}')"
         LIBPATH="$(printf '%s' "$line" | awk '{print $3}')"
-        case "$LIBPATH" in
+        REAL_LIBPATH="$(readlink -f "$LIBPATH" 2>/dev/null || printf '%s' "$LIBPATH")"
+        case "$REAL_LIBPATH" in
           "${PREFIX}/lib/"*) ;;
           *)
             if ! is_host_allowlisted "$(basename "$LIBNAME")"; then
-              printf '[FAIL] %s resolves %s from host %s (not bundled & not allowlisted)\n' "$elf" "$LIBNAME" "$LIBPATH" >&2
+              printf '[FAIL] %s resolves %s from host %s (resolved: %s; not bundled & not allowlisted)\n' "$elf" "$LIBNAME" "$LIBPATH" "$REAL_LIBPATH" >&2
               exit 1
             fi
             ;;

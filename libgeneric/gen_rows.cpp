@@ -27,7 +27,7 @@ static const RadConstraint cVqEncode[]       = { C_IN("dtype", "bf16 f32"), C_LE
 static const RadConstraint cAttnDenseSmallH256[] = {
     C_EQ("head_dim", 256), C_EQ("gqa", 1), C_IN("dtype", "bf16"), C_LE("max_seqlen", 32),
 };
-static const RadConstraint cKvLenTrim[] = { C_GE("trim", 0), C_LE("max_seqs", 64) };
+static const RadConstraint cKvLenTrim[] = { C_GE("trim", 0) };
 static const RadConstraint cDflashMarkov[] = {
     C_GE("steps", 1), C_DIV("rank", 32), C_LE("rank", 512),
     C_GE("n_vocab", 1), C_IN("dtype", "bf16"),
@@ -457,8 +457,8 @@ ROW_DEV_NOTUNE("sample_ngram_ban_f32", "sample_ngram_ban", "sample",
     GEN_PRIO_ONLY, cSampleVoc, gen_rad_sample_ngram_ban, nullptr, nullptr, nullptr, nullptr, nullptr),
 
 ROW_DEV_NOTUNE("kv_len_trim", "kv_len_trim", "misc",
-    "a batch's per-sequence context lengths less a runtime trim, one workgroup",
-    "at most 64 sequences; the trim is the extent of `tail`",
+    "a batch's per-sequence context lengths less a runtime trim",
+    "any sequence count; the trim is the extent of `tail`",
     "int32 in, int32 out, clamped at zero",
     GEN_PRIO_ONLY, cKvLenTrim, gen_rad_kv_len_trim, nullptr, nullptr, nullptr, gen_shape_kv_len_trim, nullptr),
 

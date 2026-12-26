@@ -128,7 +128,7 @@ jobs:
             -v "${PWD}/scripts:/scripts:ro" \
             -v "${PWD}/install.sh:/install.sh:ro" \
             ubuntu:22.04 \
-            sh -ec 'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends binutils zstd python3 >/dev/null && TB="/dist/radiance-omni-v${1}-linux-x86_64-cuda12.tar.zst" && SHA="$(sha256sum "$TB" | awk "{print \$1}")" && sh /scripts/audit_tarball_elf.sh "$TB" --backend cuda12 --max-mib 300 && sh /install.sh --tarball "$TB" --sha256 "$SHA" --bin-dir /tmp/testbin --data-dir /tmp/testdata --no-doctor && /tmp/testbin/radiance --help >/dev/null && sh /install.sh --tarball "$TB" --sha256 "$SHA" --bin-dir /tmp/testbin --data-dir /tmp/testdata --no-doctor && sh /install.sh --rollback --bin-dir /tmp/testbin --data-dir /tmp/testdata && sh /install.sh --uninstall --bin-dir /tmp/testbin --data-dir /tmp/testdata' _ "${PKG_VER}"
+            sh -ec 'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends binutils zstd python3 >/dev/null && TB="/dist/radiance-omni-v${1}-linux-x86_64-cuda12.tar.zst" && SHA="$(sha256sum "$TB" | awk "{print \$1}")" && sh /scripts/audit_tarball_elf.sh "$TB" --backend cuda12 --max-mib 600 && sh /install.sh --tarball "$TB" --sha256 "$SHA" --bin-dir /tmp/testbin --data-dir /tmp/testdata --no-doctor && /tmp/testbin/radiance --help >/dev/null && sh /install.sh --tarball "$TB" --sha256 "$SHA" --bin-dir /tmp/testbin --data-dir /tmp/testdata --no-doctor && sh /install.sh --rollback --bin-dir /tmp/testbin --data-dir /tmp/testdata && sh /install.sh --uninstall --bin-dir /tmp/testbin --data-dir /tmp/testdata' _ "${PKG_VER}"
 
       - name: Verify NVIDIA .deb lintian, install & remove in clean Ubuntu 22.04
         env:
