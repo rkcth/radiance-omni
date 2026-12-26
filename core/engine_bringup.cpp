@@ -451,7 +451,10 @@ int Engine::copy_table(const uint8_t* src, int64_t n, int64_t foff, bool card, v
         TableShare s;
         int rc = table_share_open(cfg_.ngram_share_dir, id, n, &s, why);
         if (rc != RAD_OK) return rc;
-        base = rad_dev_map_file(s.fd, kTableShareHeader, n);
+        {
+            TpCardPause pause({});
+            base = rad_dev_map_file(s.fd, kTableShareHeader, n);
+        }
         if (!base) {
             *why = fmt("pinning %s of %s: %s", humanb(n).c_str(), s.path.c_str(),
                        rad_dev_last_error());
@@ -468,7 +471,10 @@ int Engine::copy_table(const uint8_t* src, int64_t n, int64_t foff, bool card, v
                            why->c_str());
         }
         if (rc != RAD_OK) {
-            rad_dev_free(base, RAD_MEM_HOST_MAPPED);
+            {
+                TpCardPause pause({});
+                rad_dev_free(base, RAD_MEM_HOST_MAPPED);
+            }
             table_share_close(&s);
             return rc;
         }
@@ -478,14 +484,20 @@ int Engine::copy_table(const uint8_t* src, int64_t n, int64_t foff, bool card, v
                  "%s in %.1f s", humanb(n).c_str(), s.path.c_str(),
                  s.filler ? "filled" : "reused (probes match)", since());
     } else if (card) {
-        base = rad_dev_alloc(n, RAD_MEM_HOST_MAPPED);
+        {
+            TpCardPause pause({});
+            base = rad_dev_alloc(n, RAD_MEM_HOST_MAPPED);
+        }
         if (!base) {
             *why = fmt("pinning %s: %s", humanb(n).c_str(), rad_dev_last_error());
             return RAD_E_NOMEM;
         }
         const int rc = table_copy_fill(*file_, src, n, foff, static_cast<uint8_t*>(base), why);
         if (rc != RAD_OK) {
-            rad_dev_free(base, RAD_MEM_HOST_MAPPED);
+            {
+                TpCardPause pause({});
+                rad_dev_free(base, RAD_MEM_HOST_MAPPED);
+            }
             return rc;
         }
         card_copies_.push_back(base);
@@ -1696,6 +1708,7 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
  * before it does. A headless 7900 XTX idling at 96 MHz times 315, then 382, then 703 GB/s on
  * three back-to-back copies; the display card, already at its top state, times ~717 on each. */
 static int64_t measure_mem_bw(int device) {
+    TpCardPause pause({ device });
     const int64_t bytes = 256LL << 20;
     if (rad_dev_set(device) < 0) return 0;
     void* src = rad_dev_alloc(bytes, RAD_MEM_DEVICE);
@@ -6306,8 +6319,17 @@ int Engine::start() {
 
     RAD_TRY(plan());
     bringup.unlock();
-    RAD_TRY(load_weights());
-    RAD_TRY(configure_kv());
+    /* Pause active GPU steps around load_weights(), configure_kv(), seed_host_copies(), and
+     * step_state_init() so fresh model bring-up's host-pinned KFD maps/unmaps and GPU upload
+     * blits never collide with or CWSR-preempt a co-resident model's active compute kernels. */
+    {
+        TpCardPause pause(rank_devices());
+        RAD_TRY(load_weights());
+    }
+    {
+        TpCardPause pause(rank_devices());
+        RAD_TRY(configure_kv());
+    }
 #ifdef RAD_OMNI_ONLY
     /* OMNI-ONLY — DO NOT UPSTREAM: emit concise, readable startup summary of resolved defaults
      * and any read-only VRAM advisories once per engine bringup. */
@@ -6345,7 +6367,10 @@ int Engine::start() {
 
         /* Seed every resident movable unit's host copy from its slab, so its first demotion is a
          * copyless drop rather than a D2H (all movable experts have a pool slot). */
-        RAD_TRY(r->mover.seed_host_copies());
+        {
+            TpCardPause pause({ r->device });
+            RAD_TRY(r->mover.seed_host_copies());
+        }
 
         /* The prefill stager, where the budget made room. Only a step larger than every smaller
          * arena level finds the region unlent, so that is the smallest pass it arms for. */
@@ -6695,7 +6720,10 @@ int Engine::start() {
                  (long long)dev_count, humanb(dev_bytes).c_str(), humanb(pooled).c_str());
     }
 
-    RAD_TRY(step_state_init());
+    {
+        TpCardPause pause(rank_devices());
+        RAD_TRY(step_state_init());
+    }
 
     /* ---- the budget, checked against the card --------------------------------------------
      *
@@ -6814,6 +6842,12 @@ int Engine::dump() {
  * tokenizer.json beside a checkpoint. A missing one is refused here rather than at the first
  * request (spec §4.2, §12). */
 int Engine::load_vocab() {
+    RAD_TRY(read_vocab());
+    return build_vocab_view();
+}
+
+/* load_vocab without the sampler's view and the grammar index (prompt_server). */
+int Engine::read_vocab() {
     VocabBuild vb;
     if (file_) {
         VocabSection vs = file_->vocab();
@@ -6897,7 +6931,7 @@ int Engine::load_vocab() {
 
     RAD_INFO("vocab: %d tokens, bos=%d eos=%d%s", vocab_->n_tokens(), vocab_->bos(), vocab_->eos(),
              vocab_->chat_template().empty() ? ", no chat template" : "");
-    return build_vocab_view();
+    return RAD_OK;
 }
 
 /* The sampler's view of the vocabulary and the grammar engine's index over it. The index sorts

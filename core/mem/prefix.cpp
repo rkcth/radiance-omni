@@ -1815,20 +1815,70 @@ void PrefixCache::release(uint64_t req) {
 
 /* ------------------------------------------------------------------ expiry */
 
-int64_t PrefixCache::expire(uint64_t now_ns, uint64_t ttl_ns) {
+int64_t PrefixCache::expire(uint64_t now_ns, uint64_t ttl_ns, bool keep_last, bool* stopped) {
+    if (stopped) *stopped = false;
     if (!enabled_ || ttl_ns == 0 || now_ns <= ttl_ns) return 0;
     const uint64_t cutoff = now_ns - ttl_ns;
     int64_t n = 0;
 
+    /* With `keep_last` (--prefix-cache-ttl-stop), select the single newest live conversation up
+     * front and protect its entire block chain across VRAM, host, and checkpoints. This preserves
+     * a complete conversation even when older expired conversations share a system-prompt root or
+     * sit on a different tier than the newest conversation. */
+    std::unordered_set<BlockHash, BlockHashHash> protect;
+    if (keep_last) {
+        if (tiers_) {
+            uint64_t best_used = 0;
+            std::vector<BlockHash> best_chain;
+            {
+                std::lock_guard lk(tiers_->mu_);
+                for (const auto& [sid, s] : tiers_->sessions_) {
+                    (void)sid;
+                    if (s.chain.empty()) continue;
+                    /* A session is live only while at least one of its blocks is still in map_. */
+                    uint64_t live_used = 0;
+                    bool any = false;
+                    for (const BlockHash& bh : s.chain) {
+                        auto mit = map_.find(bh);
+                        if (mit == map_.end()) continue;
+                        any = true;
+                        live_used = std::max(live_used, mit->second.used_ns);
+                    }
+                    if (!any) continue;
+                    const uint64_t score = std::max(s.last_used_ns, live_used);
+                    if (best_chain.empty() || score > best_used) {
+                        best_used = score;
+                        best_chain = s.chain;
+                    }
+                }
+            }
+            for (const BlockHash& bh : best_chain)
+                if (map_.count(bh)) protect.insert(bh);
+        }
+        if (protect.empty() && !map_.empty()) {
+            /* No session table (or no recorded sessions): keep the newest block at minimum. */
+            auto best = map_.begin();
+            for (auto it = map_.begin(); it != map_.end(); ++it)
+                if (it->second.used_ns > best->second.used_ns) best = it;
+            protect.insert(best->first);
+        }
+    }
+    bool hit_protected = false;
+
     /* ---- in VRAM: the LRU is in clock order, so stop at the first entry kept. A block a running
      * sequence also holds stays allocated; that sequence republishes it when it ends. */
-    while (!lru_.empty()) {
-        const BlockHash h = lru_.front();
+    for (auto lit = lru_.begin(); lit != lru_.end(); ) {
+        const BlockHash h = *lit;
         auto it = map_.find(h);
-        if (it == map_.end()) { lru_.pop_front(); continue; }
+        if (it == map_.end()) { lit = lru_.erase(lit); continue; }
         Entry& e = it->second;
         if (e.used_ns >= cutoff) break;
-        lru_.pop_front();
+        if (keep_last && protect.count(h)) {
+            hit_protected = true;
+            ++lit;
+            continue;
+        }
+        lit = lru_.erase(lit);
         e.in_lru = false;
         release_blocks(e);
         /* The host copy goes with it: an expired entry is not demoted. */
@@ -1843,21 +1893,31 @@ int64_t PrefixCache::expire(uint64_t now_ns, uint64_t ttl_ns) {
         std::vector<BlockHash> keys;
         tiers_->expired(cutoff, (size_t)-1, &keys);
         for (const BlockHash& h : keys) {
-            tiers_->forget(h);
+            if (keep_last && protect.count(h)) {
+                hit_protected = true;
+                continue;
+            }
             auto it = map_.find(h);
-            if (it == map_.end() || it->second.in_lru) continue;
+            if (it == map_.end() || it->second.in_lru) { tiers_->forget(h); continue; }
+            tiers_->forget(h);
             map_.erase(it);
             ++stats_.drop[kDropHost][kDropTtl];
             ++n;
         }
     }
 
-    /* ---- snapshots: skip uncommitted reservations, ones handed out this step and ones a save
-     * is pending on. At most --checkpoint-slots of them, so walk the whole index. */
+    /* ---- snapshots: skip uncommitted reservations, ones handed out this step, ones a save
+     * is pending on, and ones belonging to the protected final conversation. */
     std::vector<BlockHash> gone;
     for (const auto& kvp : ck_by_prefix_) {
         const Ckpt& c = kvp.second;
         if (!c.valid || handed(kvp.first) || reserved(kvp.first)) continue;
+        if (keep_last && protect.count(kvp.first)) {
+            auto e = map_.find(kvp.first);
+            const uint64_t used = std::max(c.used_ns, e == map_.end() ? 0 : e->second.used_ns);
+            if (used < cutoff) hit_protected = true;
+            continue;
+        }
         auto e = map_.find(kvp.first);
         const uint64_t used = std::max(c.used_ns, e == map_.end() ? 0 : e->second.used_ns);
         if (used < cutoff) gone.push_back(kvp.first);
@@ -1868,6 +1928,7 @@ int64_t PrefixCache::expire(uint64_t now_ns, uint64_t ttl_ns) {
         retire_ckpt(it);
         unindex_ckpt(session, h);
     }
+    if (stopped) *stopped = hit_protected;
     stats_.expired += n;
     stats_.ckpt_expired += (int64_t)gone.size();
     if (n > 0 || !gone.empty()) {

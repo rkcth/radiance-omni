@@ -370,6 +370,18 @@ TEST(the_sizes_and_counts_reach_the_fields_they_name) {
     CHECK_EQ(parse({ "--prefix-cache-save", ".." }, &bad_dot), RAD_E_INVAL);
     CHECK_EQ(parse({ "--model", "/tmp/m.rad", "--prefix-cache-save", "/tmp/m.rad" },
                    &bad_model), RAD_E_INVAL);
+
+    Config no_save, no_ttl, ttl_ok, ttl_off;
+    CHECK_EQ(parse({ "--prefix-cache-ttl-stop", "true" }, &no_save), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--prefix-cache-ttl-stop", "true", "--prefix-cache-save", "/c.pcs",
+                     "--prefix-cache-ttl", "0" }, &no_ttl), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--prefix-cache-ttl-stop", "true", "--prefix-cache-save", "/c.pcs",
+                     "--prefix-cache-ttl", "60" }, &ttl_ok), RAD_OK);
+    CHECK(ttl_ok.prefix_cache_ttl_stop);
+    CHECK_EQ(ttl_ok.prefix_cache_ttl, 60ll);
+    CHECK_EQ(parse({ "--prefix-cache-ttl-stop", "false", "--prefix-cache-save", "/c.pcs" }, &ttl_off),
+             RAD_OK);
+    CHECK(!ttl_off.prefix_cache_ttl_stop);
     CHECK_EQ(c.checkpoint_interval, 2048ll);
     CHECK_EQ(c.checkpoint_slots, 8ll);
     CHECK_EQ(c.tp_wire_min_kb, 64ll);
@@ -700,6 +712,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--vision-tower-placement", { "ram" } }, { "--ngram-placement", { "disk" } },
         { "--debug-draft-oracle", { "/o.txt", "--spec-ngram", "4" } },
         { "--prefix-cache-mib", { "256" } }, { "--prefix-cache-ttl", { "60" } },
+        { "--prefix-cache-ttl-stop", { "true", "--prefix-cache-save", "/c.pcs" } },
         { "--prefix-cache-save", { "/c.pcs" } }, { "--prefix-cache-save-keep", {} },
         { "--prefix-cache-media-skip", { "false" } },
         { "--prefill-model", { "pre" } },

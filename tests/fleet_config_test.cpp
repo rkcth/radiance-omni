@@ -343,6 +343,26 @@ TEST(fleet_keys_on_a_model) {
     CHECK_EQ(yload("models:\n  q:\n    model: /m/q.rad\n    park: {restore: full}\n", &fc), RAD_OK);
     CHECK(fc.models[0].park.restore == fleet::ParkSpec::Restore::Full);
     CHECK(refused("models:\n  q:\n    model: /m/q.rad\n    park: {restore: whole}\n"));
+    CHECK(fc.models[0].park.weights == fleet::ParkSpec::Weights::Container);
+    CHECK_EQ(yload("models:\n  q:\n    model: /m/q.rad\n    park: {ram: required, weights: ram}\n", &fc), RAD_OK);
+    CHECK(fc.models[0].park.weights == fleet::ParkSpec::Weights::Ram);
+    CHECK(fc.models[0].park.ram == fleet::ParkSpec::Ram::Required);
+    CHECK(refused("models:\n  q:\n    model: /m/q.rad\n    park: {weights: disk}\n"));
+}
+
+/* memory.pinned-numa-policy: prefer (default, MPOL_PREFERRED) or bind (MPOL_BIND). */
+TEST(pinned_host_memory_policy_is_prefer_or_bind) {
+    fleet::FleetConfig fc;
+    CHECK_EQ(yload("models:\n  a: {model: /m/a.rad}\n", &fc), RAD_OK);
+    CHECK(!fc.pinned_numa_bind);
+    CHECK_EQ(yload("memory:\n  pinned-numa-node: 1\n  pinned-numa-policy: bind\n"
+                   "models:\n  a: {model: /m/a.rad}\n", &fc), RAD_OK);
+    CHECK(fc.pinned_numa_bind);
+    CHECK_EQ(yload("memory:\n  pinned-numa-policy: prefer\n"
+                   "models:\n  a: {model: /m/a.rad}\n", &fc), RAD_OK);
+    CHECK(!fc.pinned_numa_bind);
+    CHECK(refused("memory:\n  pinned-numa-policy: interleave\nmodels:\n  a: {model: /m/a.rad}\n"));
+    CHECK(refused("models:\n  a: {model: /m/a.rad, pinned-numa-policy: bind}\n"));
 }
 
 /* metadata: is the operator's, passed through as JSON: any YAML values under a mapping, on a

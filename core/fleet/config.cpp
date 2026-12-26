@@ -350,7 +350,7 @@ private:
         if (level != "memory" && level != "model" && in(kMemoryFlagKeys, key))
             return key + " belongs under memory: or a model";
         if (level != "memory" && (key == "host-mib" || key == "disk-tier" || key == "card-headroom-mib" ||
-                                  key == "pinned-numa-node"))
+                                  key == "pinned-numa-node" || key == "pinned-numa-policy"))
             return key + " belongs under memory:";
         if (level != "model" && flags_.count(key))
             return key + " is a per-model key; put it under the model or defaults:";
@@ -442,6 +442,14 @@ int Reader::read_memory(const Item& sec, FleetConfig* out) {
             out->pinned_numa_node = (int)node;
             continue;
         }
+        if (k == "pinned-numa-policy") {
+            std::string pol;
+            if (int s = scalar_text(it, &pol); s < 0) return s;
+            if (pol == "prefer") out->pinned_numa_bind = false;
+            else if (pol == "bind") out->pinned_numa_bind = true;
+            else return fail(it.node, it.path + ": expected prefer or bind");
+            continue;
+        }
         /* The upper bound is the device's own ceiling on queues a card holds ahead of its streams
          * (fleet.cpp kMaxQueuesAhead); a card holds no more whatever this says. */
         if (k == "queue-reserve") {
@@ -470,6 +478,7 @@ int Reader::read_memory(const Item& sec, FleetConfig* out) {
             valid.push_back("disk-tier");
             valid.push_back("card-headroom-mib");
             valid.push_back("pinned-numa-node");
+            valid.push_back("pinned-numa-policy");
             valid.push_back("queue-reserve");
             return refuse_key(it, "memory", "memory", valid);
         }
@@ -797,7 +806,7 @@ int Reader::read_fleet_key(const Item& it, ModelEntry* e) {
             else if (v == "disk")   e->park.ram = ParkSpec::Ram::Allowed;
             else if (v == "unload") e->park.ram = ParkSpec::Ram::Never;
             else return fail(it.node, it.path + " takes ram, disk, unload or a mapping of "
-                                      "{vram, ram, restore}, not '" + v + "'");
+                                      "{vram, ram, restore, weights}, not '" + v + "'");
             return RAD_OK;
         }
         std::vector<Item> fields;
@@ -805,9 +814,9 @@ int Reader::read_fleet_key(const Item& it, ModelEntry* e) {
         for (const Item& f : fields) {
             const std::string& fk = f.key;
             std::string v;
-            if (fk != "vram" && fk != "ram" && fk != "restore")
-                return fail(f.node, f.path + ": park has vram:, ram: and restore:" +
-                                        suggest(fk, { "vram", "ram", "restore" }));
+            if (fk != "vram" && fk != "ram" && fk != "restore" && fk != "weights")
+                return fail(f.node, f.path + ": park has vram:, ram:, restore: and weights:" +
+                                        suggest(fk, { "vram", "ram", "restore", "weights" }));
             if (int s = scalar_text(f, &v); s < 0) return s;
             if (fk == "vram") {
                 if      (v == "none")    e->park.vram = ParkSpec::Vram::None;
@@ -824,6 +833,10 @@ int Reader::read_fleet_key(const Item& it, ModelEntry* e) {
                 else if (v == "full") e->park.restore = ParkSpec::Restore::Full;
                 else if (v == "live") e->park.restore = ParkSpec::Restore::Live;
                 else return fail(f.node, f.path + " takes auto, full or live, not '" + v + "'");
+            } else if (fk == "weights") {
+                if      (v == "container") e->park.weights = ParkSpec::Weights::Container;
+                else if (v == "ram")       e->park.weights = ParkSpec::Weights::Ram;
+                else return fail(f.node, f.path + " takes container or ram, not '" + v + "'");
             } else {
                 if      (v == "required") e->park.ram = ParkSpec::Ram::Required;
                 else if (v == "allowed")  e->park.ram = ParkSpec::Ram::Allowed;
@@ -1225,13 +1238,16 @@ void print_reference(FILE* to) {
         "\ncards: all | [N, ...]                  the cards models may use\n"
         "\nmemory:\n"
         "  host-mib: N                          pinned host RAM the process may hold\n"
-        "  queue-reserve: N                     hardware queues each card keeps ready for its next\n"
-        "                                       stream, 1 to 24 (8). Each costs about 41 MiB of the\n"
+        "  queue-reserve: N                     hardware queues each card keeps ready once a model\n"
+        "                                       uses it, 1 to 24 (8). Each costs about 41 MiB of the\n"
         "                                       card; lower it to give a model claiming a whole card\n"
         "                                       the room, and do not lower it on a fleet that parks\n"
         "  disk-tier: DIR                       the prefix-cache disk tier and park files\n"
         "  pinned-numa-node: N                  prefer this NUMA node for pinned host memory\n"
-        "                                       (default: the node nearest each card)\n");
+        "                                       (default: the node nearest each card)\n"
+        "  pinned-numa-policy: prefer|bind      mbind policy for pinned host memory (prefer): bind\n"
+        "                                       uses MPOL_BIND so clean page cache is reclaimed on\n"
+        "                                       the target node instead of spilling to a remote node\n");
     print_keys(to, memory, "  ");
     fprintf(to,
         "\nscheduler:\n"
@@ -1272,7 +1288,7 @@ void print_reference(FILE* to) {
         "    plugin-options: {PLUGIN: {KEY: VALUE, ...}}  plugin settings for this model, over the server-wide ones\n"
         "    ttl: DURATION                      park after this long without requests\n"
         "    flex: true|false | {kv: {min-tokens, max-tokens, weight}, experts: {min-mib, max-mib}}\n"
-        "    park: ram|disk|unload | {vram: none|statics|MIB, ram: required|allowed|never, restore: auto|full|live}\n");
+        "    park: ram|disk|unload | {vram: none|statics|MIB, ram: required|allowed|never, restore: auto|full|live, weights: container|ram}\n");
     print_keys(to, model, "    ");
     fprintf(to,
         "\ngroups:\n"

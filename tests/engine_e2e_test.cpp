@@ -2679,6 +2679,61 @@ TEST(handoff_across_distinct_containers_requires_mixed_quant_and_still_checks_ge
     CHECK_EQ(cache_bad, (int64_t)0);
 }
 
+/* A client checks a prompt's fit before sending it. A fleet counts it for a model not loaded from
+ * the model's tokenizer and chat template alone (Engine::prompt_server), the same count the loaded
+ * model gives, and the model stays unloaded; a request that count cannot answer exactly (an image
+ * part) loads the model as before. */
+TEST(a_fleet_counts_a_prompt_for_a_model_not_loaded_as_the_loaded_model_does) {
+    REQUIRE(world().ok);
+    tiny::TempDir dir("e2e_count");
+    const std::string chat = dir / "chat";
+    std::filesystem::copy(world().qwen35, chat);
+    REQUIRE(tiny::write_text(chat + "/chat_template.jinja",
+                             "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}"
+                             "<|im_end|>\n{% endfor %}"
+                             "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}"));
+    Server s;
+    REQUIRE(s.start_yaml("server: {host: 127.0.0.1, port: 0, http-threads: 4, kernels: libref,\n"
+                         "         debug-accept-reference-kernels: true}\n"
+                         "defaults: {max-num-seqs: 4, gpu-memory-mib: 200}\n"
+                         "models:\n  chat: {model: " + chat + ", capabilities: {chat: true}}\n"
+                         "  other: {model: " + world().llama + "}\n"));
+    auto open = [&] {
+        Call c;
+        std::string body;
+        return c.send(s.port, "GET", "/health?model=chat", "") && c.read(&body) == 200;
+    };
+    auto count = [&](const char* path, const json& content, int* st) {
+        const json req = { { "model", "chat" },
+                           { "messages", { { { "role", "user" }, { "content", content } } } } };
+        return post(s.port, path, req, st).value("input_tokens", (int64_t)-1);
+    };
+    const char* const paths[] = { "/v1/chat/completions/input_tokens",
+                                  "/v1/messages/count_tokens" };
+    const json text = "How many tokens is this?";
+    int64_t cold[2] = { -1, -1 };
+    for (int i = 0; i < 2; ++i) {
+        int st = 0;
+        cold[i] = count(paths[i], text, &st);
+        CHECK_EQ(st, 200);
+    }
+    CHECK(cold[0] > 0);
+    CHECK(!open());
+
+    int st = 0;
+    count(paths[0],
+          json::array({ { { "type", "image_url" },
+                          { "image_url", { { "url", "data:image/png;base64,AAAA" } } } } }),
+          &st);
+    CHECK(st != 200);
+    CHECK(open());
+    for (int i = 0; i < 2; ++i) {
+        CHECK_EQ(count(paths[i], text, &st), cold[i]);
+        CHECK_EQ(st, 200);
+    }
+    CHECK_EQ(s.stop(), 0);
+}
+
 /* --checkpoint-slots auto, the default, sizes the snapshot store from --max-num-seqs and what the
  * retention policy keeps for a --max-model-len session (the tiny hybrid's 4096 tokens are two
  * 2048-token intervals: 2 snapshots, 3 a sequence), says so on its startup line and reports the

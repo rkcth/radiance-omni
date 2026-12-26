@@ -1819,6 +1819,11 @@ struct Config {
     /* Seconds an unused conversation is kept in any tier (VRAM, host memory, its snapshots). 0
      * keeps everything until the memory is needed. */
     int64_t prefix_cache_ttl = 3600;
+    /* Older expired conversations are discarded as usual; when the last cached conversation would
+     * be discarded by the prefix-cache TTL, the idle model is unloaded gracefully instead (draining
+     * it and saving with --prefix-cache-save), so the next request loads the cache back. Off by
+     * default. Needs --prefix-cache-save and a --prefix-cache-ttl above 0. */
+    bool    prefix_cache_ttl_stop = false;
     /* --prefix-cache-save FILE: write-on-close persistence for the host tier and checkpoint store.
      * Written once on graceful shutdown (atomic tmp+fsync+rename+dir-fsync), verified and loaded
      * before the first step on the next start. Empty is off. Zero serving-time disk I/O. */

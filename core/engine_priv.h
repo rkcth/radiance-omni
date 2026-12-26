@@ -177,10 +177,9 @@ ShardDecision eval_shard_decision(const char* flag, int32_t ok, int sh_world, in
                                   int64_t bytes, int64_t ar_bytes, int32_t ar_hops,
                                   int64_t mem_bw, const char* bw_src, bool peer, int n_spec);
 
-/* Multi-engine per-card step gate (engine.cpp): concurrent TP=1 engines take a shared lock while
- * TP>=2 engines lock exclusively (preventing AB-BA CU-occupancy all-reduce deadlocks). VMem/pool
- * remaps take TpCardPause (writer-preferring exclusive lock) so KFD never sends REMOVE_QUEUE
- * mid-kernel on a co-resident model. */
+/* Multi-engine per-card step gate (engine.cpp): every GPU step (TP=1 and TP>=2) and every
+ * TpCardPause acquires its cards' gates exclusively via a fair FIFO ticket lock in ascending card
+ * order, preventing co-resident MES CWSR wave preemption and KFD page-table remap collisions. */
 struct CardGate;
 void tp_gate_add(const std::vector<int>& cards);
 void tp_gate_remove(const std::vector<int>& cards);
@@ -192,16 +191,24 @@ struct TpGateActive {
     ~TpGateActive() { tp_gate_remove(cards); }
 };
 struct TpStepLock {
+    std::vector<int> cards;
     std::vector<CardGate*> gates;
-    bool exclusive = false;
     TpStepLock(const std::vector<int>& cards, bool acquire);
     TpStepLock(const TpStepLock&) = delete;
     TpStepLock& operator=(const TpStepLock&) = delete;
     ~TpStepLock();
 };
+/* Pause active GPU steps (both TP=1 and TP>=2) around KFD page-table remaps and VMem/host-pin
+ * map/unmap operations (park/unpark vmem_swap, vmem_decommit, dev_settle_maps, host-pinned
+ * alloc/free, engine bring-up / teardown, live promotion, flex unback) so KFD never sends
+ * REMOVE_QUEUE/UNMAP_QUEUES to MES while GPU kernels are actively executing (which triggers
+ * gfx1201 CWSR wave preemption / MES REMOVE_QUEUE timeouts / GPU faults). Strict FIFO ticket
+ * locking in CardGate ensures fair turn-taking without starving TP=1, TP>=2, or VMem remaps. */
 struct TpCardPause {
     std::vector<int> cards;
     std::vector<CardGate*> gates;
+    bool entered = false;
+    bool nested = false;
     explicit TpCardPause(const std::vector<int>& c);
     TpCardPause(const TpCardPause&) = delete;
     TpCardPause& operator=(const TpCardPause&) = delete;

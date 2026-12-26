@@ -297,6 +297,11 @@ int Engine::step_state_init() {
 
     RAD_TRY(rad_event_create_as(&step_end_, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
     RAD_TRY(rad_event_create_as(&tok_end_, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
+    prefill_ev_free_n_ = 0;
+    for (int i = 0; i < Scheduler::kTpsPendingCap; ++i) {
+        RAD_TRY(rad_event_create_local(&prefill_ev_[i]));
+        prefill_ev_free_[prefill_ev_free_n_++] = prefill_ev_[i];
+    }
     static const bool cast_trace_on = []() {
         const char* e = std::getenv("RADIANCE_CAST_TRACE");
         return e && *e && std::strcmp(e, "0") != 0;
@@ -600,6 +605,11 @@ void Engine::step_state_fini() {
     depth_greedy_.clear();
     depth_greedy_ptrs_.clear();
     spec_pend_.clear();
+    sched_.clear_tps_pending();
+    prefill_ev_free_n_ = 0;
+    if (!ranks_.empty() && ranks_[0]) (void)rad_dev_set(ranks_[0]->device);
+    for (RadEvent& e : prefill_ev_) { if (e) rad_event_destroy(e); e = nullptr; }
+    for (RadEvent& e : prefill_ev_free_) e = nullptr;
     if (step_end_) rad_event_destroy(step_end_);
     step_end_ = nullptr;
     if (tok_end_) rad_event_destroy(tok_end_);

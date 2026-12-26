@@ -219,6 +219,12 @@ static const Flag g_flags[] = {
     { "--prefix-cache-ttl",   "S",      "seconds a cached conversation no request uses is kept, in VRAM\n"
     "                                    or host memory (default 3600). 0 keeps it until the memory\n"
     "                                    is wanted" },
+    { "--prefix-cache-ttl-stop", "BOOL", "true: when the last cached conversation would expire under\n"
+    "                                    --prefix-cache-ttl, unload the idle model gracefully\n"
+    "                                    (drain and write --prefix-cache-save); older expired\n"
+    "                                    conversations still discard as usual. The next request\n"
+    "                                    loads it again. Needs --prefix-cache-save and a\n"
+    "                                    --prefix-cache-ttl above 0" },
     { "--prefix-cache-save",  "FILE",   "write-on-close persistence for the prefix cache across a\n"
     "                                    graceful restart: on SIGTERM/SIGINT/unload, atomically write\n"
     "                                    the host tier and checkpoint slots to FILE; at start, verify\n"
@@ -1355,6 +1361,12 @@ int config_parse(int argc, char** argv, Config* c, bool dry_run) {
         else if (S("--weights-disk-tier"))     { c->weights_disk_tier = true; }
         else if (S("--prefix-cache-mib"))      { if (!num(0, INT32_MAX, &c->prefix_cache_mib)) return RAD_E_INVAL; }
         else if (S("--prefix-cache-ttl"))      { if (!num(0, INT32_MAX, &c->prefix_cache_ttl)) return RAD_E_INVAL; }
+        else if (S("--prefix-cache-ttl-stop")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            if      (std::strcmp(v, "true") == 0)  c->prefix_cache_ttl_stop = true;
+            else if (std::strcmp(v, "false") == 0) c->prefix_cache_ttl_stop = false;
+            else { RAD_ERR("--prefix-cache-ttl-stop takes true or false -- got '%s'", v); return RAD_E_INVAL; }
+        }
         else if (S("--prefix-cache-save"))     { if (!(v = need(i))) return RAD_E_INVAL; c->prefix_cache_save = v; }
         else if (S("--prefix-cache-save-keep")) c->prefix_cache_save_keep = true;
         else if (S("--prefix-cache-media-skip")) {
@@ -2572,6 +2584,16 @@ int config_parse(int argc, char** argv, Config* c, bool dry_run) {
     if (c->prefix_cache_save_keep && c->prefix_cache_save.empty()) {
         RAD_WARN("--prefix-cache-save-keep has no effect without --prefix-cache-save");
     }
+    if (c->prefix_cache_ttl_stop && c->prefix_cache_ttl <= 0) {
+        RAD_ERR("--prefix-cache-ttl-stop needs a --prefix-cache-ttl above 0: with 0 the cache "
+                "never expires, so there is no last conversation to unload at");
+        return RAD_E_INVAL;
+    }
+    if (c->prefix_cache_ttl_stop && c->prefix_cache_save.empty()) {
+        RAD_ERR("--prefix-cache-ttl-stop needs --prefix-cache-save: without a file to save the "
+                "cache to, unloading would lose it as an expiry does");
+        return RAD_E_INVAL;
+    }
     if (c->control_vector_slots > 0 && c->control_vector == "disabled") {
         if (c->control_vector_given) {
             RAD_ERR("--control-vector-slots %d with --control-vector disabled: disabled loads "
@@ -2925,6 +2947,8 @@ const ShowRow kShow[] = {
           return c.prefix_cache_mib ? num(c.prefix_cache_mib) : std::string("0 (off)"); } },
     { "--prefix-cache-ttl",   [](const Config& c) {
           return c.prefix_cache_ttl ? num(c.prefix_cache_ttl) + " s" : std::string("0 (never)"); } },
+    { "--prefix-cache-ttl-stop", [](const Config& c) {
+          return std::string(c.prefix_cache_ttl_stop ? "true" : "false"); } },
     { "--prefix-cache-save",  [](const Config& c) { return or_none(c.prefix_cache_save, "off"); } },
     { "--prefix-cache-save-keep", [](const Config& c) { return onoff(c.prefix_cache_save_keep); } },
     { "--prefix-cache-media-skip", [](const Config& c) { return std::string(c.prefix_cache_media_skip ? "true" : "false"); } },
