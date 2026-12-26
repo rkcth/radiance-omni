@@ -2229,6 +2229,70 @@ static bool spells_media_marker(const json& v, bool allow_content_markers = fals
     return false;
 }
 
+static void quote_media_literals(json& messages) {
+    auto quote_string = [](json& field) {
+        auto& s = field.get_ref<std::string&>();
+        auto pos = s.find(RAD_MEDIA_MARKER);
+        if (pos == std::string::npos) return;
+        std::string out;
+        size_t start = 0;
+        do {
+            out.append(s, start, pos - start + 1);
+            out.push_back(' ');
+            start = pos + 1;
+            pos = s.find(RAD_MEDIA_MARKER, start);
+        } while (pos != std::string::npos);
+        out.append(s, start);
+        s.swap(out);
+    };
+    auto quote = [&](json& obj, const char* key) {
+        auto it = obj.find(key);
+        if (it != obj.end() && it->is_string()) quote_string(*it);
+    };
+    // Both the standard and the flat call format can carry arguments as
+    // serialized JSON or as an object. Only quote values, never field names.
+    auto arguments = [&](json& call) {
+        auto it = call.find("arguments");
+        if (it == call.end()) return;
+        if (it->is_string()) return quote_string(*it);
+        std::vector<json*> pending{&*it};
+        while (!pending.empty()) {
+            json& value = *pending.back();
+            pending.pop_back();
+            if (value.is_string()) quote_string(value);
+            else if (value.is_array() || value.is_object())
+                for (auto& child : value) pending.push_back(&child);
+        }
+    };
+    for (auto& msg : messages) {
+        quote(msg, "content");
+        quote(msg, "reasoning_content");
+        quote(msg, "reasoning");
+        auto content = msg.find("content");
+        if (content != msg.end() && content->is_array()) {
+            for (auto& part : *content) {
+                const auto type = str_or(part, "type");
+                if (type == "text" || type == "thinking" || type == "reasoning" ||
+                    type == "reasoning_text") {
+                    quote(part, "text");
+                    quote(part, "thinking");
+                    quote(part, "reasoning");
+                    quote(part, "reasoning_content");
+                    quote(part, "summary");
+                }
+            }
+        }
+        auto calls = msg.find("tool_calls");
+        if (calls != msg.end() && calls->is_array()) {
+            for (auto& call : *calls) {
+                auto fn = call.find("function");
+                arguments(call);
+                if (fn != call.end()) arguments(*fn);
+            }
+        }
+    }
+}
+
 /* Rewrite content parts in place: text stays, media becomes the marker and its bytes go to
  * `media` as (kind, bytes) in the order the markers appear in the rendered prompt. */
 static int lower_content_parts(json& messages, const OaiDeps& d, const OaiLimits& lim,
@@ -2348,9 +2412,9 @@ static int lower_content_parts(json& messages, const OaiDeps& d, const OaiLimits
             *cit = std::move(spliced);
         }
     }
-    /* Beside media, text that spells the marker would be taken for a media part's place in the
-     * rendered prompt (tokenize_with_media); refused, as the embeddings endpoint refuses it. With
-     * no media the marker is plain text. */
+    // Only ordinary text may quote the marker. Keep the structural check
+    // below for unexpected keys, fields and forged marker objects.
+    if (!media->empty() || allow_existing_markers) quote_media_literals(messages);
     if ((!media->empty() || allow_existing_markers) &&
         spells_media_marker(messages, /*allow_content_markers=*/true)) {
         *err = err_bad("messages", std::string("a message contains \"") + RAD_MEDIA_MARKER +

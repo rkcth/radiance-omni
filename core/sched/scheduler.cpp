@@ -1,6 +1,7 @@
 /* scheduler.cpp -- one decision per step. See scheduler.h for the shape and spec §7.1 for why.
  */
 #include "scheduler.h"
+#include "vision_cache.h"
 #include "rad_gdn_anchor.h"
 #include "cvec.h"
 #include "npack_runtime.h"
@@ -2925,9 +2926,13 @@ bool Scheduler::media_ready_for_hit(const Request& r, int32_t hit) const {
         if (enc_cache_ && prog_) {
             const bool audio = it->kind == mm::Kind::Audio;
             const RadEncoderDecl& enc = audio ? prog_->audio_encoder : prog_->encoder;
-            const std::string& enc_name = audio ? prog_->audio_encoder_name : prog_->encoder_name;
-            const mm::EncoderCacheKey key = mm::EncoderCache::make_key(*it, enc, enc_name);
-            if (key.valid_key() && enc_cache_->contains(key)) continue;
+            const bool ds41_scoped = !audio && ds41vision::budget() && !it->types.empty() &&
+                                     enc.span_rows && enc.patch_dim == 592;
+            if (!ds41_scoped) {
+                const std::string& enc_name = audio ? prog_->audio_encoder_name : prog_->encoder_name;
+                const mm::EncoderCacheKey key = mm::EncoderCache::make_key(*it, enc, enc_name);
+                if (key.valid_key() && enc_cache_->contains(key)) continue;
+            }
         }
         return false;
     }
@@ -5478,13 +5483,17 @@ bool Scheduler::media_ready(SchedReq& s, int64_t n_computed) {
         if (!it.queued && enc_cache_ && prog_) {
             const bool audio = it.kind == mm::Kind::Audio;
             const RadEncoderDecl& enc = audio ? prog_->audio_encoder : prog_->encoder;
-            const std::string& enc_name = audio ? prog_->audio_encoder_name : prog_->encoder_name;
-            const mm::EncoderCacheKey key = mm::EncoderCache::make_key(it, enc, enc_name);
-            if (key.valid_key() && enc_cache_->lookup(key, &it, /*count_miss=*/true)) {
-                it.encoded = true;
-                it.pixels.clear();
-                it.pixels.shrink_to_fit();
-                continue;
+            const bool ds41_scoped = !audio && ds41vision::budget() && !it.types.empty() &&
+                                     enc.span_rows && enc.patch_dim == 592;
+            if (!ds41_scoped) {
+                const std::string& enc_name = audio ? prog_->audio_encoder_name : prog_->encoder_name;
+                const mm::EncoderCacheKey key = mm::EncoderCache::make_key(it, enc, enc_name);
+                if (key.valid_key() && enc_cache_->lookup(key, &it, /*count_miss=*/true)) {
+                    it.encoded = true;
+                    it.pixels.clear();
+                    it.pixels.shrink_to_fit();
+                    continue;
+                }
             }
         }
         ready = false;

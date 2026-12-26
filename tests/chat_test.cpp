@@ -1696,6 +1696,30 @@ TEST(a_schema_nested_past_the_limit_is_refused_before_it_is_rendered) {
     CHECK_EQ(t.apply(msgs, tools, ChatOptions{}, &q), RAD_E_INVAL);
 }
 
+TEST(deepseek_image_diagnostic_is_quoted_only_for_the_rejecting_template) {
+    const std::string literal = "<｜deepseek_image｜>";
+    const std::string escaped = R"(\u003c｜deepseek_image｜>)";
+    const std::string guard =
+        "{% if '<｜deepseek_image｜>' in m.content %}"
+        "{{ raise_exception('Message content contains image special token') }}{% endif %}";
+    auto render = [&](const std::string& check, const json& content) {
+        ChatTemplate t;
+        CHECK_OK(t.load("{% for m in messages %}" + check + "{{ m.content }}{% endfor %}", "", ""));
+        const auto msgs = json::array({ { { "role", "user" }, { "content", content } } });
+        ChatPrompt p;
+        CHECK_OK(t.apply(msgs, json(), ChatOptions{}, &p));
+        return p.prompt;
+    };
+    CHECK_EQ(render("", literal), literal);
+    CHECK_EQ(render(guard, "A" + literal + literal + "B"), "A" + escaped + escaped + "B");
+    const auto mixed = json::array({
+        { { "type", "text" }, { "text", literal } },
+        { { "type", "media_marker" }, { "text", "<__media__>" } },
+        { { "type", "text" }, { "text", "done" } }
+    });
+    CHECK_EQ(render(guard, mixed), escaped + "<__media__>done");
+}
+
 /* DeepSeek-V4.1's chat template builds each message as dict(message, key=value); without the
  * builtin the template compiled but could not render, so every chat request was refused. */
 TEST(dict_builds_a_mapping_as_python_does) {

@@ -200,6 +200,60 @@ int meta_merge_generation_config(const std::string& dir, MetaOwn* out) {
     return RAD_OK;
 }
 
+/* ---------------------------------------------------------------- a GGUF's general.sampling.*
+ *
+ * The same defaults as a GGUF carries them: llama.cpp's converter copies generation_config.json
+ * into `general.sampling.*` (gguf-py's Metadata.load), and llama.cpp serves a request that sends
+ * none with them (common_init_sampler_from_model). The four a container's sampling states are
+ * written under their generation_config.json names, so the engine reads them in the same place
+ * and a sidecar or a flag still overrides them. llama.cpp's temp <= 0 is greedy and top_k <= 0 is
+ * off, which this sampler spells 0; any other range check is gen_sampling_parse's. The other keys
+ * (penalties, XTC, mirostat, the sampler order) have no generation.* field, so each is named as
+ * not applied rather than dropped unseen. */
+static void meta_gguf_sampling(const GgufFile& g, MetaOwn* out) {
+    static const std::string kPrefix = "general.sampling.";
+    static const struct { const char* gguf; const char* gen; } kFields[] = {
+        { "temp", "temperature" }, { "top_k", "top_k" }, { "top_p", "top_p" },
+        { "min_p", "min_p" } };
+    auto stated = [](const GgufKV& kv) {
+        return log_sanitize(!kv.s.empty() ? kv.s.front()
+                            : !kv.f.empty() ? fmt("%g", kv.f.front())
+                            : !kv.i.empty() ? fmt("%lld", (long long)kv.i.front()) : "");
+    };
+    std::string took;
+    for (const auto& f : kFields) {
+        const GgufKV* kv = g.find(kPrefix + f.gguf);
+        if (!kv) continue;
+        const bool is_k = !std::strcmp(f.gguf, "top_k");
+        if (kv->is_array || kv->type == GGUF_BOOL || kv->type == GGUF_STR ||
+            (is_k ? kv->i.empty() : (kv->f.empty() && kv->i.empty()))) {
+            RAD_WARN("%s: %s = %s is not applied: not %s", g.path().c_str(), kv->key.c_str(),
+                     stated(*kv).c_str(), is_k ? "an integer" : "a number");
+            continue;
+        }
+        std::string v;
+        if (is_k) v = fmt("%lld", (long long)std::max<int64_t>(kv->i.front(), 0));
+        else {
+            const double x = !kv->f.empty() ? kv->f.front() : (double)kv->i.front();
+            v = fmt("%g", !std::strcmp(f.gguf, "temp") && x < 0.0 ? 0.0 : x);
+        }
+        out->kv(std::string("generation.") + f.gen, v);
+        took += fmt("%s%s %s", took.empty() ? "" : ", ", f.gen, v.c_str());
+    }
+    if (!took.empty())
+        RAD_INFO("%s: sampling defaults from its general.sampling.*: %s (carried as generation.*, "
+                 "as a checkpoint's generation_config.json is)", g.path().c_str(), took.c_str());
+    for (const GgufKV& kv : g.kv()) {
+        if (!kv.key.starts_with(kPrefix)) continue;
+        bool mapped = false;
+        for (const auto& f : kFields) mapped = mapped || kv.key == kPrefix + f.gguf;
+        if (!mapped)
+            RAD_WARN("%s: %s = %s is not applied: a container's sampling defaults are temperature, "
+                     "top_k, top_p and min_p (the server's sampler flags set the others)",
+                     g.path().c_str(), log_sanitize(kv.key).c_str(), stated(kv).c_str());
+    }
+}
+
 /* ---------------------------------------------------------------- the preprocessor configs
  *
  * How images and video become patches, carried into the container like the sampling defaults.
@@ -481,6 +535,23 @@ std::string quant_descriptor(const MetaOwn& m) {
     return q;
 }
 
+/* The divisor a qwen4exp n-gram table of `rows` rows was padded to. The reference pads the hashed
+ * vocabulary (the last head's offset plus its size) up to a multiple of
+ * make_ngram_vocab_size_divisible_by, 512 for Qwen4-35B-A3B, which llama.cpp's GGUF does not
+ * carry: the smallest power of two from 128 that pads the total to exactly `rows`. 0 when none
+ * does, or the file has no hash arrays. */
+static int64_t qwen4exp_table_divisor(const GgufFile& g, int64_t rows) {
+    std::vector<int64_t> vsz, off;
+    if (!g.get_i64s("qwen4exp.ple.head_vocab_sizes", &vsz) ||
+        !g.get_i64s("qwen4exp.ple.head_offsets", &off) || vsz.empty() || vsz.size() != off.size())
+        return 0;
+    if (off.back() < 0 || vsz.back() <= 0 || off.back() > INT64_MAX - vsz.back()) return 0;
+    const int64_t total = off.back() + vsz.back();
+    for (int64_t d = 128; d <= ((int64_t)1 << 20); d *= 2)
+        if (total > 0 && total <= INT64_MAX - (d - 1) && (total + d - 1) / d * d == rows) return d;
+    return 0;
+}
+
 int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>& parts) {
     if (!g.get_str("general.architecture", &out->arch)) {
         RAD_ERR("the GGUF has no general.architecture, so no architecture plugin can be chosen");
@@ -601,6 +672,18 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>
          * names. */
         m.n_ff = gi("expert_feed_forward_length", m.n_ff);
         out->kv("gguf_source", "1");
+        /* llama.cpp's converter counts the MTP block in block_count: `nextn_predict_layers` blocks
+         * after the trunk (blk.40 of Qwen4-35B-A3B's 41). No mtp_num_hidden_layers is spelled
+         * here, so the trunk is the blocks before it; counted in, the MTP block would be read as
+         * one more trunk layer. Its tensors are named as unread. */
+        if (const int64_t nextn = gi("nextn_predict_layers", 0); nextn != 0) {
+            if (nextn < 0 || nextn >= m.n_layers) {
+                RAD_ERR("qwen4exp: nextn_predict_layers %lld leaves no trunk of block_count %lld",
+                        (long long)nextn, (long long)m.n_layers);
+                return RAD_E_FORMAT;
+            }
+            m.n_layers -= nextn;
+        }
 
         /* The plugin reads the checkpoint's Hugging Face config names; llama.cpp spells the same
          * facts under qwen4exp.*. Re-spell them here so one declaration serves both sources. */
@@ -673,8 +756,14 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>
         alias_i("ple.conv_kernel", "qwen4exp.ple_conv_kernel_size");
         /* The hash's table is padded to the divisor the container states; the first head's
          * vocabulary size is the base the prime search starts from. The plugin derives the row
-         * count, so check the source table against the stated divisor here. */
-        const int64_t ngram_div = gi("make_ngram_vocab_size_divisible_by", 128);
+         * count, so check the source table against the stated divisor here. llama.cpp's file
+         * states none; its table's row count implies it (qwen4exp_table_divisor), and 128 stands
+         * where it does not. */
+        int64_t ngram_div = gi("make_ngram_vocab_size_divisible_by", 0);
+        if (const GgufTensor* table = tensor("per_layer_token_embd.weight");
+            ngram_div == 0 && table && table->n_dims >= 2)
+            ngram_div = qwen4exp_table_divisor(g, (int64_t)table->ne[1]);
+        if (ngram_div == 0) ngram_div = 128;
         int64_t ngram_base = gi("ngram_vocab_size_base", 0);
         if (ngram_base <= 0) {
             if (const GgufKV* vs = g.find("qwen4exp.ple.head_vocab_sizes"))
@@ -810,6 +899,7 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>
         if (v.size() > 240) v.resize(240);
         out->kv(kv.key, v);
     }
+    meta_gguf_sampling(g, out);
 
     /* The descriptor a safetensors release would carry. A float file type (0 all F32, 1 mostly
      * F16, 32 mostly BF16) is unquantised and selects the bf16 plugin; any other names its
@@ -1153,7 +1243,15 @@ int Checkpoint::open_diffusers() {
         std::unordered_map<std::string, std::string> owner;
         RAD_TRY(shard_list(lm_dir, lm_dir + "/model.safetensors.index.json", false, &shards,
                            &owner));
-        for (const auto& sh : shards) RAD_TRY(add_shard(sh, "", owner.empty() ? nullptr : &owner));
+        for (const auto& sh : shards) {
+            if (allow_missing_shards_ && !path_exists(sh)) {
+                missing_shards_.push_back(sh);
+                for (const auto& kv : owner)
+                    if (lm_dir + "/" + kv.second == sh) missing_shard_tensors_.insert(kv.first);
+                continue;
+            }
+            RAD_TRY(add_shard(sh, "", owner.empty() ? nullptr : &owner));
+        }
         RAD_TRY(meta_from_config_json(lm_dir, &meta_));
         RAD_TRY(meta_merge_generation_config(lm_dir, &meta_));
     }
@@ -3081,7 +3179,15 @@ int Checkpoint::open_safetensors(const std::string& path) {
         RAD_TRY(shard_list(dir_, is_index ? path : dir_ + "/model.safetensors.index.json",
                            is_index, &shards, &owner));
     }
-    for (const auto& sh : shards) RAD_TRY(add_shard(sh, "", owner.empty() ? nullptr : &owner));
+    for (const auto& sh : shards) {
+        if (allow_missing_shards_ && !path_exists(sh)) {
+            missing_shards_.push_back(sh);
+            for (const auto& kv : owner)
+                if (dir_ + "/" + kv.second == sh) missing_shard_tensors_.insert(kv.first);
+            continue;
+        }
+        RAD_TRY(add_shard(sh, "", owner.empty() ? nullptr : &owner));
+    }
 
     const std::string& md = meta_dir_.empty() ? dir_ : meta_dir_;
     if (!path_exists(md + "/config.json") && path_exists(md + "/params.json"))
@@ -4287,6 +4393,8 @@ int Checkpoint::import_expert(const std::string& name, int index, const SrcTenso
 }
 
 int Checkpoint::open(const std::string& path) {
+    missing_shards_.clear();
+    missing_shard_tensors_.clear();
     path_ = path;
     const bool gguf = path.size() > 5 && path.compare(path.size() - 5, 5, ".gguf") == 0;
     dir_ = path;
@@ -6695,17 +6803,28 @@ int Checkpoint::qwen4exp_layouts() {
                 auto it = index_.find(name);
                 return it == index_.end() ? nullptr : &tensors_[it->second];
             };
-            /* The value rows: the last `inner` rows of a [rows, ...] tensor (all of them for the
-             * gate and the per-head vectors, where `inner` is hv rows of one value each). */
+            /* The value rows [first, first + vrows) of a [rows, ...] tensor; `rows` takes the last
+             * `vrows` (all of them for the gate and the per-head vectors, where `inner` is hv rows
+             * of one value each). */
+            auto rows_at = [&](SrcTensor& t, int64_t first, int64_t vrows) -> int {
+                const int64_t n = t.shape.empty() ? 0 : t.shape[0];
+                if (first < 0 || vrows <= 0 || n <= 0 || vrows > n || first > n - vrows ||
+                    t.bytes % n) {
+                    RAD_ERR("%s: %lld rows, but %lld value rows were expected from row %lld",
+                            t.name.c_str(), (long long)n, (long long)vrows, (long long)first);
+                    return RAD_E_FORMAT;
+                }
+                const int64_t rb = t.bytes / n;
+                return regroup(t, 1, t.bytes, first * rb, vrows / hv * rb);
+            };
             auto rows = [&](SrcTensor& t, int64_t vrows) -> int {
                 const int64_t n = t.shape.empty() ? 0 : t.shape[0];
-                if (n < vrows || n <= 0 || t.bytes % n) {
+                if (vrows <= 0 || n < vrows) {
                     RAD_ERR("%s: %lld rows, but %lld value rows were expected", t.name.c_str(),
                             (long long)n, (long long)vrows);
                     return RAD_E_FORMAT;
                 }
-                const int64_t rb = t.bytes / n;
-                return regroup(t, 1, t.bytes, (n - vrows) * rb, vrows / hv * rb);
+                return rows_at(t, n - vrows, vrows);
             };
             for (int64_t l = 0; l < meta_.m.n_layers; ++l) {
                 const std::string p = fmt("blk.%lld.", (long long)l);
@@ -6715,12 +6834,71 @@ int Checkpoint::qwen4exp_layouts() {
                     if (SrcTensor* t = tensor(p + n)) RAD_TRY(rows(*t, inner));
                 for (const char* n : { "ssm_alpha.weight", "ssm_beta.weight", "ssm_a", "ssm_dt.bias" })
                     if (SrcTensor* t = tensor(p + n)) RAD_TRY(rows(*t, hv));
+                /* Newer files write the projections that read one input as one weight (llama.cpp's
+                 * conversion/qwen4exp.py, _SHARED_INPUT_MERGES), rows joined with each part tiled as
+                 * the separate tensor is: attn_qkv_gate is [q|k|v|z], so its value rows are the
+                 * inner before the last inner and the gate the last, and ssm_beta_alpha is
+                 * [beta|alpha], hv rows each. They are split into the separate tensors below. */
+                SrcTensor* qkvz = tensor(p + "attn_qkv_gate.weight");
+                SrcTensor* ba   = tensor(p + "ssm_beta_alpha.weight");
+                if (qkvz) {
+                    const int64_t n = qkvz->shape.empty() ? 0 : qkvz->shape[0];
+                    if (inner <= 0 || inner > INT64_MAX / 2 || n <= 2 * inner) {
+                        RAD_ERR("%s has %lld rows; expected > %lld for [q|k|v|z]",
+                                qkvz->name.c_str(), (long long)n,
+                                (long long)(inner > 0 && inner <= INT64_MAX / 2 ? 2 * inner : 0));
+                        return RAD_E_FORMAT;
+                    }
+                    RAD_TRY(rows_at(*qkvz, n - 2 * inner, inner));
+                    RAD_TRY(rows_at(*qkvz, n - inner, inner));
+                }
+                if (ba) {
+                    if (hv <= 0 || hv > INT64_MAX / 2 || ba->shape.empty() ||
+                        ba->shape[0] != 2 * hv) {
+                        RAD_ERR("%s has %lld rows; [beta|alpha] is %lld", ba->name.c_str(),
+                                (long long)(ba->shape.empty() ? 0 : ba->shape[0]),
+                                (long long)(hv > 0 && hv <= INT64_MAX / 2 ? 2 * hv : 0));
+                        return RAD_E_FORMAT;
+                    }
+                    RAD_TRY(rows_at(*ba, 0, hv));
+                    RAD_TRY(rows_at(*ba, hv, hv));
+                }
                 /* ssm_out [n_embd, inner]: each row's head h is its columns [h*dv, (h+1)*dv). */
                 const GgufDtype* gd = out->rad_dtype != RAD_DT_INVALID ? nullptr
                                                                         : gguf_dtype(out->ggml);
                 const int64_t eb = out->rad_dtype != RAD_DT_INVALID
                                        ? (int64_t)rad_dtype_bits(out->rad_dtype) / 8 : 0;
                 const int64_t n = out->shape.size() == 2 ? out->shape[0] : 0;
+                if (n > 0 && out->shape[1] == inner && gd && gd->blck > 0 && dv % gd->blck != 0 &&
+                    inner % gd->blck == 0 && lq::ggml::dequant_of(out->ggml)) {
+                    /* A K-quant's 256-value block spans two 128-wide value heads, so a head's
+                     * columns cannot move as bytes. Decode each row exactly (llama.cpp's
+                     * dequantize_row, as a recipe reads the type), move the heads in f32, and let
+                     * the recipe's rule for the weight encode it, as for any f32 weight. */
+                    const int64_t rb = inner / gd->blck * (int64_t)gd->block_bytes;
+                    if (rb <= 0 || n > INT64_MAX / rb || n > INT64_MAX / inner ||
+                        (uint64_t)(n * inner) > SIZE_MAX / sizeof(float) || out->bytes != n * rb) {
+                        RAD_ERR("%s: %lld bytes are not %lld rows of %lld", out->name.c_str(),
+                                (long long)out->bytes, (long long)n, (long long)rb);
+                        return RAD_E_FORMAT;
+                    }
+                    std::vector<float> row((size_t)inner), grouped((size_t)(n * inner));
+                    for (int64_t r = 0; r < n; ++r) {
+                        RAD_TRY(ggml_rows_f32(out->ggml, (const uint8_t*)out->data + r * rb, inner,
+                                              row.data()));
+                        for (int64_t q = 0; q < hv; ++q)
+                            std::memcpy(grouped.data() + r * inner + P[(size_t)q] * dv,
+                                        row.data() + q * dv, (size_t)dv * sizeof(float));
+                    }
+                    out->owned     = std::move(grouped);
+                    out->data      = out->owned.data();
+                    out->bytes     = (int64_t)(out->owned.size() * sizeof(float));
+                    out->ggml      = 0;
+                    out->rad_dtype = RAD_F32;
+                    out->owned_raw.clear();
+                    owned_bytes_  += (size_t)out->bytes;
+                    continue;
+                }
                 if (n <= 0 || out->shape[1] != inner || (!gd && eb <= 0) ||
                     (gd && (gd->blck <= 0 || dv % gd->blck))) {
                     RAD_ERR("%s is %s; its value heads (%lld columns each) are not whole blocks, so "
@@ -6732,6 +6910,106 @@ int Checkpoint::qwen4exp_layouts() {
                 }
                 const int64_t head = gd ? dv / gd->blck * (int64_t)gd->block_bytes : dv * eb;
                 RAD_TRY(regroup(*out, n, out->bytes / n, 0, head));
+            }
+        }
+    }
+
+    /* Newer llama.cpp files fuse what reads one input into one weight: attn_qkv_gate (the delta
+     * net's [q|k|v] and its gate z), ssm_beta_alpha ([beta|alpha]) and each connection's
+     * hc_{attn,ffn}_down_inject ([down|inject], `low_rank` and `hc_count` rows). The plugin reads
+     * them under the separate names an older file spells, so each is cut at its row boundary into
+     * those: the first part keeps the fused tensor's place, the second is a copy of its rows. Rows
+     * are whole blocks in any ggml type, so the cut is a byte split and the type is unchanged. A
+     * layer that spells a part and the fused weight both is refused. */
+    {
+        int64_t lowrank = 0, hc = 0;
+        gguf_.get_i64("qwen4exp.hyper_connection.low_rank", &lowrank);
+        gguf_.get_i64("qwen4exp.hyper_connection.count", &hc);
+        int64_t hv = 0, inner = 0;
+        gguf_.get_i64("qwen4exp.ssm.time_step_rank", &hv);
+        gguf_.get_i64("qwen4exp.ssm.inner_size", &inner);
+        /* `fused` into `first`, its first `first_rows` rows, and `second`, the rest. */
+        auto split = [&](const std::string& fused, int64_t first_rows, const std::string& first,
+                         const std::string& second) -> int {
+            auto it = index_.find(fused);
+            if (it == index_.end()) return RAD_OK;
+            if (index_.count(first) || index_.count(second)) {
+                RAD_ERR("qwen4exp: %s is spelled beside %s or %s", fused.c_str(), first.c_str(),
+                        second.c_str());
+                return RAD_E_FORMAT;
+            }
+            const size_t at = it->second;
+            const int64_t n = tensors_[at].shape.empty() ? 0 : tensors_[at].shape[0];
+            if (first_rows <= 0 || first_rows >= n || tensors_[at].bytes % n) {
+                RAD_ERR("%s has %lld rows, which do not split at row %lld into %s and %s",
+                        fused.c_str(), (long long)n, (long long)first_rows, first.c_str(),
+                        second.c_str());
+                return RAD_E_FORMAT;
+            }
+            const int64_t rb = tensors_[at].bytes / n;
+            SrcTensor s;
+            s.name      = second;
+            s.ggml      = tensors_[at].ggml;
+            s.rad_dtype = tensors_[at].rad_dtype;
+            s.shape     = tensors_[at].shape;
+            s.shape[0]  = n - first_rows;
+            s.bytes     = (n - first_rows) * rb;
+            const uint8_t* from = (const uint8_t*)tensors_[at].data + first_rows * rb;
+            s.owned_raw.assign(from, from + s.bytes);
+            s.data      = s.owned_raw.data();
+            owned_bytes_ += s.owned_raw.size();
+            SrcTensor& f = tensors_[at];
+            f.name     = first;
+            f.shape[0] = first_rows;
+            f.bytes    = first_rows * rb;
+            index_.erase(fused);
+            index_.emplace(first, at);
+            index_.emplace(second, tensors_.size());
+            tensors_.push_back(std::move(s));
+            return RAD_OK;
+        };
+        for (int64_t l = 0; l < meta_.m.n_layers; ++l) {
+            const std::string p = fmt("blk.%lld.", (long long)l);
+            const std::string qkvz = p + "attn_qkv_gate.weight";
+            if (const auto it = index_.find(qkvz); it != index_.end()) {
+                const SrcTensor& t = tensors_[it->second];
+                const int64_t n = t.shape.empty() ? 0 : t.shape[0];
+                if (inner <= 0 || inner > INT64_MAX / 2 || n <= 2 * inner) {
+                    RAD_ERR("%s has %lld rows; expected > %lld with positive ssm.inner_size %lld",
+                            qkvz.c_str(), (long long)n,
+                            (long long)(inner > 0 && inner <= INT64_MAX / 2 ? 2 * inner : 0),
+                            (long long)inner);
+                    return RAD_E_FORMAT;
+                }
+                RAD_TRY(split(qkvz, n - inner, p + "attn_qkv.weight", p + "attn_gate.weight"));
+            }
+            const std::string ba_name = p + "ssm_beta_alpha.weight";
+            if (const auto it = index_.find(ba_name); it != index_.end()) {
+                const SrcTensor& t = tensors_[it->second];
+                const int64_t n = t.shape.empty() ? 0 : t.shape[0];
+                if (hv <= 0 || hv > INT64_MAX / 2 || n != 2 * hv) {
+                    RAD_ERR("%s has %lld rows; [beta|alpha] requires 2 * time_step_rank (%lld)",
+                            ba_name.c_str(), (long long)n,
+                            (long long)(hv > 0 && hv <= INT64_MAX / 2 ? 2 * hv : 0));
+                    return RAD_E_FORMAT;
+                }
+                RAD_TRY(split(ba_name, hv, p + "ssm_beta.weight", p + "ssm_alpha.weight"));
+            }
+            for (const char* c : { "attn", "ffn" }) {
+                const std::string f = p + "hc_" + c + "_down_inject.weight";
+                if (!index_.count(f)) continue;
+                const SrcTensor& t = tensors_[index_.at(f)];
+                if (lowrank <= 0 || hc <= 0 || lowrank > INT64_MAX - hc ||
+                    t.shape.empty() || t.shape[0] != lowrank + hc) {
+                    RAD_ERR("%s has %lld rows; hyper_connection.low_rank %lld + count %lld is %lld",
+                            f.c_str(), (long long)(t.shape.empty() ? 0 : t.shape[0]),
+                            (long long)lowrank, (long long)hc,
+                            (long long)(lowrank > 0 && hc > 0 && lowrank <= INT64_MAX - hc
+                                            ? lowrank + hc : 0));
+                    return RAD_E_FORMAT;
+                }
+                RAD_TRY(split(f, lowrank, p + "hc_" + c + "_down.weight",
+                              p + "hc_" + c + "_inject.weight"));
             }
         }
     }

@@ -351,7 +351,7 @@ struct Item {
         const int64_t m = rows_h > 0 ? grid_h / rows_h : 1;
         return patch_at(s) / (m * m);
     }
-    int64_t n_rows() const { return row_at(n_seg); }
+    int64_t n_rows() const { return types.empty() ? row_at(n_seg) : (int64_t)types.size(); }
 
     /* The tokens that replace the media marker, and where in them each segment's placeholder run
      * starts. Placeholders are the checkpoint's own pad ids, because an n-gram embedding hashes

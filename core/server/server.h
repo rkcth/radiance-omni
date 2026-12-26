@@ -669,7 +669,8 @@ private:
 
     /* Turn a parsed request into `n_choices` submitted engine requests. */
     int   submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiError* err,
-                     const std::function<bool()>* gone = nullptr);
+                     const HttpRequest* http = nullptr,
+                     const std::function<bool()>* gone_override = nullptr);
     void  cancel_all(std::vector<Generation>& gens, bool count_disconnect);
     /* While `gens` run: once the client has left (499) or the server is stopping, every
      * generation is cancelled and retired, `n` queue places are released, and the answer is

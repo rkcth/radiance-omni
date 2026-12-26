@@ -34,6 +34,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -183,6 +184,21 @@ public:
      * than from beside the checkpoint, for a single-file checkpoint that ships none of them (the
      * text encoder's repository describes such a release). */
     void set_meta_dir(const std::string& dir) { meta_dir_ = dir; }
+    /* Before open(): skip shards listed in a safetensors index that are absent from disk (used by
+     * rad-convert --reuse so untouched weights can be copied from an existing container without
+     * staging every shard). */
+    void set_allow_missing_shards(bool allow) {
+        allow_missing_shards_ = allow;
+        if (!allow) {
+            missing_shards_.clear();
+            missing_shard_tensors_.clear();
+        }
+    }
+    const std::vector<std::string>& missing_shards() const { return missing_shards_; }
+    bool has_missing_shard_index() const { return !missing_shard_tensors_.empty(); }
+    bool tensor_in_missing_shard(const std::string& name) const {
+        return missing_shard_tensors_.count(name) != 0;
+    }
 
     /* Merge PEFT/ComfyUI adapters lazily into the tensors they name: `path` is a .safetensors file
      * or a directory of them, of `<module>.lora_A.weight` [r, K] and `<module>.lora_B.weight`
@@ -361,6 +377,9 @@ private:
 
     enum Kind { None, Gguf, SafeT } kind_ = None;
     std::string path_, dir_, tok_dir_, meta_dir_;
+    bool        allow_missing_shards_ = false;
+    std::vector<std::string> missing_shards_;
+    std::unordered_set<std::string> missing_shard_tensors_;
     GgufFile    gguf_;
     /* A split GGUF's parts after the first (llama.cpp's gguf-split). */
     std::vector<std::unique_ptr<GgufFile>> gguf_parts_;

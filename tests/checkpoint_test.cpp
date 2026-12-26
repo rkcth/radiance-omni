@@ -8,6 +8,7 @@
  */
 #include "rad_test.h"
 #include "gguf_writer.h"
+#include "build/rad_build.h"
 #include "format/checkpoint.h"
 #include "format/encoding.h"
 #include "../libquant/lq_ggml_planes.h"
@@ -20,6 +21,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <sys/stat.h>
@@ -2966,6 +2968,124 @@ TEST(hyv3_gguf_metadata_normalizes_architecture_and_config_fields) {
     CHECK_EQ(std::string(sk.meta().get("first_k_dense_replace")), std::string("1"));
 }
 
+namespace rad {
+struct GenSampling;
+/* core/engine_priv.h: the order the engine takes a request's default sampling in. */
+SamplingParams resolve_sampling_defaults(const RadModelMeta& meta, bool container,
+                                         const Config& cfg, GenSampling* stated = nullptr,
+                                         std::string* source = nullptr,
+                                         uint8_t* explicit_mask_out = nullptr);
+}  /* namespace rad */
+
+/* A GGUF's general.sampling.* (llama.cpp's spelling of generation_config.json) becomes the
+ * generation.* metadata a converted checkpoint carries, so a request that sends no sampler fields
+ * is served the model's own sampling; a sidecar and the flags still override it. A key with no
+ * generation.* field is named as not applied. */
+TEST(a_gguf_states_its_sampling_as_a_checkpoint_does) {
+    const std::string dir = fresh_dir();
+    std::vector<GKv> kvs = llama_kvs(-1);
+    kvs.push_back({ "general.sampling.temp", 6, 1.0, {} });
+    kvs.push_back({ "general.sampling.top_k", 5, 20, {} });
+    kvs.push_back({ "general.sampling.top_p", 6, 0.95, {} });
+    kvs.push_back({ "general.sampling.penalty_repeat", 6, 1.05, {} });
+    kvs.push_back({ "general.sampling.mirostat", 5, 0, {} });
+    REQUIRE(write_gguf(dir + "/m.gguf", kvs, {}));
+    const Log was = log_level();
+    log_set_level(Log::Info);
+    Checkpoint ck;
+    int rc = -1;
+    const std::string log = stderr_of([&] { rc = ck.open(dir + "/m.gguf"); });
+    REQUIRE_EQ(rc, RAD_OK);
+    auto gen = [](const Checkpoint& c, const char* k) {
+        const char* v = c.meta().get(std::string("generation.") + k);
+        return v ? std::string(v) : std::string("(none)");
+    };
+    CHECK_EQ(gen(ck, "temperature"), std::string("1"));
+    CHECK_EQ(gen(ck, "top_k"), std::string("20"));
+    CHECK_EQ(gen(ck, "top_p"), std::string("0.95"));
+    CHECK_EQ(gen(ck, "min_p"), std::string("(none)"));
+    CHECK(log.find(dir + "/m.gguf: sampling defaults from its general.sampling.*: temperature 1, "
+                   "top_k 20, top_p 0.95") != std::string::npos);
+    CHECK(log.find("general.sampling.penalty_repeat = 1.05 is not applied") != std::string::npos);
+    CHECK(log.find("general.sampling.mirostat = 0 is not applied") != std::string::npos);
+
+    /* The engine's resolution, unchanged: the GGUF's values, then a sidecar used whole, then a
+     * flag field by field. */
+    Config cfg;
+    cfg.model = dir + "/m.gguf";
+    SamplingParams sp;
+    const std::string line = stderr_of([&] {
+        sp = resolve_sampling_defaults(ck.meta().m, false, cfg, nullptr, nullptr); });
+    CHECK_NEAR(sp.temp, 1.0, 1e-6);
+    CHECK_EQ(sp.top_k, 20);
+    CHECK_NEAR(sp.top_p, 0.95, 1e-6);
+    CHECK_NEAR(sp.min_p, 0.0, 1e-6);
+    CHECK(line.find("temperature 1.00, top_k 20, top_p 0.95, min_p 0.00 (from the checkpoint)") !=
+          std::string::npos);
+    write_file(dir + "/m.generation.json", R"({"top_k": 40})");
+    cfg.sample_temp = 0.6f;
+    stderr_of([&] { sp = resolve_sampling_defaults(ck.meta().m, false, cfg, nullptr, nullptr); });
+    CHECK_NEAR(sp.temp, 0.6, 1e-6);
+    CHECK_EQ(sp.top_k, 40);
+    CHECK_NEAR(sp.top_p, 1.0, 1e-6);
+
+    /* None stated, none carried. llama.cpp's temp <= 0 (greedy) and top_k <= 0 (off) are this
+     * sampler's 0; a value that is not a number is named, not taken. */
+    REQUIRE(write_gguf(dir + "/plain.gguf", llama_kvs(-1), {}));
+    Checkpoint plain;
+    REQUIRE_EQ(plain.open(dir + "/plain.gguf"), RAD_OK);
+    for (const char* k : { "temperature", "top_k", "top_p", "min_p" })
+        CHECK_EQ(gen(plain, k), std::string("(none)"));
+    std::vector<GKv> odd = llama_kvs(-1);
+    odd.push_back({ "general.sampling.temp", 6, -1.0, {} });
+    odd.push_back({ "general.sampling.top_k", 5, -1, {} });
+    odd.push_back({ "general.sampling.min_p", 8, 0, { "0.05" } });
+    REQUIRE(write_gguf(dir + "/odd.gguf", odd, {}));
+    Checkpoint oc;
+    const std::string olog = stderr_of([&] { rc = oc.open(dir + "/odd.gguf"); });
+    REQUIRE_EQ(rc, RAD_OK);
+    CHECK_EQ(gen(oc, "temperature"), std::string("0"));
+    CHECK_EQ(gen(oc, "top_k"), std::string("0"));
+    CHECK_EQ(gen(oc, "min_p"), std::string("(none)"));
+    CHECK(olog.find("general.sampling.min_p = 0.05 is not applied: not a number") !=
+          std::string::npos);
+    log_set_level(was);
+}
+
+/* rad-convert names the GGUF keys nothing read: not looked up by the reader, and not found by a
+ * plugin's rad_meta_get* in the copy the reader passes on. Grouped by prefix, in file order. */
+TEST(a_gguf_names_the_keys_nothing_read) {
+    const std::string dir = fresh_dir();
+    std::vector<GKv> kvs = llama_kvs(-1);
+    kvs.push_back({ "general.license", 8, 0, { "apache-2.0" } });
+    kvs.push_back({ "general.tags", 9, 0, { "text-generation", "moe" } });
+    kvs.push_back({ "quantize.imatrix.file", 8, 0, { "imatrix.gguf" } });
+    kvs.push_back({ "general.sampling.mirostat", 5, 2, {} });
+    kvs.push_back({ "loose", 8, 0, { "x" } });
+    REQUIRE(write_gguf(dir + "/m.gguf", kvs, {}));
+    Checkpoint ck;
+    int rc = -1;
+    stderr_of([&] { rc = ck.open(dir + "/m.gguf"); });
+    REQUIRE_EQ(rc, RAD_OK);
+    std::set<std::string> reads;
+    meta_record_reads(&reads);
+    CHECK_EQ(std::string(rad_meta_gets(&ck.meta().m, "general.license", "")),
+             std::string("apache-2.0"));
+    CHECK(rad_meta_gets(&ck.meta().m, "no.such.key", nullptr) == nullptr);
+    meta_record_reads(nullptr);
+    rad_meta_gets(&ck.meta().m, "general.tags", nullptr);   /* not recorded */
+    CHECK(reads == std::set<std::string>{ "general.license" });
+    size_t n = 0;
+    CHECK_EQ(ck.gguf().unread_summary(reads, &n),
+             std::string("general: tags; quantize.imatrix: file; general.sampling: mirostat; "
+                         "loose"));
+    CHECK_EQ(n, (size_t)4);
+    CHECK_EQ(ck.gguf().unread_summary({}, &n),
+             std::string("general: license, tags; quantize.imatrix: file; "
+                         "general.sampling: mirostat; loose"));
+    CHECK_EQ(n, (size_t)5);
+}
+
 /* ================================================================== a diffusers pipeline
  *
  * model_index.json and one folder per component read as one checkpoint: the text encoder's
@@ -4155,6 +4275,12 @@ TEST(ggml_native_dequant_equals_the_plane_decode) {
         { 16, { offsetof(lq::ggml::block_iq2_xxs, d) } },
         { 19, { offsetof(lq::ggml::block_iq1_s, d) } },
         { 18, { offsetof(lq::ggml::block_iq3_xxs, d) } },
+        { 10, { offsetof(lq::ggml::block_q2_K, d), offsetof(lq::ggml::block_q2_K, dmin) } },
+        { 11, { offsetof(lq::ggml::block_q3_K, d) } },
+        { 17, { offsetof(lq::ggml::block_iq2_xs, d) } },
+        { 22, { offsetof(lq::ggml::block_iq2_s, d) } },
+        { 21, { offsetof(lq::ggml::block_iq3_s, d) } },
+        { 23, { offsetof(lq::ggml::block_iq4_xs, d) } },
     };
     uint64_t seed = 0xD1B54A32D192ED03ull;
     auto rnd = [&]() { seed = seed * 6364136223846793005ull + 1442695040888963407ull; return seed >> 33; };
@@ -4576,6 +4702,260 @@ TEST(ernie55_mxfp4_fp8_import_and_aligned_row_slicing) {
     CHECK(ck_bad.imports() == Checkpoint::Import::None);
     CHECK(!ck_bad.import_refusal().empty());
 }
+
+/* Most Q4_K_M .. Q6_K files of Qwen4-35B-A3B store ssm_out as q4_K, q5_K or q6_K, whose 256-value
+ * blocks span two 128-wide value heads that are not neighbours in the grouped order. Its columns
+ * cannot move as bytes, so the tensor is decoded exactly (llama.cpp's dequantize_row) and its heads
+ * are moved in f32: the weight reaches the recipe as f32, whose rule encodes it as for any f32
+ * weight. Hk = 2, Hv = 4 (R = 2), 128-wide heads: grouped head h holds GGUF head (h % R) * Hk +
+ * h / R's decoded values. */
+TEST(a_qwen4exp_gguf_decodes_an_ssm_out_whose_blocks_span_heads) {
+    const int64_t hk = 2, hv = 4, R = 2, dk = 128, dv = 128, H = 64;
+    const int64_t inner = hv * dv, conv = 2 * hk * dk + inner;
+    auto fill = [](GTensor* t, size_t n, uint32_t seed) {
+        t->bytes.resize(n);
+        for (size_t i = 0; i < n; ++i) t->bytes[i] = (uint8_t)(i * 131u + seed * 17u + (i >> 8));
+    };
+    auto q8 = [&](const std::string& name, int64_t rows, int64_t cols, uint32_t seed) {
+        GTensor t{ name, 8, { (uint64_t)cols, (uint64_t)rows }, {} };
+        fill(&t, (size_t)(rows * cols / 32 * 34), seed);
+        return t;
+    };
+    auto f32 = [&](const std::string& name, std::vector<uint64_t> ne, uint32_t seed) {
+        GTensor t{ name, 0, ne, {} };
+        size_t n = 1;
+        for (uint64_t d : ne) n *= (size_t)d;
+        fill(&t, n * 4, seed);
+        return t;
+    };
+    const std::vector<GKv> kvs = {
+        { "general.architecture", 8, 0, { "qwen4exp" } },
+        { "qwen4exp.block_count", 4, 1, {} },
+        { "qwen4exp.embedding_length", 4, (double)H, {} },
+        { "qwen4exp.vocab_size", 4, 4, {} },
+        { "qwen4exp.ssm.group_count", 4, (double)hk, {} },
+        { "qwen4exp.ssm.time_step_rank", 4, (double)hv, {} },
+        { "qwen4exp.ssm.inner_size", 4, (double)inner, {} },
+        { "qwen4exp.ssm.state_size", 4, (double)dk, {} },
+        { "qwen4exp.attention.compress_ratios", 9, 0, {}, { 1, 4 } },
+    };
+    for (const uint32_t type : { 12u, 14u }) {
+        std::vector<GTensor> ts = {
+            q8("blk.0.attn_qkv.weight", conv, H, 1),
+            q8("blk.0.attn_gate.weight", inner, H, 2),
+            k_blocks("blk.0.ssm_out.weight", type, H, inner, 3),
+            f32("blk.0.ssm_alpha.weight", { (uint64_t)H, (uint64_t)hv }, 4),
+            f32("blk.0.ssm_beta.weight", { (uint64_t)H, (uint64_t)hv }, 5),
+            f32("blk.0.ssm_conv1d.weight", { 4, (uint64_t)conv }, 6),
+            f32("blk.0.ssm_dt.bias", { (uint64_t)hv }, 7),
+            f32("blk.0.ssm_a", { (uint64_t)hv }, 8),
+        };
+        for (int64_t i = 0; i < hv; ++i) {
+            const float v = -1.0f - (float)i;
+            std::memcpy(ts.back().bytes.data() + i * 4, &v, 4);
+        }
+        const std::string path = fresh_dir() + "/qwen4exp-kquant-out.gguf";
+        write_gguf(path, kvs, ts);
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(path), RAD_OK);
+        const SrcTensor* t = ck.find("blk.0.ssm_out.weight");
+        REQUIRE(t != nullptr);
+        CHECK_EQ(t->rad_dtype, (uint32_t)RAD_F32);
+        REQUIRE_EQ(t->bytes, H * inner * 4);
+        CHECK(t->shape == std::vector<int64_t>({ H, inner }));
+        const lq::ggml::DequantFn dq = lq::ggml::dequant_of(type);
+        REQUIRE(dq != nullptr);
+        const int64_t rb = inner / 256 * (type == 12 ? 144 : 210);
+        std::vector<float> row((size_t)inner);
+        int bad = 0;
+        for (int64_t r = 0; r < H; ++r) {
+            dq(ts[2].bytes.data() + r * rb, row.data(), inner);
+            for (int64_t h = 0; h < hv; ++h) {
+                const int64_t p = (h % R) * hk + h / R;
+                bad += std::memcmp((const float*)t->data + r * inner + h * dv, row.data() + p * dv,
+                                   (size_t)dv * sizeof(float)) != 0;
+            }
+        }
+        CHECK_EQ(bad, 0);
+    }
+}
+
+/* Newer llama.cpp files fuse what reads one input into one weight: attn_qkv_gate = [q|k|v|z],
+ * ssm_beta_alpha = [beta|alpha] and hc_{attn,ffn}_down_inject = [down|inject]. The plugin reads the
+ * separate names an older file spells, so the same layer written both ways must open as the same
+ * tensors, byte for byte (the fused one's value heads regrouped as the separate ones are). Hk = 2,
+ * Hv = 6, 32-wide heads; Q8_0 rows for the projections, F32 for the rest, a hyper-connection of
+ * 3 low-rank rows and 2 inject rows. */
+TEST(a_qwen4exp_gguf_fused_projections_open_as_the_separate_ones) {
+    const int64_t hk = 2, hv = 6, dk = 32, dv = 32, H = 64, lowrank = 3, hc = 2;
+    const int64_t inner = hv * dv, conv = 2 * hk * dk + inner;
+    auto fill = [](GTensor* t, size_t n, uint32_t seed) {
+        t->bytes.resize(n);
+        for (size_t i = 0; i < n; ++i) t->bytes[i] = (uint8_t)(i * 131u + seed * 17u + (i >> 8));
+    };
+    auto q8 = [&](const std::string& name, int64_t rows, int64_t cols, uint32_t seed) {
+        GTensor t{ name, 8, { (uint64_t)cols, (uint64_t)rows }, {} };
+        fill(&t, (size_t)(rows * cols / 32 * 34), seed);
+        return t;
+    };
+    auto f32 = [&](const std::string& name, std::vector<uint64_t> ne, uint32_t seed) {
+        GTensor t{ name, 0, ne, {} };
+        size_t n = 1;
+        for (uint64_t d : ne) n *= (size_t)d;
+        fill(&t, n * 4, seed);
+        return t;
+    };
+    /* rows of `a` then rows of `b` as one tensor named `name` (same row width and type). */
+    auto fuse = [&](const std::string& name, const GTensor& a, const GTensor& b) {
+        GTensor t = a;
+        t.name = name;
+        t.ne[1] += b.ne[1];
+        t.bytes.insert(t.bytes.end(), b.bytes.begin(), b.bytes.end());
+        return t;
+    };
+    const GTensor qkv = q8("blk.0.attn_qkv.weight", conv, H, 1), gate = q8("blk.0.attn_gate.weight", inner, H, 2),
+                  beta = f32("blk.0.ssm_beta.weight", { (uint64_t)H, (uint64_t)hv }, 5),
+                  alpha = f32("blk.0.ssm_alpha.weight", { (uint64_t)H, (uint64_t)hv }, 4);
+    const GTensor adn = f32("blk.0.hc_attn_down.weight", { 128, (uint64_t)lowrank }, 10),
+                  ain = f32("blk.0.hc_attn_inject.weight", { 128, (uint64_t)hc }, 11),
+                  fdn = f32("blk.0.hc_ffn_down.weight", { 128, (uint64_t)lowrank }, 12),
+                  fin = f32("blk.0.hc_ffn_inject.weight", { 128, (uint64_t)hc }, 13);
+    std::vector<GTensor> rest = {
+        q8("blk.0.ssm_out.weight", H, inner, 3),
+        f32("blk.0.ssm_conv1d.weight", { 4, (uint64_t)conv }, 6),
+        f32("blk.0.ssm_dt.bias", { (uint64_t)hv }, 7),
+        f32("blk.0.ssm_a", { (uint64_t)hv }, 8),
+    };
+    for (int64_t i = 0; i < hv; ++i) {                 /* -exp(A_log): every entry negative */
+        const float v = -1.0f - (float)i;
+        std::memcpy(rest.back().bytes.data() + i * 4, &v, 4);
+    }
+    auto kvs_of = [&](int64_t block_count, int64_t nextn) {
+        std::vector<GKv> kvs = {
+            { "general.architecture", 8, 0, { "qwen4exp" } },
+            { "qwen4exp.block_count", 4, (double)block_count, {} },
+            { "qwen4exp.embedding_length", 4, (double)H, {} },
+            { "qwen4exp.vocab_size", 4, 4, {} },
+            { "qwen4exp.ssm.group_count", 4, (double)hk, {} },
+            { "qwen4exp.ssm.time_step_rank", 4, (double)hv, {} },
+            { "qwen4exp.ssm.inner_size", 4, (double)inner, {} },
+            { "qwen4exp.ssm.state_size", 4, (double)dk, {} },
+            { "qwen4exp.hyper_connection.count", 4, (double)hc, {} },
+            { "qwen4exp.hyper_connection.low_rank", 4, (double)lowrank, {} },
+            { "qwen4exp.attention.compress_ratios", 9, 0, {}, { 1, 4 } },
+        };
+        if (nextn) kvs.push_back({ "qwen4exp.nextn_predict_layers", 4, (double)nextn, {} });
+        return kvs;
+    };
+    std::vector<GTensor> sep = rest, fused = rest;
+    for (const GTensor* t : { &qkv, &gate, &beta, &alpha, &adn, &ain, &fdn, &fin }) sep.push_back(*t);
+    fused.push_back(fuse("blk.0.attn_qkv_gate.weight", qkv, gate));
+    fused.push_back(fuse("blk.0.ssm_beta_alpha.weight", beta, alpha));
+    fused.push_back(fuse("blk.0.hc_attn_down_inject.weight", adn, ain));
+    fused.push_back(fuse("blk.0.hc_ffn_down_inject.weight", fdn, fin));
+    const std::string dir = fresh_dir();
+    write_gguf(dir + "/sep.gguf", kvs_of(1, 0), sep);
+    write_gguf(dir + "/fused.gguf", kvs_of(1, 0), fused);
+    Checkpoint a, b;
+    REQUIRE_EQ(a.open(dir + "/sep.gguf"), RAD_OK);
+    REQUIRE_EQ(b.open(dir + "/fused.gguf"), RAD_OK);
+    for (const GTensor* g : { &qkv, &gate, &beta, &alpha, &adn, &ain, &fdn, &fin }) {
+        const SrcTensor* x = a.find(g->name);
+        const SrcTensor* y = b.find(g->name);
+        REQUIRE(x != nullptr);
+        REQUIRE(y != nullptr);
+        CHECK_EQ(y->ggml, x->ggml);
+        CHECK_EQ(y->rad_dtype, x->rad_dtype);
+        CHECK(y->shape == x->shape);
+        REQUIRE_EQ(y->bytes, x->bytes);
+        CHECK(std::memcmp(y->data, x->data, (size_t)x->bytes) == 0);
+    }
+    /* The regroup moved something (the check above is not two untouched copies), and the fused
+     * names are gone. */
+    CHECK(std::memcmp(b.find("blk.0.attn_gate.weight")->data, gate.bytes.data(), gate.bytes.size()) != 0);
+    for (const char* n : { "blk.0.attn_qkv_gate.weight", "blk.0.ssm_beta_alpha.weight",
+                           "blk.0.hc_attn_down_inject.weight", "blk.0.hc_ffn_down_inject.weight" })
+        CHECK(b.find(n) == nullptr);
+    CHECK(b.find("blk.0.ssm_a_log") != nullptr);
+
+    /* A layer that spells a fused weight and one of its parts is refused. */
+    {
+        std::vector<GTensor> both = fused;
+        both.push_back(gate);
+        write_gguf(dir + "/both.gguf", kvs_of(1, 0), both);
+        Checkpoint c;
+        CHECK_EQ(c.open(dir + "/both.gguf"), (int)RAD_E_FORMAT);
+    }
+    /* A down_inject whose rows are not low_rank + count is refused, not cut somewhere. */
+    {
+        std::vector<GTensor> bad = rest;
+        bad.push_back(f32("blk.0.hc_attn_down_inject.weight", { 128, (uint64_t)(lowrank + hc + 1) }, 14));
+        write_gguf(dir + "/badhc.gguf", kvs_of(1, 0), bad);
+        Checkpoint c;
+        CHECK_EQ(c.open(dir + "/badhc.gguf"), (int)RAD_E_FORMAT);
+    }
+    /* llama.cpp counts the MTP block in block_count: nextn_predict_layers blocks after the trunk. */
+    {
+        write_gguf(dir + "/mtp.gguf", kvs_of(2, 1), fused);
+        Checkpoint c;
+        REQUIRE_EQ(c.open(dir + "/mtp.gguf"), RAD_OK);
+        CHECK_EQ(c.meta().m.n_layers, (int64_t)1);
+        write_gguf(dir + "/notrunk.gguf", kvs_of(2, 2), fused);
+        Checkpoint d;
+        CHECK_EQ(d.open(dir + "/notrunk.gguf"), (int)RAD_E_FORMAT);
+    }
+}
+
+/* llama.cpp's Qwen4-35B-A3B file states no make_ngram_vocab_size_divisible_by (the reference pads
+ * the hashed vocabulary to 512), so the plugin's default of 128 declared a table of other rows than
+ * the file's. The divisor is the smallest power of two from 128 that pads the heads' total (the last
+ * offset plus its size) to exactly the table's rows; a table no divisor explains stays at 128, and
+ * a stated divisor wins. */
+TEST(a_qwen4exp_gguf_ngram_divisor_follows_its_table) {
+    const std::vector<GKv> base = {
+        { "general.architecture", 8, 0, { "qwen4exp" } },
+        { "qwen4exp.block_count", 4, 1, {} },
+        { "qwen4exp.embedding_length", 4, 64, {} },
+        { "qwen4exp.vocab_size", 4, 4, {} },
+        { "qwen4exp.ssm.group_count", 4, 2, {} },
+        { "qwen4exp.ssm.time_step_rank", 4, 2, {} },
+        { "qwen4exp.ssm.inner_size", 4, 64, {} },
+        { "qwen4exp.ssm.state_size", 4, 32, {} },
+        { "qwen4exp.attention.compress_ratios", 9, 0, {}, { 1, 4 } },
+        { "qwen4exp.ple.head_vocab_sizes", 9, 0, {}, { 100, 1000 } },
+        { "qwen4exp.ple.head_offsets", 9, 0, {}, { 0, 100 } },
+    };
+    auto table = [](int64_t rows) {
+        GTensor t{ "per_layer_token_embd.weight", 0, { 8, (uint64_t)rows }, {} };
+        t.bytes.assign((size_t)(rows * 8 * 4), 0);
+        return t;
+    };
+    auto divisor = [&](int64_t rows, int64_t stated, int* rc) {
+        std::vector<GKv> kvs = base;
+        if (stated) kvs.push_back({ "qwen4exp.make_ngram_vocab_size_divisible_by", 4, (double)stated, {} });
+        const std::string path = fresh_dir() + "/qwen4exp-ngram.gguf";
+        write_gguf(path, kvs, { table(rows) });
+        Checkpoint ck;
+        *rc = ck.open(path);
+        const char* v = *rc == RAD_OK ? ck.meta().get("qwen4exp.make_ngram_vocab_size_divisible_by") : nullptr;
+        return std::string(v ? v : "");
+    };
+    int rc = 0;
+    /* heads total 1100: 128 pads it to 1152, 256 to 1280, 512 to 1536 */
+    CHECK_EQ(divisor(1536, 0, &rc), std::string("512"));
+    CHECK_EQ(rc, (int)RAD_OK);
+    CHECK_EQ(divisor(1280, 0, &rc), std::string("256"));
+    CHECK_EQ(divisor(1152, 0, &rc), std::string("128"));
+    CHECK_EQ(divisor(1536, 512, &rc), std::string("512"));
+    /* no divisor explains 1664 rows: 128 stands, and the table (a multiple of 128) is accepted */
+    CHECK_EQ(divisor(1664, 0, &rc), std::string("128"));
+    CHECK_EQ(rc, (int)RAD_OK);
+    /* a stated divisor the table does not follow is still refused */
+    divisor(1664, 512, &rc);
+    CHECK_EQ(rc, (int)RAD_E_FORMAT);
+}
+
+
 
 RAD_TEST_MAIN()
 

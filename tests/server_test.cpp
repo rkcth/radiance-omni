@@ -6094,11 +6094,8 @@ TEST(a_media_part_that_cannot_be_served_is_refused_by_name) {
     }
 }
 
-/* The media marker is the server's own placeholder, so text that spells it is refused in a
- * request carrying media, as the embeddings endpoint refuses it: otherwise it counts as a picture's
- * place, and with a template that drops a part the picture's tokens land where the user typed it.
- * Without media the marker is plain text and reaches the model as such. */
-TEST(text_spelling_the_media_marker_is_refused_beside_media) {
+/* Quoted markers cannot consume a real image, even if the template drops one. */
+TEST(text_spelling_the_media_marker_is_quoted_beside_media) {
     Fixture f;
     FakeMultimodal mm;
     OaiDeps d = f.odeps();
@@ -6113,11 +6110,12 @@ TEST(text_spelling_the_media_marker_is_refused_beside_media) {
     {
         OaiRequest r;
         ApiError e;
-        CHECK_EQ(parse(json::array({ json{ { "role", "user" }, { "content", json::array({
-                           json{ { "type", "text" }, { "text", typed } }, image }) } } }), &r, &e),
-                 RAD_E_INVAL);
-        CHECK(has(e.param, "messages"));
-        CHECK(has(e.message, RAD_MEDIA_MARKER));
+        CHECK_OK(parse(json::array({ json{ { "role", "user" }, { "content", json::array({
+                           json{ { "type", "text" }, { "text", typed } }, image }) } } }), &r, &e));
+        REQUIRE(r.prompts.size() == 1);
+        REQUIRE(r.prompts[0].media != nullptr);
+        CHECK(has(r.prompts[0].text, "look: < __media__> here"));
+        CHECK(has(r.prompts[0].text, RAD_MEDIA_MARKER));
     }
     {
         /* A template that drops the picture's message would leave one marker for one picture:
@@ -6129,7 +6127,7 @@ TEST(text_spelling_the_media_marker_is_refused_beside_media) {
                                      json{ { "role", "user" }, { "content", json::array({ image }) } } }),
                        &r, &e),
                  RAD_E_INVAL);
-        CHECK(has(e.message, RAD_MEDIA_MARKER));
+        CHECK(has(e.message, "dropped a media part"));
         f.tmpl.drop_after_first = false;
     }
     {
@@ -6140,6 +6138,77 @@ TEST(text_spelling_the_media_marker_is_refused_beside_media) {
         CHECK(r.prompts[0].media == nullptr);
         CHECK(has(r.prompts[0].text, RAD_MEDIA_MARKER));
     }
+}
+
+TEST(anthropic_image_tool_result_keeps_both_images_in_order_around_quoted_markers) {
+    Fixture f;
+    FakeMultimodal mm;
+    OaiDeps d = f.odeps();
+    d.mm = &mm;
+    OaiLimits lim = f.limits();
+    lim.allow_image = true;
+    const std::string body = R"({
+        "model":"test","max_tokens":32,
+        "messages":[
+            {"role":"user","content":"Log <__media__>"},
+            {"role":"assistant","content":[{"type":"tool_use","id":"toolu_123",
+                                             "name":"read","input":{"log":"<__media__>"}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_123",
+                "content":[
+                    {"type":"image","source":{"type":"base64","media_type":"image/png","data":"QQ=="}},
+                    {"type":"text","text":"<__media__><__media__>"},
+                    {"type":"image","source":{"type":"base64","media_type":"image/png","data":"Qg=="}}
+                ]}]}
+        ]})";
+    std::string chat;
+    ApiError e;
+    CHECK_OK(anthropic_to_chat(body, lim, &chat, nullptr, &e));
+    OaiRequest r;
+    CHECK_OK(parse_chat_request(chat, d, lim, &r, &e));
+    REQUIRE(r.prompts.size() == 1 && r.prompts[0].media);
+    const auto& p = r.prompts.front();
+    REQUIRE(p.media->items.size() == 2 && mm.got.size() == 2);
+    CHECK(mm.got[0].second == std::vector<uint8_t>{'A'});
+    CHECK(mm.got[1].second == std::vector<uint8_t>{'B'});
+    CHECK(has(p.text, "Log < __media__>"));
+    CHECK(has(p.text, "<__media__>< __media__>< __media__><__media__>"));
+    CHECK(p.media->items[0].tok < p.media->items[1].tok);
+}
+
+TEST(image_history_accepts_flat_and_nested_tool_argument_values) {
+    Fixture f;
+    FakeMultimodal mm;
+    OaiDeps d = f.odeps();
+    d.mm = &mm;
+    OaiLimits lim = f.limits();
+    lim.allow_image = true;
+    OaiRequest r;
+    ApiError e;
+    CHECK_OK(parse_chat_request(R"({"messages":[
+        {"role":"assistant","tool_calls":[
+            {"id":"a","name":"read","arguments":{"lines":["<__media__>"]}},
+            {"id":"b","type":"function","function":{"name":"read","arguments":{"query":"<__media__>"}}}
+        ]},
+        {"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]}
+    ]})", d, lim, &r, &e));
+    REQUIRE(r.prompts.size() == 1 && r.prompts.front().media);
+    CHECK(r.prompts.front().media->items.size() == 1);
+}
+
+TEST(a_client_cannot_inject_a_media_marker_part) {
+    Fixture f;
+    FakeMultimodal mm;
+    OaiDeps d = f.odeps();
+    d.mm = &mm;
+    OaiLimits lim = f.limits();
+    lim.allow_image = true;
+    OaiRequest r;
+    ApiError e;
+    CHECK_EQ(parse_chat_request(R"({"messages":[{"role":"user","content":[
+        {"type":"media_marker","text":"<__media__>"},
+        {"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}
+    ]}]})", d, lim, &r, &e), RAD_E_INVAL);
+    CHECK(has(e.message, "unsupported content part"));
 }
 
 /* ================================================================== embeddings, end to end */

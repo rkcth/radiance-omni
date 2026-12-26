@@ -695,6 +695,10 @@ static const Flag g_flags[] = {
     "                                    mass of the rest, not the whole vocabulary (a corpus too large for\n"
     "                                    full rows); 0 (default) keeps the whole vocabulary" },
     { "--kld-out",            "FILE",   "the --kld-ref report as JSON, and every position's numbers in FILE.rows" },
+    { "--kld-progress",       "FILE",   "--kld-ref starts FILE anew and writes a JSON line to it as each document's\n"
+    "                                    last position is scored (its KL sum, rows, top-1), and the document's\n"
+    "                                    per-position KL to FILE.kl: a watcher can stop a run early. The report\n"
+    "                                    is unchanged" },
     { "--kld-lora",           "NAME",   "run --kld-record / --kld-ref through the --lora adapter NAME" },
     { "--kld-lora-sources",   "PREFIX", "--kld-lora only for documents whose source starts with PREFIX; the\n"
     "                                    rest run as the base, in the same steps (a mixed batch)" },
@@ -2176,6 +2180,7 @@ int config_parse(int argc, char** argv, Config* c, bool dry_run) {
             c->calib_layer_hi = hi;
         }
         else if (S("--kld-out"))               { if (!(v = need(i))) return RAD_E_INVAL; c->kld_out = v; }
+        else if (S("--kld-progress"))          { if (!(v = need(i))) return RAD_E_INVAL; c->kld_progress = v; }
         else if (S("--diagnose"))              { if (!(v = need(i))) return RAD_E_INVAL; c->diagnose = v; }
         else if (S("--diagnose-tokens")) {
             if (!(v = need(i))) return RAD_E_INVAL;
@@ -2636,6 +2641,10 @@ int config_parse(int argc, char** argv, Config* c, bool dry_run) {
     }
     if (!c->kld_out.empty() && c->kld_ref.empty()) {
         RAD_ERR("--kld-out is the --kld-ref report");
+        return RAD_E_INVAL;
+    }
+    if (!c->kld_progress.empty() && c->kld_ref.empty()) {
+        RAD_ERR("--kld-progress follows a --kld-ref run");
         return RAD_E_INVAL;
     }
 
@@ -3180,6 +3189,7 @@ const ShowRow kShow[] = {
     { "--calib-dir",          [](const Config& c) { return or_none(c.calib_dir, "none"); } },
     { "--calib-layers",       [](const Config& c) { return c.calib_layer_hi ? num(c.calib_layer_lo) + ":" + num(c.calib_layer_hi) : std::string("every layer"); } },
     { "--kld-out",            [](const Config& c) { return or_none(c.kld_out, "none"); } },
+    { "--kld-progress",       [](const Config& c) { return or_none(c.kld_progress, "none"); } },
     { "--kld-lora",           [](const Config& c) { return or_none(c.kld_lora, "none (the base)"); } },
     { "--kld-lora-sources",   [](const Config& c) { return or_none(c.kld_lora_sources, "every document"); } },
     { "--diagnose",           [](const Config& c) { return or_none(c.diagnose, "off (serve)"); } },
