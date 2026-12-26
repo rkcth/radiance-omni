@@ -92,7 +92,8 @@ jobs:
             exit 1
           fi
           ARCHES="${INPUT_CUDA_ARCHITECTURES:-89-real;120-real;120-virtual}"
-          if [[ ! "${ARCHES}" =~ ^[A-Za-z0-9_.;-]+$ ]]; then
+          ARCH_RE='^[A-Za-z0-9_.;-]+$'
+          if [[ ! "${ARCHES}" =~ ${ARCH_RE} ]]; then
             echo "Invalid cuda_architectures: ${ARCHES}" >&2
             exit 1
           fi
@@ -198,7 +199,8 @@ jobs:
             exit 1
           fi
           TARGETS="${INPUT_GPU_TARGETS:-gfx1201;gfx12-generic;gfx11-generic;gfx1151}"
-          if [[ ! "${TARGETS}" =~ ^[A-Za-z0-9_.;-]+$ ]]; then
+          TARGET_RE='^[A-Za-z0-9_.;-]+$'
+          if [[ ! "${TARGETS}" =~ ${TARGET_RE} ]]; then
             echo "Invalid gpu_targets: ${TARGETS}" >&2
             exit 1
           fi
