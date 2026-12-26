@@ -1251,8 +1251,16 @@ int32_t* Engine::Readback::reserve(int64_t count) {
     return p;
 }
 
+void Engine::Readback::reset() {
+    if (p) {
+        rad_dev_free(p, RAD_MEM_HOST_PINNED);
+        p = nullptr;
+        n = 0;
+    }
+}
+
 Engine::Readback::~Readback() {
-    if (p) rad_dev_free(p, RAD_MEM_HOST_PINNED);
+    reset();
 }
 
 static void destroy_dev_events(const std::vector<RadEvent>& ev, const std::vector<int>& dev) {
@@ -1388,6 +1396,9 @@ Engine::~Engine() {
     }
     npack_rt_.clear();
 #ifdef RAD_OMNI_ONLY
+    if (omni_kb_load_fut_.valid()) {
+        try { (void)omni_kb_load_fut_.get(); } catch (...) {}
+    }
     sched_.clear_coproc_runtime();
     coproc_rt_.clear();
     coproc_tok_.reset();
@@ -1398,12 +1409,16 @@ Engine::~Engine() {
     /* --profile-ops prints its final table here, the last point where the program still holds
      * the op table the rows name. */
     if (cfg_.profile_ops) for (auto& r : ranks_) r->ctx.dump_profile();
-    if (stream_ctl_p_) rad_dev_free(stream_ctl_p_, RAD_MEM_HOST_PINNED);
+    if (!ranks_.empty() && ranks_[0]) (void)rad_dev_set(ranks_[0]->device);
+    if (stream_ctl_p_) { rad_dev_free(stream_ctl_p_, RAD_MEM_HOST_PINNED); stream_ctl_p_ = nullptr; }
     if (cast_pid_scores_h_) { rad_dev_free(cast_pid_scores_h_, RAD_MEM_HOST_PINNED); cast_pid_scores_h_ = nullptr; }
     if (cast_pid_state_h_)  { rad_dev_free(cast_pid_state_h_,  RAD_MEM_HOST_PINNED); cast_pid_state_h_  = nullptr; }
     if (softshield_tap_h_)  { rad_dev_free(softshield_tap_h_,  RAD_MEM_HOST_PINNED); softshield_tap_h_  = nullptr; }
     for (float* p : kld_host_) if (p) rad_dev_free(p, RAD_MEM_HOST_PINNED);
-    if (pooled_host_) rad_dev_free(pooled_host_, RAD_MEM_HOST_PINNED);
+    kld_host_.clear();
+    if (pooled_host_) { rad_dev_free(pooled_host_, RAD_MEM_HOST_PINNED); pooled_host_ = nullptr; }
+    readback_.reset();
+    enc_readback_.reset();
     for (auto& r : ranks_) if (r->score_host) rad_dev_free(r->score_host, RAD_MEM_HOST_PINNED);
     for (auto& r : ranks_) if (r->think_exit_h) {
         rad_dev_free(r->think_exit_h, RAD_MEM_HOST_PINNED);

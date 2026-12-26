@@ -4192,21 +4192,21 @@ void test_m6_hardening_and_perf() {
             V3_WEIGHTS = nullptr; N_V3 = 0;
         }
 
-        /* Refusal on unsupported rotated KV geometries: head_dim != 256 or unsupported gqa (e.g. gqa=2). */
+        /* Refusal on invalid non-power-of-2 rotated KV head_dim (e.g. 192); valid generic
+         * geometries (e.g. head_dim=256 gqa=2) now cleanly declare using block_size=16. */
         for (uint32_t kdt : { (uint32_t)RAD_I4R, (uint32_t)RAD_I6R }) {
             RadModelMeta bad_hd = make_qwen35_meta(4);
-            bad_hd.head_dim = 128;
+            bad_hd.head_dim = 192;
             RadBuilder b1{};
             RadBuildCtx c1 = make_ctx(0, 1, 64, 262144);
             c1.kv_dtype = kdt;
             const int rc1 = stderr_of_rc([&]() { return qwen35_ktq::declare(&b1, &bad_hd, &c1); });
             assert(rc1 == RAD_E_UNSUPPORTED);
 
-            RadModelMeta bad_gqa = make_qwen35_meta(4);
-            bad_gqa.n_head = 8; bad_gqa.n_head_kv = 4; bad_gqa.head_dim = 256;   /* gqa = 2 */
+            RadModelMeta gen_gqa = make_qwen35_meta(4);
+            gen_gqa.n_head = 8; gen_gqa.n_head_kv = 4; gen_gqa.head_dim = 256;   /* gqa = 2 */
             RadBuilder b2{};
-            const int rc2 = stderr_of_rc([&]() { return qwen35_ktq::declare(&b2, &bad_gqa, &c1); });
-            assert(rc2 == RAD_E_UNSUPPORTED);
+            assert(qwen35_ktq::declare(&b2, &gen_gqa, &c1) == RAD_OK);
         }
     }
 

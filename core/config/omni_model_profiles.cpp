@@ -20,8 +20,32 @@ const char* kv_test_status_name(KvTestStatus s) {
         case KvTestStatus::VerifiedFp8:         return "verified-fp8";
         case KvTestStatus::VerifiedI6r:         return "verified-i6r";
         case KvTestStatus::VerifiedI4rTight:    return "verified-i4r-tight";
+        case KvTestStatus::VerifiedI6_4r:       return "verified-i6-4r";
     }
     return "untested-safe-bf16";
+}
+
+uint32_t detect_policy_backend(const std::string& gpu_arch, const std::string& device_backend) {
+    if (gpu_arch.rfind("gfx12", 0) == 0) return kBackendR4d;
+    if (gpu_arch.rfind("sm_12", 0) == 0) return kBackendBw;
+    if (gpu_arch.rfind("sm_89", 0) == 0) return kBackendBwAda;
+    (void)device_backend;
+    return kBackendNone;
+}
+
+std::string verified_backends_name(uint32_t mask) {
+    if (mask == kBackendNone) return "none";
+    std::string out;
+    if (mask & kBackendR4d) out += "r4d";
+    if (mask & kBackendBw) {
+        if (!out.empty()) out += ",";
+        out += "bw";
+    }
+    if (mask & kBackendBwAda) {
+        if (!out.empty()) out += ",";
+        out += "bw_ada";
+    }
+    return out.empty() ? "none" : out;
 }
 
 namespace {
@@ -108,12 +132,13 @@ std::vector<std::string> tokenize_model_name(const std::string& raw) {
 
 const std::vector<ModelDefaultProfile>& model_default_profiles() {
     static const std::vector<ModelDefaultProfile> kProfiles = {
-        /* 1a. Qwen3.8-Flash-Next (`qwen4exp` with per-rank gqa in {3, 6, 12}: TP=1/2 -> 12,
-         *     TP=4 -> 6, TP=8 -> 3 where kv_i6r_requires_h256_gqa6_12 cleanly falls back to i8):
-         *     - Empirically verified rotated i6r KV cache (falls back cleanly to i8 -> bf16 on
-         *       backends without i6r kernels, e.g. Blackwell libbw): i6r beat i8 on fidelity
-         *       (1K KL 0.0129 vs 0.0210), 98.1% Top-1, 12/12 RULER, 19/20 exact Dev20 parity,
-         *       +2.10 GiB MoE VRAM freed.
+        /* 1a. Qwen3.8-Flash-Next (`qwen4exp` with per-rank gqa in {12, 6, 3}:
+         *     TP=1/2 -> 12, TP=4 -> 6, TP=8 -> 3; `kv_i6r_requires_h256_gqa6_12=true` falls TP=8
+         *     gqa=3 cleanly back to VerifiedI8 without matching Qwen4-35B-A3B):
+         *     - Empirically verified rotated i6r KV cache on AMD RDNA4 (`kBackendR4d` only;
+         *       `kBackendBw` stays off until live Blackwell rad-kld + NIAH certification passes):
+         *       i6r beat i8 on fidelity (1K KL 0.0129 vs 0.0210), 98.1% Top-1, 12/12 RULER,
+         *       19/20 exact Dev20 parity, +2.10 GiB MoE VRAM freed.
          *     - Official Qwen4/Qwen3.8 coding default: T=0.6, top_p=0.95, top_k=20, pres_pen=0.0. */
         ModelDefaultProfile{
             "qwen3.8-flash-next",
@@ -127,30 +152,43 @@ const std::vector<ModelDefaultProfile>& model_default_profiles() {
             "Qwen3.8-Flash-Next official coding default (T=0.6, top_p=0.95, top_k=20, presence_penalty=0.0)",
             ModelDraftPolicy::Qwen4Auto,
             "DFlash2 -> d=7 adaptive (draft-depth-load=off); Serial MTP -> d=2 + suffix:6",
-            { 3, 6, 12 },
+            { 12, 6, 3 },
             /*allow_tight_vram_i4r=*/false,
             /*kv_i6r_requires_h256_gqa6_12=*/true,
+            /*verified_head_dims=*/{ 256 },
+            /*verified_i6r_backends=*/kBackendR4d,
+            /*verified_i4r_backends=*/kBackendNone,
         },
 
         /* 1b. Qwen4-35B-A3B (`qwen4exp` with gqa=8/4 or unspecified):
-         *     - Empirically verified i8 KV cache (+0.000056 nats / +0.27% True-BF16 KL on
-         *       Superquant RCO-4.3, 36/36 100% 256K NIAH, 2.09M KV on 2x R9700).
-         *     - Stays on VerifiedI8 (gqa=8/4 does not promote to i6r yet).
+         *     - Live 2x R9700 (r4d) + RTX PRO 6000 (bw) + L40S (bw_ada) 3-Gate Cert PASS:
+         *       i6-4r (OMNI-ONLY Option A): asymmetric 6-bit K / 4-bit V rotated KV verified on
+         *       r4d, bw, and bw_ada (sm_120: 0.000280 KLD, 98.08% Top-1, 1.0004x PPL, 6/6 128K
+         *       NIAH, 67.63 tok/s c1); i6r fallback: 0.000203-0.000246 mean KLD, 6/6 128K NIAH;
+         *       tight-VRAM i4r: 0.000269-0.000359 mean KLD, 6/6 NIAH, 19/20 SWE20, 3.65M KV cap.
          *     - Official Qwen4-35B-A3B coding default:
          *       temperature=0.6, top_p=0.95, top_k=20, presence_penalty=0.0.
          *     - DFlash2 -> d=7 adaptive (draft-depth-load=off); Serial MTP -> d=2 + suffix:6. */
         ModelDefaultProfile{
             "qwen4-35b-a3b",
             "Qwen4-35B-A3B",
-            { "qwen4exp" },
-            { "qwen4", "qwen4exp" },
-            std::string("i8"),
-            KvTestStatus::VerifiedI8,
-            "+0.000056 nats (+0.27% True-BF16 KL on Superquant RCO-4.3), 36/36 (100%) 256K NIAH, 2.09M KV on 2x R9700",
+            { "qwen4exp", "qwen4moe", "qwen4" },
+            { "qwen4", "qwen4exp", "qwen4moe" },
+            std::string("i6-4r"),
+            KvTestStatus::VerifiedI6_4r,
+            "Live RDNA4 + Blackwell + Ada 3-Gate Cert: i6-4r (6-bit K / 4-bit V) verified default (sm_120 0.000280 KLD, 6/6 128K NIAH); i6r fallback 0.000203-0.000246 KLD; tight-VRAM i4r 0.000269-0.000359 KLD",
             ModelSamplingDefaults{ 0.6f, 0.95f, 20, std::nullopt, 0.0f },
             "Qwen4-35B-A3B official coding default (T=0.6, top_p=0.95, top_k=20, presence_penalty=0.0)",
             ModelDraftPolicy::Qwen4Auto,
             "DFlash2 -> d=7 adaptive (draft-depth-load=off); Serial MTP -> d=2 + suffix:6",
+            {},
+            /*allow_tight_vram_i4r=*/true,
+            /*kv_i6r_requires_h256_gqa6_12=*/false,
+            /*verified_head_dims=*/{ 256 },
+            /*verified_i6r_backends=*/kBackendR4d | kBackendBw | kBackendBwAda,
+            /*verified_i4r_backends=*/kBackendR4d | kBackendBw | kBackendBwAda,
+            /*verified_i64r_backends=*/kBackendR4d | kBackendBw | kBackendBwAda,
+            /*omni_tools_default=*/"omni_5",
         },
 
         /* 2. Inkling 2 (`inkling2`):
@@ -187,32 +225,61 @@ const std::vector<ModelDefaultProfile>& model_default_profiles() {
             "",
         },
 
-        /* 4a. Qwen3.5 / Qwen3.8 Dense (`qwen35`):
-         *     - Empirically verified rotated i6r KV + tight-VRAM i4r upgrade on Qwen3.8-27B
-         *       (head_dim=256, gqa=6): i6r 100.0% Top-1 @ 32K (KL=0.000963), 27/30 tie vs bf16,
-         *       +9.5% 64K speed; i4r tight-VRAM 98.3% Top-1, 0 RULER retrieval errors, 64K-168K
-         *       ctx on 16 GB. Gated strictly on head_dim==256 && (gqa==6 || gqa==12) + backend
-         *       kernel support, cleanly falling back to i8 -> bf16 on Blackwell libbw or other
-         *       qwen35 geometries.
+        /* 4a. Qwen3.8-27B (`qwen35` narrowed to gqa={6}, head_dim={256}):
+         *     - Empirically verified asymmetric 6-bit K / 4-bit V rotated i6-4r KV cache across
+         *       AMD RDNA4 (`kBackendR4d`), NVIDIA Blackwell (`kBackendBw`), and Ada Lovelace
+         *       (`kBackendBwAda`):
+         *       RDNA4 i6-4r 0.000048 (EXL3 16G) / 0.000042 (IQ8R 32G) KLD, 1.0001x PPL, 6/6 NIAH,
+         *       104/120 vs 103/120 Disjoint Dev, +20% ctx (58.3K -> 70.0K @ 16G, 169K -> 202.7K @ 32G);
+         *       sm_120/sm_89 i6-4r 0.000061 KLD, +29.1% speed, 6/6 NIAH;
+         *       i6r fallback verified on all 3 backends; tight-VRAM i4r 0.000063 KLD, 0 RULER errors.
+         *     - Official Qwen3.5/3.8 coding default: temperature=0.6, top_p=0.95, top_k=20. */
+        ModelDefaultProfile{
+            "qwen3.8-27b",
+            "Qwen3.8-27B",
+            { "qwen35" },
+            { "qwen3827b", "qwen3527b" },
+            std::string("i6-4r"),
+            KvTestStatus::VerifiedI6_4r,
+            "Qwen3.8-27B verified i6-4r on RDNA4 + Blackwell + Ada: 0.000048/0.000042 KLD (r4d) / 0.000061 KLD (sm_120), 1.0001x PPL, 6/6 NIAH, 104/120 vs 103/120 Dev, +20% ctx (70K@16G, 202.7K@32G), +29.1% sm_120 speed; tight-VRAM i4r 0.000063 KLD",
+            ModelSamplingDefaults{ 0.6f, 0.95f, 20, std::nullopt, std::nullopt },
+            "Qwen3.5/3.8 official coding default (T=0.6, top_p=0.95, top_k=20)",
+            ModelDraftPolicy::None,
+            "",
+            { 6 },
+            /*allow_tight_vram_i4r=*/true,
+            /*kv_i6r_requires_h256_gqa6_12=*/true,
+            /*verified_head_dims=*/{ 256 },
+            /*verified_i6r_backends=*/kBackendR4d | kBackendBw | kBackendBwAda,
+            /*verified_i4r_backends=*/kBackendR4d | kBackendBw | kBackendBwAda,
+            /*verified_i64r_backends=*/kBackendR4d | kBackendBw | kBackendBwAda,
+        },
+
+        /* 4b. Generic Qwen3.5 / Qwen3.8 Dense (`qwen35`, non-27B geometries such as 0.8B/2B/4B/9B):
+         *     - Stays strictly on VerifiedI8 (`allow_tight_vram_i4r=false`), never auto-promoting
+         *       smaller unverified dense models to rotated i6r/i4r.
          *     - Official Qwen3.5/3.8 coding default: temperature=0.6, top_p=0.95, top_k=20. */
         ModelDefaultProfile{
             "qwen35",
             "Qwen3.5/3.8",
             { "qwen35" },
             { "qwen35", "qwen38" },
-            std::string("i6r"),
-            KvTestStatus::VerifiedI6r,
-            "Qwen3.8-27B 3.50 bpw verified: i6r 100.0% Top-1 @ 32K (KL=0.000963), 27/30 tie vs bf16, +9.5% 64K speed; i4r tight-VRAM 98.3% Top-1, 0 RULER errors, 64K-168K ctx on 16 GB",
+            std::string("i8"),
+            KvTestStatus::VerifiedI8,
+            "Generic Qwen3.5/3.8 dense geometry -- stays on verified i8 KV (i6r/i4r narrowed to qwen3.8-27b gqa=6 hd=256)",
             ModelSamplingDefaults{ 0.6f, 0.95f, 20, std::nullopt, std::nullopt },
             "Qwen3.5/3.8 official coding default (T=0.6, top_p=0.95, top_k=20)",
             ModelDraftPolicy::None,
             "",
             {},
-            /*allow_tight_vram_i4r=*/true,
-            /*kv_i6r_requires_h256_gqa6_12=*/true,
+            /*allow_tight_vram_i4r=*/false,
+            /*kv_i6r_requires_h256_gqa6_12=*/false,
+            /*verified_head_dims=*/{},
+            /*verified_i6r_backends=*/kBackendNone,
+            /*verified_i4r_backends=*/kBackendNone,
         },
 
-        /* 4b. Qwen3.5 MoE (`qwen35moe`, e.g. Qwen3.5-35B-A3B):
+        /* 4c. Qwen3.5 MoE (`qwen35moe`, e.g. Qwen3.5-35B-A3B):
          *     - Untested on True-BF16 KLD matrix -> stays safe lossless bf16 (never auto-promotes
          *       lossy i8/i6r/i4r on unverified MoE weights).
          *     - Official Qwen3.5 coding default: temperature=0.6, top_p=0.95, top_k=20. */
@@ -280,9 +347,13 @@ const std::vector<ModelDefaultProfile>& model_default_profiles() {
         },
 
         /* 8. Muse Glimmer 1.5 (`museglimmer` / `museglimmer_ktq`):
-         *    - Empirically verified i8 KV cache: 27/27 (100%) synthetic RULER (32K/64K/128K),
-         *      0.0006-0.0016 Top-20 KL (99.55% Top-1 @ 32K), 26/30 vs 25/30 Disjoint Dev,
-         *      2.2x capacity (6.6 KiB/tok), +38.8% @ 64K decode.
+         *    - Empirically verified asymmetric 6-bit K / 4-bit V rotated i6-4r KV cache on AMD
+         *      RDNA4 (`kBackendR4d`; `allow_tight_vram_i4r=false` so 16 GB Muse never drops to
+         *      HIF60-degraded i4r!), and verified rotated i6r across RDNA4 + Blackwell + Ada
+         *      (`kBackendR4d | kBackendBw | kBackendBwAda`: sm_120 0.0131 KLD, 6/6 32K/64K/128K
+         *      NIAH, 270K ctx, +70% 32K decode vs i8; RDNA4 i6r strictly dominates certified
+         *      i6-4r V precision and serves as fallback if i6-4r ops are absent); NVIDIA i6-4r
+         *      stays held pending post-fix Modal re-check.
          *    - Official sampling default: T=1.0, top_p=1.0, min_p=0.005.
          *    - DFlash2 block drafter -> lossless draft-coupling=on + draft-verify=block
          *      (+15.0% overall / +17.5% code, 4.172 tok/step across N=1,324, 0 leaks). */
@@ -291,20 +362,32 @@ const std::vector<ModelDefaultProfile>& model_default_profiles() {
             "Muse Glimmer 1.5",
             { "museglimmer", "museglimmer_ktq" },
             { "museglimmer", "museglimmer15" },
-            std::string("i8"),
-            KvTestStatus::VerifiedI8,
-            "27/27 (100%) synthetic RULER (32K/64K/128K), 0.0006-0.0016 Top-20 KL (99.55% Top-1 @ 32K), 26/30 vs 25/30 Disjoint Dev, 2.2x capacity (6.6 KiB/tok), +38.8% @ 64K decode",
+            std::string("i6-4r"),
+            KvTestStatus::VerifiedI6_4r,
+            "i6-4r verified on RDNA4 (219K ctx on 16 GB, 290/320 exact tie, allow_tight_vram_i4r=false); i6r verified on RDNA4/Blackwell/Ada (0.0131 KLD, 6/6 NIAH, 270K ctx, +70% 32K dec vs i8)",
             ModelSamplingDefaults{ 1.0f, 1.0f, std::nullopt, 0.005f, std::nullopt },
             "Muse Glimmer 1.5 official sampling default (T=1.0, top_p=1.0, min_p=0.005)",
             ModelDraftPolicy::MuseBlockVerify,
             "DFlash2 -> lossless draft-coupling=on + draft-verify=block (+15.0% overall / +17.5% code, 4.172 tok/step across N=1,324, 0 leaks)",
+            {},
+            /*allow_tight_vram_i4r=*/false,
+            /*kv_i6r_requires_h256_gqa6_12=*/false,
+            /*verified_head_dims=*/{ 128 },
+            /*verified_i6r_backends=*/kBackendR4d | kBackendBw | kBackendBwAda,
+            /*verified_i4r_backends=*/kBackendNone,
+            /*verified_i64r_backends=*/kBackendR4d,
         },
 
         /* 9. NemoChonk (`mistrallarge5` / `nemochonk_ktq`):
          *    - Empirically verified native E4M3 fp8 KV cache: 18/18 (100%) synthetic RULER
          *      (32K/64K/128K) vs 17/18 bf16, 20/20 (100%) Disjoint Dev, 100% Top-1 @ 1K,
          *      matches checkpoint native dsa.fp8_kv_cache=1.
-         *    - Official sampling default: T=1.0, top_p=1.0, min_p=0.005. */
+         *    - Official sampling default: T=1.0, top_p=1.0, min_p=0.005.
+         *    - Causal DFlash2 (`is_causal=1`, e.g. tlwu): d=3 (block=4) + lossless
+         *      draft-coupling=on + draft-verify=block is an undefeated strict win across all
+         *      4 hardware tiers (2x32GB c=1 +7.0..+14.6%, c=8 +3.7..+13.0%, 1x32GB +5.8%,
+         *      1x16GB +6.9%, -1.01 GiB .omni, -1.12 GiB TP=2 VRAM); --num-speculative-tokens
+         *      7|15 remains user-overridable. MTP-3 containers stay 100% unchanged. */
         ModelDefaultProfile{
             "nemochonk",
             "NemoChonk (Mistral Large 5)",
@@ -315,8 +398,17 @@ const std::vector<ModelDefaultProfile>& model_default_profiles() {
             "18/18 (100%) synthetic RULER (32K/64K/128K) vs 17/18 bf16, 20/20 (100%) Disjoint Dev, 100% Top-1 @ 1K, matches checkpoint native dsa.fp8_kv_cache=1",
             ModelSamplingDefaults{ 1.0f, 1.0f, std::nullopt, 0.005f, std::nullopt },
             "NemoChonk official sampling default (T=1.0, top_p=1.0, min_p=0.005)",
-            ModelDraftPolicy::None,
-            "",
+            ModelDraftPolicy::MuseBlockVerify,
+            "Causal DFlash2 -> d=3 (block=4) + lossless draft-coupling=on + draft-verify=block (--num-speculative-tokens 7|15 overrides; MTP-3 unchanged)",
+            {},
+            /*allow_tight_vram_i4r=*/false,
+            /*kv_i6r_requires_h256_gqa6_12=*/false,
+            /*verified_head_dims=*/{},
+            /*verified_i6r_backends=*/kBackendNone,
+            /*verified_i4r_backends=*/kBackendNone,
+            /*verified_i64r_backends=*/kBackendNone,
+            /*omni_tools_default=*/"off",
+            /*dflash2_causal_default_depth=*/3,
         },
     };
     return kProfiles;
@@ -364,6 +456,7 @@ const ModelDefaultProfile* match_model_profile(const std::string& model_arch,
                 p.kv_test_status == KvTestStatus::VerifiedFp8 ||
                 p.kv_test_status == KvTestStatus::VerifiedI6r ||
                 p.kv_test_status == KvTestStatus::VerifiedI4rTight ||
+                p.kv_test_status == KvTestStatus::VerifiedI6_4r ||
                 p.draft_policy != ModelDraftPolicy::None)
                 continue;
             for (const std::string& want : p.match_tokens) {

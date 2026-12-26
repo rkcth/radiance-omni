@@ -1,6 +1,6 @@
-# Installing Radiance Omni with Docker (NVIDIA Blackwell GPUs)
+# Installing Radiance Omni with Docker (NVIDIA Ada & Blackwell GPUs)
 
-This beginner-friendly guide walks you through running our prebuilt **Radiance Omni** Blackwell Docker container on **Linux** (Linux Mint, Ubuntu, Debian, Fedora, Arch) with an **NVIDIA RTX 50-series / Blackwell GPU** — with zero compiling and no prior Docker experience required.
+This beginner-friendly guide walks you through running our prebuilt **Radiance Omni** unified CUDA Docker container on **Linux** (Linux Mint, Ubuntu, Debian, Fedora, Arch) with an **NVIDIA RTX 40-series (Ada Lovelace `sm_89`)** or **RTX 50-series / RTX PRO 6000 (Blackwell `sm_120`)** GPU — with zero compiling and no prior Docker experience required.
 
 > **New to Docker?** Think of a Docker container like a self-contained app bundle (similar to a Flatpak). You don't need to install CUDA toolkits or compile C++ on your host — as long as your NVIDIA display driver is installed, Docker downloads our prebuilt image and runs it cleanly.
 
@@ -28,14 +28,16 @@ radiance-omni update --check                # zero-telemetry compatibility-gated
 
 ## Supported Hardware & Driver Requirements
 
-The prebuilt Blackwell image **`ghcr.io/rkcth/radiance-omni:blackwell-latest`** (and pinned tags such as `:blackwell-v3.1.1`) targets **NVIDIA Blackwell (`sm_120`)** GPUs:
+The prebuilt unified CUDA image **`ghcr.io/rkcth/radiance-omni:cuda-latest`** / **`ghcr.io/rkcth/radiance-omni:blackwell-latest`** (both tags point to the exact same OCI manifest digest) targets **NVIDIA Ada Lovelace (`sm_89`)** and **NVIDIA Blackwell (`sm_120`)** GPUs:
 
-- **Consumer Blackwell:** RTX 5060 Ti (16 GB), RTX 5070 / RTX 5070 Ti (16 GB), RTX 5080 (16 GB), RTX 5090 (32 GB)
-- **Workstation / Pro Blackwell:** RTX PRO 6000 (96 GB) and other `sm_120` cards
+- **Consumer Ada Lovelace (`sm_89`, Single-GPU):** RTX 4090 (24 GB), RTX 4080 / 4080 Super (16 GB), RTX 4070 Ti Super (16 GB), and 8–12 GB RTX 4060 / 4070 (via automatic layer/expert tiering)
+- **Consumer Blackwell (`sm_120`):** RTX 5060 Ti (16 GB), RTX 5070 / RTX 5070 Ti (16 GB), RTX 5080 (16 GB), RTX 5090 (32 GB)
+- **Workstation / Pro (`sm_89` & `sm_120`):** L40S / RTX 5000–6000 Ada (`sm_89`), RTX PRO 6000 (96 GB, `sm_120`)
 
 > **Important:**
-> - **NVIDIA Driver:** Requires **NVIDIA open-kernel driver `570` or newer** on the host. On **Linux Mint**, open **Driver Manager** and select the latest `nvidia-driver-570-open` (or newer). Verify in a terminal with `nvidia-smi` — it should list your RTX 50-series GPU.
-> - **Older NVIDIA GPUs (RTX 20 / 30 / 40 series):** Not yet supported by the `sm_120` Blackwell kernel library. (You can still run CPU-only using the standard image — see [`docs/INSTALL_AMD_DOCKER.md`](INSTALL_AMD_DOCKER.md#option-b--cpu-only-no-supported-gpu).)
+> - **NVIDIA Driver:** Requires **NVIDIA Linux driver `570` or newer** on the host (for CUDA 12.8 runtime & `cuBLASLt 12.8` on both Ada `sm_89` and Blackwell `sm_120`). On **Linux Mint**, open **Driver Manager** and select `nvidia-driver-570-open` (or newer). Verify in a terminal with `nvidia-smi`.
+> - **Multi-GPU Ada (`2× 4090`) & Heterogeneous Mixes (`3090 + 4090`):** Marked **Experimental** until live multi-GPU P2P / host-mailbox verification passes. On heterogeneous hosts, `radiance-omni` automatically filters `CUDA_VISIBLE_DEVICES` to supported `sm_89`/`sm_120` GPUs, and the engine refuses unsupported cards at startup with an actionable `CUDA_VISIBLE_DEVICES` hint.
+> - **Older NVIDIA GPUs (RTX 20 / 30 series, `sm_75`–`sm_86`):** Not supported by the `sm_89` + `sm_120` CUDA kernel library. (You can still run CPU-only using the standard image — see [`docs/INSTALL_AMD_DOCKER.md`](INSTALL_AMD_DOCKER.md#option-b--cpu-only-no-supported-gpu).)
 
 ---
 

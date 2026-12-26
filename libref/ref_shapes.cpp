@@ -412,12 +412,15 @@ static int gdp_shape(const RadParam* p, int n_p, int operand, bool update, RadOp
     const bool verify = update && mode && !std::strcmp(mode, "verify");
     const bool anchor = verify && form && !std::strcmp(form, "anchor");
     const int64_t history = verify ? M : 1;
-    const int64_t width = anchor ? 6 : history;
+    const int64_t rec_len = 1 + n * (K + V + 1);
+    const int64_t rec_max = rec_len > 0 ? (V * K) / rec_len : 0;
+    const int64_t width = anchor ? (rec_max > 0 && M > rec_max ? 9 : 6) : history;
+    const int64_t slots = (history + 1) > width ? (history + 1) : width;
     Opd o;
     o.t(D, {M, H, K}); o.t(D, {M, H, n, K}); o.t(D, {M, H, n, V});
     o.t(D, {M, H}); o.t(D, {M, H, n});
     o.f32({H}); o.f32({H});
-    o.f32({history + 1, H, V, K}).idx_u({1, width}, history + 1)
+    o.f32({slots, H, V, K}).idx_u({1, width}, slots)
      .t_idx({2}, M, -1, (uint32_t)RAD_OPD_F_IDX_CU);
     if (update) o.idx_c({1}, 1);
     o.idx_c({1}, 1);
@@ -1154,6 +1157,7 @@ SHAPE_FN(mla_attn) {
     const char* kvs = gs(p, n_p, "kv_dtype");
     const uint32_t kv = kvs && dt_parse(kvs) != (uint32_t)RAD_DT_INVALID ? dt_parse(kvs) : dtype;
     const int bits = rad_kvr_bits(kv);
+    if (rad_kvr_is_rot_kv(kv) && !bits) return RAD_E_UNSUPPORTED;
     if (bits && (D % 2 || !rad_kv_i4r_hd_ok(D / 2))) return RAD_E_UNSUPPORTED;
     if (kv == (uint32_t)RAD_I8 && D % 2) return RAD_E_UNSUPPORTED;
     const int64_t row = bits ? (D / 2) * bits / 4 + 4 : D + (kv == (uint32_t)RAD_I8 ? 4 : 0);
@@ -1564,7 +1568,7 @@ static int ref_attn_paged_shape_impl(const RadParam* p, int n_p, int operand, Ra
     const uint32_t Q  = act_dt(p, n_p);
     const uint32_t kv = dt_parse(gs(p, n_p, "kv_dtype"));
     const uint32_t KV = kv == (uint32_t)RAD_DT_INVALID ? Q : kv;
-    if (KV == (uint32_t)RAD_I8 || KV == (uint32_t)RAD_I4R || KV == (uint32_t)RAD_I6R)
+    if (KV == (uint32_t)RAD_I8 || rad_kvr_is_rot_kv(KV))
         return RAD_E_UNSUPPORTED;
 
     Opd o;

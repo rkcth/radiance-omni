@@ -1645,6 +1645,18 @@ static void parse_reply_into_choice(const OaiRequest& r, const std::string& text
     for (auto& tc : c->msg.tool_calls) if (tc.id.empty()) tc.id = random_id("call_");
 }
 
+#ifdef RAD_OMNI_ONLY
+void Server::parse_reply_into_choice_helper(
+    const OaiRequest& r, const std::string& text, ChoiceOut* c,
+    bool think_close_gated,
+    const std::vector<size_t>& think_close_ends,
+    const std::vector<size_t>& think_close_forced_indices,
+    const std::vector<size_t>& think_close_forced_ungated) {
+    parse_reply_into_choice(r, text, c, think_close_gated, think_close_ends,
+                            think_close_forced_indices, think_close_forced_ungated);
+}
+#endif
+
 HttpResponse Server::blocking_completion(const HttpRequest& req, OaiRequest& r,
                                          std::vector<Generation>* pre_submitted) {
     r.t_received_ns = req.t_received_ns;
@@ -3872,11 +3884,15 @@ std::optional<HttpResponse> Server::refuse_text(const std::string& peer, ApiShap
 
 HttpResponse Server::handle_chat(const HttpRequest& req) {
     if (auto no = refuse_text(req.peer)) return *no;
+#ifdef RAD_OMNI_ONLY
+    return serve_chat_json(req, ApiShape::OpenAI, req.body, false, "chatcmpl-");
+#else
     OaiRequest r;
     ApiError err;
     if (parse_chat_request(req.body, odeps_, lim_, &r, &err) < 0)
         return error_response(err, req.peer);
     return serve(req, r);
+#endif
 }
 
 /* llama-server's /apply-template and its token count. Both parse exactly as /v1/chat/completions
@@ -3926,15 +3942,20 @@ HttpResponse Server::handle_messages(const HttpRequest& req) {
     std::string chat, label;
     bool cm = false;
     ApiError err;
+    if (anthropic_to_chat(req.body, lim_, &chat, &label, &err, &cm) < 0)
+        return error_response(err, req.peer, ApiShape::Anthropic);
+#ifdef RAD_OMNI_ONLY
+    return serve_chat_json(req, ApiShape::Anthropic, chat, false, "msg_", label, cm);
+#else
     OaiRequest r;
-    if (anthropic_to_chat(req.body, lim_, &chat, &label, &err, &cm) < 0 ||
-        parse_chat_request(chat, odeps_, lim_, &r, &err) < 0)
+    if (parse_chat_request(chat, odeps_, lim_, &r, &err) < 0)
         return error_response(err, req.peer, ApiShape::Anthropic);
     r.shape = ApiShape::Anthropic;
     r.context_management = cm;
     r.id = random_id("msg_");
     if (r.session_label.empty()) r.session_label = label;
     return serve(req, r);
+#endif
 }
 
 /* Optional `X-Control-Vector` HTTP header fallback for clients (Pi, Copilot, IDEs) that cannot
@@ -4258,16 +4279,23 @@ HttpResponse Server::handle_responses(const HttpRequest& req) {
     if (auto no = refuse_text(req.peer)) return *no;
     std::string chat, echo;
     ApiError err;
-    OaiRequest r;
     std::map<std::string, std::pair<std::string, std::string>> ns;
-    if (responses_to_chat(req.body, lim_, &chat, &echo, &err, &ns) < 0 ||
-        parse_chat_request(chat, odeps_, lim_, &r, &err) < 0)
+    bool has_non_fn = false;
+    if (responses_to_chat(req.body, lim_, &chat, &echo, &err, &ns, &has_non_fn) < 0)
+        return error_response(err, req.peer);
+#ifdef RAD_OMNI_ONLY
+    return serve_chat_json(req, ApiShape::Responses, chat, has_non_fn, "resp_",
+                           "", false, echo, ns);
+#else
+    OaiRequest r;
+    if (parse_chat_request(chat, odeps_, lim_, &r, &err) < 0)
         return error_response(err, req.peer);
     r.shape = ApiShape::Responses;
     r.tool_namespace = std::move(ns);
     r.id = random_id("resp_");
     r.echo_json = std::move(echo);
     return serve(req, r);
+#endif
 }
 
 HttpResponse Server::handle_completion(const HttpRequest& req) {

@@ -51,9 +51,22 @@ enum class KvTestStatus : uint8_t {
     VerifiedFp8         = 3,  /* "verified-fp8"          -- empirically RULER + dev verified for native E4M3 fp8 */
     VerifiedI6r         = 4,  /* "verified-i6r"          -- empirically KLD + RULER + dev verified for rotated i6r (fallback i8 -> bf16) */
     VerifiedI4rTight    = 5,  /* "verified-i4r-tight"    -- empirically verified tight-VRAM rotated i4r upgrade (fallback i6r -> i8 -> bf16) */
+    VerifiedI6_4r       = 6,  /* "verified-i6-4r"        -- empirically verified asymmetric 6-bit K / 4-bit V rotated i6-4r (fallback i6r -> i8 -> bf16) */
 };
 
+/* Per-backend empirical certification bitmask for rotated KV auto-promotion (v3.2.0).
+ * Never infer NVIDIA Blackwell (libbw) end-to-end quality from an AMD RDNA4 (libr4d) certificate:
+ * kBackendBw is set ONLY after live sm_120 rad-kld + disjoint synthetic NIAH certification passes. */
+constexpr uint32_t kBackendNone  = 0u;
+constexpr uint32_t kBackendR4d   = 1u << 0;  /* AMD RDNA4 (gfx12xx / libr4d) */
+constexpr uint32_t kBackendBw    = 1u << 1;  /* NVIDIA Blackwell (sm_120 / libbw) */
+constexpr uint32_t kBackendBwAda = 1u << 2;  /* NVIDIA Ada Lovelace (sm_89 / libbw) */
+/* Convenience bitmask of all defined backends (tests/diagnostics only; never bypass per-backend cert). */
+constexpr uint32_t kBackendAll   = kBackendR4d | kBackendBw | kBackendBwAda;
+
 const char* kv_test_status_name(KvTestStatus s);
+uint32_t    detect_policy_backend(const std::string& gpu_arch, const std::string& device_backend);
+std::string verified_backends_name(uint32_t mask);
 
 struct ModelSamplingDefaults {
     std::optional<float> temperature;
@@ -93,10 +106,19 @@ struct ModelDefaultProfile {
     ModelDraftPolicy           draft_policy = ModelDraftPolicy::None;
     std::string                draft_evidence;
 
-    /* Optional geometry specialization & VRAM-tiered rotated KV guards (OMNI-ONLY v3.1.0). */
-    std::vector<int64_t>       match_gqa;                      /* non-empty => match only when effective per-rank GQA is listed (e.g. {6, 12} for Flash-Next) */
-    bool                       allow_tight_vram_i4r = false;   /* true => promote VerifiedI6r -> i4r on <=18 GiB cards or 32 GB tp=1 cards with <6 GiB post-weight KV headroom */
+    /* Optional geometry specialization & VRAM-tiered rotated KV guards (OMNI-ONLY v3.1.0 / v3.2.0). */
+    std::vector<int64_t>       match_gqa;                      /* non-empty => match only when effective per-rank GQA is listed (e.g. {6, 12} for Flash-Next, {6} for Qwen3.8-27B) */
+    bool                       allow_tight_vram_i4r = false;   /* true => promote VerifiedI6r -> i4r on <=18 GiB or 32 GB tp=1 cards with <6 GiB post-weight KV headroom */
     bool                       kv_i6r_requires_h256_gqa6_12 = false; /* true => i6r/i4r gated on exact head_dim==256 && (gqa==6 || gqa==12), falling back to i8 -> bf16 */
+    std::vector<int64_t>       verified_head_dims;             /* non-empty => rotated KV verified only for listed head_dims (e.g. {256}) */
+    uint32_t                   verified_i6r_backends = kBackendNone; /* per-backend KLD+NIAH cert bitmask for auto i6r */
+    uint32_t                   verified_i4r_backends = kBackendNone; /* per-backend KLD+NIAH cert bitmask for tight-VRAM auto i4r */
+    uint32_t                   verified_i64r_backends = kBackendNone; /* per-backend KLD+NIAH cert bitmask for auto i6-4r (OMNI-ONLY) */
+
+    /* OMNI-ONLY v3.2.0: Default native `--omni-tools` policy when `--omni-tools auto` is active
+     * (bare `radiance <model>` always defaults to `off`). `"omni_5"` for Qwen4-35B-A3B, `"off"` elsewhere. */
+    std::string                omni_tools_default = "off";
+    int                        dflash2_causal_default_depth = 0;     /* >0 => default num-speculative-tokens on causal DFlash2 when probe.draft_depth > this (e.g. NemoChonk d=3) */
 };
 
 /* Static read-only registry of all known Wave-2 per-model profiles. */

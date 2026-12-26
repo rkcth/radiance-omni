@@ -13,6 +13,8 @@ import importlib.util
 import io
 import json
 import os
+import shlex
+import shutil
 import socketserver
 import struct
 import subprocess
@@ -23,7 +25,7 @@ import unittest
 import zlib
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -64,6 +66,9 @@ class MockProbe(cli.SystemProbe):
         euid: int = 1000,
         disk_free_bytes: int = 200 * 1024 ** 3,
         ghcr_tag_state: str = "available",
+        realpath_map: Optional[Dict[str, str]] = None,
+        is_tty: bool = False,
+        fetched_urls: Optional[Dict[str, bytes]] = None,
     ) -> None:
         self._files = files or {}
         self._dirs = dirs or {}
@@ -77,6 +82,10 @@ class MockProbe(cli.SystemProbe):
         self._euid = euid
         self._disk_free = disk_free_bytes
         self._ghcr_tag_state = ghcr_tag_state
+        self._realpath_map = realpath_map or {}
+        self._is_tty = is_tty
+        self._fetched_urls = fetched_urls or {}
+        self.recorded_cmds: List[List[str]] = []
 
     def read_text(self, path: str) -> Optional[str]:
         return self._files.get(path)
@@ -86,6 +95,17 @@ class MockProbe(cli.SystemProbe):
 
     def path_access(self, path: str, mode: int) -> bool:
         return path in self._rw
+
+    def realpath(self, path: str) -> str:
+        return self._realpath_map.get(path, path)
+
+    def stdin_isatty(self) -> bool:
+        return self._is_tty
+
+    def fetch_url(self, url: str, timeout: float = 3.0) -> bytes:
+        if url in self._fetched_urls:
+            return self._fetched_urls[url]
+        return super().fetch_url(url, timeout=timeout)
 
     def list_dir(self, path: str) -> List[str]:
         return list(self._dirs.get(path, []))
@@ -97,11 +117,14 @@ class MockProbe(cli.SystemProbe):
         return f"/usr/bin/{binary}" if binary in self._bins else None
 
     def run_cmd(self, argv: Sequence[str], timeout: float = 5.0) -> Any:
+        self.recorded_cmds.append(list(argv))
         key = tuple(argv)
         if key in self._cmds:
-            return self._cmds[key]
+            val = self._cmds[key]
+            return val(argv) if callable(val) else val
         if argv and argv[0] in self._cmds:
-            return self._cmds[argv[0]]
+            val = self._cmds[argv[0]]
+            return val(argv) if callable(val) else val
         return cli.CmdResult(1, "", f"unexpected cmd: {argv}")
 
     def current_euid(self) -> int:
@@ -295,10 +318,11 @@ class TestManifestAndSemver(unittest.TestCase):
         self.assertEqual(disk_manifest, cli.EMBEDDED_MANIFEST)
         cli.validate_manifest(disk_manifest)
 
-    def test_manifest_has_all_six_models_and_eight_verified_omni_files(self) -> None:
+    def test_manifest_has_all_six_models_and_nine_verified_omni_files(self) -> None:
         disk_manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
         self.assertEqual(disk_manifest["schema_version"], 1)
-        self.assertEqual(disk_manifest["latest_engine_semver"], "3.1.1")
+        self.assertEqual(disk_manifest["latest_engine_semver"], "3.2.0")
+        self.assertEqual(disk_manifest["latest_engine_tag"], "v3.2.0")
         self.assertEqual(disk_manifest["container_abi"], 1)
 
         ids = [m["id"] for m in disk_manifest["models"]]
@@ -307,13 +331,29 @@ class TestManifestAndSemver(unittest.TestCase):
             ["muse", "nemochonk", "qwen3.8-27b", "qwen4", "qwen3.8-flash-next", "gemma4"],
         )
         variants = cli.iter_manifest_variants(disk_manifest)
-        self.assertEqual(len(variants), 8)
-        for _model, _vkey, v in variants:
+        self.assertEqual(len(variants), 9)
+        patch_count = 0
+        for model, _vkey, v in variants:
             self.assertRegex(v["sha256"], r"^[0-9a-f]{64}$")
             self.assertRegex(v["directory_sha256"], r"^[0-9a-f]{64}$")
             self.assertGreater(v["size_bytes"], 1024 ** 3)
             self.assertEqual(v["container_abi"], 1)
             self.assertTrue(v["filename"].endswith(".omni"))
+            self.assertTrue(v["available_on_hf"])
+            if model["id"] == "gemma4":
+                self.assertEqual(v["profiles"], ["auto", "auto_uncensored"])
+            else:
+                self.assertEqual(v["profiles"], ["auto", "auto_uncensored", "prose_en", "prose_de"])
+            for p in v.get("patches") or []:
+                self.assertTrue(p["filename"].endswith(".omnipatch"))
+                self.assertRegex(p["sha256"], r"^[0-9a-f]{64}$")
+                self.assertRegex(p["from_dir_sha256"], r"^[0-9a-f]{64}$")
+                self.assertEqual(p["to_dir_sha256"], v["directory_sha256"])
+                self.assertEqual(p["to_artifact_version"], v["artifact_version"])
+                self.assertLess(p["from_artifact_version"], p["to_artifact_version"])
+                self.assertGreater(p["size_bytes"], 0)
+                patch_count += 1
+        self.assertEqual(patch_count, 5)
 
     def test_manifest_rejects_path_traversal_and_malformed_types(self) -> None:
         bad = json.loads(json.dumps(cli.EMBEDDED_MANIFEST))
@@ -637,11 +677,11 @@ class TestDoctorProbes(unittest.TestCase):
     def test_docker_pull_failure_prints_actionable_ghcr_hint(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             probe = self._mint_rtx5070ti_probe(with_ctk=True)
-            model_file = Path(td) / "qwen3.8-27b-exl3-3.50bpw-16gb-v1.omni"
-            model_file.write_bytes(b"ok")
-            sha = hashlib.sha256(b"ok").hexdigest()
             fake_manifest = json.loads(json.dumps(cli.EMBEDDED_MANIFEST))
             q27 = next(m for m in fake_manifest["models"] if m["id"] == "qwen3.8-27b")
+            model_file = Path(td) / q27["variants"]["16gb"]["filename"]
+            model_file.write_bytes(b"ok")
+            sha = hashlib.sha256(b"ok").hexdigest()
             q27["variants"]["16gb"]["size_bytes"] = 2
             q27["variants"]["16gb"]["sha256"] = sha
             with mock.patch.object(cli, "load_local_manifest", return_value=fake_manifest):
@@ -660,12 +700,170 @@ class TestDoctorProbes(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("< 570", out)
 
+        # Ada Lovelace (CC 8.9, e.g. RTX 4090) with driver >= 570 MUST PASS on NVIDIA backend!
         probe_ada = self._mint_rtx5070ti_probe(driver="570.124.04", cc="8.9")
         rc2, out2, _ = _run_cli(["doctor", "--json"], probe_ada)
         self.assertEqual(rc2, 0)
         ada_data = json.loads(out2)
-        self.assertEqual(ada_data["overall"], "WARN")
-        self.assertEqual(ada_data["backend"], "cpu")  # non-Blackwell falls back cleanly to CPU!
+        self.assertEqual(ada_data["overall"], "PASS")
+        self.assertEqual(ada_data["backend"], "nvidia")
+        self.assertTrue(ada_data["nvidia_gpus"][0]["is_ada"])
+        self.assertTrue(ada_data["nvidia_gpus"][0]["is_supported_cuda"])
+        self.assertIn("Ada sm_89 ready", json.dumps(ada_data["checks"]))
+
+        # Ada Lovelace with driver < 570 MUST fail with FIX!
+        probe_ada_old = self._mint_rtx5070ti_probe(driver="565.57.01", cc="8.9")
+        rc_old_ada, out_old_ada, _ = _run_cli(["doctor", "--brief"], probe_ada_old)
+        self.assertEqual(rc_old_ada, 1)
+        self.assertIn("< 570", out_old_ada)
+
+        # Ampere (CC 8.6, e.g. RTX 3090) falls back cleanly to CPU with WARN!
+        probe_ampere = self._mint_rtx5070ti_probe(driver="570.124.04", cc="8.6")
+        rc3, out3, _ = _run_cli(["doctor", "--json"], probe_ampere)
+        self.assertEqual(rc3, 0)
+        amp_data = json.loads(out3)
+        self.assertEqual(amp_data["overall"], "WARN")
+        self.assertEqual(amp_data["backend"], "cpu")
+
+    def test_nvidia_lspci_ada_vs_blackwell_and_heterogeneous_filter(self) -> None:
+        # Pre-driver lspci classification: Ada regex MUST precede numeric Blackwell series so
+        # "AD102GL [RTX 5000 Ada Generation]" is classified as Ada (not Blackwell "rtx 50"!).
+        lspci_out = "\n".join(
+            [
+                "01:00.0 VGA compatible controller [0300]: NVIDIA Corporation AD102 [GeForce RTX 4090] [10de:2684] (rev a1)",
+                "02:00.0 VGA compatible controller [0300]: NVIDIA Corporation AD102GL [RTX 5000 Ada Generation] [10de:26b2] (rev a1)",
+                "03:00.0 VGA compatible controller [0300]: NVIDIA Corporation AD104GL [L40G] [10de:27b8] (rev a1)",
+                "04:00.0 VGA compatible controller [0300]: NVIDIA Corporation Device [10de:2684] (rev a1)",
+                "05:00.0 VGA compatible controller [0300]: NVIDIA Corporation GB202GL [RTX PRO 6000 Blackwell] [10de:2bb1] (rev a1)",
+                "06:00.0 VGA compatible controller [0300]: NVIDIA Corporation Device [10de:2d04] (rev a1)",
+                "07:00.0 VGA compatible controller [0300]: NVIDIA Corporation Device [10de:2f04] (rev a1)",
+                "08:00.0 3D controller [0302]: NVIDIA Corporation GB100 [B200 Blackwell] [10de:2901] (rev a1)",
+                "09:00.0 3D controller [0302]: NVIDIA Corporation GB200 [Blackwell Superchip] [10de:2900] (rev a1)",
+                "0a:00.0 VGA compatible controller [0300]: NVIDIA Corporation GA102 [GeForce RTX 3090] [10de:2204] (rev a1)",
+            ]
+        )
+        probe_lspci = MockProbe(
+            cmd_outputs={
+                ("lspci", "-nn"): cli.CmdResult(0, lspci_out, ""),
+            },
+            binaries={"lspci"},
+        )
+        gpus, drv, saw_sup = cli.detect_nvidia_gpus(probe_lspci)
+        self.assertIsNone(drv)
+        self.assertTrue(saw_sup)
+        self.assertEqual(len(gpus), 10)
+        self.assertTrue(gpus[0]["is_ada"] and not gpus[0]["is_blackwell"] and gpus[0]["is_supported_cuda"])
+        self.assertTrue(gpus[1]["is_ada"] and not gpus[1]["is_blackwell"] and gpus[1]["is_supported_cuda"])
+        self.assertTrue(gpus[2]["is_ada"] and not gpus[2]["is_blackwell"] and gpus[2]["is_supported_cuda"])
+        self.assertTrue(gpus[3]["is_ada"] and not gpus[3]["is_blackwell"] and gpus[3]["is_supported_cuda"])
+        self.assertTrue(not gpus[4]["is_ada"] and gpus[4]["is_blackwell"] and gpus[4]["is_supported_cuda"])
+        # Raw 5060 Ti (2d04) & 5070 (2f04) PCI IDs detected as Blackwell sm_120
+        self.assertTrue(not gpus[5]["is_ada"] and gpus[5]["is_blackwell"] and gpus[5]["is_supported_cuda"])
+        self.assertTrue(not gpus[6]["is_ada"] and gpus[6]["is_blackwell"] and gpus[6]["is_supported_cuda"])
+        # Datacenter B200 & GB200 (sm_100) must NOT be misclassified as supported consumer sm_120!
+        self.assertTrue(not gpus[7]["is_ada"] and not gpus[7]["is_blackwell"] and not gpus[7]["is_supported_cuda"])
+        self.assertTrue(not gpus[8]["is_ada"] and not gpus[8]["is_blackwell"] and not gpus[8]["is_supported_cuda"])
+        self.assertTrue(not gpus[9]["is_ada"] and not gpus[9]["is_blackwell"] and not gpus[9]["is_supported_cuda"])
+
+        # Heterogeneous 3090 + 4090 in BOTH PCI orders: doctor reports only supported GPU count &
+        # VRAM, and dry-run injects CUDA_VISIBLE_DEVICES to the exact supported index + NVIDIA_DISABLE_REQUIRE=1!
+        for order_lines, expected_idx in (
+            (
+                "NVIDIA GeForce RTX 3090, 24576, 570.124.04, 8.6\n"
+                "NVIDIA GeForce RTX 4090, 24576, 570.124.04, 8.9\n",
+                "1",
+            ),
+            (
+                "NVIDIA GeForce RTX 4090, 24576, 570.124.04, 8.9\n"
+                "NVIDIA GeForce RTX 3090, 24576, 570.124.04, 8.6\n",
+                "0",
+            ),
+        ):
+            p_het = self._mint_rtx5070ti_probe(driver="570.124.04", cc="8.9")
+            p_het._cmds[
+                (
+                    "nvidia-smi",
+                    "--query-gpu=name,memory.total,driver_version,compute_cap",
+                    "--format=csv,noheader,nounits",
+                )
+            ] = cli.CmdResult(0, order_lines, "")
+            rc_d, out_d, _ = _run_cli(["doctor", "--json"], p_het)
+            self.assertEqual(rc_d, 0)
+            hd = json.loads(out_d)
+            self.assertEqual(hd["overall"], "PASS")
+            self.assertEqual(hd["backend"], "nvidia")
+            self.assertEqual(hd["gpu_count"], 1)
+            self.assertEqual(hd["supported_nvidia_indices"], [int(expected_idx)])
+
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+                rc_r, out_r, _ = _run_cli(["run", "qwen3.8-27b", "--dry-run"], p_het)
+                self.assertEqual(rc_r, 0)
+                self.assertIn(f"CUDA_VISIBLE_DEVICES={expected_idx}", out_r)
+                self.assertIn("CUDA_DEVICE_ORDER=PCI_BUS_ID", out_r)
+                self.assertIn("NVIDIA_DISABLE_REQUIRE=1", out_r)
+                self.assertIn("TP=1", out_r)
+
+            # Respect explicit user CUDA_VISIBLE_DEVICES (including empty "") without overwriting
+            with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "0,1"}, clear=False):
+                rc_u, out_u, _ = _run_cli(["run", "qwen3.8-27b", "--dry-run"], p_het)
+                self.assertEqual(rc_u, 0)
+                self.assertIn("CUDA_VISIBLE_DEVICES=0,1", out_u)
+            with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": ""}, clear=False):
+                rc_e, out_e, _ = _run_cli(["run", "qwen3.8-27b", "--dry-run"], p_het)
+                self.assertEqual(rc_e, 0)
+                self.assertIn("CUDA_VISIBLE_DEVICES=", out_e)
+                self.assertNotIn(f"CUDA_VISIBLE_DEVICES={expected_idx}", out_e)
+
+        # Experimental multi-GPU Ada (2x RTX 4090) MUST stay TP=1 unless explicit --tp 2 is given,
+        # and 2x RTX 5090 with CUDA_VISIBLE_DEVICES=0 MUST also stay TP=1 (not TP=2 on 1 visible GPU!).
+        p_2x4090 = self._mint_rtx5070ti_probe(driver="570.124.04", cc="8.9")
+        p_2x4090._cmds[
+            (
+                "nvidia-smi",
+                "--query-gpu=name,memory.total,driver_version,compute_cap",
+                "--format=csv,noheader,nounits",
+            )
+        ] = cli.CmdResult(
+            0,
+            "NVIDIA GeForce RTX 4090, 24576, 570.124.04, 8.9\n"
+            "NVIDIA GeForce RTX 4090, 24576, 570.124.04, 8.9\n",
+            "",
+        )
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+            rc_4090, out_4090, _ = _run_cli(["run", "nemochonk", "--dry-run"], p_2x4090)
+            self.assertEqual(rc_4090, 0)
+            self.assertIn("TP=1", out_4090)
+
+        p_2x5090 = self._mint_rtx5070ti_probe(driver="570.124.04", cc="12.0")
+        p_2x5090._cmds[
+            (
+                "nvidia-smi",
+                "--query-gpu=name,memory.total,driver_version,compute_cap",
+                "--format=csv,noheader,nounits",
+            )
+        ] = cli.CmdResult(
+            0,
+            "NVIDIA GeForce RTX 5090, 32607, 570.124.04, 12.0\n"
+            "NVIDIA GeForce RTX 5090, 32607, 570.124.04, 12.0\n",
+            "",
+        )
+        with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "0"}, clear=False):
+            rc_5090_1, out_5090_1, _ = _run_cli(["run", "nemochonk", "--dry-run"], p_2x5090)
+            self.assertEqual(rc_5090_1, 0)
+            self.assertIn("TP=1", out_5090_1)
+        # Duplicate indices ("0,0") and stop-at-negative ("0,-1,1") also expose only 1 GPU -> TP=1!
+        for cvd_one in ("0,0", "0,-1,1"):
+            with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": cvd_one}, clear=False):
+                rc_5090_d, out_5090_d, _ = _run_cli(["run", "nemochonk", "--dry-run"], p_2x5090)
+                self.assertEqual(rc_5090_d, 0)
+                self.assertIn("TP=1", out_5090_d)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+            rc_5090_2, out_5090_2, _ = _run_cli(["run", "nemochonk", "--dry-run"], p_2x5090)
+            self.assertEqual(rc_5090_2, 0)
+            self.assertIn("TP=2", out_5090_2)
 
     def test_ubuntu_dual_r9700_pass_and_both_cards_get_gfx1201(self) -> None:
         probe = self._ubuntu_2x_r9700_probe(kernel="6.12.10-generic", has_render=True, has_docker=True)
@@ -702,11 +900,13 @@ class TestListAndDryRun(unittest.TestCase):
         rc, out, _ = _run_cli(["run", "qwen3.8-27b", "--dry-run", "--models-dir", "relative/models"], probe16)
         self.assertEqual(rc, 0)
         self.assertIn("variant: 16gb", out)
-        self.assertIn("qwen3.8-27b-exl3-3.50bpw-16gb-v1.omni", out)
-        self.assertIn("ghcr.io/rkcth/radiance-omni:blackwell-v3.1.1", out)
+        self.assertIn("qwen3.8-27b-exl3-3.50bpw-16gb-v2.omni", out)
+        self.assertIn("ghcr.io/rkcth/radiance-omni:cuda-v3.2.0", out)
         self.assertNotIn(":blackwell-latest", out)
         self.assertIn("--host 127.0.0.1", out)
         self.assertIn("--gpus all", out)
+        self.assertIn("NVIDIA_DISABLE_REQUIRE=1", out)
+        self.assertIn("CUDA_DEVICE_ORDER=PCI_BUS_ID", out)
         self.assertIn("--ulimit core=0:0", out)
         self.assertIn("--ulimit memlock=-1", out)
         self.assertIn("-e HSA_ENABLE_COREDUMP=0", out)
@@ -721,6 +921,17 @@ class TestListAndDryRun(unittest.TestCase):
         rc24, out24, _ = _run_cli(["run", "qwen3.8-27b", "--dry-run"], probe24)
         self.assertEqual(rc24, 0)
         self.assertIn("variant: 16gb", out24)
+
+        # Muse auto variant selection: 16 GB / 24 GB -> 16gb SuperQuant; 32 GB -> 32gb m500
+        rc_m16, out_m16, _ = _run_cli(["run", "muse", "--dry-run"], probe16)
+        self.assertEqual(rc_m16, 0)
+        self.assertIn("variant: 16gb", out_m16)
+        self.assertIn("muse-glimmer-1.5-30b-superquant-16gb-v1.omni", out_m16)
+        probe32 = TestDoctorProbes()._ubuntu_2x_r9700_probe(vram_gib=32, gpu_count=1)
+        rc_m32, out_m32, _ = _run_cli(["run", "muse", "--dry-run"], probe32)
+        self.assertEqual(rc_m32, 0)
+        self.assertIn("variant: 32gb", out_m32)
+        self.assertIn("muse-glimmer-1.5-30b-ktq-m500-tp1-v2.omni", out_m32)
 
         # 2x 16 GB must pick 16gb for qwen3.8-27b (consistent with TP=1) and NOT auto-select TP=2 for 64 GB QFN
         probe_2x16 = TestDoctorProbes()._ubuntu_2x_r9700_probe(vram_gib=16, gpu_count=2)
@@ -750,19 +961,21 @@ class TestListAndDryRun(unittest.TestCase):
             self.assertIn("requires at least 128 GiB system RAM", err2)
             mock_dl2.assert_not_called()
 
-        # Custom --host IP propagates to proxy --upstream when --with-tools is set; bad quote rejected!
+        # Custom --host IP propagates directly to radiance --host with native --omni-tools omni_5; bad quote rejected!
         rc3, out3, _ = _run_cli(["run", "muse", "--with-tools", "--host", "192.168.1.50", "--dry-run"], probe_64ram)
         self.assertEqual(rc3, 0)
-        self.assertIn("--upstream http://192.168.1.50:8000", out3)
+        self.assertIn("--host 192.168.1.50", out3)
+        self.assertIn("--omni-tools omni_5", out3)
+        self.assertNotIn("radiance-omni-proxy", out3)
 
         rc_bad_host, _, err_bh = _run_cli(["run", "muse", "--with-tools", "--host", "127.0.0.1';id;'", "--dry-run"], probe_64ram)
         self.assertEqual(rc_bad_host, 2)
         self.assertIn("Invalid --host", err_bh)
 
-        # 2x 16 GB rig running muse (TP=1, 32 GB min) must be blocked BEFORE download!
+        # 2x 16 GB rig running muse --variant 32gb (TP=1, 32 GB min) must be blocked BEFORE download!
         probe_2x16 = TestDoctorProbes()._ubuntu_2x_r9700_probe(vram_gib=16, gpu_count=2)
         with mock.patch.object(cli, "ensure_model_downloaded") as mock_dl_muse:
-            rc_m, _, err_m = _run_cli(["run", "muse", "--no-update-check"], probe_2x16)
+            rc_m, _, err_m = _run_cli(["run", "muse", "--variant", "32gb", "--no-update-check"], probe_2x16)
             self.assertEqual(rc_m, 1)
             self.assertIn("TP=1 only provides 16.0 GiB", err_m)
             mock_dl_muse.assert_not_called()
@@ -770,7 +983,7 @@ class TestListAndDryRun(unittest.TestCase):
     def test_qwen4_cached_bf16ple_preserved_when_free_disk_below_70gib(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             mdir = Path(td)
-            (mdir / "qwen4-35b-a3b-superquant-rco43-bf16ple-df2-v3.omni").write_bytes(b"cached")
+            (mdir / "qwen4-35b-a3b-superquant-rco43-bf16ple-df2-v4.omni").write_bytes(b"cached")
             probe = TestDoctorProbes()._ubuntu_2x_r9700_probe()
             probe._disk_free = 35 * 1024 ** 3  # < 70 GiB remaining after download
             rc, out, _ = _run_cli(["run", "qwen4", "--dry-run", "--models-dir", str(mdir)], probe)
@@ -779,20 +992,39 @@ class TestListAndDryRun(unittest.TestCase):
 
     def test_dry_run_2x32gb_amd_with_tools_and_gemma4_staged_label(self) -> None:
         probe = TestDoctorProbes()._ubuntu_2x_r9700_probe()
-        rc, out, _ = _run_cli(["run", "nemochonk", "--with-tools", "--dry-run", "--port", "8010"], probe)
+        rc, out, err = _run_cli(["run", "nemochonk", "--with-tools", "--dry-run", "--port", "8010"], probe)
         self.assertEqual(rc, 0)
         self.assertIn("TP=2", out)
         self.assertIn("--tp 2", out)
-        self.assertIn("--entrypoint /bin/sh", out)
-        self.assertIn("radiance-omni-proxy", out)
-        self.assertIn("--mode omni_5", out)
-        self.assertIn("--port 8011", out)
+        self.assertNotIn("--entrypoint /bin/sh", out)
+        self.assertNotIn("radiance-omni-proxy", out)
+        self.assertIn("--omni-tools omni_5", out)
+        self.assertIn("--port 8010", out)
         self.assertNotIn("--hats-tools-neutral on", out)
         self.assertNotIn("--client-tools-exclusive", out)
+        self.assertEqual(err, "")
+
+        # Deprecated --tools-port is accepted as a no-op with a clear stderr migration notice!
+        rc_tp, out_tp, err_tp = _run_cli(
+            ["run", "nemochonk", "--with-tools", "--dry-run", "--port", "8010", "--tools-port", "8011"], probe
+        )
+        self.assertEqual(rc_tp, 0)
+        self.assertIn("--tools-port is deprecated", err_tp)
+        self.assertIn("--omni-tools omni_5", out_tp)
+        self.assertNotIn("8011", out_tp)
 
         rc_g, out_g, _ = _run_cli(["run", "gemma4", "--dry-run"], probe)
         self.assertEqual(rc_g, 0)
-        self.assertIn("STAGED / LOCAL FILE REQUIRED", out_g)
+        self.assertIn("gemma4-31b-it-w4a8-df-v3.omni", out_g)
+        self.assertNotIn("STAGED / LOCAL FILE REQUIRED", out_g)
+
+        # Synthetic unpublished variant still displays STAGED / LOCAL FILE REQUIRED
+        staged_manifest = json.loads(json.dumps(cli.EMBEDDED_MANIFEST))
+        staged_manifest["models"][5]["variants"]["w4a8"]["available_on_hf"] = False
+        with mock.patch.object(cli, "load_local_manifest", return_value=staged_manifest):
+            rc_gs, out_gs, _ = _run_cli(["run", "gemma4", "--dry-run"], probe)
+            self.assertEqual(rc_gs, 0)
+            self.assertIn("STAGED / LOCAL FILE REQUIRED", out_gs)
 
 
 class TestSecurityDownloadAndPreflight(unittest.TestCase):
@@ -893,7 +1125,7 @@ class TestSecurityDownloadAndPreflight(unittest.TestCase):
                 cli.ensure_model_downloaded(resolved, probe, mdir, refresh=True)
             self.assertEqual(target.read_bytes(), new_bytes)
 
-    def test_preflight_blocks_download_when_docker_missing_and_with_tools_probes_python3(self) -> None:
+    def test_preflight_blocks_download_when_docker_missing_and_with_tools_needs_no_python3(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             probe_nodocker = TestDoctorProbes()._ubuntu_2x_r9700_probe(has_docker=False)
             with mock.patch.object(cli, "ensure_model_downloaded") as mock_dl:
@@ -902,19 +1134,29 @@ class TestSecurityDownloadAndPreflight(unittest.TestCase):
                 self.assertIn("Environment prerequisites are not ready", err)
                 mock_dl.assert_not_called()
 
-            # When --with-tools runs against a pythonless slim image, probe fails BEFORE download!
+            # In v3.2.0, --with-tools runs natively inside `radiance` on FROM scratch slim images
+            # with ZERO python3 / radiance-omni-proxy probe!
             probe_slim = TestDoctorProbes()._ubuntu_2x_r9700_probe()
-            probe_slim._cmds[("docker", "image", "inspect", "ghcr.io/rkcth/radiance-omni:v3.1.1")] = cli.CmdResult(0, "[]")
-            with mock.patch.object(cli, "ensure_model_downloaded") as mock_dl2:
-                with mock.patch.object(subprocess, "call") as mock_call:
-                    rc2, _, err2 = _run_cli(
+            model_file = Path(td) / "muse.omni"
+            model_file.write_bytes(b"fake")
+            captured_cmds: List[List[str]] = []
+
+            def fake_call(cmd: List[str], **kwargs: Any) -> int:
+                captured_cmds.append(list(cmd))
+                return 0
+
+            with mock.patch.object(cli, "ensure_model_downloaded", return_value=model_file):
+                with mock.patch.object(subprocess, "call", side_effect=fake_call):
+                    rc2, out2, err2 = _run_cli(
                         ["run", "muse", "--with-tools", "--no-pull", "--no-update-check", "--models-dir", td],
                         probe_slim,
                     )
-                    self.assertEqual(rc2, 1)
-                    self.assertIn("does not bundle python3 + radiance-omni-proxy", err2)
-                    mock_dl2.assert_not_called()  # failed BEFORE downloading!
-                    mock_call.assert_not_called()
+                    self.assertEqual(rc2, 0, msg=err2)
+                    self.assertIn("Native C++ omni_5", out2)
+                    self.assertEqual(len(captured_cmds), 1)
+                    self.assertIn("--omni-tools", captured_cmds[0])
+                    self.assertIn("omni_5", captured_cmds[0])
+                    self.assertNotIn("radiance-omni-proxy", " ".join(captured_cmds[0]))
 
 
 class TestOmniBinaryAndUpdateChecker(unittest.TestCase):
@@ -993,6 +1235,7 @@ class TestOmniBinaryAndUpdateChecker(unittest.TestCase):
             make_synthetic_omni(mdir / "gemma4-31b-it-w4a8-df-v2.omni", artifact_version=1, artifact_semver="1.0.0")
 
             remote = json.loads(json.dumps(cli.EMBEDDED_MANIFEST))
+            remote["models"][5]["variants"]["w4a8"]["available_on_hf"] = False
             remote["models"][0]["variants"]["32gb"].update(
                 {
                     "filename": "muse-glimmer-1.5-30b-ktq-m500-tp1-v2.omni",
@@ -1039,11 +1282,18 @@ class TestOmniBinaryAndUpdateChecker(unittest.TestCase):
             )
             make_synthetic_omni(
                 mdir / "nemochonk-nano-95b-a7b-iq8r-v1.omni",
-                artifact_version=1,
-                artifact_semver="3.1.0",
+                artifact_version=2,
+                artifact_semver="3.1.1",
+            )
+            make_synthetic_omni(
+                mdir / "qwen3.8-next-flash-iqr-v4-v2.omni",
+                artifact_version=9,
+                artifact_semver="2.0.0",
             )
             man_311 = json.loads(json.dumps(cli.EMBEDDED_MANIFEST))
-            man_311["models"][1]["variants"]["iq8r"]["min_engine_semver"] = "3.1.1"
+            man_311["models"][0]["variants"]["32gb"]["min_engine_semver"] = "3.1.0"
+            man_311["models"][1]["variants"]["iq8r"]["min_engine_semver"] = "3.2.0"
+            man_311["models"][4]["variants"]["iqr-v4"]["min_engine_semver"] = "3.2.0"
             with _ManifestHTTPServer(man_311) as srv:
                 probe = TestDoctorProbes()._ubuntu_2x_r9700_probe()
                 rc, out, _ = _run_cli(
@@ -1062,6 +1312,22 @@ class TestOmniBinaryAndUpdateChecker(unittest.TestCase):
                 self.assertIn("muse", compat_ids)
                 self.assertNotIn("nemochonk", compat_ids)
                 self.assertIn("nemochonk", gated_ids)
+                self.assertIn("qwen3.8-flash-next", gated_ids)
+
+                # Once upgraded to engine 3.2.0, both v3.1.1 NemoChonk (v2) and v2.0.0 QFN (v9) are detected as compatible upgrades!
+                rc32, out32, _ = _run_cli(
+                    [
+                        "update", "--check", "--json",
+                        "--manifest-url", srv.url,
+                        "--engine-version", "3.2.0",
+                        "--models-dir", str(mdir),
+                    ],
+                    probe,
+                )
+                self.assertEqual(rc32, 0)
+                compat32 = [u["model_id"] for u in json.loads(out32)["compatible_updates"]]
+                self.assertIn("nemochonk", compat32)
+                self.assertIn("qwen3.8-flash-next", compat32)
 
     def test_update_never_suggests_downgrade_and_blocks_non_loopback_http(self) -> None:
         self.assertFalse(
@@ -1146,7 +1412,7 @@ class TestInstallScript(unittest.TestCase):
 
             ver = subprocess.run([str(installed), "--version"], env=env_on_path, capture_output=True, text=True, check=False)
             self.assertEqual(ver.returncode, 0, msg=ver.stderr)
-            self.assertIn("radiance-omni 3.1.1", ver.stdout)
+            self.assertIn("radiance-omni 3.2.0", ver.stdout)
 
             un = subprocess.run(
                 ["sh", str(INSTALL_SH), "--bin-dir", str(bin_dir), "--uninstall"],
@@ -1200,6 +1466,635 @@ class TestInstallScript(unittest.TestCase):
                 )
                 self.assertNotEqual(res.returncode, 0, msg=f"args={extra_args}")
                 self.assertIn(expected_err, res.stderr, msg=f"args={extra_args}")
+
+
+class TestNativeRuntimeAndDeltaPatch(unittest.TestCase):
+    """Tests for Pillar 1 (native zero-Docker runtime + install.sh) and Pillar 2 (patches[] + update --apply)."""
+
+    def test_manifest_patches_and_native_bundles_validation(self) -> None:
+        m = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+        # Additive-safe patches[] present on every variant
+        for model in m["models"]:
+            for vkey, vdata in model["variants"].items():
+                self.assertIn("patches", vdata, msg=f"{model['id']}/{vkey} missing patches[]")
+                self.assertIsInstance(vdata["patches"], list)
+
+        # Valid patch entry + native_bundles accepted
+        m_copy = json.loads(json.dumps(m))
+        m_copy["native_bundles"] = {
+            "cuda12": {
+                "url": "https://github.com/rkcth/radiance-omni/releases/download/v3.2.0/radiance-omni-v3.2.0-linux-x86_64-cuda12.tar.zst",
+                "sha256": "a" * 64,
+            }
+        }
+        m_copy["models"][0]["variants"]["32gb"]["patches"] = [
+            {
+                "filename": "muse-v1-to-v2.omnipatch",
+                "url": "https://huggingface.co/rkcth/Muse-Glimmer-1.5-30B-Radiance-Omni/resolve/main/muse-v1-to-v2.omnipatch",
+                "size_bytes": 420000,
+                "sha256": "b" * 64,
+                "from_artifact_version": 1,
+                "to_artifact_version": 2,
+                "from_dir_sha256": "c" * 64,
+                "to_dir_sha256": "d" * 64,
+                "min_engine_semver": "3.2.0",
+                "container_abi": 1,
+            }
+        ]
+        cli.validate_manifest(m_copy)
+
+        # Reject path traversal in patch filename, non-HTTPS URL, and >64 MiB patch size
+        bad_name = json.loads(json.dumps(m_copy))
+        bad_name["models"][0]["variants"]["32gb"]["patches"][0]["filename"] = "../evil.omnipatch"
+        with self.assertRaises(ValueError):
+            cli.validate_manifest(bad_name)
+
+        bad_url = json.loads(json.dumps(m_copy))
+        bad_url["models"][0]["variants"]["32gb"]["patches"][0]["url"] = "http://example.com/a.omnipatch"
+        with self.assertRaises(ValueError):
+            cli.validate_manifest(bad_url)
+
+        bad_size = json.loads(json.dumps(m_copy))
+        bad_size["models"][0]["variants"]["32gb"]["patches"][0]["size_bytes"] = 65 * 1024 * 1024
+        with self.assertRaises(ValueError):
+            cli.validate_manifest(bad_size)
+
+    def test_native_discovery_realpath_and_doctor_downgrades_docker_to_info(self) -> None:
+        probe = MockProbe(
+            files={
+                "/etc/os-release": 'ID=ubuntu\nPRETTY_NAME="Ubuntu 22.04.5 LTS"\nVERSION_CODENAME=jammy\n',
+                "/proc/meminfo": "MemTotal:       67108864 kB\n",
+            },
+            existing_paths={
+                "/opt/radiance-omni/bin/radiance",
+                "/opt/radiance-omni/bin/omni-cvec",
+                "/opt/radiance-omni/share/radiance/kernels/libbw.so",
+            },
+            binaries={"nvidia-smi"},  # NO docker and NO nvidia-ctk!
+            cmd_outputs={
+                "nvidia-smi": cli.CmdResult(0, "NVIDIA GeForce RTX 5090, 32768, 570.124, 12.0\n"),
+            },
+        )
+        eng = cli._discover_native_engine(probe)
+        self.assertIsNotNone(eng)
+        assert eng is not None
+        self.assertEqual(eng["backend"], "nvidia")
+        self.assertEqual(str(eng["radiance"]), "/opt/radiance-omni/bin/radiance")
+
+        with tempfile.TemporaryDirectory() as td:
+            rep = cli.run_doctor_probe(probe, Path(td), check_registry=False)
+            checks = {c["name"]: c for c in rep["checks"]}
+            self.assertEqual(checks["native_runtime"]["status"], "PASS")
+            self.assertEqual(checks["docker"]["status"], "INFO")
+            self.assertEqual(checks["nvidia_container_toolkit"]["status"], "INFO")
+            self.assertEqual(rep["overall"], "PASS")
+
+            # Dry-run auto-prefers native runtime without requiring Docker!
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli.main(["run", "muse", "--dry-run", "--with-tools", "--models-dir", td], probe=probe)
+            self.assertEqual(rc, 0)
+            out = buf.getvalue()
+            self.assertIn("native (zero-Docker)", out)
+            self.assertIn("/opt/radiance-omni/bin/radiance", out)
+            self.assertIn("--omni-tools omni_5", out)
+
+            # Explicit --runtime docker overrides native auto-preference
+            buf_d = io.StringIO()
+            with redirect_stdout(buf_d):
+                rc_d = cli.main(["run", "muse", "--dry-run", "--runtime", "docker", "--models-dir", td], probe=probe)
+            self.assertEqual(rc_d, 0)
+            self.assertIn("docker run", buf_d.getvalue())
+
+            # Backend mismatch: --backend cpu does NOT auto-select an nvidia native bundle
+            buf_cpu = io.StringIO()
+            with redirect_stdout(buf_cpu):
+                rc_cpu = cli.main(["run", "muse", "--dry-run", "--backend", "cpu", "--models-dir", td], probe=probe)
+            self.assertEqual(rc_cpu, 0)
+            self.assertIn("docker run", buf_cpu.getvalue())
+
+            # --detach in native mode fails cleanly with exit 2
+            err_det = io.StringIO()
+            with redirect_stderr(err_det):
+                rc_det = cli.main(["run", "muse", "--dry-run", "--detach", "--models-dir", td], probe=probe)
+            self.assertEqual(rc_det, 2)
+            self.assertIn("--detach is only supported", err_det.getvalue())
+
+    def test_amd_uaccess_first_vs_sg_render_shlex_join(self) -> None:
+        rad_bin = Path("/opt/radiance-omni/bin/radiance")
+        model = Path("/tmp/model with spaces'quote.omni")
+
+        # 1. uaccess already grants /dev/kfd rw -> direct exec, ZERO sg wrapper!
+        p_uaccess = MockProbe(rw_paths={"/dev/kfd"}, configured_groups=["users"], is_tty=False)
+        cmd = cli.build_native_run_command(rad_bin, model, "amd", 8000, 1, True, "127.0.0.1", p_uaccess)
+        self.assertEqual(cmd[0], str(rad_bin))
+        self.assertIn("--omni-tools", cmd)
+
+        # 2. /dev/kfd EACCES + render in configured_groups + TTY -> sg render -c shlex.join(cmd)
+        p_sg = MockProbe(rw_paths=set(), configured_groups=["render", "video"], is_tty=True)
+        cmd_sg = cli.build_native_run_command(rad_bin, model, "amd", 8000, 1, False, "127.0.0.1", p_sg)
+        self.assertEqual(cmd_sg[:3], ["sg", "render", "-c"])
+        # Confirm shell-safe quoting preserved the spaces and single quote without injection
+        parsed = shlex.split(cmd_sg[3])
+        self.assertEqual(parsed[0], str(rad_bin))
+        self.assertEqual(parsed[1], str(model.resolve()))
+
+        # 3. /dev/kfd EACCES + non-TTY -> fail cleanly without hanging!
+        p_notty = MockProbe(rw_paths=set(), configured_groups=["render"], is_tty=False)
+        with self.assertRaises(RuntimeError):
+            cli.build_native_run_command(rad_bin, model, "amd", 8000, 1, False, "127.0.0.1", p_notty)
+
+    def test_update_apply_cross_filename_v1_to_v2_native_and_docker(self) -> None:
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as cache_td:
+            mdir = Path(td)
+            v1_path = mdir / "muse-glimmer-1.5-30b-ktq-m500-tp1-v1.omni"
+            v2_path = mdir / "muse-glimmer-1.5-30b-ktq-m500-tp1-v2.omni"
+            v1_dir_sha = make_synthetic_omni(v1_path, artifact_version=2, artifact_semver="3.1.1")
+
+            # Prepare valid v2 target bytes that our mock omni-cvec will emit at the `-o` path
+            v2_stage = Path(cache_td) / "stage_v2.omni"
+            v2_dir_sha = make_synthetic_omni(v2_stage, artifact_version=3, artifact_semver="3.2.0")
+            v2_bytes = v2_stage.read_bytes()
+            v2_whole_sha = hashlib.sha256(v2_bytes).hexdigest()
+
+            patch_bytes = b"OMNIPTC1_CROSS_FILENAME_V1_TO_V2"
+            patch_sha = hashlib.sha256(patch_bytes).hexdigest()
+            patch_url = "https://huggingface.co/rkcth/Muse-Glimmer-1.5-30B-Radiance-Omni/resolve/main/patches/muse-v1_to_v2.omnipatch"
+            manifest_url = "https://raw.githubusercontent.com/rkcth/radiance-omni/main/docs/omni_manifest.json"
+
+            remote_manifest = json.loads(json.dumps(cli.EMBEDDED_MANIFEST))
+            v32 = remote_manifest["models"][0]["variants"]["32gb"]
+            v32["filename"] = v2_path.name
+            v32["artifact_version"] = 3
+            v32["artifact_semver"] = "3.2.0"
+            v32["min_engine_semver"] = "3.2.0"
+            v32["size_bytes"] = len(v2_bytes)
+            v32["sha256"] = v2_whole_sha
+            v32["directory_sha256"] = v2_dir_sha
+            v32["patches"] = [
+                {
+                    "filename": "muse-v1_to_v2.omnipatch",
+                    "url": patch_url,
+                    "size_bytes": len(patch_bytes),
+                    "sha256": patch_sha,
+                    "from_artifact_version": 2,
+                    "to_artifact_version": 3,
+                    "from_dir_sha256": v1_dir_sha,
+                    "to_dir_sha256": v2_dir_sha,
+                    "min_engine_semver": "3.2.0",
+                    "container_abi": 1,
+                }
+            ]
+
+            cvec_json = json.dumps({
+                "ok": True,
+                "final_whole_file_sha256": v2_whole_sha,
+                "final_directory_sha256": v2_dir_sha,
+            })
+
+            class WritingMockProbe(MockProbe):
+                def run_cmd(self, argv, timeout=5.0, *, env=None, preexec_fn=None):
+                    self.recorded_cmds.append(list(argv))
+                    if "-o" in argv:
+                        out_arg = argv[argv.index("-o") + 1]
+                        out_file = mdir / Path(out_arg).name
+                        out_file.write_bytes(v2_bytes)
+                    return cli.CmdResult(0, cvec_json, "")
+
+            probe_native = WritingMockProbe(
+                existing_paths={
+                    "/opt/radiance-omni/bin/radiance",
+                    "/opt/radiance-omni/bin/omni-cvec",
+                    "/opt/radiance-omni/share/radiance/kernels/libbw.so",
+                },
+                fetched_urls={
+                    manifest_url: json.dumps(remote_manifest).encode("utf-8"),
+                    patch_url: patch_bytes,
+                },
+            )
+            with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": cache_td}):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = cli.main(
+                        ["update", "--apply", "--json", "muse", "--manifest-url", manifest_url, "--models-dir", str(mdir)],
+                        probe=probe_native,
+                    )
+                self.assertEqual(rc, 0)
+                jout = json.loads(buf.getvalue())
+                self.assertEqual(len(jout["applied"]), 1)
+                self.assertEqual(jout["applied"][0]["target"], str(v2_path.resolve()))
+                self.assertTrue(v2_path.is_file())
+                self.assertEqual(cli._read_verified_sidecar_sha256(v2_path), v2_whole_sha)
+                # Confirm `-o <v2_path>` was passed to omni-cvec
+                native_cmd = probe_native.recorded_cmds[0]
+                self.assertIn("-o", native_cmd)
+                self.assertEqual(native_cmd[native_cmd.index("-o") + 1], str(v2_path.resolve()))
+
+                # Subsequent update --check --quiet must be silent even with v1 still on disk
+                buf_q = io.StringIO()
+                with redirect_stdout(buf_q):
+                    rc_q = cli.main(
+                        ["update", "--check", "--quiet", "--manifest-url", manifest_url, "--models-dir", str(mdir)],
+                        probe=probe_native,
+                    )
+                self.assertEqual(rc_q, 0)
+                self.assertEqual(buf_q.getvalue(), "")
+
+                # And `run muse --dry-run` on 32 GB GPU resolves the upgraded v2 file directly
+                probe32 = TestDoctorProbes()._ubuntu_2x_r9700_probe(vram_gib=32, gpu_count=1)
+                rc_r, out_r, _ = _run_cli(["run", "muse", "--dry-run", "--models-dir", str(mdir)], probe32)
+                self.assertEqual(rc_r, 0)
+                self.assertIn(v2_path.name, out_r)
+
+                # Also verify Docker fallback passes `-o /models/<v2_name>` when renaming
+                v2_path.unlink()
+                cli._sidecar_path(v2_path).unlink(missing_ok=True)
+                probe_docker = WritingMockProbe(
+                    binaries={"docker"},
+                    fetched_urls={
+                        manifest_url: json.dumps(remote_manifest).encode("utf-8"),
+                        patch_url: patch_bytes,
+                    },
+                )
+                buf_d = io.StringIO()
+                with redirect_stdout(buf_d):
+                    rc_d = cli.main(
+                        ["update", "--apply", "muse", "--runtime", "docker", "--manifest-url", manifest_url, "--models-dir", str(mdir)],
+                        probe=probe_docker,
+                    )
+                self.assertEqual(rc_d, 0)
+                self.assertTrue(v2_path.is_file())
+                dcmd = probe_docker.recorded_cmds[0]
+                self.assertIn("-o", dcmd)
+                self.assertEqual(dcmd[dcmd.index("-o") + 1], f"/models/{v2_path.name}")
+
+    def test_update_apply_native_and_docker_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as cache_td:
+            with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": cache_td}):
+                return self._run_update_apply_native_and_docker_fallback(Path(td))
+
+    def _run_update_apply_native_and_docker_fallback(self, mdir: Path) -> None:
+        if True:
+            # Build a minimal valid synthetic local .omni v1 container
+            local_omni = mdir / "muse-glimmer-1.5-30b-ktq-m500-tp1-v1.omni"
+            man_bytes = json.dumps({
+                "format": "omni",
+                "artifact_version": 1,
+                "artifact_semver": "3.1.0",
+                "model_name": "Muse",
+            }).encode("utf-8")
+            man_off = 4096
+            man_pad = 4096
+            man_sha = hashlib.sha256(man_bytes).digest()
+            sec_entry = struct.pack(
+                "<II48sIIQQQQ32s",
+                cli.OMNI_SEC_MANIFEST,
+                1,
+                b"manifest".ljust(48, b"\x00"),
+                1,
+                0,
+                man_off,
+                len(man_bytes),
+                man_pad,
+                1,
+                man_sha,
+            )
+            dir_off = man_off + man_pad
+            ftr_prefix = struct.pack("<8sHHIQII", cli.OMNI_FOOTER_MAGIC, 1, 0, 1, dir_off, 128, 1)
+            dir_sha = hashlib.sha256(ftr_prefix + sec_entry).digest()
+            footer = ftr_prefix + dir_sha
+            footer_off = dir_off + 128
+            hdr_prefix = struct.pack("<8sHHIIIQQQQ", cli.OMNI_MAGIC, 1, 0, 1, 0, 4096, 1766500000, 0, 0, footer_off)
+            hdr_crc = zlib.crc32(hdr_prefix) & 0xFFFFFFFF
+            hdr = hdr_prefix + struct.pack("<II", hdr_crc, 0)
+            blob = bytearray(footer_off + 64)
+            blob[0:64] = hdr
+            blob[man_off : man_off + len(man_bytes)] = man_bytes
+            blob[dir_off : dir_off + 128] = sec_entry
+            blob[footer_off : footer_off + 64] = footer
+            local_omni.write_bytes(bytes(blob))
+
+            patch_bytes = b"OMNIPTC1_SYNTHETIC_PATCH_PAYLOAD"
+            patch_sha = hashlib.sha256(patch_bytes).hexdigest()
+            patch_url = "https://huggingface.co/rkcth/Muse/resolve/main/muse-v1-to-v2.omnipatch"
+            manifest_url = "https://raw.githubusercontent.com/rkcth/radiance-omni/main/docs/omni_manifest.json"
+            new_whole_sha = "e" * 64
+
+            remote_manifest = json.loads(json.dumps(cli.EMBEDDED_MANIFEST))
+            remote_manifest["latest_engine_semver"] = "3.2.0"
+            v32 = remote_manifest["models"][0]["variants"]["32gb"]
+            v32["filename"] = local_omni.name
+            v32["artifact_version"] = 2
+            v32["artifact_semver"] = "3.2.0"
+            v32["min_engine_semver"] = "3.1.0"
+            v32["sha256"] = new_whole_sha
+            v32["directory_sha256"] = "f" * 64
+            v32["patches"] = [
+                {
+                    "filename": "muse-v1-to-v2.omnipatch",
+                    "url": patch_url,
+                    "size_bytes": len(patch_bytes),
+                    "sha256": patch_sha,
+                    "from_artifact_version": 1,
+                    "to_artifact_version": 2,
+                    "from_dir_sha256": dir_sha.hex(),
+                    "to_dir_sha256": "f" * 64,
+                    "min_engine_semver": "3.1.0",
+                    "container_abi": 1,
+                }
+            ]
+
+            # 1. Native omni-cvec patch --json path + sidecar write + --json output
+            cvec_json = json.dumps({
+                "ok": True,
+                "final_whole_file_sha256": new_whole_sha,
+                "final_directory_sha256": "f" * 64,
+            })
+            probe_native = MockProbe(
+                existing_paths={
+                    "/opt/radiance-omni/bin/radiance",
+                    "/opt/radiance-omni/bin/omni-cvec",
+                    "/opt/radiance-omni/share/radiance/kernels/libbw.so",
+                },
+                fetched_urls={
+                    manifest_url: json.dumps(remote_manifest).encode("utf-8"),
+                    patch_url: patch_bytes,
+                },
+                cmd_outputs={
+                    "/opt/radiance-omni/bin/omni-cvec": cli.CmdResult(0, cvec_json, ""),
+                },
+            )
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli.main(
+                    ["update", "--apply", "--json", "muse", "--manifest-url", manifest_url, "--models-dir", str(mdir)],
+                    probe=probe_native,
+                )
+            self.assertEqual(rc, 0)
+            jout = json.loads(buf.getvalue())
+            self.assertEqual(len(jout["applied"]), 1)
+            self.assertEqual(jout["applied"][0]["final_whole_file_sha256"], new_whole_sha)
+            # Sidecar written directly from omni-cvec patch JSON without re-hashing
+            self.assertEqual(cli._read_verified_sidecar_sha256(local_omni), new_whole_sha)
+            # Clear sidecar so step 2 sees v1 as pending again
+            cli._sidecar_path(local_omni).unlink()
+
+            # 2. Docker fallback includes mandatory --network none --user uid:gid --ulimit core=0:0 -e HSA_ENABLE_COREDUMP=0
+            probe_docker = MockProbe(
+                binaries={"docker"},
+                fetched_urls={
+                    manifest_url: json.dumps(remote_manifest).encode("utf-8"),
+                    patch_url: patch_bytes,
+                },
+                cmd_outputs={
+                    "docker": cli.CmdResult(0, cvec_json, ""),
+                },
+            )
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                rc2 = cli.main(
+                    ["update", "--apply", "muse", "--runtime", "docker",
+                     "--manifest-url", manifest_url, "--models-dir", str(mdir)],
+                    probe=probe_docker,
+                )
+            self.assertEqual(rc2, 0)
+            docker_calls = [c for c in probe_docker.recorded_cmds if c and c[0] == "docker"]
+            self.assertEqual(len(docker_calls), 1)
+            dcmd = docker_calls[0]
+            self.assertIn("--network", dcmd)
+            self.assertIn("none", dcmd)
+            self.assertIn("--user", dcmd)
+            self.assertIn("--ulimit", dcmd)
+            self.assertIn("core=0:0", dcmd)
+            self.assertIn("HSA_ENABLE_COREDUMP=0", dcmd)
+            self.assertIn("omni-cvec", dcmd)
+
+            # 3. Mismatched patched whole-file SHA-256 fails closed!
+            cli._sidecar_path(local_omni).unlink()
+            bad_cvec_json = json.dumps({
+                "ok": True,
+                "final_whole_file_sha256": "1" * 64,
+                "final_directory_sha256": "f" * 64,
+            })
+            probe_bad = MockProbe(
+                existing_paths={
+                    "/opt/radiance-omni/bin/radiance",
+                    "/opt/radiance-omni/bin/omni-cvec",
+                    "/opt/radiance-omni/share/radiance/kernels/libbw.so",
+                },
+                fetched_urls={
+                    manifest_url: json.dumps(remote_manifest).encode("utf-8"),
+                    patch_url: patch_bytes,
+                },
+                cmd_outputs={
+                    "/opt/radiance-omni/bin/omni-cvec": cli.CmdResult(0, bad_cvec_json, ""),
+                },
+            )
+            err_bad = io.StringIO()
+            with redirect_stderr(err_bad):
+                rc_bad = cli.main(
+                    ["update", "--apply", "muse", "--manifest-url", manifest_url, "--models-dir", str(mdir)],
+                    probe=probe_bad,
+                )
+            self.assertEqual(rc_bad, 1)
+            self.assertIn("whole-file SHA-256 mismatch", err_bad.getvalue())
+
+            # 4. Non-JSON / empty stdout from omni-cvec fails CLOSED (never reported as applied)!
+            probe_empty = MockProbe(
+                existing_paths={
+                    "/opt/radiance-omni/bin/radiance",
+                    "/opt/radiance-omni/bin/omni-cvec",
+                    "/opt/radiance-omni/share/radiance/kernels/libbw.so",
+                },
+                fetched_urls={
+                    manifest_url: json.dumps(remote_manifest).encode("utf-8"),
+                    patch_url: patch_bytes,
+                },
+                cmd_outputs={
+                    "/opt/radiance-omni/bin/omni-cvec": cli.CmdResult(0, "", ""),
+                },
+            )
+            err_empty = io.StringIO()
+            with redirect_stderr(err_empty):
+                rc_empty = cli.main(
+                    ["update", "--apply", "muse", "--manifest-url", manifest_url, "--models-dir", str(mdir)],
+                    probe=probe_empty,
+                )
+            self.assertEqual(rc_empty, 1)
+            self.assertIn("invalid JSON", err_empty.getvalue())
+
+    def test_install_sh_native_tarball_atomic_swap_ownership_and_rollback(self) -> None:
+        if not shutil.which("zstd"):
+            self.skipTest("zstd not installed on host")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = root / "bin"
+            data_dir = root / "share" / "radiance-omni"
+
+            def make_fake_tarball(ver: str) -> Tuple[Path, str]:
+                stage = root / f"stage_{ver}"
+                top = stage / f"radiance-omni-v{ver}-cuda12"
+                (top / "bin").mkdir(parents=True, exist_ok=True)
+                for b in ("radiance", "rad-info", "cos_exec_cli", "omni-cvec"):
+                    p = top / "bin" / b
+                    p.write_text(f"#!/bin/sh\necho {b}-{ver}\n", encoding="utf-8")
+                    p.chmod(0o755)
+                (top / "bin" / "radiance-omni").write_text("#!/usr/bin/env python3\nprint('ok')\n", encoding="utf-8")
+                (top / "bin" / "radiance-omni").chmod(0o755)
+                out_tar = root / f"radiance-omni-v{ver}-linux-x86_64-cuda12.tar.zst"
+                subprocess.run(
+                    ["tar", "-C", str(stage), "-I", "zstd -1", "-cf", str(out_tar), top.name],
+                    check=True,
+                )
+                sha = hashlib.sha256(out_tar.read_bytes()).hexdigest()
+                return out_tar, sha
+
+            tar1, sha1 = make_fake_tarball("3.2.0")
+            tar2, sha2 = make_fake_tarball("3.2.1")
+
+            # Ownership protection: pre-existing user regular binary in bin_dir must NOT be clobbered,
+            # and preflight rejection must leave data_dir/current untouched!
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            user_bin = bin_dir / "radiance"
+            user_bin.write_text("#!/bin/sh\necho user-owned\n", encoding="utf-8")
+            user_bin.chmod(0o755)
+
+            res_block = subprocess.run(
+                [
+                    "sh", str(INSTALL_SH), "--tarball", str(tar1), "--sha256", sha1,
+                    "--bin-dir", str(bin_dir), "--data-dir", str(data_dir), "--no-doctor",
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(res_block.returncode, 0)
+            self.assertIn("refusing to overwrite", res_block.stderr)
+            self.assertFalse((data_dir / "current").exists())
+
+            # Remote custom HTTPS tarball without --sha256 is rejected fail-closed!
+            res_unver = subprocess.run(
+                [
+                    "sh", str(INSTALL_SH), "--tarball", "https://example.com/custom.tar.zst",
+                    "--bin-dir", str(bin_dir), "--data-dir", str(data_dir), "--no-doctor",
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(res_unver.returncode, 0)
+            self.assertIn("unverified remote tarball", res_unver.stderr)
+
+            # Remove user radiance file, place a prior managed CLI radiance-omni -> native upgrade succeeds seamlessly!
+            user_bin.unlink()
+            (bin_dir / "radiance-omni").write_text("#!/usr/bin/env python3\n# OMNI-ONLY — DO NOT UPSTREAM\n", encoding="utf-8")
+            (bin_dir / "radiance-omni").chmod(0o755)
+            res1 = subprocess.run(
+                [
+                    "sh", str(INSTALL_SH), "--tarball", str(tar1), "--sha256", sha1,
+                    "--bin-dir", str(bin_dir), "--data-dir", str(data_dir), "--no-doctor",
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res1.returncode, 0, msg=res1.stderr)
+            self.assertEqual(os.readlink(data_dir / "current"), "v3.2.0-cuda12")
+            self.assertTrue((bin_dir / "radiance").is_symlink())
+            self.assertTrue((bin_dir / "radiance-omni").is_symlink())
+            self.assertTrue((bin_dir / "omni-cvec").is_symlink())
+            self.assertTrue((data_dir / ".radiance-omni-managed").is_file())
+
+            # Upgrade to v3.2.1 -> records previous symlink & swaps current atomically
+            # Pre-existing manual backup dir inside DATA_DIR containing bin/radiance MUST NEVER be deleted!
+            manual_backup = data_dir / "manual-backup"
+            (manual_backup / "bin").mkdir(parents=True, exist_ok=True)
+            (manual_backup / "bin" / "radiance").write_text("#!/bin/sh\necho backup\n", encoding="utf-8")
+            (manual_backup / "bin" / "radiance").chmod(0o755)
+            res2 = subprocess.run(
+                [
+                    "sh", str(INSTALL_SH), "--tarball", str(tar2), "--sha256", sha2,
+                    "--bin-dir", str(bin_dir), "--data-dir", str(data_dir), "--no-doctor",
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res2.returncode, 0, msg=res2.stderr)
+            self.assertEqual(os.readlink(data_dir / "current"), "v3.2.1-cuda12")
+            self.assertEqual(os.readlink(data_dir / "previous"), "v3.2.0-cuda12")
+            self.assertTrue((manual_backup / "bin" / "radiance").is_file())
+
+            # --rollback atomically switches current back to v3.2.0-cuda12
+            res_rb = subprocess.run(
+                ["sh", str(INSTALL_SH), "--rollback", "--bin-dir", str(bin_dir), "--data-dir", str(data_dir)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res_rb.returncode, 0, msg=res_rb.stderr)
+            self.assertEqual(os.readlink(data_dir / "current"), "v3.2.0-cuda12")
+
+            # --uninstall removes ONLY installer-owned generations, preserving manual-backup!
+            res_un_managed = subprocess.run(
+                ["sh", str(INSTALL_SH), "--uninstall", "--bin-dir", str(bin_dir), "--data-dir", str(data_dir)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res_un_managed.returncode, 0, msg=res_un_managed.stderr)
+            self.assertFalse((data_dir / "v3.2.0-cuda12").exists())
+            self.assertFalse((data_dir / "v3.2.1-cuda12").exists())
+            self.assertTrue((manual_backup / "bin" / "radiance").is_file())
+
+            # --uninstall NEVER deletes an unmarked arbitrary user --data-dir!
+            unmarked = root / "precious_user_dir"
+            unmarked.mkdir()
+            (unmarked / "keep.txt").write_text("do not delete\n", encoding="utf-8")
+            res_safe = subprocess.run(
+                ["sh", str(INSTALL_SH), "--uninstall", "--bin-dir", str(bin_dir), "--data-dir", str(unmarked)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res_safe.returncode, 0, msg=res_safe.stderr)
+            self.assertTrue((unmarked / "keep.txt").is_file())
+
+    def test_native_heterogeneous_nvidia_env_and_tools_port_noop(self) -> None:
+        # Mixed RTX 3090 (sm_86, unsupported) + RTX 4090 (sm_89, supported) with native bundle
+        probe = MockProbe(
+            files={
+                "/etc/os-release": 'ID=ubuntu\nPRETTY_NAME="Ubuntu 22.04.5 LTS"\nVERSION_CODENAME=jammy\n',
+                "/proc/meminfo": "MemTotal:       67108864 kB\n",
+            },
+            existing_paths={
+                "/opt/radiance-omni/bin/radiance",
+                "/opt/radiance-omni/bin/omni-cvec",
+                "/opt/radiance-omni/share/radiance/kernels/libbw.so",
+            },
+            binaries={"nvidia-smi"},
+            cmd_outputs={
+                "nvidia-smi": cli.CmdResult(
+                    0,
+                    "NVIDIA GeForce RTX 3090, 24576, 570.124, 8.6\n"
+                    "NVIDIA GeForce RTX 4090, 24576, 570.124, 8.9\n",
+                ),
+            },
+        )
+        # 1. _build_native_env preserves PCI_BUS_ID ordering and explicit/auto CUDA_VISIBLE_DEVICES
+        env_nv = cli._build_native_env(
+            Path("/opt/radiance-omni/bin/radiance"),
+            backend="nvidia",
+            cuda_visible_devices="1",
+        )
+        self.assertEqual(env_nv.get("CUDA_DEVICE_ORDER"), "PCI_BUS_ID")
+        self.assertEqual(env_nv.get("CUDA_VISIBLE_DEVICES"), "1")
+
+        env_empty = cli._build_native_env(
+            Path("/opt/radiance-omni/bin/radiance"),
+            backend="nvidia",
+            cuda_visible_devices="",
+        )
+        self.assertEqual(env_empty.get("CUDA_VISIBLE_DEVICES"), "")
+
+        # 2. Native --dry-run displays CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1
+        #    and accepts deprecated --tools-port as a no-op (exit 0 + stderr notice, not exit 2!)
+        with tempfile.TemporaryDirectory() as td:
+            rc, out, err = _run_cli(
+                ["run", "muse", "--dry-run", "--with-tools", "--tools-port", "8011", "--models-dir", td],
+                probe,
+            )
+            self.assertEqual(rc, 0, msg=err)
+            self.assertIn("native (zero-Docker)", out)
+            self.assertIn("CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1", out)
+            self.assertIn("--omni-tools omni_5", out)
+            self.assertIn("--tools-port is deprecated", err)
 
 
 if __name__ == "__main__":

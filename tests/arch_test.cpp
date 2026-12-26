@@ -16087,8 +16087,14 @@ TEST(a_scoped_vae_preserves_checkpoint_names_and_spatial_attention_weights) {
  * the caches by name (rad_kv_cache_dtype_i4r) refuses them: rad_kv_cache_dtype returns no dtype,
  * which the builder refuses. (qwen35_fp8 asks for them; the test after this one.) */
 TEST(qwen4exp_serves_the_rotated_caches_and_others_refuse_them) {
-    for (const uint32_t dt : { (uint32_t)RAD_I4R, (uint32_t)RAD_I6R }) {
-        const std::string name = dt == RAD_I6R ? "i6r" : "i4r";
+    const uint32_t rot_dts[] = {
+        (uint32_t)RAD_I4R, (uint32_t)RAD_I6R
+#ifdef RAD_OMNI_ONLY
+        , (uint32_t)RAD_I6_4R
+#endif
+    };
+    for (const uint32_t dt : rot_dts) {
+        const std::string name = rad_dtype_name(dt);
         RadModelMeta meta = qwen4exp_meta();
         RadBuildCtx c = qwen4exp_ctx();
         c.kv_dtype = (int)dt;
@@ -16101,7 +16107,7 @@ TEST(qwen4exp_serves_the_rotated_caches_and_others_refuse_them) {
                 CHECK_EQ(g.d.dtype, dt);
                 CHECK_EQ(g.d.head_dim, (int64_t)256);
             } else {
-                CHECK(g.d.dtype != (uint32_t)RAD_I4R && g.d.dtype != (uint32_t)RAD_I6R);
+                CHECK(!rad_kvr_is_rot_kv(g.d.dtype));
             }
         }
         CHECK_EQ(attn, 1);
@@ -16122,6 +16128,32 @@ TEST(qwen4exp_serves_the_rotated_caches_and_others_refuse_them) {
         CHECK_EQ(rad::arch::rad_kv_cache_dtype_i4r(&ctx, RAD_BF16), dt);
         ctx.kv_dtype = RAD_I8;
         CHECK_EQ(rad::arch::rad_kv_cache_dtype_i4r(&ctx, RAD_BF16), (uint32_t)RAD_I8);
+
+        /* Non-QSA qwen4exp_fp8 at head_dim=256, gqa in {4,6,8,12} must still pick block_size=4
+         * for every rotated KV dtype (i4r, i6r, and OMNI-ONLY i6-4r) in both trunk and MTP. */
+        RadModelMeta nq_meta = qwen4exp_meta();
+        std::vector<const char*> nq_keys(nq_meta.kv_key, nq_meta.kv_key + nq_meta.n_kv);
+        std::vector<const char*> nq_vals(nq_meta.kv_val, nq_meta.kv_val + nq_meta.n_kv);
+        for (size_t i = 0; i < nq_keys.size(); ++i)
+            if (std::strncmp(nq_keys[i], "indexer_", 8) == 0) nq_vals[i] = "0";
+        nq_meta.kv_key    = nq_keys.data();
+        nq_meta.kv_val    = nq_vals.data();
+        nq_meta.n_head    = 12;
+        nq_meta.n_head_kv = 1;
+        RadBuildCtx nq_ctx = qwen4exp_ctx();
+        nq_ctx.kv_dtype = (int)dt;
+        RadBuilder nb;
+        REQUIRE_EQ(qwen4exp_fp8::declare(&nb, &nq_meta, &nq_ctx), RAD_OK);
+        int seen_bs4 = 0;
+        for (const RecOp& o : nb.ops) {
+            if (o.op != "attn_paged") continue;
+            for (const RecParam& p : o.p)
+                if (p.key == "block_size") {
+                    CHECK_EQ(p.ival, (int64_t)4);
+                    ++seen_bs4;
+                }
+        }
+        CHECK_EQ(seen_bs4, 3);  /* 2 trunk full-attn layers + 1 MTP layer */
     }
 }
 
@@ -16131,8 +16163,14 @@ TEST(qwen4exp_serves_the_rotated_caches_and_others_refuse_them) {
  * MTP head's included), and a DFlash2 drafter's own group keeps int8. A geometry the rows are not
  * at (eight queries a KV head, the 35B-A3B's) is refused, by name. */
 TEST(qwen35_fp8_serves_the_rotated_caches_at_six_queries_a_kv_head) {
-    for (const uint32_t dt : { (uint32_t)RAD_I4R, (uint32_t)RAD_I6R }) {
-        const std::string name = dt == RAD_I6R ? "i6r" : "i4r";
+    const uint32_t rot_dts[] = {
+        (uint32_t)RAD_I4R, (uint32_t)RAD_I6R
+#ifdef RAD_OMNI_ONLY
+        , (uint32_t)RAD_I6_4R
+#endif
+    };
+    for (const uint32_t dt : rot_dts) {
+        const std::string name = rad_dtype_name(dt);
         for (const int world : { 1, 2 }) {
             MetaKV mk = q35fp8_meta();
             RadBuilder b;
@@ -16146,7 +16184,7 @@ TEST(qwen35_fp8_serves_the_rotated_caches_at_six_queries_a_kv_head) {
                     CHECK_EQ(g.d.dtype, dt);
                     CHECK_EQ(g.d.head_dim, (int64_t)256);
                 } else {
-                    CHECK(g.d.dtype != (uint32_t)RAD_I4R && g.d.dtype != (uint32_t)RAD_I6R);
+                    CHECK(!rad_kvr_is_rot_kv(g.d.dtype));
                 }
             }
             CHECK_EQ(attn, 1);
@@ -16185,10 +16223,9 @@ TEST(qwen35_fp8_serves_the_rotated_caches_at_six_queries_a_kv_head) {
             CHECK_EQ(attn, 1);
             CHECK_EQ(draft, 1);
         }
-        {   /* Sixteen heads over two: eight a KV head, no rotated rows. */
+        {   /* Non-power-of-two head_dim (192) is refused for rotated KV caches. */
             MetaKV mk = q35fp8_meta();
-            mk.m.n_head    = 16;
-            mk.m.n_head_kv = 2;
+            mk.m.head_dim = 192;
             RadBuilder b;
             RadBuildCtx ctx = build_ctx();
             ctx.kv_dtype = (int)dt;
@@ -18520,6 +18557,188 @@ TEST(qwen4exp_dflash2_probe_declare_and_guards) {
         RadBuildCtx ctx = build_ctx(0, 1);
         ctx.max_tok = 64; ctx.max_seqs = 2; ctx.max_spec = 7; ctx.max_ctx = 4096;
         CHECK_EQ(qwen4exp_fp8::declare(&b, &empty_tap, &ctx), RAD_E_INVAL);
+    }
+}
+
+TEST(qwen4exp_dflash2_tap_mode_hc_mean) {
+    auto make_meta = [](const char* taps, const char* tap_mode_key, const char* tap_mode_val,
+                        std::vector<const char*>* ks, std::vector<const char*>* vs) {
+        RadModelMeta base = qwen4exp_meta();
+        ks->assign(base.kv_key, base.kv_key + base.n_kv);
+        vs->assign(base.kv_val, base.kv_val + base.n_kv);
+        auto add = [&](const char* k, const char* v) { ks->push_back(k); vs->push_back(v); };
+        add("draft.architectures", "DFlash2DraftModel");
+        add("draft.num_hidden_layers", "5");
+        add("draft.hidden_size", "2560");
+        add("draft.num_attention_heads", "32");
+        add("draft.num_key_value_heads", "8");
+        add("draft.head_dim", "128");
+        add("draft.intermediate_size", "7680");
+        add("draft.vocab_size", "248320");
+        add("draft.rms_norm_eps", "1e-6");
+        add("draft.rope_theta", "10000");
+        add("draft.is_causal", "0");
+        add("draft.use_sliding_window", "1");
+        add("draft.sliding_window", "2048");
+        add("draft.dflash_config.block_size", "8");
+        add("draft.dflash_config.target_layer_ids", taps);
+        add("draft.dflash_config.selector_rank", "256");
+        add("draft.dflash_config.selector_top_k", "16");
+        add("draft.dflash_config.mask_token_id", "248077");
+        if (tap_mode_key && tap_mode_val) add(tap_mode_key, tap_mode_val);
+        base.n_kv   = (int)ks->size();
+        base.kv_key = ks->data();
+        base.kv_val = vs->data();
+        return base;
+    };
+    auto find_param = [](const RecOp& op, const char* key) -> const RecParam* {
+        for (const auto& p : op.p)
+            if (p.key == key) return &p;
+        return nullptr;
+    };
+
+    /* 1. Default (absent), explicit "a_x.x", and alias "input" all keep k=1 tap on a_x.x. */
+    for (const char* mode : { (const char*)nullptr, "a_x.x", "input" }) {
+        std::vector<const char*> ks, vs;
+        RadModelMeta meta = make_meta("0 2 4 6", mode ? "draft.dflash_config.tap_mode" : nullptr,
+                                      mode, &ks, &vs);
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.max_tok = 64; ctx.max_seqs = 2; ctx.max_spec = 7; ctx.max_ctx = 4096;
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+        const qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[0];
+        CHECK(!m.tap_hc_mean);
+        REQUIRE(m.op_tap != 0);
+        const RecOp& op = b.ops[(size_t)(m.op_tap - 1)];
+        CHECK_EQ(op.op, std::string("pool_rows"));
+        const RecParam* pk = find_param(op, "k");
+        const RecParam* pm = find_param(op, "M");
+        REQUIRE(pk != nullptr && pm != nullptr);
+        CHECK_EQ(pk->ival, 1ll);
+        CHECK_EQ(pm->ival, 1ll);
+        CHECK_EQ(pm->ihi, 64ll);
+        REQUIRE_EQ(op.reads.size(), (size_t)1);
+        CHECK_EQ(op.reads[0], m.a_x.x);
+        REQUIRE_EQ(op.writes.size(), (size_t)1);
+        CHECK_EQ(op.writes[0], m.b_dfsrc);
+    }
+
+    /* 2. Opt-in "hc_mean" via draft.dflash_config.tap_mode AND draft.tap_mode fallback:
+     *    pool_rows declares k=4, M=[4, 4*max_tok], reads b_h, writes b_dfsrc, and permits
+     *    tapping the final layer (n_layers - 1 = 7). */
+    for (const char* key : { "draft.dflash_config.tap_mode", "draft.tap_mode" }) {
+        std::vector<const char*> ks, vs;
+        RadModelMeta meta = make_meta("0 2 5 7", key, "hc_mean", &ks, &vs);
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.max_tok = 64; ctx.max_seqs = 2; ctx.max_spec = 7; ctx.max_ctx = 4096;
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+        const qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[0];
+        CHECK(m.tap_hc_mean);
+        CHECK_EQ(m.n_taps, 4);
+        REQUIRE(m.op_tap != 0);
+        const RecOp& op = b.ops[(size_t)(m.op_tap - 1)];
+        CHECK_EQ(op.op, std::string("pool_rows"));
+        const RecParam* pk = find_param(op, "k");
+        const RecParam* pm = find_param(op, "M");
+        REQUIRE(pk != nullptr && pm != nullptr);
+        CHECK_EQ(pk->ival, 4ll);
+        CHECK_EQ(pm->ival, 4ll);
+        CHECK_EQ(pm->ihi, 256ll);
+        REQUIRE_EQ(op.reads.size(), (size_t)1);
+        CHECK_EQ(op.reads[0], m.b_h);
+        REQUIRE_EQ(op.writes.size(), (size_t)1);
+        CHECK_EQ(op.writes[0], m.b_dfsrc);
+
+        /* Step issuance: verify 4 pool_rows launches on b_h with n=T*4=16, each immediately
+         * preceded by hc_write (flushed), layer 0's tap strictly before layer 1's ple_gate,
+         * while non-tapped layers keep hc_write_read fused. */
+        auto k = kit(b, { 4 }, {});
+        k->b.phase = RAD_PHASE_DECODE;
+        RadCtx sc = step_qwen4exp(b, &k->b, 0, 1, /*check_ok=*/true);
+        int tap_count = 0;
+        int wread_count = 0;
+        size_t first_tap_idx = SIZE_MAX, ple_gate_idx = SIZE_MAX;
+        for (size_t i = 0; i < sc.issues.size(); ++i) {
+            const RecIssue& is = sc.issues[i];
+            const std::string& op_name = b.ops[(size_t)(is.op - 1)].op;
+            if (op_name == "hc_write_read") ++wread_count;
+            if (op_name == "ple_gate" && ple_gate_idx == SIZE_MAX) ple_gate_idx = i;
+            if (is.op == m.op_tap) {
+                if (first_tap_idx == SIZE_MAX) first_tap_idx = i;
+                CHECK_EQ(is.n, 16ll); /* T=4 * hc=4 */
+                REQUIRE_EQ(is.opd.size(), (size_t)2);
+                CHECK_EQ(is.opd[0].handle, m.b_h);
+                CHECK_EQ(is.opd[0].rows, 4ll);
+                CHECK_EQ(is.opd[1].handle, m.b_dfsrc);
+                CHECK_EQ(is.opd[1].offset, (int64_t)tap_count * m.g.n_embd);
+                CHECK_EQ(is.opd[1].cols, m.g.n_embd);
+                CHECK_EQ(is.opd[1].rows, 4ll);
+                /* Layer's FFN write must have flushed into b_h right before pool_rows. */
+                REQUIRE(i > 0);
+                CHECK_EQ(b.ops[(size_t)(sc.issues[i - 1].op - 1)].op, std::string("hc_write"));
+                ++tap_count;
+            }
+        }
+        CHECK_EQ(tap_count, 4);
+        CHECK(wread_count > 0);
+        CHECK(first_tap_idx < ple_gate_idx && ple_gate_idx != SIZE_MAX);
+    }
+
+    /* 2b. Pipelined prefill (world=4, max_tok=4096, max_mixed_tok=2048): hc_mean issues all 4
+     *     taps including final layer 7 (nx == nullptr), with layer 0 tapped before ple_next. */
+    {
+        std::vector<const char*> ks, vs;
+        RadModelMeta meta = make_meta("0 2 5 7", "draft.dflash_config.tap_mode", "hc_mean",
+                                      &ks, &vs);
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 4);
+        ctx.max_tok = 4096; ctx.max_mixed_tok = 2048; ctx.max_seqs = 4;
+        ctx.max_spec = 7; ctx.max_ctx = 4096;
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+        const qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[0];
+        REQUIRE(m.pipe_on);
+        auto k = kit(b, { 4096 }, {});
+        k->b.phase = RAD_PHASE_PREFILL;
+        RadCtx sc = step_qwen4exp(b, &k->b, 0, 4, /*check_ok=*/true);
+        int tap_count = 0;
+        size_t first_tap_idx = SIZE_MAX, ple_gate_idx = SIZE_MAX;
+        for (size_t i = 0; i < sc.issues.size(); ++i) {
+            const RecIssue& is = sc.issues[i];
+            const std::string& op_name = b.ops[(size_t)(is.op - 1)].op;
+            if (op_name == "ple_gate" && ple_gate_idx == SIZE_MAX) ple_gate_idx = i;
+            if (is.op == m.op_tap) {
+                if (first_tap_idx == SIZE_MAX) first_tap_idx = i;
+                CHECK_EQ(is.n, 4096ll * 4ll);
+                REQUIRE_EQ(is.opd.size(), (size_t)2);
+                CHECK_EQ(is.opd[0].handle, m.b_h);
+                CHECK_EQ(is.opd[0].rows, 4096ll);
+                CHECK_EQ(is.opd[1].handle, m.b_dfsrc);
+                CHECK_EQ(is.opd[1].offset, (int64_t)tap_count * m.g.n_embd);
+                ++tap_count;
+            }
+        }
+        CHECK_EQ(tap_count, 4);
+        CHECK(first_tap_idx < ple_gate_idx && ple_gate_idx != SIZE_MAX);
+    }
+
+    /* 3. Unknown tap_mode and out-of-range / negative / malformed target_layer_ids fail closed. */
+    {
+        std::vector<const char*> ks, vs;
+        RadModelMeta bad_mode = make_meta("0 2 4", "draft.dflash_config.tap_mode", "bogus",
+                                          &ks, &vs);
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.max_tok = 64; ctx.max_seqs = 2; ctx.max_spec = 7; ctx.max_ctx = 4096;
+        CHECK_EQ(qwen4exp_fp8::declare(&b, &bad_mode, &ctx), RAD_E_INVAL);
+    }
+    for (const char* bad_ids : { "0 2 8", "-1 0 2", "0 2 foo", "0 1 2 3 4 5 6 7 0" }) {
+        std::vector<const char*> ks, vs;
+        RadModelMeta bad = make_meta(bad_ids, "draft.dflash_config.tap_mode", "hc_mean", &ks, &vs);
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.max_tok = 64; ctx.max_seqs = 2; ctx.max_spec = 7; ctx.max_ctx = 4096;
+        CHECK_EQ(qwen4exp_fp8::declare(&b, &bad, &ctx), RAD_E_INVAL);
     }
 }
 

@@ -115,12 +115,12 @@ static inline void kv_i8_put(void* cache, int64_t row, int64_t head_dim, int hal
 static inline bool kv_i8_shape(const RadTensor* kv, int64_t head_dim) {
     return kv->rank == 4 && kv->shape[3] == 2 * head_dim + 4 && kv->stride[3] == 1;
 }
-/* The rotated int4 / int6 caches (abi/rad_kv_i4r.h, `bits` 4 or 6), as libref reads and writes
- * them: rad_kvr_row_bytes a token and head, K and V rotated and quantised. An attention over one
+/* The rotated int4 / int6 / i6-4r caches (abi/rad_kv_i4r.h), as libref reads and writes
+ * them: rad_kvr_row_bytes_dt a token and head, K and V rotated and quantised. An attention over one
  * rotates each query once, reads keys and values as their levels in the rotated basis and
  * un-rotates each output row. */
-static inline bool kv_i4r_shape(const RadTensor* kv, int64_t head_dim, int bits) {
-    return kv->rank == 4 && kv->shape[3] == rad_kvr_row_bytes(head_dim, bits) &&
+static inline bool kv_i4r_shape(const RadTensor* kv, int64_t head_dim) {
+    return kv->rank == 4 && kv->shape[3] == rad_kvr_row_bytes_dt(head_dim, kv->dtype) &&
            kv->stride[3] == 1 && rad_kv_i4r_hd_ok(head_dim);
 }
 
@@ -400,9 +400,8 @@ static int attn_paged_rows(const RadArgs* a, RadStream stream, const RadTensor* 
     const int64_t lse_rs = lse_out ? (lse_out->rank >= 2 ? lse_out->stride[lse_out->rank - 2] : q_heads) : 0;
     const int64_t lse_cs = lse_out ? (lse_out->rank >= 2 ? lse_out->stride[lse_out->rank - 1] : 1) : 1;
     if (kv->rank == 4 && kv->shape[2] != block_size) return RAD_E_SHAPE;
-    const int rbits = rad_kvr_bits(kv->dtype);   /* the rotated int4 / int6 caches */
-    const bool i4r = rbits != 0;
-    if (i4r && !kv_i4r_shape(kv, head_dim, rbits)) return RAD_E_SHAPE;
+    const bool i4r = rad_kvr_is_rot_kv(kv->dtype) != 0;
+    if (i4r && !kv_i4r_shape(kv, head_dim)) return RAD_E_SHAPE;
     if (!i4r && kv->rank == 4 && kv->shape[3] < 2 * head_dim) return RAD_E_SHAPE;
     /* The int8 cache: dense rows of 2 * head_dim + 4 bytes, each key's scales in its own row. */
     const bool i8 = kv->dtype == RAD_I8;
@@ -497,7 +496,7 @@ static int attn_paged_rows(const RadArgs* a, RadStream stream, const RadTensor* 
                 /* One widening per key, then gqa axpys. */
                 const float* vv = vrow;
                 if (i4r) {
-                    rad_kvr_get_rot(kvb + kbase[t], (int)head_dim, rbits, 1, vrow);
+                    rad_kvr_get_rot_dt(kvb + kbase[t], (int)head_dim, kv->dtype, 1, vrow);
                 } else {
                     const float vm = i8 ? kv_i8_scale(kv->data, kbase[t], head_dim, 1) : vds;
                     vv = head_f32(kv, kbase[t] + head_dim * kvv.sd, kvv.sd, head_dim, vm, vrow);
@@ -527,7 +526,7 @@ static int attn_paged_rows(const RadArgs* a, RadStream stream, const RadTensor* 
             /* One widening per key, then gqa dots. */
             const float* kvrow = krow;
             if (i4r) {
-                rad_kvr_get_rot(kvb + kb, (int)head_dim, rbits, 0, krow);
+                rad_kvr_get_rot_dt(kvb + kb, (int)head_dim, kv->dtype, 0, krow);
             } else {
                 const float km = i8 ? kv_i8_scale(kv->data, kb, head_dim, 0) : kds;
                 kvrow = head_f32(kv, kb, kvv.sd, head_dim, km, krow);
@@ -1269,7 +1268,7 @@ static void kv_scatter(const RadTensor* k, const RadTensor* v, const RadTensor* 
                        const RadTensor* kv, const KVView& kvv, int64_t M, int64_t kv_heads,
                        int64_t head_dim, int64_t block_size, int64_t k_rs, int64_t k_hs,
                        int64_t k_ds, int64_t v_rs, int64_t v_hs, int64_t v_ds, float ks,
-                       float vs, int bits = 0) {
+                       float vs) {
     constexpr bool I8 = MODE == 2, SCALED = MODE == 1, I4R = MODE == 3;
     AVX_PARALLEL_FOR_IF(M * kv_heads * head_dim >= AVX_PAR_MIN)
     for (int64_t t = 0; t < M; ++t) {
@@ -1281,9 +1280,9 @@ static void kv_scatter(const RadTensor* k, const RadTensor* v, const RadTensor* 
             const int64_t cb = blk * kvv.sb + h * kvv.sh + off * kvv.so;
             if constexpr (I4R) {
                 for (int64_t d = 0; d < head_dim; ++d) buf[d] = ldt(k, t * k_rs + h * k_hs + d * k_ds);
-                rad_kvr_put((uint8_t*)kv->data + cb, (int)head_dim, bits, 0, buf);
+                rad_kvr_put_dt((uint8_t*)kv->data + cb, (int)head_dim, kv->dtype, 0, buf);
                 for (int64_t d = 0; d < head_dim; ++d) buf[d] = ldt(v, t * v_rs + h * v_hs + d * v_ds);
-                rad_kvr_put((uint8_t*)kv->data + cb, (int)head_dim, bits, 1, buf);
+                rad_kvr_put_dt((uint8_t*)kv->data + cb, (int)head_dim, kv->dtype, 1, buf);
                 continue;
             }
             if constexpr (I8) {
@@ -1397,16 +1396,15 @@ AVX_KERNEL(kv_store) {
         return RAD_OK;
     }
     if (kv->rank == 4 && (kv->shape[1] != kv_heads || kv->shape[2] != block_size ||
-                          (!rad_kvr_bits(kv->dtype) && kv->shape[3] < 2 * head_dim)))
+                          (!rad_kvr_is_rot_kv(kv->dtype) && kv->shape[3] < 2 * head_dim)))
         return RAD_E_SHAPE;
 
     const int64_t M = numel(sm);
     if (M <= 0 || numel(k) < M * kv_heads * head_dim || numel(v) < M * kv_heads * head_dim)
         return RAD_E_SHAPE;
     const int64_t n_blocks = kv->rank == 4 ? kv->shape[0] : 0;
-    const int rbits = rad_kvr_bits(kv->dtype);
-    const bool i4r = rbits != 0;
-    if (i4r && !kv_i4r_shape(kv, head_dim, rbits)) return RAD_E_SHAPE;
+    const bool i4r = rad_kvr_is_rot_kv(kv->dtype) != 0;
+    if (i4r && !kv_i4r_shape(kv, head_dim)) return RAD_E_SHAPE;
 
     /* `k` and `v` may arrive rank 2 as column slices of the fused QKV plane, whose row stride is
      * the whole projection's width, so the stride comes from row_stride, not the shape (as in
@@ -1430,7 +1428,7 @@ AVX_KERNEL(kv_store) {
 
     if (i4r)
         kv_scatter<3>(k, v, sm, kv, kvv, M, kv_heads, head_dim, block_size, ks_.rs, ks_.hs, ks_.ds,
-                      vs_.rs, vs_.hs, vs_.ds, ks, vs, rbits);
+                      vs_.rs, vs_.hs, vs_.ds, ks, vs);
     else if (i8)
         kv_scatter<2>(k, v, sm, kv, kvv, M, kv_heads, head_dim, block_size, ks_.rs, ks_.hs, ks_.ds,
                       vs_.rs, vs_.hs, vs_.ds, ks, vs);
@@ -1519,8 +1517,7 @@ AVX_KERNEL(kv_store_streamed) {
     if (sm->dtype != RAD_I32 || res->dtype != RAD_I32) return RAD_E_DTYPE;
     if (host->dtype != RAD_U8) return RAD_E_DTYPE;
     const bool i8 = kv->dtype == RAD_I8, fp8 = kv->dtype == RAD_F8E4M3;
-    const int rbits = rad_kvr_bits(kv->dtype);   /* the rotated int4 / int6 caches */
-    const bool i4r = rbits != 0;
+    const bool i4r = rad_kvr_is_rot_kv(kv->dtype) != 0;
     if (!i8 && !i4r && !fp8 && kv->dtype != RAD_BF16) return RAD_E_UNSUPPORTED;
     if (rope_dim > 0) {
         if (!i8) return RAD_E_DTYPE;
@@ -1533,7 +1530,7 @@ AVX_KERNEL(kv_store_streamed) {
     const float vs = fp8 ? 1.0f / p_f32(a, "v_scale", 1.0f) : 1.0f;
     const int64_t rowe = (i8 && rope_dim > 0) ? L_rot + 4 * (L_rot / 128) + 2 * rope_dim
                        : i8  ? 2 * head_dim + 4
-                       : i4r ? rad_kvr_row_bytes(head_dim, rbits)
+                       : i4r ? rad_kvr_row_bytes_dt(head_dim, kv->dtype)
                              : 2 * head_dim;   /* a token's row in a head */
     if (kv->rank != 4 || kv->shape[1] != kv_heads || kv->shape[2] != block_size ||
         kv->shape[3] != rowe || kv->stride[3] != 1) return RAD_E_SHAPE;
@@ -1586,9 +1583,9 @@ AVX_KERNEL(kv_store_streamed) {
                 uint8_t* const hp = (uint8_t*)hkv.data + hb + h * hv.sh;
                 uint8_t* const cp = cb >= 0 ? (uint8_t*)kv->data + cb + h * kvv.sh : nullptr;
                 for (int64_t d = 0; d < head_dim; ++d) buf[d] = ldt(k, kx + d * ks_.ds);
-                rad_kvr_put(hp, (int)head_dim, rbits, 0, buf);
+                rad_kvr_put_dt(hp, (int)head_dim, kv->dtype, 0, buf);
                 for (int64_t d = 0; d < head_dim; ++d) buf[d] = ldt(v, vx + d * vs_.ds);
-                rad_kvr_put(hp, (int)head_dim, rbits, 1, buf);
+                rad_kvr_put_dt(hp, (int)head_dim, kv->dtype, 1, buf);
                 /* The token's whole row, both halves and both scales: the same bytes in the ring. */
                 if (cp) std::memcpy(cp, hp, (size_t)rowe);
                 continue;

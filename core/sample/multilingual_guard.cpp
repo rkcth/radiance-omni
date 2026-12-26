@@ -602,9 +602,14 @@ void mguard_scan_prompt_text(std::string_view text, MguardPromptScan* io) {
     char   fence_char = 0;
     size_t fence_len  = 0;
     bool   in_tool    = false;
+    int    tool_kind  = 0; /* 0=</tool_call>, 1=</atem:function_calls>, 2=</atem:invoke> */
 
-    static constexpr std::string_view kToolOpen  = "<tool_call>";
-    static constexpr std::string_view kToolClose = "</tool_call>";
+    static constexpr std::string_view kToolOpens[3]  = {
+        "<tool_call>", "<atem:function_calls>", "<atem:invoke"
+    };
+    static constexpr std::string_view kToolCloses[3] = {
+        "</tool_call>", "</atem:function_calls>", "</atem:invoke>"
+    };
 
     size_t pos = 0;
     while (pos < text.size()) {
@@ -655,25 +660,42 @@ void mguard_scan_prompt_text(std::string_view text, MguardPromptScan* io) {
         }
         if (in_fence) continue;
 
-        /* Scan natural-language line while skipping <tool_call>...</tool_call> spans. */
+        /* Scan natural-language line while skipping <tool_call> / <atem:...> spans. */
         size_t i = 0;
         while (i < line.size()) {
             if (in_tool) {
-                const size_t cl = line.find(kToolClose, i);
+                const std::string_view close_tag = kToolCloses[tool_kind];
+                const size_t cl = line.find(close_tag, i);
                 if (cl == std::string_view::npos) {
                     i = line.size();
                     break;
                 }
                 in_tool = false;
-                i = cl + kToolClose.size();
+                i = cl + close_tag.size();
                 if (!folded.empty() && folded.back() != ' ') folded.push_back(' ');
                 continue;
             }
-            if (line[i] == '<' && line.substr(i).starts_with(kToolOpen)) {
-                in_tool = true;
-                i += kToolOpen.size();
-                if (!folded.empty() && folded.back() != ' ') folded.push_back(' ');
-                continue;
+            if (line[i] == '<') {
+                bool opened = false;
+                for (int tk = 0; tk < 3; ++tk) {
+                    if (line.substr(i).starts_with(kToolOpens[tk])) {
+                        if (tk == 2) {
+                            /* Require '>' or ASCII whitespace after "<atem:invoke" to avoid
+                             * latching on "<atem:invoker>" or "<atem:invocation>". */
+                            const size_t after = i + kToolOpens[tk].size();
+                            if (after >= line.size()) continue;
+                            const char nc = line[after];
+                            if (nc != '>' && nc != ' ' && nc != '\t') continue;
+                        }
+                        in_tool = true;
+                        tool_kind = tk;
+                        i += kToolOpens[tk].size();
+                        if (!folded.empty() && folded.back() != ' ') folded.push_back(' ');
+                        opened = true;
+                        break;
+                    }
+                }
+                if (opened) continue;
             }
 
             uint32_t cp = 0;

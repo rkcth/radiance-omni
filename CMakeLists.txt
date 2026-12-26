@@ -16,7 +16,7 @@ endif()
 # detection.
 set(RAD_WITH_HIP "AUTO" CACHE STRING "ON | OFF | AUTO -- build the HIP backend and device kernels")
 set_property(CACHE RAD_WITH_HIP PROPERTY STRINGS ON OFF AUTO)
-set(RAD_WITH_CUDA "AUTO" CACHE STRING "ON | OFF | AUTO -- build the CUDA backend and Blackwell (sm_120) kernels")
+set(RAD_WITH_CUDA "AUTO" CACHE STRING "ON | OFF | AUTO -- build the CUDA backend and Ada (sm_89) + Blackwell (sm_120) kernels")
 set_property(CACHE RAD_WITH_CUDA PROPERTY STRINGS ON OFF AUTO)
 option(RADIANCE_CUDA "Alias for RAD_WITH_CUDA=ON" OFF)
 if(RADIANCE_CUDA)
@@ -103,16 +103,27 @@ elseif(NOT RAD_HIPCC)
     "/opt/rocm/llvm/bin and $ROCM_PATH.")
 endif()
 
-# ---------------------------------------------------------------- CUDA detection (Blackwell sm_120)
-# Supports both workstation RTX PRO 6000 (96 GB, GB202) and consumer RTX 5070 Ti (16 GB, GB203)
-# via default CMAKE_CUDA_ARCHITECTURES="120;120-virtual" (native sm_120 SASS + forward PTX).
+# ---------------------------------------------------------------- CUDA detection (Ada sm_89 + Blackwell sm_120)
+# Supports Ada Lovelace (RTX 40-series / L40S, sm_89) AND Blackwell (RTX 50-series / RTX PRO 6000,
+# sm_120) in one unified fatbin via deterministic CMake >= 3.23 target selection:
+# "89-real;120-real;120-virtual" (native sm_89 SASS + native sm_120 SASS + compute_120 PTX),
+# falling back cleanly to "89;120" on older CMake.
 set(RAD_CUDA_FOUND OFF)
 if(NOT RAD_WITH_CUDA STREQUAL "OFF")
   find_program(RAD_NVCC nvcc HINTS /usr/local/cuda/bin ENV CUDA_HOME ENV CUDA_PATH)
   if(RAD_NVCC)
     if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR NOT CMAKE_CUDA_ARCHITECTURES)
-      set(CMAKE_CUDA_ARCHITECTURES "120;120-virtual" CACHE STRING
-          "CUDA target architectures (default: Blackwell sm_120 SASS + PTX)" FORCE)
+      set(_rad_cmp0104 "")
+      if(POLICY CMP0104)
+        cmake_policy(GET CMP0104 _rad_cmp0104)
+      endif()
+      if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.23" AND _rad_cmp0104 STREQUAL "NEW")
+        set(CMAKE_CUDA_ARCHITECTURES "89-real;120-real;120-virtual" CACHE STRING
+            "CUDA target architectures (Ada sm_89 SASS + Blackwell sm_120 SASS + compute_120 PTX)" FORCE)
+      else()
+        set(CMAKE_CUDA_ARCHITECTURES "89;120" CACHE STRING
+            "CUDA target architectures (Ada sm_89 + Blackwell sm_120)" FORCE)
+      endif()
     endif()
     include(CheckLanguage)
     check_language(CUDA)
@@ -198,6 +209,11 @@ target_include_directories(rad_abi INTERFACE
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/kernelcommon/npack>
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/radiance>)
 target_compile_definitions(rad_abi INTERFACE RAD_DEFAULT_HOME="${RAD_DEFAULT_HOME}")
+if(RAD_OMNI_ONLY)
+  # OMNI-ONLY — DO NOT UPSTREAM: propagate RAD_OMNI_ONLY=1 to installed/out-of-tree SDK consumers
+  # so plugins built via find_package(radiance) see the exact same abi/ dtype & helper definitions.
+  target_compile_definitions(rad_abi INTERFACE RAD_OMNI_ONLY=1)
+endif()
 
 if(RAD_HIP_FOUND)
   target_compile_definitions(rad_abi INTERFACE RAD_HAVE_HIP=1)
@@ -502,7 +518,7 @@ endif()
 if(RAD_HIP_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libcdna/CMakeLists.txt)
   add_subdirectory(libcdna)
 endif()
-# libbw: NVIDIA Blackwell (sm_120) CUDA kernel plugin (RTX PRO 6000 96 GB & RTX 5070 Ti 16 GB).
+# libbw: NVIDIA Ada (sm_89) + Blackwell (sm_120) CUDA kernel plugin.
 # On CUDA builds produces radiance_home/kernels/libbw.so + bw_selftest; on CPU test builds
 # produces testkernels/bw_schema_probe.so so schema sync is verified on every host.
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libbw/CMakeLists.txt)

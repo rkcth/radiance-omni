@@ -780,7 +780,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * rebuilt each context pass from the trunk's residual taps, so a windowed trunk group costs
      * the drafter nothing. */
     {
-        const uint32_t kvdt = rad_kv_cache_dtype(ctx, RAD_BF16);
+        const uint32_t kvdt = rad_kv_cache_dtype_i4r(ctx, RAD_BF16);
+        if (kvdt == RAD_DT_INVALID) return RAD_E_UNSUPPORTED;
+        if (rad_kvr_is_rot_kv(kvdt) &&
+            (!rad_kv_i4r_hd_ok(m.ks.hd) || !rad_kv_i4r_hd_ok(m.kf.hd))) {
+            fprintf(stderr, "radiance: gemma4: --kv-cache-dtype %s requires power-of-2 "
+                            "head_dim in [32, %d] (got sliding=%lld, global=%lld)\n",
+                    rad_dtype_name(kvdt), RAD_KV_I4R_MAX_HD, (long long)m.ks.hd, (long long)m.kf.hd);
+            return RAD_E_UNSUPPORTED;
+        }
         RadKVGroupDecl d{};
         d.kind = RAD_KV_WINDOW;
         d.window = m.ks.window;   /* the same 1024 the attention op reads */

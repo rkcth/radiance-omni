@@ -255,7 +255,11 @@ void usage() {
         "                       the engine. Default: the checkpoint's training context\n"
         "      --draft-model DIR  a drafter that ships as its own repository (DFlash2, DFly2),\n"
         "                       merged under `draft.`\n"
+#ifdef RAD_OMNI_ONLY
+        "      --kv-cache-dtype T  bf16 | i8 | i6r | i6-4r | i4r, the cache width declare is run at. Default: the\n"
+#else
         "      --kv-cache-dtype T  bf16 | i8 | i6r | i4r, the cache width declare is run at. Default: the\n"
+#endif
         "                       first of bf16, i8 at which every op resolves -- the container\n"
         "                       is the same at either, so this only picks the kernels it checks\n"
         "      --max-spec N     the max_spec declare is run at (default 4, or the block a\n"
@@ -507,9 +511,15 @@ int main(int argc, char** argv) {
             if (v == "i8")        kv_dtype = RAD_I8;
             else if (v == "bf16") kv_dtype = RAD_BF16;
             else if (v == "i6r")  kv_dtype = RAD_I6R;
+#ifdef RAD_OMNI_ONLY
+            else if (v == "i6-4r" || v == "i64r") kv_dtype = RAD_I6_4R;
+#endif
             else if (v == "i4r")  kv_dtype = RAD_I4R;
-            else { std::fprintf(stderr, "rad-convert: --kv-cache-dtype takes bf16, i8, i6r "
-                                                         "or i4r, not '%s'\n", v.c_str());
+            else { std::fprintf(stderr, "rad-convert: --kv-cache-dtype takes bf16, i8, i6r"
+#ifdef RAD_OMNI_ONLY
+                                        ", i6-4r"
+#endif
+                                        " or i4r, not '%s'\n", v.c_str());
                                     return 2; }
         }
         else if (a == "-v" || a == "--verbose") { verbose = true; log_set_level(Log::Debug); }
@@ -1085,7 +1095,11 @@ int main(int argc, char** argv) {
                                         ? std::vector<int>{ kv_dtype }
                                         : std::vector<int>{ RAD_BF16, RAD_I8 };
     auto width_name = [](int dt) {
-        return dt == RAD_I8 ? "i8" : dt == RAD_I6R ? "i6r" : dt == RAD_I4R ? "i4r" : "bf16";
+        return dt == RAD_I8 ? "i8" : dt == RAD_I6R ? "i6r"
+#ifdef RAD_OMNI_ONLY
+             : dt == RAD_I6_4R ? "i6-4r"
+#endif
+             : dt == RAD_I4R ? "i4r" : "bf16";
     };
     Program prog;
     size_t dead = 0;

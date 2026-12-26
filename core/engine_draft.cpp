@@ -775,7 +775,13 @@ int Engine::tree_compact(int rows) {
                 /* A recurrent state under the anchor form (two copies: the state and the replay
                  * records, abi/rad_gdn_anchor.h). A group kept per candidate has no records. */
                 const KVGroupPlan* pl = rk.kv.plan((int32_t)g);
-                if (!pl || pl->state_copies != 2) continue;
+                if (!pl || pl->state_copies < 2) continue;
+                if (pl->state_copies > 2) {
+                    RAD_ERR("speculation: state group %zu uses %lld anchor copies (> 2), which "
+                            "tree compaction does not support",
+                            g, (long long)pl->state_copies);
+                    return RAD_E_UNSUPPORTED;
+                }
                 if (b->rank != 4 || (bits != 16 && bits != 32)) {
                     RAD_ERR("speculation: state group %zu (%s, rank %u) is not one a tree's "
                             "acceptance can move", g, rad_dtype_name(b->dtype), b->rank);

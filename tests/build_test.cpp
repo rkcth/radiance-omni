@@ -901,6 +901,9 @@ TEST(the_rotated_groups_page_at_their_row_bytes_a_token) {
     REQUIRE_EQ(reg.load_dir(home() + "/kernels", { "libref" }), RAD_OK);
     const struct { uint32_t dt; const char* name; int64_t row, page; } cases[] = {
         { RAD_I8, "i8", 516, 26832 }, { RAD_I4R, "i4r", 260, 13520 }, { RAD_I6R, "i6r", 388, 20176 },
+#ifdef RAD_OMNI_ONLY
+        { RAD_I6_4R, "i6-4r", 324, 16848 },
+#endif
     };
     for (const auto& c : cases) {
         Builder b(reg, make_meta(), make_ctx());

@@ -17,6 +17,7 @@
 #include "util/persist_fs.h"
 #include "util/simd.h"
 #include "device/device.h"
+#include "engine.h"
 #include "plugin/registry.h"
 #include "runtime/tierexec.h"
 #include "sched/mem_iface.h"
@@ -6632,6 +6633,74 @@ TEST(a_handed_out_state_slot_is_named_for_clearing_once_per_copy) {
     CHECK_EQ(wrong, 0ll);
 }
 
+TEST(gdp_anchor_uses_three_state_copies_at_n_spec_14_while_gdn_stays_two) {
+    /* Verify per-group anchor capacity isolation: GDP (14 records/copy, max 2 factor copies)
+     * stays at state_copies = 2 for n_spec <= 13 and upgrades to state_copies = 3 (width = 9)
+     * at n_spec >= 14, while GDN (max 1 factor copy) ALWAYS stays at state_copies = 2 (width = 6)
+     * so GDN tree compaction is untouched. */
+    enum : int32_t { G_GDP = 3 };
+    auto make_groups = []() {
+        std::vector<KVGroupInfo> g = hybrid_groups();
+        g[G_GDN].anchor_rec_per_slot = 16;
+        g[G_GDN].anchor_max_factor_copies = 1;
+        KVGroupInfo gdp;
+        gdp.name = "gdp";
+        gdp.decl.kind = RAD_KV_LINEAR;
+        gdp.decl.dtype = RAD_F32;
+        gdp.decl.n_head_kv = 2;
+        gdp.decl.state_dim[0] = 4;
+        gdp.decl.state_dim[1] = 8;
+        gdp.layers = { 6 };
+        gdp.anchor_rec_per_slot = 14;
+        gdp.anchor_max_factor_copies = 2;
+        g.push_back(gdp);
+        return g;
+    };
+
+    for (int n_spec : { 7, 13 }) {
+        Fixture f;
+        f.cfg.n_spec = n_spec;
+        REQUIRE_EQ(f.build_groups(make_groups()), RAD_OK);
+        CHECK_EQ(f.kv.plan(G_GDN)->state_copies, 2ll);
+        CHECK_EQ(f.kv.plan(G_GDP)->state_copies, 2ll);
+        CHECK_EQ(f.kv.state_index_width(G_GDN), 6ll);
+        CHECK_EQ(f.kv.state_index_width(G_GDP), 6ll);
+    }
+
+    for (int n_spec : { 14, 15, 20 }) {
+        Fixture f;
+        f.cfg.n_spec = n_spec;
+        REQUIRE_EQ(f.build_groups(make_groups()), RAD_OK);
+        const KVGroupPlan* gdn = f.kv.plan(G_GDN);
+        const KVGroupPlan* gdp = f.kv.plan(G_GDP);
+        REQUIRE(gdn && gdp);
+        CHECK_EQ(gdn->state_copies, 2ll);
+        CHECK_EQ(gdp->state_copies, 3ll);
+        CHECK_EQ(f.kv.state_index_width(G_GDN), 6ll);
+        CHECK_EQ(f.kv.state_index_width(G_GDP), 9ll);
+
+        CHECK_OK(f.kv.add_sequence(1));
+        CHECK_OK(f.kv.ensure(1, 16));
+        const int32_t s_gdp = f.kv.state_slot(1, G_GDP);
+        const int32_t span = (int32_t)gdp->n_seq_states();
+        int32_t row[12];
+        std::fill(row, row + 12, -9);
+        CHECK_EQ(f.kv.state_index_row(1, G_GDP, row, 12), 9);
+        for (int j = 0; j < 9; ++j)
+            CHECK_EQ(row[j], s_gdp + (j / 3) * span);
+        CHECK_EQ(row[9], -9);
+
+        /* All 3 copies of the handed-out GDP slot are queued for clearing; GDN queues 2. */
+        int gdn_clears = 0, gdp_clears = 0;
+        for (const StateClear& c : f.kv.state_clears()) {
+            if (c.group == G_GDN) ++gdn_clears;
+            if (c.group == G_GDP) ++gdp_clears;
+        }
+        CHECK_EQ(gdn_clears, 2);
+        CHECK_EQ(gdp_clears, 3);
+    }
+}
+
 /* ------------------------------------------------------------------ the model-based run
  *
  * The KV invariants hold over any interleaving of the manager's mutations: every block's refcount
@@ -9164,7 +9233,13 @@ TEST(the_dense_read_floor_runs_out_at_the_host_token_budget) {
  * group's page (rad_kv_row_elems at its dtype) is all the budget prices. A dtype the streamed
  * store has no row for is still refused, by name. */
 TEST(the_rotated_caches_stream_under_a_host_token_budget) {
-    for (const uint32_t dt : { (uint32_t)RAD_I8, (uint32_t)RAD_I4R, (uint32_t)RAD_I6R }) {
+    const uint32_t dts[] = {
+        (uint32_t)RAD_I8, (uint32_t)RAD_I4R, (uint32_t)RAD_I6R
+#ifdef RAD_OMNI_ONLY
+        , (uint32_t)RAD_I6_4R
+#endif
+    };
+    for (const uint32_t dt : dts) {
         std::vector<KVGroupInfo> groups = hybrid_groups();
         groups[G_FULL].decl.dtype = dt;
         groups[G_FULL].decl.head_dim = 256;
@@ -10369,4 +10444,83 @@ TEST(prefix_cache_staged_save_commit_and_raii_cleanup) {
     CHECK_EQ(lst.snapshots, 0ll);
     CHECK_EQ(lst.sessions, 1ll);
     CHECK(::access(path.c_str(), F_OK) != 0);
+}
+
+/* BUG-3 regression: rad_dev_resident_scratch_bytes_for() clamps CUDA 5% VRAM budget against
+ * min(phys_vram, cap_vram_bytes) so 16 GB emulation (--gpu-memory-mib 15360) on a 188-SM / 95 GiB
+ * RTX PRO 6000 reserves 768 MiB instead of 2.94 GiB, while preserving uncapped behavior when
+ * cap_vram_bytes == 0. */
+TEST(resident_scratch_bytes_respects_gpu_memory_cap) {
+    constexpr int64_t kMiB = 1ll << 20;
+    constexpr int64_t kGiB = 1ll << 30;
+
+    RadDeviceProps rtx6000{};
+    std::snprintf(rtx6000.arch, sizeof rtx6000.arch, "sm_120");
+    rtx6000.vram_bytes = 95LL * kGiB;
+    rtx6000.n_cu       = 188;
+
+    /* Uncapped: 188 * 16 MiB = 3008 MiB <= 5% of 95 GiB (4864 MiB). */
+    CHECK_EQ(rad_dev_resident_scratch_bytes(&rtx6000), 3008LL * kMiB);
+    CHECK_EQ(rad_dev_resident_scratch_bytes_for(&rtx6000, 0), 3008LL * kMiB);
+
+    /* --gpu-memory-mib 15360 (15 GiB): capped to 5% of 15 GiB = 768 MiB! */
+    CHECK_EQ(rad_dev_resident_scratch_bytes_for(&rtx6000, 15360LL * kMiB), 768LL * kMiB);
+
+    /* --gpu-memory-mib 18432 (18 GiB): capped to 5% of 18 GiB = 921.6 MiB! */
+    CHECK_EQ(rad_dev_resident_scratch_bytes_for(&rtx6000, 18432LL * kMiB), (18432LL * kMiB) / 20);
+
+    /* Very small cap (8 GiB -> 5% = 409.6 MiB < 512 MiB floor): clamps down to 512 MiB floor. */
+    CHECK_EQ(rad_dev_resident_scratch_bytes_for(&rtx6000, 8192LL * kMiB), 512LL * kMiB);
+
+    /* Uncapped physical card below 10 GiB (e.g. 46-SM 8 GiB): preserves exact legacy SM-scaled
+     * sizing (46 * 16 MiB = 736 MiB) when cap_vram_bytes == 0. */
+    RadDeviceProps card8{};
+    std::snprintf(card8.arch, sizeof card8.arch, "sm_89");
+    card8.vram_bytes = 8LL * kGiB;
+    card8.n_cu       = 46;
+    CHECK_EQ(rad_dev_resident_scratch_bytes(&card8), 736LL * kMiB);
+    CHECK_EQ(rad_dev_resident_scratch_bytes_for(&card8, 0), 736LL * kMiB);
+
+    /* Cap larger than physical VRAM is ignored (min(phys, cap) == phys). */
+    RadDeviceProps card16{};
+    std::snprintf(card16.arch, sizeof card16.arch, "sm_89");
+    card16.vram_bytes = 16LL * kGiB;
+    card16.n_cu       = 70; /* want = 1120 MiB > 5% of 16 GiB (819.2 MiB) */
+    CHECK_EQ(rad_dev_resident_scratch_bytes_for(&card16, 0), (16LL * kGiB) / 20);
+    CHECK_EQ(rad_dev_resident_scratch_bytes_for(&card16, 96LL * kGiB), (16LL * kGiB) / 20);
+
+    /* AMD RDNA4 (gfx1201, 32 CU): 32 * 5 MiB = 160 MiB, unaffected by CUDA cap. */
+    RadDeviceProps r9700{};
+    std::snprintf(r9700.arch, sizeof r9700.arch, "gfx1201");
+    r9700.vram_bytes = 32LL * kGiB;
+    r9700.n_cu       = 32;
+    CHECK_EQ(rad_dev_resident_scratch_bytes_for(&r9700, 15360LL * kMiB), 160LL * kMiB);
+
+    /* Host / unified memory: always 0. */
+    RadDeviceProps uni = rtx6000;
+    uni.unified = 1;
+    CHECK_EQ(rad_dev_resident_scratch_bytes_for(&uni, 15360LL * kMiB), 0ll);
+    CHECK_EQ(rad_dev_resident_scratch_bytes_for(nullptr, 15360LL * kMiB), 0ll);
+}
+
+/* BUG-5 regression: non-FFmpeg build auto-disabling --mm-max-patches to 0 ignores
+ * --vision-tower-placement ram with a warning instead of failing startup, while explicit
+ * --mm-max-patches 0 or decoder-capable builds with a text-only model still reject it. */
+TEST(vision_tower_ram_ignore_no_decoder_policy) {
+    /* Auto-disabled because !mm::decoder_available(), user did NOT pass --mm-max-patches: ignore. */
+    CHECK(vision_tower_ram_ignore_no_decoder(/*mm_max_patches=*/0,
+                                             /*mm_auto_disabled_no_decoder=*/true,
+                                             /*mm_user_explicit=*/false));
+    /* User explicitly passed --mm-max-patches 0: still RAD_E_INVAL. */
+    CHECK(!vision_tower_ram_ignore_no_decoder(/*mm_max_patches=*/0,
+                                              /*mm_auto_disabled_no_decoder=*/true,
+                                              /*mm_user_explicit=*/true));
+    /* Decoder WAS available (model simply has no vision tower): still RAD_E_INVAL. */
+    CHECK(!vision_tower_ram_ignore_no_decoder(/*mm_max_patches=*/0,
+                                              /*mm_auto_disabled_no_decoder=*/false,
+                                              /*mm_user_explicit=*/false));
+    /* Non-zero mm_max_patches: still RAD_E_INVAL if model declares no encoder tower. */
+    CHECK(!vision_tower_ram_ignore_no_decoder(/*mm_max_patches=*/1024,
+                                              /*mm_auto_disabled_no_decoder=*/true,
+                                              /*mm_user_explicit=*/false));
 }

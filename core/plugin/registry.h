@@ -169,6 +169,29 @@ struct SelectionTrace {
     bool other_domain_has_rows = false;   /* the op exists, just not in the domain asked for */
 };
 
+/* Whether a plugin's declared build target list (separated by spaces, commas or semicolons)
+ * covers `arch`. Supports exact matches ("sm_89", "sm_120", "gfx1201") and CUDA PTX virtual
+ * targets ("compute_120" covers "sm_120", "sm_121", ... with numeric SM >= 120). */
+bool target_covers(const std::string& declared, const char* arch);
+/* Whether a plugin's declared build target list names at least one CUDA target (`sm_*` or
+ * `compute_*`), used to ignore non-CUDA (e.g. HIP `gfx*`) plugins on dual-backend builds. */
+bool target_is_cuda(const std::string& declared);
+
+/* Startup-time per-device architecture validation for loaded CUDA device kernel plugins.
+ * Testable pure helper (props_fn queries device properties for [0, total_devices)). When
+ * `current_cvd` is non-empty, runtime ordinals are post-remap so non-numeric guidance is emitted.
+ * Returns RAD_OK when every selected CUDA device is covered by at least one loaded CUDA device
+ * kernel plugin (or when no CUDA device kernel plugins are loaded), or RAD_E_UNSUPPORTED with
+ * an actionable error. */
+using DevicePropsProbe = std::function<bool(int device, RadDeviceProps* out)>;
+int validate_cuda_device_targets(const std::vector<Plugin>& plugins,
+                                 const std::deque<KernelRow>& rows,
+                                 const std::vector<int>& selected_devices,
+                                 int total_devices,
+                                 const DevicePropsProbe& props_fn,
+                                 std::string* err_out = nullptr,
+                                 const char* current_cvd = nullptr);
+
 /* ------------------------------------------------------------------ the registry */
 class Registry {
 public:
@@ -227,6 +250,11 @@ public:
      * another architecture's device kernels. */
     void set_code_device(int device);
     void set_code_devices(const std::vector<int>& devices);
+    /* Validate that every selected CUDA device in `selected_devices` is covered by at least one
+     * loaded non-reference CUDA device kernel plugin's build_target BEFORE weight allocation.
+     * Returns RAD_OK or RAD_E_UNSUPPORTED with an actionable message in `err_out`. */
+    int  validate_device_targets(const std::vector<int>& selected_devices,
+                                 std::string* err_out = nullptr) const;
     int  code_device() const { return code_device_; }
     /* Whether plugin `plugin_idx` (index in plugins()) has device code runnable on this registry's
      * code_device_. True when code_device_ < 0 or the plugin registered no fat binaries. */

@@ -343,6 +343,12 @@ struct KVGroupInfo {
     /* Bound only at meta.n_layers and above: the drafter's own cache, which no trunk layer reads.
      * Set at declare (Builder::finish_kv_groups). */
     bool            drafter = false;
+    /* RAD_KV_LINEAR under anchor speculation: replay records held per factor copy (> 0 when
+     * matched to an anchor-form recurrent op) and maximum factor copies the kernel supports (2 for
+     * GDP anchor -> state_copies <= 3, width <= 9; 1 for GDN anchor so GDN stays at state_copies = 2
+     * and tree compaction is untouched). */
+    int64_t         anchor_rec_per_slot = 0;
+    int64_t         anchor_max_factor_copies = 1;
 };
 
 /* A RAD_KV_CONV group's window in entries: conv_width - 1 of history plus one per speculative
@@ -2280,6 +2286,24 @@ struct Config {
      *       client tool-history requests without an explicit named `control_vector` while
      *       strictly preserving `auto_refusal` safety gating. */
     std::string hats_tools_neutral  = "off";
+
+    /* OMNI-ONLY — DO NOT UPSTREAM (Omni-Only: true (do not upstream)):
+     * Native C++ in-runtime `omni_5` tool loop settings (core/server/omni_tools.h).
+     * Bare `radiance <model>` defaults strictly to `off`; `--omni-tools auto` resolves per-model
+     * via `ModelDefaultProfile::omni_tools_default` (`qwen4-35b-a3b -> omni_5`);
+     * `radiance-omni run --with-tools` passes `--omni-tools omni_5` directly on single `--port`. */
+    std::string omni_tools_mode       = "off";
+    std::string omni_kb_path;
+    std::string omni_skillpacks_dir;
+    bool        omni_no_kb            = false;
+    std::string omni_enable_packs;
+    std::string omni_disable_packs;
+    std::string omni_disable_tools;
+    std::string omni_drop_prior_think = "auto";
+    int         omni_max_tool_rounds  = 8;
+    int         omni_lua_timeout_ms   = 10000;
+    int         omni_lua_workers      = 0; /* 0 = auto: clamp(max_seqs/2, 2, 4) */
+    std::string omni_cos_cli;
 #endif
     /* plugin-options: from the YAML file (docs/GUIDE.md): the server-wide level with this model's
      * laid over it, unchecked until the plugins are known (plugin/options.h). Empty from the
@@ -2294,6 +2318,9 @@ struct Config {
 namespace rad {
 int  config_parse(int argc, char** argv, Config* c);
 void config_usage(const char* argv0);
+/* Relocatable default $RADIANCE_HOME: probes `<exe_dir>/../share/radiance` via /proc/self/exe
+ * before falling back to compile-time RAD_DEFAULT_HOME. */
+std::string default_radiance_home();
 
 /* One entry of the option table: the flag with its dashes, the argument's placeholder (null for a
  * switch) and the help text. The YAML loader (fleet/config.h) reads the table for its key names,

@@ -1,12 +1,12 @@
-/* bw_plugin.h -- shared host/device declarations for libbw (NVIDIA Blackwell sm_120).
+/* bw_plugin.h -- shared host/device declarations for libbw (NVIDIA Ada sm_89 & Blackwell sm_120).
  *
  * Pure C/C++ header: includes only the Radiance ABI headers (never <cuda_runtime.h>), so the
  * plugin metadata, schema table (bw_rows.cpp), layout hooks (bw_iqr_layout.cpp), and operand
  * shape hooks (bw_shapes.cpp) compile cleanly with the host C++ compiler even without CUDA.
  *
- * Target hardware: NVIDIA Blackwell compute capability 12.0 (sm_120 / sm_120-virtual PTX),
- * supporting both workstation/server RTX PRO 6000 (96 GB, GB202) and consumer RTX 5070 Ti
- * (16 GB GDDR7, GB203) with dynamic VRAM/attribute discovery and zero >16 GB assumptions.
+ * Target hardware: NVIDIA Ada Lovelace (sm_89) & Blackwell (sm_120 / compute_120 PTX),
+ * supporting single-GPU RTX 40-series (4090/4080/4070 Ti Super), RTX 50-series (5060 Ti/5070 Ti/
+ * 5080/5090), and RTX PRO 6000 with dynamic VRAM/attribute discovery and zero >16 GB assumptions.
  */
 #ifndef RAD_BW_PLUGIN_H
 #define RAD_BW_PLUGIN_H
@@ -34,6 +34,10 @@ enum {
     BW_PRIO_RERANK_I8   = 52,
     BW_PRIO_ONLY        = 50,
 };
+
+/* Compile-time architecture capabilities (bw_arch_caps.cu / bw_stubs.cpp). */
+const char* bw_build_target(void);
+int         bw_arch_supported(int major, int minor);
 
 /* ================================================================== launch shims */
 /* Norms (bw_norm.cu) */
@@ -70,14 +74,22 @@ int bw_rad_rope                       (const RadArgs*, RadStream);
 int bw_rad_ds41_rope_rows             (const RadArgs*, RadStream);
 int bw_rad_rope_table                 (const RadArgs*, RadStream);
 int bw_rad_qk_norm_rope               (const RadArgs*, RadStream);
-int bw_rad_kv_store                   (const RadArgs*, RadStream);
-int bw_rad_qkv_norm_rope              (const RadArgs*, RadStream);
-int bw_rad_qkv_norm_rope_kv_store     (const RadArgs*, RadStream);
-int bw_rad_qk_norm_rope_gate          (const RadArgs*, RadStream);
-int bw_rad_qk_norm_rope_gate_kv_store (const RadArgs*, RadStream);
+int bw_rad_kv_store                            (const RadArgs*, RadStream);
+int bw_rad_kv_store_streamed                   (const RadArgs*, RadStream);
+int bw_rad_qkv_norm_rope                       (const RadArgs*, RadStream);
+int bw_rad_qkv_norm_rope_kv_store              (const RadArgs*, RadStream);
+int bw_rad_qk_norm_rope_gate                   (const RadArgs*, RadStream);
+int bw_rad_qk_norm_rope_gate_kv_store          (const RadArgs*, RadStream);
+int bw_rad_qk_norm_rope_gate_kv_store_streamed (const RadArgs*, RadStream);
+
+/* Live Host-RAM Sparse-KV Streaming (bw_kv_resolve.cu) */
+int     bw_rad_kv_resolve         (const RadArgs*, RadStream);
+int64_t bw_rad_kv_resolve_scratch (const RadArgs*);
 
 /* Paged attention (bw_attn.cu) */
-int bw_rad_attn_paged (const RadArgs*, RadStream);
+int bw_rad_attn_paged       (const RadArgs*, RadStream);
+int bw_rad_attn_paged_lse   (const RadArgs*, RadStream);
+int bw_rad_attn_paged_ahead (const RadArgs*, RadStream);
 
 /* Dense GEMM & logits (bw_gemm.cu) */
 int      bw_rad_gemm_init      (const RadParam*, int, int, int, void**);
@@ -139,31 +151,38 @@ int bw_rad_gate_had_quant_i8g           (const RadArgs*, RadStream);
 int bw_rad_quant_act_i8g                (const RadArgs*, RadStream);
 int bw_rad_quant_act_i8                 (const RadArgs*, RadStream);
 
-/* DFlash2 speculative decoding & selection (bw_dflash.cu) */
-int     bw_rad_dflash_conv        (const RadArgs*, RadStream);
-int     bw_rad_row_topk           (const RadArgs*, RadStream);
-int64_t bw_rad_row_topk_scratch   (const RadArgs*);
-int     bw_rad_row_topk_merge     (const RadArgs*, RadStream);
-int bw_rad_logit_rerank_bf16  (const RadArgs*, RadStream);
-int bw_rad_logit_rerank_i8    (const RadArgs*, RadStream);
-int bw_rad_dflash_select      (const RadArgs*, RadStream);
+/* DFlash2 / DFly2 speculative decoding & selection (bw_dflash.cu) */
+int     bw_rad_dflash_conv            (const RadArgs*, RadStream);
+int     bw_rad_row_topk               (const RadArgs*, RadStream);
+int64_t bw_rad_row_topk_scratch       (const RadArgs*);
+int     bw_rad_row_topk_merge         (const RadArgs*, RadStream);
+int     bw_rad_logit_rerank_bf16      (const RadArgs*, RadStream);
+int     bw_rad_logit_rerank_i8        (const RadArgs*, RadStream);
+int     bw_rad_dflash_select          (const RadArgs*, RadStream);
+int     bw_rad_dflash_tree            (const RadArgs*, RadStream);
+int     bw_rad_dfly2_init_block       (const RadArgs*, RadStream);
+int     bw_rad_dfly2_intra_merge      (const RadArgs*, RadStream);
+int     bw_rad_dfly2_block_gated_attn (const RadArgs*, RadStream);
 
 /* Sampling (bw_sample.cu) */
-int bw_rad_sample_penalties (const RadArgs*, RadStream);
-int bw_rad_sample_dry       (const RadArgs*, RadStream);
-int bw_rad_sample_ngram_ban (const RadArgs*, RadStream);
-int bw_rad_sample_temp      (const RadArgs*, RadStream);
-int bw_rad_sample_mask      (const RadArgs*, RadStream);
-int bw_rad_sample_logit_bias(const RadArgs*, RadStream);
-int bw_rad_sample_topk      (const RadArgs*, RadStream);
-int bw_rad_sample_topp      (const RadArgs*, RadStream);
-int bw_rad_sample_minp      (const RadArgs*, RadStream);
-int bw_rad_sample_typical   (const RadArgs*, RadStream);
-int bw_rad_sample_xtc       (const RadArgs*, RadStream);
-int bw_rad_sample_pick      (const RadArgs*, RadStream);
-int bw_rad_sample_reject    (const RadArgs*, RadStream);
-int bw_rad_sample_argmax    (const RadArgs*, RadStream);
-int bw_rad_sample_logprobs  (const RadArgs*, RadStream);
+int bw_rad_sample_penalties    (const RadArgs*, RadStream);
+int bw_rad_sample_dry          (const RadArgs*, RadStream);
+int bw_rad_sample_ngram_ban    (const RadArgs*, RadStream);
+int bw_rad_sample_temp         (const RadArgs*, RadStream);
+int bw_rad_sample_mask         (const RadArgs*, RadStream);
+int bw_rad_sample_logit_bias   (const RadArgs*, RadStream);
+int bw_rad_sample_topk         (const RadArgs*, RadStream);
+int bw_rad_sample_topp         (const RadArgs*, RadStream);
+int bw_rad_sample_minp         (const RadArgs*, RadStream);
+int bw_rad_sample_typical      (const RadArgs*, RadStream);
+int bw_rad_sample_xtc          (const RadArgs*, RadStream);
+int bw_rad_sample_pick         (const RadArgs*, RadStream);
+int bw_rad_sample_reject       (const RadArgs*, RadStream);
+int bw_rad_sample_argmax       (const RadArgs*, RadStream);
+int bw_rad_sample_logprobs     (const RadArgs*, RadStream);
+/* OMNI-ONLY — DO NOT UPSTREAM: Multilingual Vocab Guard v2 */
+int bw_rad_sample_mguard_gate  (const RadArgs*, RadStream);
+int bw_rad_sample_mguard_apply (const RadArgs*, RadStream);
 
 /* HATS / CAST v3+ & Code-000 extensions (bw_hc.cu) */
 int bw_rad_hc_project         (const RadArgs*, RadStream);
@@ -332,7 +351,12 @@ int bw_shape_qkv_norm_rope              (const RadParam*, int, int, RadOpdDesc*)
 int bw_shape_qkv_norm_rope_kv_store     (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_qk_norm_rope_gate          (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_qk_norm_rope_gate_kv_store (const RadParam*, int, int, RadOpdDesc*);
-int bw_shape_attn_paged            (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_attn_paged              (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_attn_paged_lse          (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_dflash_tree             (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_dfly2_init_block        (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_dfly2_intra_merge       (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_dfly2_block_gated_attn  (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_gemm_nt               (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_logits_gemm           (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_dequant_w4            (const RadParam*, int, int, RadOpdDesc*);
@@ -510,6 +534,10 @@ int bw_shape_dsa_token_select            (const RadParam*, int, int, RadOpdDesc*
 int bw_shape_mqa_attn_sparse             (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_pixtral_rope                (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_embed_attn                  (const RadParam*, int, int, RadOpdDesc*);
+
+int bw_shape_kv_store_streamed                   (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_qk_norm_rope_gate_kv_store_streamed (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_kv_resolve                          (const RadParam*, int, int, RadOpdDesc*);
 
 #ifdef __cplusplus
 }

@@ -35,6 +35,11 @@ list(APPEND RAD_CORE_SRC ${CMAKE_SOURCE_DIR}/libquant/lq_ggml_planes.cpp
 list(REMOVE_ITEM RAD_CORE_SRC ${CMAKE_CURRENT_SOURCE_DIR}/util/simd.cpp
                               ${CMAKE_CURRENT_SOURCE_DIR}/util/simd_kernels.cpp
                               ${CMAKE_CURRENT_SOURCE_DIR}/util/json.cpp)
+if(NOT RAD_OMNI_ONLY)
+  list(REMOVE_ITEM RAD_CORE_SRC ${CMAKE_CURRENT_SOURCE_DIR}/server/omni_lua_pool.cpp
+                                ${CMAKE_CURRENT_SOURCE_DIR}/server/omni_tools.cpp
+                                ${CMAKE_CURRENT_SOURCE_DIR}/server/omni_loop.cpp)
+endif()
 add_library(rad_core STATIC ${RAD_CORE_SRC})
 target_link_libraries(rad_core PUBLIC rad_abi ${CMAKE_DL_LIBS} Threads::Threads)
 
@@ -86,7 +91,8 @@ if(RAD_OMNI_ONLY)
   target_link_libraries(rad_coproc PUBLIC Threads::Threads PRIVATE rad_vendor_lua rad_vendor_treesitter rad_vendor_sqlite3)
   target_link_libraries(rad_core PUBLIC rad_coproc)
 endif()
-target_compile_definitions(rad_core PUBLIC RAD_VERSION="${PROJECT_VERSION}")
+set(RAD_OMNI_ENGINE_SEMVER "3.2.0" CACHE STRING "Radiance Omni engine SemVer for .omnipatch/.omni compatibility checks")
+target_compile_definitions(rad_core PUBLIC RAD_VERSION="${PROJECT_VERSION}" RAD_OMNI_ENGINE_SEMVER="${RAD_OMNI_ENGINE_SEMVER}")
 if(RAD_ENABLE_KV_ROLLBACK_TEST_HOOK)
   # Scheduler is embedded in Engine and its test-only callback changes its class layout.
   # Propagate the definition to every consumer to keep all translation units ABI-consistent.
@@ -156,7 +162,9 @@ if(RAD_HIP_FOUND)
 endif()
 
 if(RAD_CUDA_FOUND)
+  rad_cuda_has_sm120_ptx(_rad_core_has_sm120_ptx "${CMAKE_CUDA_ARCHITECTURES}")
   target_compile_definitions(rad_core PUBLIC RAD_HAVE_CUDA=1)
+  target_compile_definitions(rad_core PRIVATE RAD_CUDA_HAS_SM120_PTX=${_rad_core_has_sm120_ptx})
   target_link_libraries(rad_core PUBLIC CUDA::cudart)
   target_sources(rad_core PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/sched/advance.cu

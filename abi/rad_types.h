@@ -140,6 +140,11 @@ enum {
      * are those bytes. */
     RAD_I4R     = 38,
     RAD_I6R     = 39,
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY — DO NOT UPSTREAM: asymmetric mixed 6-bit K / 4-bit V rotated KV cache
+     * (abi/rad_kv_i4r.h), 5 * head_dim / 4 + 4 bytes per head. */
+    RAD_I6_4R   = 40,
+#endif
 
     RAD_DT_PLUGIN_BASE = 256
 };
@@ -186,6 +191,9 @@ static const RadDtRow rad_dt_table[] = {
     { RAD_U16,     "u16",      16 },
     { RAD_I4R,     "i4r",       8 },
     { RAD_I6R,     "i6r",       8 },
+#ifdef RAD_OMNI_ONLY
+    { RAD_I6_4R,   "i6-4r",     8 },
+#endif
 };
 enum { RAD_DT_TABLE_N = (int)(sizeof(rad_dt_table) / sizeof(rad_dt_table[0])) };
 
@@ -215,6 +223,9 @@ static inline uint32_t rad_dtype_parse(const char* name) {
     if (!strcmp(name, "e5m2")) return RAD_F8E5M2;
     if (!strcmp(name, "int8"))  return RAD_I8;
     if (!strcmp(name, "int32")) return RAD_I32;
+#ifdef RAD_OMNI_ONLY
+    if (!strcmp(name, "i64r"))  return RAD_I6_4R;
+#endif
     return RAD_DT_INVALID;
 }
 

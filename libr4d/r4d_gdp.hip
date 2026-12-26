@@ -225,19 +225,27 @@ __device__ __forceinline__ void r4d_gdp_update_body(GdpArgs g) {
    * column 3's block (r4d_gdp_replay_kernel reads the previous step's). */
   const int rcol = g.verify && !g.anchor ? na - 1 : 0;
   if (rcol < 0 || rcol >= g.iw) return;
+  const int n = g.n;
+  /* A record a token: [g | per step: k^ (GKD), v (V), beta] over the head's V * GKD floats. */
+  const int R = 1 + n * (GKD + g.V + 1);
+  const int rmax = (int)((long)g.V * GKD / R);
+  const int fcopies = g.iw >= 7 ? 2 : 1;
+  const int total_max = fcopies * rmax;
+  const int len = e0 - b0;
+  const bool warm = !g.init || g.init[s] != 0;
   const int read = g.sidx[(long)s * g.is0 + (long)rcol * g.is1];
-  const int fac = g.anchor ? g.sidx[(long)s * g.is0 + 3L * g.is1] : -1;
+  const int fac0 = g.anchor ? g.sidx[(long)s * g.is0 + 3L * g.is1] : -1;
+  const int fac1 = (g.anchor && g.iw >= 7) ? g.sidx[(long)s * g.is0 + 6L * g.is1] : -1;
+  const bool need_fac1 = g.anchor && (len > rmax || (warm && na > rmax));
   unsigned short* o_head = g.o + (long)h * g.V;
-  if (read < 0 || (g.anchor && fac < 0)) {
+  const bool cap_bad = g.anchor && (len > total_max || na < 0 || na > total_max);
+  if (read < 0 || (g.anchor && fac0 < 0) || (need_fac1 && fac1 < 0) || cap_bad) {
     if (part == 0)
       for (int t = b0; t < e0; ++t) o_head[(long)t * g.op + e] = 0;
     return;
   }
-  if (read >= g.slots || fac >= g.slots) return;
-  const bool warm = !g.init || g.init[s] != 0;
-  const int n = g.n;
-  /* A record a token: [g | per step: k^ (GKD), v (V), beta] over the head's V * GKD floats. */
-  const int R = 1 + n * (GKD + g.V + 1);
+  if (read >= g.slots || (g.anchor && fac0 >= g.slots) ||
+      (need_fac1 && fac1 >= g.slots)) return;
   const int row_off = e * GKD + 4 * part;
   float S[32];
   const float neg_ea = -expf(g.alog[h]), dtb = g.dtb[h];
@@ -315,8 +323,11 @@ __device__ __forceinline__ void r4d_gdp_update_body(GdpArgs g) {
     // ---- anchor: this token's record, the replay's input on the next step (block-disjoint: the
     // shared fields from slice 0, each row's v from its own slice)
     if (g.anchor) {
-      if ((long)(t - b0 + 1) * R <= (long)g.V * GKD) {
-        float* rb = g.state + (long)fac * g.ss0 + (long)h * g.ss1 + (long)(t - b0) * R;
+      const int ti = t - b0;
+      if (ti < total_max) {
+        const int fslot = (ti < rmax) ? fac0 : fac1;
+        const int loc = (ti < rmax) ? ti : (ti - rmax);
+        float* rb = g.state + (long)fslot * g.ss0 + (long)h * g.ss1 + (long)loc * R;
         if (sl == 0 && tid == 0) rb[0] = gdec;
         for (int j = 0; j < n; ++j) {
           float* kb = rb + 1 + j * (GKD + g.V + 1);
@@ -367,14 +378,18 @@ __device__ __forceinline__ void r4d_gdp_replay_body(GdpArgs g) {
   const int part = tid & (UROWL - 1), e = sl * GVS + (tid >> 2);
   const int b0 = g.cu[s], e0 = g.cu[s + 1];
   if (e0 <= b0) return;
-  const int anc = g.sidx[(long)s * g.is0], fac = g.sidx[(long)s * g.is0 + 3L * g.is1];
-  if (anc < 0 || anc >= g.slots || fac < 0 || fac >= g.slots) return;
+  const int anc = g.sidx[(long)s * g.is0], fac0 = g.sidx[(long)s * g.is0 + 3L * g.is1];
+  const int fac1 = (g.iw >= 7) ? g.sidx[(long)s * g.is0 + 6L * g.is1] : -1;
+  if (anc < 0 || anc >= g.slots || fac0 < 0 || fac0 >= g.slots) return;
   const bool warm = !g.init || g.init[s] != 0;
   const int n = g.n, R = 1 + n * (GKD + g.V + 1);
-  const int max_rec = (int)((long)g.V * GKD / R);
-  int na = g.acc ? g.acc[s] : 1;
-  if (na < 0) na = 0;
-  if (na > max_rec) na = max_rec;
+  const int rmax = (int)((long)g.V * GKD / R);
+  const int fcopies = g.iw >= 7 ? 2 : 1;
+  const int total_max = fcopies * rmax;
+  const int len = e0 - b0;
+  const int na = g.acc ? g.acc[s] : 1;
+  if (len > total_max || na < 0 || na > total_max) return;
+  if ((len > rmax || (warm && na > rmax)) && (fac1 < 0 || fac1 >= g.slots)) return;
   const int row_off = e * GKD + 4 * part;
   float* a_head = g.state + (long)anc * g.ss0 + (long)h * g.ss1;
   float S[32];
@@ -385,9 +400,10 @@ __device__ __forceinline__ void r4d_gdp_replay_body(GdpArgs g) {
     S[4 * m] = x.x; S[4 * m + 1] = x.y; S[4 * m + 2] = x.z; S[4 * m + 3] = x.w;
   }
   if (warm) {
-    const float* fb = g.state + (long)fac * g.ss0 + (long)h * g.ss1;
+    const float* fb0 = g.state + (long)fac0 * g.ss0 + (long)h * g.ss1;
+    const float* fb1 = (fac1 >= 0) ? (g.state + (long)fac1 * g.ss0 + (long)h * g.ss1) : fb0;
     for (int i = 0; i < na; ++i) {
-      const float* rb = fb + (long)i * R;
+      const float* rb = (i < rmax ? fb0 : fb1) + (long)(i < rmax ? i : (i - rmax)) * R;
       const float alpha = gdp_expf(rb[0]);
       float vj[GMAXN], bt[GMAXN];
 #pragma unroll
@@ -581,12 +597,26 @@ __device__ __forceinline__ void r4d_gdp_anchor_v64_body(GdpArgs g) {
   const int rcol = (g.verify && !g.anchor && g.acc) ? g.acc[s] - 1 : 0;
   if (rcol < 0 || rcol >= g.iw) return;
   const int anc = g.sidx[(long)s * g.is0 + (long)rcol * g.is1];
-  const int fac = g.anchor ? g.sidx[(long)s * g.is0 + 3L * g.is1] : 0;
+  const int fac0 = g.anchor ? g.sidx[(long)s * g.is0 + 3L * g.is1] : 0;
+  const int fac1 = (g.anchor && g.iw >= 7) ? g.sidx[(long)s * g.is0 + 6L * g.is1] : -1;
+  const int n_chk = (HN > 0) ? HN : g.n;
+  const int R_chk = 1 + n_chk * (GKD + 64 + 1);
+  const int rmax = (int)((long)64 * GKD / R_chk);
+  const int fcopies = g.iw >= 7 ? 2 : 1;
+  const int total_max = fcopies * rmax;
+  const bool warm_chk = !g.init || g.init[s] != 0;
+  const int na_chk = g.anchor ? (g.acc ? g.acc[s] : 1) : 0;
+  const bool need_fac1 = g.anchor && (len > rmax || (warm_chk && na_chk > rmax));
   const int cslot = FUSE_CONV ? (g.cidx ? g.cidx[s] : s) : 0;
-  const bool dead = anc < 0 || (g.anchor && fac < 0) || (FUSE_CONV && cslot < 0);
+  const bool dead = anc < 0 || (g.anchor && fac0 < 0) || (need_fac1 && fac1 < 0) ||
+                    (g.anchor && (len > total_max || na_chk < 0 || na_chk > total_max)) ||
+                    (FUSE_CONV && cslot < 0);
   [[maybe_unused]] int coff = 0;
   if (!dead) {
-    bool bad = anc >= g.slots || (g.anchor && fac >= g.slots) || (FUSE_CONV && cslot >= g.cslots);
+    bool bad = anc >= g.slots ||
+               (g.anchor && fac0 >= g.slots) ||
+               (need_fac1 && fac1 >= g.slots) ||
+               (FUSE_CONV && cslot >= g.cslots);
     if constexpr (FUSE_CONV) {
       coff = g.acc ? g.acc[s] - 1 : 0;
       bad = bad || coff < 0 || coff > g.cslen - 3;
@@ -602,15 +632,12 @@ __device__ __forceinline__ void r4d_gdp_anchor_v64_body(GdpArgs g) {
     for (int idx = tid; idx < len * 64; idx += THR)
       kd0->o[(long)(b0 + (idx >> 6)) * kd0->op + (long)h * 64 + (idx & 63)] = 0;
   } else {
-    const int n = (HN > 0) ? HN : g.n;
+    const int n = n_chk;
     const int ct0 = len < kChunk ? len : kChunk;
     const GdpKarg k0 = gdp_karg();
-    const bool warm = !k0->init || k0->init[s] != 0;
-    const int R = 1 + n * (GKD + 64 + 1);
-    const int max_rec = (int)((long)64 * GKD / R);
-    int na = k0->anchor ? (k0->acc ? k0->acc[s] : 1) : 0;
-    if (na < 0) na = 0;
-    if (na > max_rec) na = max_rec;
+    const bool warm = warm_chk;
+    const int R = R_chk;
+    const int na = na_chk;
     const bool do_replay = k0->anchor && warm && na > 0;
     const int rc0 = do_replay ? (na < kRepChunk ? na : kRepChunk) : 0;
 
@@ -792,14 +819,19 @@ __device__ __forceinline__ void r4d_gdp_anchor_v64_body(GdpArgs g) {
 
     if constexpr (THR == 256) load_S();
 
-    // ---- Helper: stage replay records [i0, i0 + rc) into sm.rep
+    // ---- Helper: stage replay records [i0, i0 + rc) into sm.rep (per-record fac0/fac1 routing
+    // so chunks straddling rmax = 14 read records 0..13 from fac0 and 14..27 from fac1).
     auto stage_rep = [&](int i0, int rc) __attribute__((always_inline)) {
       const GdpKarg krp = gdp_karg();
-      const float* fb = krp->state + (long)fac * krp->ss0 + (long)h * krp->ss1;
+      const float* fb0 = krp->state + (long)fac0 * krp->ss0 + (long)h * krp->ss1;
+      const float* fb1 = (fac1 >= 0) ? (krp->state + (long)fac1 * krp->ss0 + (long)h * krp->ss1) : fb0;
+      auto rec_ptr = [&](int ri) __attribute__((always_inline)) -> const float* {
+        return (ri < rmax ? fb0 : fb1) + (long)(ri < rmax ? ri : (ri - rmax)) * R;
+      };
       const int total_k = rc * n;
       for (int idx = kh; idx < total_k; idx += kKGrp) {
         const int ci = gdp_divn<HN>(idx, n), j = idx - ci * n;
-        const float* kb = fb + (long)(i0 + ci) * R + 1 + (long)j * (GKD + 64 + 1);
+        const float* kb = rec_ptr(i0 + ci) + 1 + (long)j * (GKD + 64 + 1);
         sm.rep.kn[ci][j][kd] = kb[kd];
       }
       const int total_vv = total_k * kRows;
@@ -807,13 +839,13 @@ __device__ __forceinline__ void r4d_gdp_anchor_v64_body(GdpArgs g) {
         const int el = idx & (kRows - 1);
         const int cj = idx >> kRowsShift;
         const int ci = gdp_divn<HN>(cj, n), j = cj - ci * n;
-        const float* kb = fb + (long)(i0 + ci) * R + 1 + (long)j * (GKD + 64 + 1);
+        const float* kb = rec_ptr(i0 + ci) + 1 + (long)j * (GKD + 64 + 1);
         sm.rep.vv[ci][j][el] = kb[GKD + el];
       }
-      if (tid < rc) sm.rep.alpha[tid] = gdp_expf(fb[(long)(i0 + tid) * R]);
+      if (tid < rc) sm.rep.alpha[tid] = gdp_expf(rec_ptr(i0 + tid)[0]);
       if (tid < total_k) {
         const int ci = gdp_divn<HN>(tid, n), j = tid - ci * n;
-        sm.rep.bt[ci][j] = fb[(long)(i0 + ci) * R + 1 + (long)j * (GKD + 64 + 1) + GKD + 64];
+        sm.rep.bt[ci][j] = rec_ptr(i0 + ci)[1 + (long)j * (GKD + 64 + 1) + GKD + 64];
       }
     };
 
@@ -1238,29 +1270,33 @@ __device__ __forceinline__ void r4d_gdp_anchor_v64_body(GdpArgs g) {
       {
         const GdpKarg kf = gdp_karg();
         if (kf->anchor) {
-          const int ct_fac = (t0 < max_rec) ? ((max_rec - t0) < ct ? (max_rec - t0) : ct) : 0;
+          const int ct_fac = (t0 < total_max) ? ((total_max - t0) < ct ? (total_max - t0) : ct) : 0;
           if (ct_fac > 0) {
-            float* fb = kf->state + (long)fac * kf->ss0 + (long)h * kf->ss1;
+            float* fb0 = kf->state + (long)fac0 * kf->ss0 + (long)h * kf->ss1;
+            float* fb1 = (fac1 >= 0) ? (kf->state + (long)fac1 * kf->ss0 + (long)h * kf->ss1) : fb0;
+            auto rec_ptr = [&](int ri) __attribute__((always_inline)) -> float* {
+              return (ri < rmax ? fb0 : fb1) + (long)(ri < rmax ? ri : (ri - rmax)) * R;
+            };
             const int total_v = ct_fac * n * kRows;
             for (int idx = tid; idx < total_v; idx += THR) {
               const int ve = idx & (kRows - 1);
               const int cj = idx >> kRowsShift;
               const int ti = gdp_divn<HN>(cj, n), j = cj - ti * n;
-              float* kb = fb + (long)(t0 + ti) * R + 1 + (long)j * (GKD + 64 + 1);
+              float* kb = rec_ptr(t0 + ti) + 1 + (long)j * (GKD + 64 + 1);
               kb[GKD + ve] = bfv(sm.upd.vv[ti][j][ve]);
             }
             const int total_k = ct_fac * n;
             for (int idx = kh; idx < total_k; idx += kKGrp) {
               const int ti = gdp_divn<HN>(idx, n), j = idx - ti * n;
-              float* kb = fb + (long)(t0 + ti) * R + 1 + (long)j * (GKD + 64 + 1);
+              float* kb = rec_ptr(t0 + ti) + 1 + (long)j * (GKD + 64 + 1);
               kb[kd] = bfv(sm.upd.kq[ti][j][kd]) * sm.upd.r[ti][j];
             }
             if (tid < ct_fac) {
-              fb[(long)(t0 + tid) * R] = FUSE_AB ? sm.s_gdec[t0 + tid] : sm.upd.gdec[tid];
+              rec_ptr(t0 + tid)[0] = FUSE_AB ? sm.s_gdec[t0 + tid] : sm.upd.gdec[tid];
             }
             if (tid < total_k) {
               const int ti = gdp_divn<HN>(tid, n), j = tid - ti * n;
-              fb[(long)(t0 + ti) * R + 1 + (long)j * (GKD + 64 + 1) + GKD + 64] =
+              rec_ptr(t0 + ti)[1 + (long)j * (GKD + 64 + 1) + GKD + 64] =
                   FUSE_AB ? sm.s_bt[t0 + ti][j] : sm.upd.bt[ti][j];
             }
           }
@@ -4513,9 +4549,16 @@ int gdp_launch(const RadArgs* a, RadStream s, bool chunk) {
       hipLaunchKernelGGL(r4d_gdp_chunk_kernel, grid, dim3(256), 0, (hipStream_t)s, g);
     }
   } else {
-    /* The anchor's records hold a token's update in a head's block: at least one window of the
-     * core's widest (six columns, one factor column among them) must fit. */
-    if (g.anchor && (g.iw < 4 || 6 * (1 + n * (GKD + V + 1)) > V * GKD)) return R4D_NO(RAD_E_SHAPE);
+    /* The anchor's records hold a token's update in 1 or 2 factor blocks (col 3, and col 6 when
+     * iw >= 7). Reject impossible batch heights host-side before launch. */
+    if (g.anchor) {
+      const long long rlen = 1 + n * (GKD + V + 1);
+      const long long rmax = (V * GKD) / rlen;
+      const long long fcopies = g.iw >= 7 ? 2 : 1;
+      const long long total_max = fcopies * rmax;
+      if (g.iw < 4 || rmax < 1 || 6 * rlen > V * GKD || T > (long long)N * total_max)
+        return R4D_NO(RAD_E_SHAPE);
+    }
     const bool chain = r4d_geti_or(a, "chain", 0) != 0 && T <= 64;
     if ((g.anchor || g.cw || g.in_x) && V == 64) {
       const unsigned nh_tot = (unsigned)((long long)N * H);

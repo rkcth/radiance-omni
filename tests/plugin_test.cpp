@@ -13,6 +13,7 @@
 #include "text/chatfmt.h"
 #include "text/chatparse.h"
 #include "rad_abi_layout.h"
+#include "../libbw/bw_arch_logic.h"
 
 #include "util/json.h"
 
@@ -1701,5 +1702,158 @@ TEST(registry_share_preserves_multi_device_code_filter) {
     base.close();
     CHECK_OK(base.load_dir(kernels_dir(), { "radtest_base" }));
     CHECK(base.plugin_runs_on_device(0));
+}
+
+TEST(bw_arch_logic_and_target_covers_matrix) {
+    /* 1. Dual real-only (89-real;120-real, has_sm120_ptx=false): exact sm_89 & sm_120 only. */
+    const int arches_dual[] = { 1200, 890, 1200 }; /* unsorted + duplicate -> sorted & deduplicated */
+    char buf[128] = {};
+    bw_arch::format_arch_list(arches_dual, 3, false, buf, sizeof buf);
+    CHECK_EQ(std::string(buf), std::string("sm_89 sm_120"));
+
+    CHECK(!bw_arch::arch_supported_for_list(7, 5, arches_dual, 3, false));
+    CHECK(!bw_arch::arch_supported_for_list(8, 0, arches_dual, 3, false));
+    CHECK(!bw_arch::arch_supported_for_list(8, 6, arches_dual, 3, false));
+    CHECK( bw_arch::arch_supported_for_list(8, 9, arches_dual, 3, false));
+    CHECK(!bw_arch::arch_supported_for_list(9, 0, arches_dual, 3, false));
+    CHECK(!bw_arch::arch_supported_for_list(10, 0, arches_dual, 3, false));
+    CHECK( bw_arch::arch_supported_for_list(12, 0, arches_dual, 3, false));
+    CHECK(!bw_arch::arch_supported_for_list(12, 1, arches_dual, 3, false));
+
+    CHECK(!target_covers(buf, "sm_75"));
+    CHECK(!target_covers(buf, "sm_80"));
+    CHECK(!target_covers(buf, "sm_86"));
+    CHECK( target_covers(buf, "sm_89"));
+    CHECK(!target_covers(buf, "sm_90"));
+    CHECK(!target_covers(buf, "sm_100"));
+    CHECK( target_covers(buf, "sm_120"));
+    CHECK(!target_covers(buf, "sm_121"));
+
+    /* 2. Dual + compute_120 PTX (89-real;120-real;120-virtual, has_sm120_ptx=true):
+     *    accepts sm_89, sm_120, AND forward-compat sm_121+; still rejects sm_75/80/86/90/100. */
+    bw_arch::format_arch_list(arches_dual, 3, true, buf, sizeof buf);
+    CHECK_EQ(std::string(buf), std::string("sm_89 sm_120 compute_120"));
+
+    CHECK(!bw_arch::arch_supported_for_list(7, 5, arches_dual, 3, true));
+    CHECK(!bw_arch::arch_supported_for_list(8, 0, arches_dual, 3, true));
+    CHECK(!bw_arch::arch_supported_for_list(8, 6, arches_dual, 3, true));
+    CHECK( bw_arch::arch_supported_for_list(8, 9, arches_dual, 3, true));
+    CHECK(!bw_arch::arch_supported_for_list(9, 0, arches_dual, 3, true));
+    CHECK(!bw_arch::arch_supported_for_list(10, 0, arches_dual, 3, true));
+    CHECK( bw_arch::arch_supported_for_list(12, 0, arches_dual, 3, true));
+    CHECK( bw_arch::arch_supported_for_list(12, 1, arches_dual, 3, true));
+
+    CHECK(!target_covers(buf, "sm_75"));
+    CHECK(!target_covers(buf, "sm_80"));
+    CHECK(!target_covers(buf, "sm_86"));
+    CHECK( target_covers(buf, "sm_89"));
+    CHECK(!target_covers(buf, "sm_90"));
+    CHECK(!target_covers(buf, "sm_100"));
+    CHECK( target_covers(buf, "sm_120"));
+    CHECK( target_covers(buf, "sm_121"));
+    CHECK(!target_covers(buf, ""));
+    CHECK(!target_covers(buf, nullptr));
+}
+
+TEST(validate_cuda_device_targets_heterogeneous_hosts) {
+    Plugin bw;
+    bw.name         = "libbw";
+    bw.kind         = RAD_PLUGIN_KERNEL;
+    bw.build_target = "sm_89 sm_120 compute_120";
+    RadKernelInfo ki{};
+    ki.name   = "bw_rmsnorm";
+    ki.op     = "rmsnorm";
+    ki.domain = RAD_DOMAIN_DEVICE;
+    KernelRow kr;
+    kr.info   = &ki;
+    kr.plugin = "libbw";
+
+    std::vector<Plugin> plugins = { bw };
+    std::deque<KernelRow> rows  = { kr };
+
+    auto make_props = [](const char* name, const char* arch) {
+        RadDeviceProps p{};
+        std::snprintf(p.name, sizeof p.name, "%s", name);
+        std::snprintf(p.arch, sizeof p.arch, "%s", arch);
+        return p;
+    };
+
+    /* Order A: device 0 = RTX 3090 (sm_86), device 1 = RTX 4090 (sm_89). */
+    const RadDeviceProps order_a[2] = {
+        make_props("NVIDIA GeForce RTX 3090", "sm_86"),
+        make_props("NVIDIA GeForce RTX 4090", "sm_89"),
+    };
+    auto probe_a = [&](int d, RadDeviceProps* out) {
+        if (d < 0 || d >= 2) return false;
+        *out = order_a[d];
+        return true;
+    };
+    std::string err;
+    CHECK_EQ(validate_cuda_device_targets(plugins, rows, { 0 }, 2, probe_a, &err), RAD_E_UNSUPPORTED);
+    CHECK(err.find("device 0") != std::string::npos);
+    CHECK(err.find("sm_86") != std::string::npos);
+    CHECK(err.find("CUDA_VISIBLE_DEVICES=1") != std::string::npos);
+    CHECK_EQ(validate_cuda_device_targets(plugins, rows, { 1 }, 2, probe_a, &err), RAD_OK);
+
+    /* Order B: device 0 = RTX 4090 (sm_89), device 1 = RTX 3090 (sm_86), TP=2 selecting {0, 1}. */
+    const RadDeviceProps order_b[2] = {
+        make_props("NVIDIA GeForce RTX 4090", "sm_89"),
+        make_props("NVIDIA GeForce RTX 3090", "sm_86"),
+    };
+    auto probe_b = [&](int d, RadDeviceProps* out) {
+        if (d < 0 || d >= 2) return false;
+        *out = order_b[d];
+        return true;
+    };
+    err.clear();
+    CHECK_EQ(validate_cuda_device_targets(plugins, rows, { 0, 1 }, 2, probe_b, &err), RAD_E_UNSUPPORTED);
+    CHECK(err.find("device 1") != std::string::npos);
+    CHECK(err.find("CUDA_VISIBLE_DEVICES=0") != std::string::npos);
+    CHECK_EQ(validate_cuda_device_targets(plugins, rows, { 0 }, 2, probe_b, &err), RAD_OK);
+
+    /* RTX 3090 only: no supported devices message. */
+    err.clear();
+    CHECK_EQ(validate_cuda_device_targets(plugins, rows, { 0 }, 1, probe_a, &err), RAD_E_UNSUPPORTED);
+    CHECK(err.find("no supported CUDA devices") != std::string::npos);
+
+    /* Dual-backend coexistence: a HIP plugin (gfx1201) loaded alongside libbw (sm_89 sm_120)
+     * MUST be ignored by CUDA target validation, and an optional sm_120-only plugin MUST NOT
+     * cause false failure when libbw already covers sm_89. */
+    CHECK(!target_is_cuda("gfx1201"));
+    CHECK(!target_is_cuda("host"));
+    CHECK( target_is_cuda("sm_89 sm_120 compute_120"));
+    Plugin r4d;
+    r4d.name         = "librdna4";
+    r4d.kind         = RAD_PLUGIN_KERNEL;
+    r4d.build_target = "gfx1201";
+    KernelRow kr_r4d;
+    kr_r4d.info   = &ki;
+    kr_r4d.plugin = "librdna4";
+    Plugin bw120;
+    bw120.name         = "libbw_sm120_opt";
+    bw120.kind         = RAD_PLUGIN_KERNEL;
+    bw120.build_target = "sm_120";
+    KernelRow kr_bw120;
+    kr_bw120.info   = &ki;
+    kr_bw120.plugin = "libbw_sm120_opt";
+
+    std::vector<Plugin> dual_plugins = { r4d, bw120, bw };
+    std::deque<KernelRow> dual_rows  = { kr_r4d, kr_bw120, kr };
+    CHECK_EQ(validate_cuda_device_targets(dual_plugins, dual_rows, { 1 }, 2, probe_a, &err), RAD_OK);
+
+    /* Post-remap CUDA_VISIBLE_DEVICES="1,0": visible 0 = 4090 (sm_89), visible 1 = 3090 (sm_86).
+     * Error MUST NOT emit misleading "CUDA_VISIBLE_DEVICES=0" (which would select host 3090!). */
+    err.clear();
+    CHECK_EQ(validate_cuda_device_targets(plugins, rows, { 0, 1 }, 2, probe_b, &err, "1,0"),
+             RAD_E_UNSUPPORTED);
+    CHECK(err.find("CUDA_VISIBLE_DEVICES=0") == std::string::npos);
+    CHECK(err.find("currently '1,0'") != std::string::npos);
+
+    /* Post-remap CUDA_VISIBLE_DEVICES="0" hiding the supported 4090: must say "visible" + CVD. */
+    err.clear();
+    CHECK_EQ(validate_cuda_device_targets(plugins, rows, { 0 }, 1, probe_a, &err, "0"),
+             RAD_E_UNSUPPORTED);
+    CHECK(err.find("no supported visible CUDA devices") != std::string::npos);
+    CHECK(err.find("CUDA_VISIBLE_DEVICES='0'") != std::string::npos);
 }
 RAD_TEST_MAIN()

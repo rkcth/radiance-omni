@@ -110,7 +110,9 @@ json response_object(const OaiRequest& r, const char* status, const json& output
 
 int responses_to_chat(const std::string& body, const OaiLimits& lim, std::string* chat,
                       std::string* echo, ApiError* err,
-                      std::map<std::string, std::pair<std::string, std::string>>* ns) {
+                      std::map<std::string, std::pair<std::string, std::string>>* ns,
+                      bool* has_non_function_tools) {
+    if (has_non_function_tools) *has_non_function_tools = false;
     json b;
     RAD_TRY(parse_request_object(body, lim, &b, err));
     auto prev = b.find("previous_response_id");
@@ -317,6 +319,7 @@ int responses_to_chat(const std::string& body, const OaiLimits& lim, std::string
                 }
                 for (const json& f : *inner) {
                     if (str_or(f, "type") != "function") {
+                        if (has_non_function_tools) *has_non_function_tools = true;
                         RAD_DEBUG("responses: tool of type \"%s\" in namespace \"%s\" left out: "
                                   "no chat equivalent", str_or(f, "type", "?").c_str(),
                                   space.c_str());
@@ -328,6 +331,7 @@ int responses_to_chat(const std::string& body, const OaiLimits& lim, std::string
                 continue;
             }
             if (type != "function") {
+                if (has_non_function_tools) *has_non_function_tools = true;
                 RAD_DEBUG("responses: tool of type \"%s\" left out: no chat equivalent",
                           str_or(t, "type", "?").c_str());
                 continue;

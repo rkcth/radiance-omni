@@ -58,6 +58,11 @@ extern "C" int  rad_dev_chain_enabled(void);
  * segment has run (0 on the host backend and on unified memory). Charged to the VRAM budget with
  * the hardware queues. */
 extern "C" int64_t rad_dev_resident_scratch_bytes(const RadDeviceProps* props);
+/* Same as rad_dev_resident_scratch_bytes(), clamping any proportional VRAM cap against
+ * min(props->vram_bytes, cap_vram_bytes) when cap_vram_bytes > 0 (e.g. --gpu-memory-mib /
+ * fleet vram_claim). Keeps normal physical-VRAM sizing when cap_vram_bytes <= 0. */
+extern "C" int64_t rad_dev_resident_scratch_bytes_for(const RadDeviceProps* props,
+                                                      int64_t cap_vram_bytes);
 extern "C" int  rad_dev_chain_unfenced(void);
 extern "C" void rad_dev_chain_infer(int pays);
 
@@ -224,7 +229,9 @@ typedef void* RadTape;
  * no VRAM tier), the selector (only RAD_DOMAIN_HOST can run) and tests that skip device-only
  * assertions. */
 bool        device_is_host();
-const char* device_backend_name();      /* "host" or "aql" */
+const char* device_backend_name();      /* "host", "aql", or "cuda" */
+/* Non-initializing query: returns nullptr if no device backend has been selected yet. */
+const char* device_backend_name_if_initialized();
 
 /* ------------------------------------------------------------------ two contract notes
  *

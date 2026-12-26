@@ -19,9 +19,10 @@ struct LuaConfig {
   size_t max_input_bytes = 32768;
   size_t max_output_bytes = 8192;
   size_t max_memory_bytes = 4 * 1024 * 1024; // hard 4 MiB per-call allocator ceiling
-  uint64_t deterministic_budget = 2'000'000; // hard VM instruction cap (~10ms max)
+  uint64_t deterministic_budget = 2'000'000; // hard VM instruction cap (~10ms max; 0 = wall timeout only)
   std::chrono::milliseconds timeout{200};    // hard wall deadline
   std::string tag = "lua";
+  bool omni_sandbox_mode = false;            // OMNI-ONLY: isolated prelude + chunk + structured error status
 };
 
 class LuaCoprocessor final : public ICoprocessor {

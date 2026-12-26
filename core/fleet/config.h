@@ -232,7 +232,7 @@ enum class CliAction {
 struct CliRequest {
     CliAction   action             = CliAction::NoArgs;
     std::string config_path;         /* set when action == ConfigFile */
-    std::string model_path;          /* set when action == DirectOmni */
+    std::string model_path;          /* set when action == DirectOmni (.omni, owner/repo:tag, alias, auto) */
     bool        check              = false;
     bool        has_port           = false;
     int         port               = 8000;
@@ -246,6 +246,12 @@ struct CliRequest {
     int64_t     max_num_seqs       = 0;
     bool        has_gpu_memory_mib = false;
     int64_t     gpu_memory_mib     = 0;
+    /* OMNI-ONLY: forwarded --omni-* flags for direct .omni CLI launch (validated by config_parse). */
+    std::vector<std::string> omni_cli_args;
+    bool        has_download_dir   = false;
+    std::string download_dir;
+    bool        has_revision       = false;
+    std::string revision;
 };
 
 /* Case-insensitive check for a non-bare .omni filename extension (e.g. "foo.omni" is true;

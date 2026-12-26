@@ -16,73 +16,88 @@ Every hardware auto-default is computed live at load time from **`dp.vram_free`*
 
 ---
 
-## What Turns On Automatically (Zero Manual Flags)
+## What Turns On Automatically in `v3.2.0` (Zero Manual Flags)
 
 1. **Dynamic Multi-Turn KV Prefix-Cache Acceleration (All Models):**
-   - `checkpoint-interval: 512`, `prefix-resume: nearest`, `msg-boundary-ckpt: on`, `checkpoint-draft-window: true` (when a block drafter like DFlash2 is active & usable RAM `>= 8 GiB`), and live-RAM-aware `prefix-cache-mib` (solo: `4096` `>=48 GiB`, `2048` `>=24 GiB`, `1024` `>=16 GiB`, `512` `>=10 GiB`; co-resident/fleet: automatically halved & capped at `2048 MiB` to preserve headroom for sibling models).
+   - Keeps stock `checkpoint-interval: 2048` (preserving full `2048`-token prefill GEMM chunks) while enabling `prefix-resume: nearest`, `msg-boundary-ckpt: on` (exact chat-turn boundary snapshots), `checkpoint-draft-window: true` (when a block drafter like DFlash2 is active & usable RAM `>= 8 GiB`), and live-RAM-aware `prefix-cache-mib` (solo: `4096` `>=48 GiB`, `2048` `>=24 GiB`, `1024` `>=16 GiB`, `512` `>=10 GiB`; co-resident/fleet: automatically halved & capped at `2048 MiB`).
    - Automatically suppressed in `--deterministic`, KLD, calibration, and capture runs; globally reversible via `omni-defaults: false` / `--no-omni-defaults`.
-2. **Dynamic Available-VRAM Sizing & Verified Per-Model Profiles:**
-   - **Lossless BF16 PLE `ngram-placement: disk` (`qwen4exp`, all tiers):** Quantizing the `40–47.7 GiB` PLE n-gram table degrades quality, while pinning it in host RAM (`ram`) burns `40–48 GiB` System RAM and adds `~90s` of cold-start load time with near-zero speed benefit on NVMe SSDs. Defaulting `qwen4exp` to `ngram-placement: disk` uses **`0 B` VRAM**, **`0 B` pinned host RAM**, boots in seconds, preserves **lossless BF16 PLE** across all hardware tiers (`16 GB`, `32 GB`, `2× 32 GB`, co-resident, and `64–96 GB+`), and gracefully falls back to `auto` (`vram` → `ram`) if no host n-gram gather plugin is loaded. Only pass `ngram-placement: ram` explicitly on slow HDDs/SATA SSDs (or `vram` / `auto` if desired). Verified `kv-cache-dtype: i8` (`+0.000056 nats` True-BF16 KL) and official coding sampling defaults (`T=0.6, top_p=0.95, top_k=20`) on Qwen4 / Qwen3.5 / Qwen3.8.
-   - **Docker `io_uring` fast path (IMPORTANT):** When running `radiance` inside Docker, always pass **`--security-opt seccomp=unconfined`** so `ngram-placement: disk` uses `io_uring` at full speed instead of falling back to synchronous `pread()` (Docker's default seccomp profile blocks `io_uring_setup` with `Operation not permitted`):
+2. **Certified Per-Backend KV Cache, RAM-Aware PLE Placement & Verified Model Profiles:**
+   - **Asymmetric `i6-4r` / `i6r` / `i4r` / `fp8` / `bf16` KV Selection:** Automatically picks certified `i6-4r` on `Qwen4-35B-A3B` (`libr4d` + `libbw`/`libbw_ada`), `Qwen3.8-27B` (`libr4d` + `libbw`/`libbw_ada`, auto-promoting to `i4r` on tight 16 GB VRAM), and `Muse-Glimmer-1.5-30B` (`libr4d`, `i6r` on NVIDIA `libbw`); `i6r` on `Qwen3.8-Flash-Next`; `fp8` on `NemoChonk-Nano-95B`; and lossless `bf16` on `Gemma-4-31B-it` and unverified architectures.
+   - **RAM-Aware PLE `ngram-placement` (`qwen4exp`):** Automatically pins the PLE n-gram table in host RAM (`ram`) when `host_usable >= PLE + 24 GiB` headroom (e.g., `19.07 GiB` loaded in `6.6 s` on `192 GB` hosts) and seamlessly falls back to lossless `ngram-placement: disk` (`0 B` VRAM, `0 B` pinned RAM) on memory-constrained hosts. Inside Docker, always pass **`--security-opt seccomp=unconfined`** so disk PLE uses Linux `io_uring` at full NVMe speed, plus **`--ulimit core=0:0 -e HSA_ENABLE_COREDUMP=0`**:
      ```bash
+     # AMD ROCm:
      docker run -d --name radiance --network host --init --ulimit memlock=-1 \
+       --ulimit core=0:0 -e HSA_ENABLE_COREDUMP=0 \
        --device /dev/kfd --device /dev/dri --security-opt seccomp=unconfined \
        --group-add video --group-add render \
-       -v /srv/models:/models:ro -v /srv/radiance/radiance.yaml:/etc/radiance/radiance.yaml:ro \
-       ghcr.io/rkcth/radiance-omni:latest --config /etc/radiance/radiance.yaml
+       -v /srv/models:/models:ro \
+       ghcr.io/rkcth/radiance-omni:v3.2.0 /models/qwen4-35b-a3b-superquant-rco43-df2-v4.omni --port 8000
+
+     # NVIDIA RTX 40-series (Ada sm_89) & RTX 50-series / RTX PRO 6000 (Blackwell sm_120):
+     docker run -d --name radiance --network host --init --ulimit memlock=-1 \
+       --ulimit core=0:0 -e HSA_ENABLE_COREDUMP=0 \
+       --gpus all --security-opt seccomp=unconfined \
+       -v /srv/models:/models:ro \
+       ghcr.io/rkcth/radiance-omni:cuda-v3.2.0 /models/muse-glimmer-1.5-30b-superquant-16gb-v1.omni --port 8000
      ```
-   - **All other models (`Qwen3.8-27B`, `Gemma 4`, `Ripple-65B`, `Inkling-2`):** Stay safely on lossless `kv-cache-dtype: bf16` (zero unverified lossy defaults!).
-   - **`.omni` Embedded `.hats`, Per-Route Sampling & Opt-In Client-Tools Neutral Pass-Through:** Serving a `.omni` container auto-activates its embedded `.hats` profile, and `Qwen4-35B-A3B` with CAST `.hats` automatically discovers the bundled `$RADIANCE_HOME/vectors/qwen4_cognitive_softshield_v1.bin`. With `omni-defaults: true`, **`hats-route-sampling`** automatically tunes unset sampling per latched prefill route (`.hats` manifest `routes[i].sampling`, or Qwen coding/math `T=0.6` vs. prose/creative `T=1.0`, while API & CLI/`--generation-config` overrides always win), while **`hats-tools-neutral`** defaults strictly **`off`** so real-world coding/agent harnesses always receive full HATS steering alongside caller tools (Guard 2 fence suspension stays active inside `<tool_call>` and code fences; pass `--hats-tools-neutral on` to explicitly opt into neutral pass-through). Opt out of per-route sampling via `--hats-route-sampling off` (or globally via `--no-omni-defaults`).
+   - **Zero-Docker Native Linux Install (No Docker Required!):**
+     ```bash
+     curl -fsSL https://raw.githubusercontent.com/rkcth/radiance-omni/main/install.sh | sh -s -- --native --version v3.2.0
+     radiance-omni run muse            # auto-picks 16gb SuperQuant vs 32gb m500!
+     radiance-omni update --apply      # upgrades existing .omni files via < 8 MiB .omnipatch deltas!
+     ```
+   - **`.omni` Embedded `.hats`, Per-Route Sampling & Anti-Benchmaxxing Policy:** Serving a `.omni` container auto-activates its embedded `auto` `.hats` profile (`Qwen4-35B-A3B` also auto-discovers bundled SoftShield). With `omni-defaults: true`, **`hats-route-sampling`** tunes unset sampling per latched prefill route (while API & CLI overrides always win), and **`hats-tools-neutral`** defaults strictly **`off`** so real-world coding/agent harnesses always receive full HATS steering alongside caller tools (Guard 2 fence suspension stays active inside `<tool_call>` and code fences; pass `--hats-tools-neutral on` to explicitly opt in).
    - **Opt-In Multilingual Guard:** Add `multilingual-guard: auto` (or `--multilingual-guard auto`) on `Qwen4-35B-A3B` to load the bundled `$RADIANCE_HOME/vectors/qwen4_multilingual_guard_v2b_real.bin` (stays OFF by default).
-3. **Bundled 5-Bundle Offline Knowledge Base (85 Source Packs, 38,406 Docs) + Zero-Flag MCP & OpenAI Tool Proxy:**
-   - `cmake --install` and official GHCR containers automatically install `cos_exec_cli`, `radiance-coproc-mcp`, `radiance-omni-proxy`, **5 clean domain bundles** (`code`, `cloud_infra`, `db_security`, `science_med`, `world_ref` — `11` compiled bundle/link files unpacking cleanly instead of ~250 loose files, compiling all **85 verified primary-source packs**, **`38,406` docs**, **`84,814` cross-linked edges**, `0` GPL/NC/ND), and `skillpacks/` (`bundle_manifest.json` + **87 lightweight `.skillpack` catalogs & primers**) into `${PREFIX}/share/radiance/{coproc_kb,skillpacks}`.
-   - Zero-flag auto-discovery locates everything automatically — just run `radiance-coproc-mcp`! *(Note: slim `FROM scratch` ROCm containers bundle the native `cos_exec_cli` binary + all 5 KB bundles inside `/opt/radiance`, while the pure-stdlib Python `radiance-coproc-mcp` / `radiance-omni-proxy` launchers run on the host or in Python-equipped containers, mirroring `rad-export`.)*
+3. **Native C++ In-Runtime `omni_5` Tool Loop (`--omni-tools auto` Default, `0` Python Proxy Procs) + 5-Bundle Offline KB (`38,416` Docs):**
+   - In **`v3.2.0`**, `--omni-tools auto` is enabled by default whenever `--omni-defaults` is active: on `Qwen4-35B-A3B` (and on any model with `--omni-tools omni_5`), `radiance` executes `omni_kb_search`, `omni_kb_get`, `omni_math`, `omni_sym`, and sandboxed `omni_lua` (`4` workers, strict 3-FD hygiene) **natively in C++ directly on port `:8000` with zero Python proxy processes**, rescuing length-limit hits cleanly (`0 / 1,324` client truncations on Sealed-Vault QualityBench!).
+   - `cmake --install`, GHCR containers, and native Linux `.tar.zst`/`.deb` packages also bundle `cos_exec_cli`, `radiance-coproc-mcp`, `radiance-omni-proxy` (still available if you prefer an external proxy or MCP server), **5 clean domain bundles** (`code`, `cloud_infra`, `db_security`, `science_med`, `world_ref` — **85 verified primary-source packs**, **`38,416` docs**, **`84,814` cross-linked edges**, `0` GPL/NC/ND), and `skillpacks/` into `${PREFIX}/share/radiance/{coproc_kb,skillpacks}`.
 
 ---
 
-## 1-Line Zero-Config Launch Matrix (5 Flagship Models × 3 Hardware Tiers)
+## 1-Line Zero-YAML Launch Matrix (6 Tier-1 Flagship Models × Hardware Tiers)
 
-Each command generates a clean `radiance.yaml` via `rad-yaml` and starts `radiance` on `:8000` with **zero tuning flags**. (Add `--port 8002` or edit `radiance.yaml` if you prefer another port.)
+Starting in `v3.1.0` and expanded in `v3.2.0`, every `.omni` bundle launches directly with **zero YAML** (`radiance /models/<file>.omni --port 8000`) or via `radiance-omni run <alias>`!
 
-### 1. `Qwen4-35B-A3B` (Superquant `.omni` / `.rad` + DFlash2 / MTP)
+### 1. `Muse-Glimmer-1.5-30B` (16 GB Calibrated SuperQuant & 32 GB `KTQ m500`)
 
-| Hardware Tier | 1-Line Zero-Config Launch Command | What Auto-Configures |
+| Hardware Tier | 1-Line Zero-YAML Launch Command | What Auto-Configures |
 |---|---|---|
-| **16 GB GPU** *(RX 9070 / RTX 5070 Ti)* | `rad-yaml -m /models/qwen4-35b-a3b.omni > radiance.yaml && radiance --config radiance.yaml` | `ngram-placement: disk` (lossless BF16 PLE, `0 B` VRAM/`0 B` pinned RAM), `kv-cache-dtype: i8`, official coding sampling (`T=0.6, top_p=0.95, top_k=20`), DFlash2 `d=7 adaptive`, `prefix-cache-mib` from host RAM, `.hats` + SoftShield |
-| **32 GB GPU** *(R9700 / RTX 5090)* | `rad-yaml -m /models/qwen4-35b-a3b.omni > radiance.yaml && radiance --config radiance.yaml` | `ngram-placement: disk` (lossless BF16 PLE, instant boot), `kv-cache-dtype: i8`, official coding sampling (`T=0.6, top_p=0.95, top_k=20`), DFlash2 `d=7 adaptive`, `checkpoint-draft-window: true`, `.hats` + SoftShield |
-| **Dual 32 GB** *(2× R9700 / 2× 5090)* | `rad-yaml -m /models/qwen4-35b-a3b.omni --tp 2 > radiance.yaml && radiance --config radiance.yaml` | `tp: 2`, `ngram-placement: disk` (lossless BF16 PLE, `0 B` VRAM/`0 B` pinned RAM), `kv-cache-dtype: i8` (`2.09M` KV), official coding sampling (`T=0.6, top_p=0.95, top_k=20`), sharded DFlash2 `d=7 adaptive`, `.hats` + SoftShield |
+| **16 GB GPU** *(RX 9070 / RTX 5070 Ti / 4070 Ti Super)* | `radiance /models/muse-glimmer-1.5-30b-superquant-16gb-v1.omni --port 8000` | `kv-cache-dtype: i6-4r` (AMD, `219,184` tok ctx) / `i6r` (NVIDIA), vision in RAM, `seqs=2`, `mb=256`, DFlash2 `d=15`, 4 embedded profiles (`auto` w/ per-route `T=0.6`) |
+| **32 GB GPU** *(R9700 / RTX 5090)* | `radiance /models/muse-glimmer-1.5-30b-ktq-m500-tp1-v2.omni --port 8000` | `kv-cache-dtype: i6-4r` (AMD, `1.05M` tok in `4.57 GiB`) / `i6r` (NVIDIA), DFlash2 `d=15`, `checkpoint-interval: 2048`, 4 embedded profiles |
 
-### 2. `Qwen3.8-27B` (Dense 27B)
+### 2. `Qwen4-35B-A3B` (SuperQuant RCO-4.3 + DFlash2 + Native `omni_5`)
 
-| Hardware Tier | 1-Line Zero-Config Launch Command | What Auto-Configures |
+| Hardware Tier | 1-Line Zero-YAML Launch Command | What Auto-Configures |
 |---|---|---|
-| **16 GB GPU** | `rad-yaml -m /models/qwen3.8-27b-iq4r.rad > radiance.yaml && radiance --config radiance.yaml` | Safe lossless `bf16` KV, official coding sampling (`T=0.6, top_p=0.95, top_k=20`), Wave-3 multi-turn KV prefix cache |
-| **32 GB GPU** | `rad-yaml -m /models/qwen3.8-27b-iq8r.rad > radiance.yaml && radiance --config radiance.yaml` | Safe lossless `bf16` KV, official coding sampling (`T=0.6, top_p=0.95, top_k=20`), `checkpoint-interval: 512`, `prefix-resume: nearest`, `msg-boundary-ckpt: on` |
-| **Dual 32 GB** | `rad-yaml -m /models/qwen3.8-27b-iq8r.rad --tp 2 > radiance.yaml && radiance --config radiance.yaml` | `tp: 2`, safe lossless `bf16` KV, hardware-aware host `prefix-cache-mib`, official coding sampling (`T=0.6, top_p=0.95, top_k=20`) |
+| **16 GB GPU** *(RX 9070 / RTX 5070 Ti)* | `radiance /models/qwen4-35b-a3b-superquant-rco43-df2-v4.omni --port 8000` | `kv-cache-dtype: i6-4r`, RAM-aware PLE (`ram` if `>= PLE + 24 GiB` else `disk`), **native C++ `omni_5` (`38,416` KB docs)**, DFlash2 `d=7 adaptive`, 4 profiles + SoftShield |
+| **32 GB GPU** *(R9700 / RTX 5090)* | `radiance /models/qwen4-35b-a3b-superquant-rco43-bf16ple-df2-v4.omni --port 8000` | `kv-cache-dtype: i6-4r`, RAM-aware PLE (`ram` / lossless `disk`), **native C++ `omni_5`**, `checkpoint-interval: 2048`, DFlash2 `d=7 adaptive`, 4 profiles + SoftShield |
+| **Dual 32 GB** *(2× R9700 / 2× RTX 5090)* | `radiance /models/qwen4-35b-a3b-superquant-rco43-bf16ple-df2-v4.omni --tp 2 --port 8000` | `tp: 2`, `kv-cache-dtype: i6-4r` (`1,048,744` tok), RAM-aware PLE, **native C++ `omni_5`**, `checkpoint-interval: 2048`, sharded DFlash2 `d=7 adaptive`, 4 profiles + SoftShield |
 
-### 3. `Qwen3.8-Flash-Next` (`qwen35moe` / `qwen4exp` MoE)
+### 3. `Qwen3.8-27B` (16 GB EXL3 3.50 bpw & 32 GB IQ8R)
 
-| Hardware Tier | 1-Line Zero-Config Launch Command | What Auto-Configures |
+| Hardware Tier | 1-Line Zero-YAML Launch Command | What Auto-Configures |
 |---|---|---|
-| **16 GB GPU** | `rad-yaml -m /models/qwen3.8-flash-next.rad > radiance.yaml && radiance --config radiance.yaml` | `ngram-placement: disk` (lossless BF16 PLE, `0 B` VRAM/`0 B` pinned RAM), Wave-3 multi-turn KV prefix cache, official coding sampling (`T=0.6, top_p=0.95, top_k=20`) |
-| **32 GB GPU** | `rad-yaml -m /models/qwen3.8-flash-next.rad > radiance.yaml && radiance --config radiance.yaml` | `ngram-placement: disk` (lossless BF16 PLE, instant boot), Wave-3 multi-turn KV prefix cache, official coding sampling (`T=0.6, top_p=0.95, top_k=20`) |
-| **Dual 32 GB** | `rad-yaml -m /models/qwen3.8-flash-next.rad --tp 2 > radiance.yaml && radiance --config radiance.yaml` | `tp: 2`, `ngram-placement: disk` (lossless BF16 PLE), sharded DFlash2/MTP, Wave-3 multi-turn KV prefix cache, official coding sampling (`T=0.6, top_p=0.95, top_k=20`) |
+| **16 GB GPU** | `radiance /models/qwen3.8-27b-exl3-3.50bpw-16gb-v2.omni --port 8000` | Auto tight-VRAM `i4r` KV (`+90.9%` ctx, unlocks `32K`), `T=0.6`, DFlash2 + Vision in RAM, 4 embedded profiles |
+| **32 GB GPU** | `radiance /models/qwen3.8-27b-iq8r-dflash-v3.omni --port 8000` | `kv-cache-dtype: i6-4r` (`202.7K` ctx on 1× 32 GB!), `T=0.6`, DFlash2 + BF16 Vision, 4 embedded profiles |
 
-### 4. `Gemma-4-31B-it` (Dense) / `Gemma-4-26B-A4B` (MoE)
+### 4. `NemoChonk-Nano-95B-A7B` (`IQ8R` + `tlwu` DFlash2 `d=3`)
 
-| Hardware Tier | 1-Line Zero-Config Launch Command | What Auto-Configures |
+| Hardware Tier | 1-Line Zero-YAML Launch Command | What Auto-Configures |
 |---|---|---|
-| **16 GB GPU** *(26B-A4B W4 / 31B IQ3)* | `rad-yaml -m /models/gemma-4-26b-a4b.rad > radiance.yaml && radiance --config radiance.yaml` | Safe lossless `bf16` KV, official Gemma 4 sampling (`T=1.0, top_p=0.95, top_k=64`), Wave-3 multi-turn KV prefix cache |
-| **32 GB GPU** *(31B W4A8 / 26B-A4B INT8)* | `rad-yaml -m /models/gemma-4-31b-it.rad > radiance.yaml && radiance --config radiance.yaml` | Safe lossless `bf16` KV, official Gemma 4 sampling, hardware-aware host `prefix-cache-mib` |
-| **Dual 32 GB** *(31B INT8/BF16)* | `rad-yaml -m /models/gemma-4-31b-it.rad --tp 2 > radiance.yaml && radiance --config radiance.yaml` | `tp: 2`, safe lossless `bf16` KV, official Gemma 4 sampling, Wave-3 multi-turn KV prefix cache |
+| **16 GB / 32 GB + 64 GB RAM** | `radiance /models/nemochonk-nano-95b-a7b-iq8r-df2-v2.omni --port 8000` | `expert_tiered`, `fp8` KV, `tlwu` causal DFlash2 `d=3` (`48.8 tok/s` 16 GB / `112.5 tok/s` 32 GB), 4 embedded profiles |
+| **Dual 32 GB / 96 GB** | `radiance /models/nemochonk-nano-95b-a7b-iq8r-df2-v2.omni --tp 2 --port 8000` | `fp8` KV (`965.9K` ctx, `+29.2%`), `tlwu` DFlash2 `d=3` (`231.9` c=1 / `674.7 tok/s` c=8), 4 embedded profiles |
 
-### 5. `Ripple-65B` (`arch/ricursive` Dense 65B + DFlash2)
+### 5. `Qwen3.8-Flash-Next` (`IQR-v4` + `incoai` DFlash2 `hc_mean`)
 
-| Hardware Tier | 1-Line Zero-Config Launch Command | What Auto-Configures |
+| Hardware Tier | 1-Line Zero-YAML Launch Command | What Auto-Configures |
 |---|---|---|
-| **16 GB GPU** *(IQ2/IQ3 + host spill)* | `rad-yaml -m /models/ripple-65b-iq3r.rad > radiance.yaml && radiance --config radiance.yaml` | Safe lossless `bf16` KV, official Ripple sampling (`T=1.0, top_p=0.95`), Wave-3 multi-turn KV prefix cache |
-| **32 GB GPU** *(IQ3R / IQ4R)* | `rad-yaml -m /models/ripple-65b-iq4r.rad > radiance.yaml && radiance --config radiance.yaml` | Safe lossless `bf16` KV, DFlash2 `checkpoint-draft-window: true`, official Ripple sampling |
-| **Dual 32 GB** *(IQ4R / IQ6R + DFlash2)* | `rad-yaml -m /models/ripple-65b-iq4r.rad --tp 2 > radiance.yaml && radiance --config radiance.yaml` | `tp: 2`, safe lossless `bf16` KV (`--kv-cache-dtype i8` optional for `761K` context), DFlash2 `checkpoint-draft-window: true` |
+| **Dual 32 GB / 96 GB** | `radiance /models/qwen3.8-next-flash-iqr-v4-df2-v3.omni --tp 2 --port 8000` | `kv-cache-dtype: i6r`, `incoai` DFlash2 `hc_mean` `d=7 adaptive` (`+54.8%` c=4, `+37.0%` `64K` prefill), `checkpoint-interval: 2048`, 4 embedded profiles |
+
+### 6. `Gemma-4-31B-it` (`W4A8 + DFlash`, 2-Profile Bundle)
+
+| Hardware Tier | 1-Line Zero-YAML Launch Command | What Auto-Configures |
+|---|---|---|
+| **32 GB / Dual 32 GB / 96 GB** | `radiance /models/gemma4-31b-it-w4a8-df-v3.omni --port 8000` | Safe lossless **`bf16` KV** default, official Gemma 4 sampling (`T=1.0, top_p=0.95, top_k=64`), DFlash `d=15`, **2 embedded profiles (`auto` + `auto_uncensored`)** |
 
 ---
 

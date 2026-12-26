@@ -556,14 +556,16 @@ public:
             stream_ids_.erase(s);
         }
         auto it = tls_map().find(this);
-        if (it == tls_map().end()) return;
-        ThreadState& ts = it->second;
-        if (ts.bound_primary == s)   ts.bound_primary   = nullptr;
-        if (ts.bound_secondary == s) ts.bound_secondary = nullptr;
-        if (ts.active.secondary == s) ts.active.secondary = nullptr;
-        if (ts.active.tape && ts.active.tape->secondary == s) ts.active.tape->secondary = nullptr;
-        auto& af = ts.active.all_forked;
-        af.erase(std::remove(af.begin(), af.end(), s), af.end());
+        if (it != tls_map().end()) {
+            ThreadState& ts = it->second;
+            if (ts.bound_primary == s)   ts.bound_primary   = nullptr;
+            if (ts.bound_secondary == s) ts.bound_secondary = nullptr;
+            if (ts.active.secondary == s) ts.active.secondary = nullptr;
+            if (ts.active.tape && ts.active.tape->secondary == s) ts.active.tape->secondary = nullptr;
+            auto& af = ts.active.all_forked;
+            af.erase(std::remove(af.begin(), af.end(), s), af.end());
+        }
+        tape_reap();
     }
 
     void forget_event(EventT e) {

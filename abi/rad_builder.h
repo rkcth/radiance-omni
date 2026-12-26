@@ -101,6 +101,10 @@ const char* rad_meta_gets(const RadModelMeta* m, const char* key, const char* df
 static inline int64_t rad_kv_row_elems(uint32_t dtype, int64_t head_dim) {
     if (dtype == RAD_I4R) return head_dim + 4;
     if (dtype == RAD_I6R) return head_dim * 3 / 2 + 4;
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY — DO NOT UPSTREAM: asymmetric 6-bit K / 4-bit V rotated KV cache (i6-4r). */
+    if (dtype == RAD_I6_4R) return head_dim * 5 / 4 + 4;
+#endif
     return 2 * head_dim + (dtype == RAD_I8 ? 4 : 0);
 }
 

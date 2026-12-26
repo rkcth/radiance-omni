@@ -5,6 +5,9 @@
  * Separate from engine.cpp (the hot step loop), with which it shares only the Engine's fields.
  */
 #include "engine_priv.h"
+#ifdef RAD_OMNI_ONLY
+#include "server/omni_tools.h"
+#endif
 #include <dlfcn.h>
 #include "rad_internal.h"
 #include "engine_hostmem.h"
@@ -30,6 +33,7 @@
 #include "format/table_copy.h"
 #include "format/table_share.h"
 #include "rad_plugin.h"
+#include "rad_kv_i4r.h"
 #include "mem/vram_budget.h"
 #include "kvstream/bringup.h"
 #include "kvstream/plan.h"
@@ -49,6 +53,7 @@
 #include <sys/statvfs.h>
 #include <unistd.h>
 
+#include <climits>
 #include <cstring>
 #include <fstream>
 #include <numeric>
@@ -550,6 +555,12 @@ bool Engine::ngram_gather_to_host() {
     return true;
 }
 
+bool vision_tower_ram_ignore_no_decoder(int64_t mm_max_patches,
+                                        bool mm_auto_disabled_no_decoder,
+                                        bool mm_user_explicit) {
+    return mm_max_patches == 0 && mm_auto_disabled_no_decoder && !mm_user_explicit;
+}
+
 /* Resolve the lookup-table placements (--embedding-placement, --vision-tower-placement,
  * --ngram-placement) once for every rank before the card is split, into Config for the planner
  * and the load phase.
@@ -642,7 +653,22 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
     TablePlacement tw = cfg_.tower_placement;
     if (tw == TablePlacement::Ram) {
         if (tower_max == 0) {
+            const auto mm_git = cfg_.given.find("--mm-max-patches");
+            const bool mm_user_explicit =
+                mm_git != cfg_.given.end() && mm_git->second.rfind("omni-auto", 0) != 0;
             if (tower_is_omni_auto) {
+                tw = TablePlacement::Vram;
+                cfg_.tower_placement = TablePlacement::Vram;
+                cfg_.given.erase("--vision-tower-placement");
+#ifdef RAD_OMNI_ONLY
+                rad::omni::refresh_post_plan_defaults(cfg_, /*vision_fell_back_to_vram=*/true,
+                                                      /*final_max_ctx=*/0, &resolved_defaults_);
+#endif
+            } else if (vision_tower_ram_ignore_no_decoder(
+                           cfg_.mm_max_patches, mm_auto_disabled_no_decoder_, mm_user_explicit)) {
+                RAD_WARN("--vision-tower-placement ram ignored: this build has no media decoder "
+                         "(RAD_WITH_FFMPEG), so --mm-max-patches auto-resolved to 0 and no "
+                         "encoder tower was loaded");
                 tw = TablePlacement::Vram;
                 cfg_.tower_placement = TablePlacement::Vram;
                 cfg_.given.erase("--vision-tower-placement");
@@ -1309,6 +1335,9 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     bc.kv_dtype = cfg_.kv_cache_dtype == "i8" ? RAD_I8
                 : cfg_.kv_cache_dtype == "i4r" ? RAD_I4R
                 : cfg_.kv_cache_dtype == "i6r" ? RAD_I6R
+#ifdef RAD_OMNI_ONLY
+                : (cfg_.kv_cache_dtype == "i6-4r" || cfg_.kv_cache_dtype == "i64r") ? RAD_I6_4R
+#endif
                 : cfg_.kv_cache_dtype == "fp8" ? RAD_F8E4M3 : RAD_BF16;
     bc.tp_attn_rows = cfg_.tp_attn_rows;
     bc.weight_prefetch_off = cfg_.weight_prefetch ? 0 : 1;
@@ -2124,11 +2153,20 @@ int Engine::declare() {
                 if (vram_co_resident < 0) vram_co_resident = 0;
                 if (card_shared) vram_co_resident = 1;
                 const auto hit = cfg_.card_headroom_mib.find(dev);
+                const auto hgit = cfg_.given.find("--gpu-headroom-mib");
+                const bool headroom_is_omni_auto =
+                    (hgit != cfg_.given.end() && hgit->second.rfind("omni-auto", 0) == 0);
                 int64_t headroom_mib =
-                    (hit != cfg_.card_headroom_mib.end() ? hit->second : cfg_.gpu_headroom_mib);
-                /* Mirror vram_budget_resolve() so --gpu-memory-mib (e.g. --gpu-memory-mib 15360)
-                 * accurately bounds claimable VRAM in declare() before Fix 3 & Fix 4 run. */
-                if (cfg_.vram_claim <= 0 && cfg_.gpu_memory_mib > 0) {
+                    (hit != cfg_.card_headroom_mib.end()
+                         ? hit->second
+                         : (headroom_is_omni_auto ? 96 : cfg_.gpu_headroom_mib));
+                /* Mirror vram_budget_resolve() so user --gpu-memory-mib (e.g. --gpu-memory-mib 15360)
+                 * accurately bounds claimable VRAM in declare() before Fix 3 & Fix 4 run. Ignore
+                 * omni-auto-tagged values so re-declare passes stay idempotent. */
+                const auto gmit = cfg_.given.find("--gpu-memory-mib");
+                const bool gmem_is_omni_auto =
+                    (gmit != cfg_.given.end() && gmit->second.rfind("omni-auto", 0) == 0);
+                if (cfg_.vram_claim <= 0 && cfg_.gpu_memory_mib > 0 && !gmem_is_omni_auto) {
                     const int64_t cap_mib = dp.vram_bytes / kMiB;
                     if (cfg_.gpu_memory_mib <= cap_mib) {
                         headroom_mib = std::max<int64_t>(headroom_mib, cap_mib - cfg_.gpu_memory_mib);
@@ -2138,7 +2176,7 @@ int Engine::declare() {
                 int64_t claimable = std::max<int64_t>(0, live_free - headroom);
                 if (cfg_.vram_claim > 0 && claimable > cfg_.vram_claim)
                     claimable = cfg_.vram_claim;
-                if (cfg_.vram_claim <= 0 && cfg_.gpu_memory_mib > 0 &&
+                if (cfg_.vram_claim <= 0 && cfg_.gpu_memory_mib > 0 && !gmem_is_omni_auto &&
                     claimable > cfg_.gpu_memory_mib * kMiB)
                     claimable = cfg_.gpu_memory_mib * kMiB;
                 if (min_free_vram < 0 || claimable < min_free_vram)
@@ -2235,11 +2273,22 @@ int Engine::declare() {
             meta_.head_dim > 0 ? meta_.head_dim
                                : (meta_.n_head > 0 ? meta_.n_embd / meta_.n_head : 0);
         actx.model_gqa = rad::omni::effective_model_gqa(meta_.n_head, meta_.n_head_kv, actx.tp);
-        /* Probe backend KV kernel support without polluting the selection table (`record=false`). */
+        /* Probe backend KV kernel support across EVERY active KV group without polluting the
+         * selection table (`record=false`). Checks per-rank TP-replicated gqa, metadata block_size,
+         * exact store ops (incl. streamed & fused RoPE+KV stores), and all attention boundaries
+         * (q_len in {1, 8, 16, 128}, qrow, tree/qrow_tree, lse, sink). */
         {
+            auto meta_text_geti = [&](const char* key, int64_t def) -> int64_t {
+                const std::string tk = std::string("text_config.") + key;
+                const int64_t v = rad_meta_geti(&meta_, tk.c_str(), INT64_MIN);
+                if (v != INT64_MIN) return v;
+                return rad_meta_geti(&meta_, key, def);
+            };
+            const std::string arch_ratio_key = actx.model_arch + ".indexer_compress_ratio";
             const int64_t qsa_ratio = rad_meta_geti(
-                &meta_, "qwen4exp.indexer_compress_ratio",
-                rad_meta_geti(&meta_, "indexer_compress_ratio", 0));
+                &meta_, arch_ratio_key.c_str(),
+                rad_meta_geti(&meta_, "qwen4exp.indexer_compress_ratio",
+                              rad_meta_geti(&meta_, "indexer_compress_ratio", 0)));
             const int64_t dflash_chain =
                 rad_meta_geti(&meta_, "draft.dflash_config.block_size", 8) - 1;
             const int64_t eff_n_spec_probe =
@@ -2247,48 +2296,272 @@ int Engine::declare() {
                                    : (arch_probe_.draft_depth > 0 ? arch_probe_.draft_depth : 0);
             const bool tree_want =
                 (arch_probe_.tree_pays != 0) && (eff_n_spec_probe > dflash_chain);
+            const bool need_streamed =
+                (arch_probe_.kv_stream_ok != 0) &&
+                (cfg_.kv_resident > 0 || cfg_.kv_host_tokens > 0);
+            const bool draft_head_off = (cfg_.spec_ngram > 0 || cfg_.grammar_jump_only);
+            const char* draft_mt = rad_meta_gets(&meta_, "draft.model_type", "");
+            const char* draft_ar = rad_meta_gets(&meta_, "draft.architectures", "");
+            const bool have_dfly2_meta =
+                (draft_mt && std::strcmp(draft_mt, "q4_dfly2_kv") == 0) ||
+                (draft_ar && std::strstr(draft_ar, "Q4DFly2DraftModel") != nullptr);
+            const bool want_dfly2_lse =
+                (eff_n_spec_probe > 0 && !draft_head_off && have_dfly2_meta);
+            const bool want_sink = (meta_text_geti("attention_sink", 0) > 0);
+            const int64_t sliding_win = meta_text_geti("sliding_window", 0);
+            const int64_t global_hd   = meta_text_geti("global_head_dim", 0);
+            const int64_t global_nkv  = meta_text_geti("num_global_key_value_heads", 0);
+            const char* bidir_mode =
+                rad_meta_gets(&meta_, "text_config.use_bidirectional_attention",
+                              rad_meta_gets(&meta_, "use_bidirectional_attention", ""));
+            const bool gemma4_bidir_vision =
+                (bidir_mode && std::strcmp(bidir_mode, "vision") == 0);
+            const char* g4_ltypes =
+                rad_meta_gets(&meta_, "text_config.layer_types",
+                              rad_meta_gets(&meta_, "layer_types", ""));
+            const int64_t g4_full_interval = meta_text_geti("full_attention_interval", 6);
 
-            auto has_kv_dtype_ops = [&](const char* kv_dt, int domain, bool require_bs4) -> bool {
-                if (!reg_) return false;
-                const int64_t hd = actx.model_head_dim > 0 ? actx.model_head_dim : 128;
-                const int64_t gq = actx.model_gqa > 0 ? actx.model_gqa : 1;
-                Geometry gs;
-                gs.set_i("block_size", require_bs4 ? 4 : 16);
-                gs.set_i("head_dim", hd);
-                gs.set_s("kv_dtype", kv_dt);
-                if (!reg_->select("kv_store", gs, domain, nullptr, /*record=*/false)) return false;
+            struct KvProbeGroup {
+                const char* name;
+                int64_t     head_dim;
+                int64_t     gqa;
+                int64_t     window;
+                int64_t     block_size;
+                bool        want_qrow;
+                bool        want_tree;
+                bool        want_qrow_tree;
+                bool        want_lse;
+                bool        want_sink;
+                bool        want_noncausal;
+                bool        want_ahead;
+                bool        want_qrow_ahead;
+            };
 
-                Geometry gd;
-                gd.set_i("window", 0);
-                gd.set_i("head_dim", hd);
-                gd.set_i("gqa", gq);
-                gd.set_i("causal", 1);
-                gd.set_i("q_len", 1);
-                gd.set_s("q_dtype", "bf16");
-                gd.set_s("kv_dtype", kv_dt);
-                if (require_bs4) gd.set_i("block_size", 4);
-                if (!reg_->select("attn_paged", gd, domain, nullptr, /*record=*/false)) return false;
-
-                if (tree_want &&
-                    !reg_->select("attn_paged_tree", gd, domain, nullptr, /*record=*/false))
+            auto has_kv_dtype_ops_all = [&](const char* kv_dt, int domain,
+                                            std::string* fail_reason) -> bool {
+                if (fail_reason) fail_reason->clear();
+                if (!reg_) {
+                    if (fail_reason) *fail_reason = "kernel registry unavailable";
                     return false;
+                }
+                const bool is_rot =
+                    (std::strcmp(kv_dt, "i4r") == 0 || std::strcmp(kv_dt, "i6r") == 0
+#ifdef RAD_OMNI_ONLY
+                     || std::strcmp(kv_dt, "i6-4r") == 0 || std::strcmp(kv_dt, "i64r") == 0
+#endif
+                    );
+                const bool dev_dom = (domain == RAD_DOMAIN_DEVICE);
+                const int64_t hd0 = actx.model_head_dim > 0 ? actx.model_head_dim : 128;
+                const int64_t gq0 = actx.model_gqa > 0 ? actx.model_gqa : 1;
 
-                Geometry gp = gd;
-                gp.set_i("q_len", 128);
-                if (!reg_->select("attn_paged", gp, domain, nullptr, /*record=*/false)) return false;
+                std::vector<KvProbeGroup> groups;
+                if (actx.model_arch == "gemma4") {
+                    const int64_t ghd = global_hd > 0 ? global_hd : hd0;
+                    const int64_t gnkv_all = global_nkv > 0 ? global_nkv : meta_.n_head_kv;
+                    const int64_t ggq =
+                        rad::omni::effective_model_gqa(meta_.n_head, gnkv_all, actx.tp);
+                    const bool qrow = dev_dom && has_device_op("attn_paged_qrow");
+                    const bool ahead =
+                        gemma4_bidir_vision && dev_dom && has_device_op("attn_paged_ahead");
+                    const bool qrow_ahead =
+                        gemma4_bidir_vision && qrow && dev_dom &&
+                        has_device_op("attn_paged_qrow_ahead");
+                    bool has_sliding = true, has_global = true;
+                    if (g4_ltypes && g4_ltypes[0] != '\0') {
+                        has_sliding = (std::strstr(g4_ltypes, "sliding") != nullptr);
+                        has_global  = (std::strstr(g4_ltypes, "full") != nullptr);
+                    } else if (meta_.n_layers > 0 && g4_full_interval > 0) {
+                        has_sliding = (g4_full_interval > 1);
+                        has_global  = (meta_.n_layers >= g4_full_interval);
+                    }
+                    if (!has_sliding && !has_global) { has_sliding = true; has_global = true; }
+                    if (has_sliding) {
+                        groups.push_back(KvProbeGroup{
+                            "kv_sliding", hd0, gq0, sliding_win > 0 ? sliding_win : 1024, 16,
+                            qrow, tree_want, true, false, false, gemma4_bidir_vision, ahead,
+                            qrow_ahead });
+                    }
+                    if (has_global) {
+                        groups.push_back(KvProbeGroup{
+                            "kv_global", ghd, ggq > 0 ? ggq : 1, 0, 16,
+                            qrow, tree_want, true, false, false, false, false, false });
+                    }
+                } else if (actx.model_arch == "museglimmer" ||
+                           actx.model_arch == "museglimmer_ktq") {
+                    groups.push_back(KvProbeGroup{
+                        "kv_sliding", hd0, gq0, sliding_win > 0 ? sliding_win : 2048, 16,
+                        false, tree_want, true, false, false, false, false, false });
+                    groups.push_back(KvProbeGroup{
+                        "kv_full", hd0, gq0, 0, 16,
+                        false, tree_want, true, false, false, false, false, false });
+                } else {
+                    const bool is_qwen_arch =
+                        (actx.model_arch == "qwen35" || actx.model_arch == "qwen35moe" ||
+                         actx.model_arch == "qwen4exp" || actx.model_arch == "qwen4moe" ||
+                         actx.model_arch == "qwen4");
+                    const bool is_qwen_rot_bs4 =
+                        is_rot && is_qwen_arch && hd0 == 256 &&
+                        (gq0 == 4 || gq0 == 6 || gq0 == 8 || gq0 == 12);
+                    const int64_t bs = (qsa_ratio > 0) ? qsa_ratio : (is_qwen_rot_bs4 ? 4 : 16);
+                    /* Mirror arch/qwen4exp_fp8/qwen4exp_fp8.cpp: DFly2 only loads when the
+                     * active backend declares all DFly2 ops and KV is not streamed. */
+                    const bool dfly2_ops_declared =
+                        dev_dom &&
+                        has_device_op("attn_paged_lse") &&
+                        has_device_op("dfly2_init_block") &&
+                        has_device_op("dfly2_intra_merge") &&
+                        has_device_op("dfly2_block_gated_attn");
+                    const bool want_lse =
+                        want_dfly2_lse && (cfg_.kv_resident <= 0) && dfly2_ops_declared;
+                    groups.push_back(KvProbeGroup{
+                        "kv_full", hd0, gq0, sliding_win > 0 ? sliding_win : 0, bs,
+                        false, tree_want, false, want_lse, want_sink, false, false, false });
+                }
+
+                auto set_fail = [&](const KvProbeGroup& g, const char* op, int64_t qlen) {
+                    if (!fail_reason) return;
+                    std::string s = std::string("missing op '") + op + "' (group=" + g.name +
+                                    ", hd=" + std::to_string(g.head_dim) +
+                                    ", gqa=" + std::to_string(g.gqa) +
+                                    ", bs=" + std::to_string(g.block_size);
+                    if (g.window > 0) s += ", win=" + std::to_string(g.window);
+                    if (qlen > 0) s += ", q_len=" + std::to_string(qlen);
+                    s += std::string(", kv=") + kv_dt + ")";
+                    *fail_reason = std::move(s);
+                };
+
+                static constexpr int64_t kQLenBounds[] = { 1, 8, 16, 128 };
+                for (const KvProbeGroup& g : groups) {
+                    if (is_rot && !rad_kv_i4r_hd_ok(g.head_dim)) {
+                        if (fail_reason) {
+                            *fail_reason = std::string("group '") + g.name + "' head_dim=" +
+                                           std::to_string(g.head_dim) +
+                                           " unsupported for rotated " + kv_dt;
+                        }
+                        return false;
+                    }
+                    Geometry gs;
+                    gs.set_i("block_size", g.block_size);
+                    gs.set_i("head_dim", g.head_dim);
+                    gs.set_s("kv_dtype", kv_dt);
+                    if (!reg_->select("kv_store", gs, domain, nullptr, /*record=*/false)) {
+                        set_fail(g, "kv_store", 0);
+                        return false;
+                    }
+                    if (need_streamed &&
+                        !reg_->select("kv_store_streamed", gs, domain, nullptr, /*record=*/false)) {
+                        set_fail(g, "kv_store_streamed", 0);
+                        return false;
+                    }
+
+                    Geometry ga;
+                    ga.set_i("window", g.window);
+                    ga.set_i("head_dim", g.head_dim);
+                    ga.set_i("gqa", g.gqa);
+                    ga.set_i("causal", 1);
+                    ga.set_i("block_size", g.block_size);
+                    ga.set_s("q_dtype", "bf16");
+                    ga.set_s("kv_dtype", kv_dt);
+
+                    for (int64_t ql : kQLenBounds) {
+                        ga.set_i("q_len", ql);
+                        if (!reg_->select("attn_paged", ga, domain, nullptr, /*record=*/false)) {
+                            set_fail(g, "attn_paged", ql);
+                            return false;
+                        }
+                        if (g.want_qrow &&
+                            !reg_->select("attn_paged_qrow", ga, domain, nullptr,
+                                          /*record=*/false)) {
+                            set_fail(g, "attn_paged_qrow", ql);
+                            return false;
+                        }
+                        if (g.want_sink &&
+                            !reg_->select("attn_paged_sink", ga, domain, nullptr,
+                                          /*record=*/false)) {
+                            set_fail(g, "attn_paged_sink", ql);
+                            return false;
+                        }
+                    }
+                    if (g.want_noncausal) {
+                        Geometry gnc = ga;
+                        gnc.set_i("causal", 0);
+                        for (int64_t ql : { (int64_t)1, (int64_t)128 }) {
+                            gnc.set_i("q_len", ql);
+                            if (!reg_->select("attn_paged", gnc, domain, nullptr, /*record=*/false)) {
+                                set_fail(g, "attn_paged(causal=0)", ql);
+                                return false;
+                            }
+                            if (g.want_qrow &&
+                                !reg_->select("attn_paged_qrow", gnc, domain, nullptr,
+                                              /*record=*/false)) {
+                                set_fail(g, "attn_paged_qrow(causal=0)", ql);
+                                return false;
+                            }
+                        }
+                    }
+                    if ((g.want_ahead || g.want_qrow_ahead) && g.window > 0) {
+                        Geometry gah = ga;
+                        gah.set_i("causal", 0);
+                        for (int64_t ql : { (int64_t)1, (int64_t)128 }) {
+                            gah.set_i("q_len", ql);
+                            if (g.want_ahead &&
+                                !reg_->select("attn_paged_ahead", gah, domain, nullptr,
+                                              /*record=*/false)) {
+                                set_fail(g, "attn_paged_ahead", ql);
+                                return false;
+                            }
+                            if (g.want_qrow_ahead &&
+                                !reg_->select("attn_paged_qrow_ahead", gah, domain, nullptr,
+                                              /*record=*/false)) {
+                                set_fail(g, "attn_paged_qrow_ahead", ql);
+                                return false;
+                            }
+                        }
+                    }
+                    if (g.want_tree) {
+                        for (int64_t ql : { (int64_t)1, (int64_t)8 }) {
+                            ga.set_i("q_len", ql);
+                            const bool ok_t = g.want_qrow_tree
+                                ? (reg_->select("attn_paged_qrow_tree", ga, domain, nullptr,
+                                                /*record=*/false) != nullptr ||
+                                   reg_->select("attn_paged_tree", ga, domain, nullptr,
+                                                /*record=*/false) != nullptr)
+                                : (reg_->select("attn_paged_tree", ga, domain, nullptr,
+                                                /*record=*/false) != nullptr);
+                            if (!ok_t) {
+                                set_fail(g, g.want_qrow_tree ? "attn_paged_qrow_tree/tree"
+                                                             : "attn_paged_tree", ql);
+                                return false;
+                            }
+                        }
+                    }
+                    if (g.want_lse) {
+                        Geometry glse = ga;
+                        glse.set_i("causal", 0);
+                        glse.set_i("window", 0);
+                        for (int64_t ql : { (int64_t)1, (int64_t)8 }) {
+                            glse.set_i("q_len", ql);
+                            if (!reg_->select("attn_paged_lse", glse, domain, nullptr,
+                                              /*record=*/false)) {
+                                set_fail(g, "attn_paged_lse", ql);
+                                return false;
+                            }
+                        }
+                    }
+                }
                 return true;
             };
+
             const int kv_i8_dom =
                 (reg_ && reg_->no_device_code()) ? RAD_DOMAIN_HOST : RAD_DOMAIN_DEVICE;
-            actx.has_kv_i8_ops = has_kv_dtype_ops("i8", kv_i8_dom, /*require_bs4=*/(qsa_ratio == 4));
-            const bool rot_meta_ok =
-                actx.model_head_dim == 256 &&
-                (actx.model_gqa == 6 || actx.model_gqa == 12) &&
-                (qsa_ratio <= 0 || qsa_ratio == 4);
+            actx.has_kv_i8_ops =
+                has_kv_dtype_ops_all("i8", kv_i8_dom, &actx.kv_i8_probe_fail_reason);
             actx.has_kv_i6r_ops =
-                rot_meta_ok && has_kv_dtype_ops("i6r", RAD_DOMAIN_DEVICE, /*require_bs4=*/true);
+                has_kv_dtype_ops_all("i6r", RAD_DOMAIN_DEVICE, &actx.kv_i6r_probe_fail_reason);
+            actx.has_kv_i64r_ops =
+                has_kv_dtype_ops_all("i6-4r", RAD_DOMAIN_DEVICE, &actx.kv_i64r_probe_fail_reason);
             actx.has_kv_i4r_ops =
-                rot_meta_ok && has_kv_dtype_ops("i4r", RAD_DOMAIN_DEVICE, /*require_bs4=*/true);
+                has_kv_dtype_ops_all("i4r", RAD_DOMAIN_DEVICE, &actx.kv_i4r_probe_fail_reason);
         }
         /* Estimate resident static (non-expert) GPU weights, routed MoE expert weights, active
          * unsharded encoder tower bytes, and RAM-placed embedding bytes per card (excluding
@@ -2300,10 +2573,16 @@ int Engine::declare() {
             const bool ckpt_has_vis =
                 rad_meta_geti(&meta_, "vision_config.patch_size", 0) > 0 ||
                 rad_meta_geti(&meta_, "vision_config.image_size", 0) > 0;
+            const auto mm_git = cfg_.given.find("--mm-max-patches");
+            const bool mm_was_omni_auto =
+                (mm_git != cfg_.given.end() && mm_git->second.rfind("omni-auto", 0) == 0);
+            const bool enc_has_vision =
+                enc_meta && *enc_meta && std::strcmp(enc_meta, "audio") != 0;
             const bool media_enabled_vision =
-                (cfg_.mm_max_patches > 0) ||
-                (cfg_.mm_max_patches < 0 && mm::decoder_available() &&
-                 ((enc_meta && *enc_meta) || (!file_ && ckpt_has_vis)));
+                (cfg_.mm_max_patches > 0 && !mm_was_omni_auto) ||
+                ((cfg_.mm_max_patches < 0 || mm_was_omni_auto) && mm::decoder_available() &&
+                 (enc_has_vision || (!file_ && ckpt_has_vis)));
+            actx.vision_tower_present = media_enabled_vision ? 1 : 0;
             const bool media_enabled_audio =
                 (cfg_.mm_max_patches != 0) &&
                 ((cfg_.mm_audio_frames > 0) ||
@@ -2356,11 +2635,14 @@ int Engine::declare() {
                        starts_with_s(wname, "token_embd.") ||
                        std::strstr(wname, "embed_tokens") != nullptr;
             };
+            auto is_ngram_weight = [&](const char* wname) -> bool {
+                if (!wname || !*wname) return false;
+                return std::strstr(wname, "ngram") != nullptr ||
+                       std::strstr(wname, "per_layer_embd") != nullptr;
+            };
             auto is_offcard_weight = [&](const char* wname) -> bool {
                 if (!wname || !*wname) return false;
-                if (cfg_.ngram_placement != TablePlacement::Vram &&
-                    (std::strstr(wname, "ngram") != nullptr ||
-                     std::strstr(wname, "per_layer_embd") != nullptr))
+                if (cfg_.ngram_placement != TablePlacement::Vram && is_ngram_weight(wname))
                     return true;
                 if (!media_enabled_vision && is_vision_only_weight(wname))
                     return true;
@@ -2381,6 +2663,7 @@ int Engine::declare() {
             uint64_t expert_sharded_w = 0;
             uint64_t vision_unsharded_w = 0;
             uint64_t embed_sharded_w = 0;
+            uint64_t ple_ngram_w = 0;
             bool have_w = false;
             auto add_sat = [](uint64_t& dst, uint64_t b) {
                 if (UINT64_MAX - dst < b) dst = UINT64_MAX;
@@ -2407,7 +2690,8 @@ int Engine::declare() {
                     for (int64_t i = 0; i < file_->entry_count(); ++i) {
                         const RadFileEntry& ent = file_->entry(i);
                         const char* nm = file_->str(ent.name);
-                        if (!is_offcard_weight(nm) && side_->find(nm) != nullptr)
+                        if ((!is_offcard_weight(nm) || is_ngram_weight(nm)) &&
+                            side_->find(nm) != nullptr)
                             overridden_file_off.insert(ent.offset);
                     }
                 }
@@ -2416,11 +2700,14 @@ int Engine::declare() {
                     for (int64_t i = 0; i < file_->entry_count(); ++i) {
                         const RadFileEntry& ent = file_->entry(i);
                         const char* nm = file_->str(ent.name);
-                        if (is_offcard_weight(nm)) continue;
+                        const bool is_ng = is_ngram_weight(nm);
+                        if (!is_ng && is_offcard_weight(nm)) continue;
                         if (side_ && (side_->find(nm) != nullptr ||
                                       overridden_file_off.count(ent.offset) > 0))
                             continue;
                         if (!seen_file_off.insert(ent.offset).second) continue;
+                        if (is_ng) add_sat(ple_ngram_w, ent.bytes);
+                        if (is_offcard_weight(nm)) continue;
                         classify_and_add(nm, ent.bytes, ent.expert >= 0);
                     }
                 }
@@ -2429,8 +2716,11 @@ int Engine::declare() {
                     for (int64_t i = 0; i < side_->entry_count(); ++i) {
                         const RadFileEntry& ent = side_->entry(i);
                         const char* nm = side_->str(ent.name);
-                        if (is_offcard_weight(nm)) continue;
+                        const bool is_ng = is_ngram_weight(nm);
+                        if (!is_ng && is_offcard_weight(nm)) continue;
                         if (!seen_side_off.insert(ent.offset).second) continue;
+                        if (is_ng) add_sat(ple_ngram_w, ent.bytes);
+                        if (is_offcard_weight(nm)) continue;
                         classify_and_add(nm, ent.bytes, ent.expert >= 0);
                     }
                 }
@@ -2438,15 +2728,19 @@ int Engine::declare() {
                 have_w = true;
                 std::unordered_set<const void*> seen_ckpt_ptrs;
                 for (const SrcTensor& t : ckpt_->tensors()) {
-                    if (is_offcard_weight(t.name.c_str())) continue;
+                    const bool is_ng = is_ngram_weight(t.name.c_str());
+                    if (!is_ng && is_offcard_weight(t.name.c_str())) continue;
                     if (t.data && !seen_ckpt_ptrs.insert(t.data).second) continue;
-                    if (t.bytes > 0)
-                        classify_and_add(t.name.c_str(), (uint64_t)t.bytes,
-                                         is_ckpt_expert_weight(t.name.c_str()));
+                    if (t.bytes > 0) {
+                        if (is_ng) add_sat(ple_ngram_w, (uint64_t)t.bytes);
+                        if (!is_offcard_weight(t.name.c_str()))
+                            classify_and_add(t.name.c_str(), (uint64_t)t.bytes,
+                                             is_ckpt_expert_weight(t.name.c_str()));
+                    }
                 }
             }
             if (have_w && (static_sharded_w > 0 || expert_sharded_w > 0 ||
-                           vision_unsharded_w > 0 || embed_sharded_w > 0)) {
+                           vision_unsharded_w > 0 || embed_sharded_w > 0 || ple_ngram_w > 0)) {
                 const uint64_t tp_u = (uint64_t)std::max(1, actx.tp);
                 /* Encoder towers are NOT sharded across TP ranks (resolve_table_placement). */
                 uint64_t static_per_card = static_sharded_w / tp_u;
@@ -2456,8 +2750,17 @@ int Engine::declare() {
                 actx.vision_tower_bytes_per_card  = media_disabled ? 0 : clamp_i64(vision_unsharded_w);
                 actx.static_weights_include_vision = !tower_in_ram;
                 actx.embed_bytes_per_card         = clamp_i64(embed_sharded_w / tp_u);
+                actx.ple_ngram_bytes              = clamp_i64(ple_ngram_w);
             }
         }
+
+        auto meta_dflash2_is_causal = [&]() -> bool {
+            const long long nc = rad_meta_geti(&meta_, "draft.sliding_window_non_causal", -1);
+            if (nc >= 0) return nc == 0;
+            const long long top = rad_meta_geti(&meta_, "draft.is_causal", LLONG_MIN);
+            if (top != LLONG_MIN) return top != 0;
+            return rad_meta_geti(&meta_, "draft.dflash_config.is_causal", 0) != 0;
+        };
 
         /* Estimate per-card paged KV bytes/tok (at bf16, scaled by resolved kv-cache-dtype inside
          * resolve_auto_defaults) and fixed recurrent/conv/window state bytes per sequence so unset
@@ -2552,14 +2855,17 @@ int Engine::declare() {
             }
 
             if (arch_s == "mistrallarge5" || arch_s == "nemochonk_ktq") {
-                /* SDSA sparse MQA: unsharded 1 KV head per rank; core + index + optional MTP. */
+                /* SDSA sparse MQA: unsharded 1 KV head per rank; core + index + optional MTP.
+                 * DFlash2 uses a bounded sliding window rather than an unbounded SDSA MTP layer. */
+                const char* da = rad_meta_gets(&meta_, "draft.architectures", "");
+                const bool has_df2 = (da && std::strstr(da, "DFlash2") != nullptr);
                 const int64_t core_layers = n_full > 0 ? n_full : 8;
                 const int64_t hd_sdsa     = actx.model_head_dim > 0 ? actx.model_head_dim : 256;
                 const int64_t idx_dim     = rad_meta_geti(&meta_, "dsa.index_head_dim", 128);
-                const int64_t mtp_layers  = (arch_probe_.draft_depth > 0 && cfg_.n_spec != 0) ? 1 : 0;
+                const int64_t mtp_layers  = (!has_df2 && arch_probe_.draft_depth > 0 && cfg_.n_spec != 0) ? 1 : 0;
                 const __int128 bpt =
                     (__int128)(core_layers + mtp_layers) * hd_sdsa * 4 +
-                    (__int128)(core_layers + 1) * std::max<int64_t>(0, idx_dim) * 2;
+                    (__int128)(core_layers + mtp_layers) * std::max<int64_t>(0, idx_dim) * 2;
                 actx.kv_bytes_per_tok_bf16 = bpt > (__int128)INT64_MAX ? INT64_MAX : (int64_t)bpt;
             } else if (arch_s == "gemma4") {
                 /* Gemma 4 global KV uses num_global_key_value_heads + global_head_dim (may differ
@@ -2595,15 +2901,39 @@ int Engine::declare() {
             __int128 fixed_seq = 0;
             if (n_linear > 0) {
                 const int64_t state_elt = (cfg_.state_cache_dtype == "f32" || cfg_.state_cache_dtype.empty()) ? 4 : 2;
-                const int64_t state_copies = (arch_probe_.draft_depth > 0 && cfg_.n_spec != 0) ? 2 : 1;
+                int64_t eff_spec = cfg_.n_spec >= 0 ? cfg_.n_spec : arch_probe_.draft_depth;
+                if (cfg_.n_spec < 0 && cfg_.omni_defaults &&
+                    !cfg_.deterministic && !cfg_.kld() && !cfg_.calib() &&
+                    cfg_.spec_ngram <= 0 && !cfg_.draft_depth_adaptive &&
+                    cfg_.draft_window == DraftWindow::Fixed && arch_probe_.tree_pays == 0) {
+                    const char* da_est = rad_meta_gets(&meta_, "draft.architectures", "");
+                    const bool has_df2_est = (da_est && std::strstr(da_est, "DFlash2") != nullptr);
+                    const char* cap_est = std::getenv("RADIANCE_CVEC_CAPTURE_FILE");
+                    const bool cvec_est = (cap_est && cap_est[0] != '\0');
+                    const rad::omni::ModelDefaultProfile* prof_est =
+                        (!cvec_est && has_df2_est && meta_dflash2_is_causal())
+                            ? rad::omni::match_model_profile(arch_s, meta_.name ? meta_.name : "",
+                                                             actx.model_gqa)
+                            : nullptr;
+                    if (prof_est && prof_est->dflash2_causal_default_depth > 0 &&
+                        eff_spec > prof_est->dflash2_causal_default_depth) {
+                        eff_spec = prof_est->dflash2_causal_default_depth;
+                    }
+                }
+                const int64_t state_copies = (eff_spec > 0) ? 2 : 1;
                 if (arch_s == "mistrallarge5" || arch_s == "nemochonk_ktq") {
                     const int64_t gdp_h = rad_meta_geti(&meta_, "gdp.n_qk_heads",
                                                         rad_meta_geti(&meta_, "gdp.n_heads", 0));
                     const int64_t gdp_dk = rad_meta_geti(&meta_, "gdp.qk_head_dim", 128);
                     const int64_t gdp_dv = rad_meta_geti(&meta_, "gdp.v_head_dim", gdp_dk);
+                    const int64_t gdp_n  = std::max<int64_t>(1, rad_meta_geti(&meta_, "gdp.num_householder", 3));
                     if (gdp_h > 0 && gdp_dk > 0 && gdp_dv > 0) {
                         const int64_t gdp_h_rank = std::max<int64_t>(1, ceil_div_pos(gdp_h, tp_i));
-                        fixed_seq += (__int128)n_linear * state_copies * state_elt *
+                        const int64_t rec_max =
+                            std::max<int64_t>(1, (gdp_dv * gdp_dk) / (1 + gdp_n * (gdp_dk + gdp_dv + 1)));
+                        const int64_t gdp_copies =
+                            eff_spec > 0 ? std::min<int64_t>(3, 1 + ceil_div_pos(1 + eff_spec, rec_max)) : 1;
+                        fixed_seq += (__int128)n_linear * gdp_copies * state_elt *
                                      gdp_h_rank * gdp_dk * gdp_dv;
                     }
                 } else {
@@ -2685,6 +3015,7 @@ int Engine::declare() {
 
         const char* da = rad_meta_gets(&meta_, "draft.architectures", "");
         actx.has_dflash2 = (da && std::strstr(da, "DFlash2") != nullptr);
+        actx.dflash2_is_causal = actx.has_dflash2 && meta_dflash2_is_causal();
         if (actx.has_dflash2) {
             int64_t dkvh = rad_meta_geti(&meta_, "draft.num_key_value_heads", 0);
             if (dkvh <= 0)
@@ -2992,6 +3323,21 @@ int Engine::declare() {
      * when the tower's weights went in); a checkpoint served directly has one if it has a
      * vision_config. 16384 patches is a 2048 x 2048 image; the reference processor allows 16x that
      * area, which would need 16x the activation memory on every card. */
+    if (cfg_.mm_max_patches > 0 && !mm::decoder_available()) {
+        const auto git = cfg_.given.find("--mm-max-patches");
+        if (git != cfg_.given.end() && git->second.rfind("omni-auto", 0) == 0) {
+            cfg_.mm_max_patches = -1;
+            cfg_.given.erase(git);
+#ifdef RAD_OMNI_ONLY
+            auto& entries = resolved_defaults_.entries;
+            entries.erase(std::remove_if(entries.begin(), entries.end(),
+                                         [](const rad::omni::ResolvedDefault& e) {
+                                             return e.key == "mm-max-patches";
+                                         }),
+                          entries.end());
+#endif
+        }
+    }
     if (cfg_.mm_max_patches < 0) {
         const char* enc = rad_meta_gets(&meta_, "radiance.encoder", "");
         /* A checkpoint's vision_config states a tower as a flat patch_size, or (Unlimited-OCR's
@@ -3005,7 +3351,10 @@ int Engine::declare() {
          * units a rank that the routed GEMMs then read from the pinned pool over the link instead
          * of from the card. An explicit --mm-max-patches still loads the tower. */
         const bool undecodable = cfg_.mm_max_patches > 0 && !mm::decoder_available();
-        if (undecodable) cfg_.mm_max_patches = 0;
+        if (undecodable) {
+            cfg_.mm_max_patches = 0;
+            mm_auto_disabled_no_decoder_ = true;
+        }
         /* Whole output rows a pass: the plugin's merge, when it states one. */
         RadArchProbe pb{};
         (void)rad_tools_probe(plugins_, meta_, &pb, cfg_.image_gen_max_pixels, cfg_.image_gen_max_refs);
@@ -4570,7 +4919,13 @@ int Engine::plan() {
             }
             RadDeviceProps props{};
             rad_dev_props(r->device, &props);
-            f.queue_scratch = rad_dev_resident_scratch_bytes(&props);
+            int64_t eff_vram_cap = 0;
+            if (cfg_.vram_claim > 0) eff_vram_cap = cfg_.vram_claim;
+            if (cfg_.gpu_memory_mib > 0) {
+                const int64_t gmem_bytes = cfg_.gpu_memory_mib * ((int64_t)1 << 20);
+                if (eff_vram_cap <= 0 || gmem_bytes < eff_vram_cap) eff_vram_cap = gmem_bytes;
+            }
+            f.queue_scratch = rad_dev_resident_scratch_bytes_for(&props, eff_vram_cap);
             f.capacity = props.vram_bytes;
             f.free     = props.vram_free;
             /* Unified memory: the pinned host pool is the same RAM as the card, so the
@@ -5686,6 +6041,52 @@ int Engine::start() {
     RAD_TRY(check_configuration(devs));
 
     RAD_TRY(read_metadata());
+#ifdef RAD_OMNI_ONLY
+    /* Overlap ~220 ms offline KB snapshot indexing with vocab/plugin/GPU weight loading for BOTH
+     * explicit (`omni_5`, `omni_4_nolua`) and `--omni-tools auto` when the model profile defaults
+     * to an active mode (e.g. Qwen4-35B-A3B -> `omni_5`). */
+    const char* cvec_cap_env = std::getenv("RADIANCE_CVEC_CAPTURE_FILE");
+    const bool cvec_capture_preload = (cvec_cap_env && cvec_cap_env[0] != '\0');
+    if (!cfg_.omni_no_kb && !omni_kb_load_fut_.valid() &&
+        !cfg_.kld() && !cfg_.calib() && !cfg_.diagnose_mode() && !cfg_.autodiagnose_mode() &&
+        !cfg_.debug_graph && !cvec_capture_preload) {
+        std::string preload_mode = cfg_.omni_tools_mode;
+        if (preload_mode == "off" && cfg_.omni_defaults &&
+            cfg_.given.find("--omni-tools") == cfg_.given.end() &&
+            !cfg_.deterministic) {
+            preload_mode = "auto";
+        }
+        if (preload_mode == "auto") {
+            if (const rad::omni::ModelDefaultProfile* prof = rad::omni::match_model_profile(
+                    meta_.arch_id ? meta_.arch_id : "", meta_.name ? meta_.name : "",
+                    rad::omni::effective_model_gqa(meta_.n_head, meta_.n_head_kv, cfg_.tp))) {
+                preload_mode = prof->omni_tools_default;
+            }
+        }
+        if (preload_mode == "omni_5" || preload_mode == "omni_4_nolua") {
+            server::OmniToolsConfig otc;
+            (void)server::parse_omni_tools_mode(preload_mode, &otc.mode);
+            otc.kb_path = cfg_.omni_kb_path;
+            otc.skillpacks_dir = cfg_.omni_skillpacks_dir;
+            otc.no_kb = cfg_.omni_no_kb;
+            auto split_csv_eng = [](const std::string& s) {
+                std::vector<std::string> out;
+                size_t p = 0;
+                while (p < s.size()) {
+                    const size_t c = s.find(',', p);
+                    std::string tok = (c == std::string::npos) ? s.substr(p) : s.substr(p, c - p);
+                    if (!tok.empty()) out.push_back(std::move(tok));
+                    if (c == std::string::npos) break;
+                    p = c + 1;
+                }
+                return out;
+            };
+            otc.enable_packs = split_csv_eng(cfg_.omni_enable_packs);
+            otc.disable_packs = split_csv_eng(cfg_.omni_disable_packs);
+            omni_kb_load_fut_ = server::start_async_kb_load(otc);
+        }
+    }
+#endif
     if (cfg_.max_ctx == 0)
         decide("--max-model-len", std::to_string(meta_.n_ctx_train),
                "the model's training context (--max-model-len 0)");
@@ -5730,7 +6131,14 @@ int Engine::start() {
     if (plugins_st < 0) return plugins_st;
     if (!device_is_host()) {
         const size_t n_ranks = std::min<size_t>((size_t)std::max(cfg_.tp, 1), devs.size());
-        reg_->set_code_devices(std::vector<int>(devs.begin(), devs.begin() + (ptrdiff_t)n_ranks));
+        const std::vector<int> rank_devs(devs.begin(), devs.begin() + (ptrdiff_t)n_ranks);
+        reg_->set_code_devices(rank_devs);
+        std::string target_err;
+        const int target_st = reg_->validate_device_targets(rank_devs, &target_err);
+        if (target_st < 0) {
+            RAD_ERR("%s", target_err.c_str());
+            return target_st;
+        }
         const std::string key = rad_machine_key_for(devs[0]);
         const std::string rel = TuneCache::rel_path(key);
         const std::string tune = rad_home_file(cfg_.radiance_home, rel);

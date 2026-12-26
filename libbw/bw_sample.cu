@@ -11,8 +11,11 @@
  */
 #include "bw_common.cuh"
 #include "rad_sample.h"
+#include "mguard_wire.h"
 
 #include <cfloat>
+#include <climits>
+#include <cstddef>
 
 namespace {
 
@@ -1483,5 +1486,720 @@ extern "C" int bw_rad_pair_argmax(const RadArgs* a, RadStream s) {
         static_cast<const float*>(p->data), bw::make_view(p),
         idx->data, bw::make_view(idx),
         val ? val->data : nullptr, bw::make_view(val), M, n);
+    return bw::check_cuda(cudaGetLastError());
+}
+
+/* ================================================================== Multilingual Vocab Guard v2
+ * OMNI-ONLY — DO NOT UPSTREAM: Clean-room Blackwell sm_120 CUDA port of sample_mguard_gate and
+ * sample_mguard_apply (100% device-resident & CUDA-Graph safe; exact parity with libref/libr4d).
+ */
+namespace {
+
+static constexpr uint32_t kMgCommitThreads = 64u;
+static constexpr uint32_t kMgGateThreads   = 256u;
+static constexpr uint32_t kMgApplyThreads  = 64u;
+static constexpr uint32_t kMgGateTileD     = 1024u;
+static constexpr uint32_t kMgSpWords       = static_cast<uint32_t>(sizeof(RadSampleParams) / 4u);
+static constexpr uint32_t kMgSpFlagsWord   = static_cast<uint32_t>(offsetof(RadSampleParams, flags) / 4u);
+static constexpr uint32_t kMgSpTopKWord    = static_cast<uint32_t>(offsetof(RadSampleParams, top_k) / 4u);
+
+static inline bool bw_mg_u32_ok(int64_t v) {
+    return v >= 0 && v <= static_cast<int64_t>(UINT32_MAX);
+}
+
+static inline int64_t bw_mg_rows_pitch(const RadTensor* t, int64_t cols, int64_t* out_rows) {
+    if (!t || cols <= 0 || t->rank < 2 || t->shape[t->rank - 1] != cols) return -1;
+    if (t->stride[t->rank - 1] != 1) return -1;
+    int64_t rows = 1;
+    for (uint32_t i = 0; i + 1 < t->rank; ++i) rows *= t->shape[i];
+    const int64_t ld = t->stride[t->rank - 2];
+    if (rows > 1 && ld < cols) return -1;
+    int64_t span = t->shape[t->rank - 2];
+    for (int i = static_cast<int>(t->rank) - 3; i >= 0; --i) {
+        if (t->shape[i] != 1 && t->stride[i] != span * ld) return -1;
+        span *= t->shape[i];
+    }
+    *out_rows = rows;
+    return ld;
+}
+
+__device__ __forceinline__ bool bw_mg_cfg_valid_gate(const RadMguardCfg& c, uint32_t K) {
+    if (!isfinite(c.tau_on) || !isfinite(c.tau_off) ||
+        !isfinite(c.scale_width) || !isfinite(c.ema_alpha) ||
+        !isfinite(c.switch_hysteresis) ||
+        !isfinite(c.tau_on_anchored) || !isfinite(c.tau_off_anchored))
+        return false;
+    if (c.tau_off < 0.0f || c.tau_on < c.tau_off) return false;
+    if (c.tau_off_anchored < 0.0f || c.tau_on_anchored < c.tau_off_anchored) return false;
+    if (!(c.scale_width > 0.0f)) return false;
+    if (!(c.ema_alpha > 0.0f) || c.ema_alpha > 1.0f) return false;
+    if (c.switch_hysteresis < 0.0f) return false;
+    if (c.n_groups != K || K == 0u || K > static_cast<uint32_t>(kRadMguardMaxGroups)) return false;
+    return true;
+}
+
+__device__ __forceinline__ bool bw_mg_cfg_valid_apply(const RadMguardCfg& c) {
+    if (!isfinite(c.margin_lo) || !isfinite(c.margin_hi) ||
+        !isfinite(c.native_prob_min) || !isfinite(c.logit_scale) ||
+        !isfinite(c.margin_lo_anchored) || !isfinite(c.margin_hi_anchored))
+        return false;
+    if (c.margin_lo < 0.0f || c.margin_hi < c.margin_lo) return false;
+    if (c.margin_lo_anchored < 0.0f || c.margin_hi_anchored < c.margin_lo_anchored) return false;
+    if (c.native_prob_min < 0.0f || c.native_prob_min > 1.0f) return false;
+    if (!(c.logit_scale > 0.0f)) return false;
+    if (c.n_groups == 0u || c.n_groups > static_cast<uint32_t>(kRadMguardMaxGroups)) return false;
+    if (c.n_classes == 0u || c.n_classes > static_cast<uint32_t>(kRadMguardMaxClasses)) return false;
+    if (c.n_vocab == 0u || c.n_vocab > static_cast<uint32_t>(INT32_MAX)) return false;
+    return true;
+}
+
+__global__ __launch_bounds__(kMgCommitThreads) void bw_mguard_commit_kernel(
+    const int32_t* __restrict__ commit, uint32_t commit_ld, uint32_t n_commit,
+    const uint32_t* __restrict__ row_state, uint32_t max_rows,
+    uint32_t* __restrict__ seq_state, uint32_t max_seqs) {
+    const uint32_t idx = blockIdx.x;
+    if (idx >= n_commit) return;
+    const int32_t dst = commit[static_cast<size_t>(idx) * commit_ld + 0u];
+    const int32_t src = commit[static_cast<size_t>(idx) * commit_ld + 1u];
+    if (dst < 0 || static_cast<uint32_t>(dst) >= max_seqs ||
+        src < 0 || static_cast<uint32_t>(src) >= max_rows) return;
+    for (uint32_t k = idx + 1u; k < n_commit; ++k) {
+        const int32_t ks = commit[static_cast<size_t>(k) * commit_ld + 1u];
+        if (commit[static_cast<size_t>(k) * commit_ld + 0u] == dst &&
+            ks >= 0 && static_cast<uint32_t>(ks) < max_rows) return;
+    }
+    const uint32_t* __restrict__ sp = row_state + static_cast<size_t>(static_cast<uint32_t>(src)) * kRadMguardStateWords;
+    uint32_t*       __restrict__ dp = seq_state + static_cast<size_t>(static_cast<uint32_t>(dst)) * kRadMguardStateWords;
+    for (uint32_t w = threadIdx.x; w < static_cast<uint32_t>(kRadMguardStateWords); w += kMgCommitThreads) {
+        dp[w] = sp[w];
+    }
+}
+
+__global__ __launch_bounds__(kMgGateThreads) void bw_mguard_gate_kernel(
+    const void* __restrict__ hidden, uint32_t h_dtype, uint32_t h_ld,
+    const void* __restrict__ a_proj, uint32_t a_dtype, uint32_t a_ld,
+    const uint32_t* __restrict__ cfg_u32,
+    const RadMguardRowDesc* __restrict__ row_desc,
+    uint32_t* __restrict__ seq_state, uint32_t max_seqs,
+    uint32_t* __restrict__ row_state, uint32_t max_rows,
+    RadMguardGate* __restrict__ row_gate,
+    uint32_t* __restrict__ sample_params_u32,
+    uint32_t M, uint32_t D, uint32_t K) {
+    __shared__ float    s_h[kMgGateTileD];
+    __shared__ float    s_scores[kRadMguardMaxGroups];
+    __shared__ float    s_ema[kRadMguardMaxGroups];
+    __shared__ uint32_t s_ema_init;
+    __shared__ int32_t  s_act_grp;
+    __shared__ int32_t  s_k_act;
+    __shared__ float    s_g_out;
+    __shared__ uint32_t s_cfg_raw[kRadMguardCfgWords];
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t m    = blockIdx.x;
+    if (m >= M) return;
+
+    const RadMguardRowDesc& d0 = row_desc[m];
+    if (d0.parent_row >= 0) {
+        bool covered = false;
+        for (int32_t p = static_cast<int32_t>(m) - 1; p >= 0; --p) {
+            if (row_desc[p].parent_row < 0) {
+                const uint32_t pn = (row_desc[p].n_pos > 1) ? static_cast<uint32_t>(row_desc[p].n_pos) : 1u;
+                covered = (static_cast<uint32_t>(p) + pn > m);
+                break;
+            }
+        }
+        if (covered) return;
+        if (tid == 0u) {
+            row_gate[m].k_act = -1;
+            row_gate[m].g     = 0.0f;
+        }
+        uint32_t* sp_row = sample_params_u32 + static_cast<size_t>(m) * kMgSpWords;
+        for (uint32_t w = tid; w < kMgSpWords; w += kMgGateThreads) sp_row[w] = 0u;
+        __syncthreads();
+        if (tid == 0u) {
+            sp_row[kMgSpFlagsWord] = RAD_SP_GREEDY;
+            sp_row[kMgSpTopKWord]  = 0u;
+        }
+        return;
+    }
+
+    if (d0.seq_slot < 0 || static_cast<uint32_t>(d0.seq_slot) >= max_seqs) {
+        uint32_t n_un = (d0.n_pos > 1) ? static_cast<uint32_t>(d0.n_pos) : 1u;
+        if (m + n_un > M) n_un = M - m;
+        for (uint32_t j = 0u; j < n_un; ++j) {
+            const uint32_t r = m + j;
+            if (j > 0u && row_desc[r].parent_row < 0) break;
+            if (tid == 0u) {
+                row_gate[r].k_act = -1;
+                row_gate[r].g     = 0.0f;
+            }
+            uint32_t* sp_row = sample_params_u32 + static_cast<size_t>(r) * kMgSpWords;
+            for (uint32_t w = tid; w < kMgSpWords; w += kMgGateThreads) sp_row[w] = 0u;
+            __syncthreads();
+            if (tid == 0u) {
+                sp_row[kMgSpFlagsWord] = RAD_SP_GREEDY;
+                sp_row[kMgSpTopKWord]  = 0u;
+            }
+            __syncthreads();
+        }
+        return;
+    }
+
+    if (tid < static_cast<uint32_t>(kRadMguardCfgWords)) s_cfg_raw[tid] = cfg_u32[tid];
+    __syncthreads();
+    const RadMguardCfg& cfg = *reinterpret_cast<const RadMguardCfg*>(s_cfg_raw);
+    const bool cfg_ok = bw_mg_cfg_valid_gate(cfg, K);
+
+    uint32_t n_pos = (d0.n_pos > 1) ? static_cast<uint32_t>(d0.n_pos) : 1u;
+    if (m + n_pos > M) n_pos = M - m;
+    const uint32_t seq_slot = static_cast<uint32_t>(d0.seq_slot);
+
+    for (uint32_t j = 0u; j < n_pos; ++j) {
+        const uint32_t r = m + j;
+        const RadMguardRowDesc& dr = row_desc[r];
+        if (j > 0u && dr.parent_row < 0) break;
+
+        if (tid < static_cast<uint32_t>(kRadMguardMaxGroups)) s_scores[tid] = 0.0f;
+        __syncthreads();
+
+        for (uint32_t base = 0u; base < D; base += kMgGateTileD) {
+            const uint32_t tile_n = (D - base < kMgGateTileD) ? (D - base) : kMgGateTileD;
+            if (h_dtype == 0u) {
+                const uint16_t* hr = static_cast<const uint16_t*>(hidden) + static_cast<size_t>(r) * h_ld + base;
+                for (uint32_t i = tid; i < tile_n; i += kMgGateThreads)
+                    s_h[i] = bw::bf16_to_f32(hr[i]);
+            } else if (h_dtype == 1u) {
+                const uint16_t* hr = static_cast<const uint16_t*>(hidden) + static_cast<size_t>(r) * h_ld + base;
+                for (uint32_t i = tid; i < tile_n; i += kMgGateThreads)
+                    s_h[i] = bw::f16_to_f32(hr[i]);
+            } else {
+                const float* hr = static_cast<const float*>(hidden) + static_cast<size_t>(r) * h_ld + base;
+                for (uint32_t i = tid; i < tile_n; i += kMgGateThreads)
+                    s_h[i] = hr[i];
+            }
+            __syncthreads();
+
+            for (uint32_t k = warp; k < K; k += (kMgGateThreads / 32u)) {
+                float acc = 0.0f;
+                if (a_dtype == 0u) {
+                    const uint16_t* ar = static_cast<const uint16_t*>(a_proj) + static_cast<size_t>(k) * a_ld + base;
+                    for (uint32_t i = lane; i < tile_n; i += 32u)
+                        acc += bw::bf16_to_f32(ar[i]) * s_h[i];
+                } else {
+                    const float* ar = static_cast<const float*>(a_proj) + static_cast<size_t>(k) * a_ld + base;
+                    for (uint32_t i = lane; i < tile_n; i += 32u)
+                        acc += ar[i] * s_h[i];
+                }
+                acc = bw::warp_sum_f32(acc);
+                if (lane == 0u) s_scores[k] += acc;
+            }
+            __syncthreads();
+        }
+
+        if ((dr.flags & kRadMguardFlagResetState) != 0u) {
+            if (tid < static_cast<uint32_t>(kRadMguardMaxGroups)) s_ema[tid] = 0.0f;
+            if (tid == 0u) { s_ema_init = 0u; s_act_grp = -1; }
+        } else {
+            const uint32_t* st_src = nullptr;
+            if (j == 0u) {
+                st_src = seq_state + static_cast<size_t>(seq_slot) * kRadMguardStateWords;
+            } else {
+                const uint32_t p = (dr.parent_row >= static_cast<int32_t>(m) && dr.parent_row < static_cast<int32_t>(r))
+                                 ? static_cast<uint32_t>(dr.parent_row) : m;
+                st_src = row_state + static_cast<size_t>(p) * kRadMguardStateWords;
+            }
+            if (tid < static_cast<uint32_t>(kRadMguardMaxGroups))
+                s_ema[tid] = (tid < K) ? rad_mg_u32_to_f32(st_src[tid]) : 0.0f;
+            if (tid == 0u) {
+                s_ema_init = st_src[kRadMguardStateInitOff];
+                s_act_grp  = static_cast<int32_t>(st_src[kRadMguardStateGroupOff]);
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0u) {
+            bool all_finite = true;
+            for (uint32_t k = 0u; k < K; ++k) {
+                if (!isfinite(s_scores[k])) { all_finite = false; break; }
+            }
+            int32_t k_act = -1;
+            float   g_out = 0.0f;
+            if (cfg_ok && all_finite) {
+                float alpha = cfg.ema_alpha;
+                if (alpha < 1e-6f) alpha = 1e-6f;
+                if (alpha > 1.0f)  alpha = 1.0f;
+                if (s_ema_init == 0u) {
+                    for (uint32_t k = 0u; k < K; ++k) s_ema[k] = s_scores[k];
+                    s_ema_init = 1u;
+                    s_act_grp  = -1;
+                } else {
+                    const float keep = 1.0f - alpha;
+                    for (uint32_t k = 0u; k < K; ++k)
+                        s_ema[k] = keep * s_ema[k] + alpha * s_scores[k];
+                }
+
+                if ((dr.flags & kRadMguardFlagSuspended) == 0u) {
+                    const int32_t anchor_grp = dr.anchor_group;
+                    const bool anchored = ((dr.flags & kRadMguardFlagPromptAnchored) != 0u) &&
+                                          (anchor_grp >= 0 && anchor_grp < static_cast<int32_t>(K));
+                    const uint64_t disallow_mask =
+                        anchored ? ((static_cast<uint64_t>(dr.disallow_group_hi) << 32) |
+                                    static_cast<uint64_t>(dr.disallow_group_lo))
+                                 : 0ULL;
+                    auto is_disallowed = [&](int32_t k) -> bool {
+                        return anchored && k >= 0 && k < 64 &&
+                               (((disallow_mask >> static_cast<unsigned>(k)) & 1ULL) != 0ULL);
+                    };
+                    auto eff_tau_on = [&](int32_t k) -> float {
+                        if (anchored && k == anchor_grp && cfg.tau_on_anchored > 0.0f &&
+                            cfg.tau_on_anchored < cfg.tau_on)
+                            return cfg.tau_on_anchored;
+                        return cfg.tau_on;
+                    };
+                    auto eff_tau_off = [&](int32_t k) -> float {
+                        if (anchored && k == anchor_grp && cfg.tau_off_anchored > 0.0f &&
+                            cfg.tau_off_anchored < cfg.tau_off)
+                            return cfg.tau_off_anchored;
+                        return cfg.tau_off;
+                    };
+
+                    int32_t k_best = -1;
+                    float   v_best = -INFINITY;
+                    for (uint32_t k = 0u; k < K; ++k) {
+                        if (is_disallowed(static_cast<int32_t>(k))) continue;
+                        if (k_best < 0 || s_ema[k] > v_best) {
+                            v_best = s_ema[k];
+                            k_best = static_cast<int32_t>(k);
+                        }
+                    }
+                    int32_t act = s_act_grp;
+                    if (act >= static_cast<int32_t>(K) || is_disallowed(act)) act = -1;
+                    if (act >= 0) {
+                        const float v_cur     = s_ema[act];
+                        const float t_on_cur  = eff_tau_on(act);
+                        const float t_off_cur = eff_tau_off(act);
+                        const bool dead = (t_on_cur == t_off_cur)
+                                        ? (v_cur <= t_off_cur) : (v_cur < t_off_cur);
+                        if (dead) {
+                            act = -1;
+                        } else if (k_best >= 0 && k_best != act &&
+                                   v_best >= eff_tau_on(k_best) &&
+                                   v_best > v_cur + cfg.switch_hysteresis) {
+                            act = k_best;
+                        }
+                    }
+                    if (act < 0) {
+                        if (k_best >= 0 && v_best >= eff_tau_on(k_best) &&
+                            v_best > eff_tau_off(k_best)) {
+                            act = k_best;
+                        } else if (anchored && !is_disallowed(anchor_grp)) {
+                            const float v_anc = s_ema[anchor_grp];
+                            if (v_anc >= eff_tau_on(anchor_grp) &&
+                                v_anc > eff_tau_off(anchor_grp))
+                                act = anchor_grp;
+                        }
+                    }
+                    s_act_grp = act;
+                    if (act >= 0) {
+                        const float sw = (cfg.scale_width > 1e-6f) ? cfg.scale_width : 1e-6f;
+                        float g = (s_ema[act] - eff_tau_off(act)) / sw;
+                        if (g < 0.0f) g = 0.0f;
+                        if (g > 1.0f) g = 1.0f;
+                        if (g > 0.0f) {
+                            k_act = act;
+                            g_out = g;
+                        }
+                    }
+                }
+            }
+            s_k_act = k_act;
+            s_g_out = g_out;
+        }
+        __syncthreads();
+
+        const bool commit_inplace = (j == 0u) && (n_pos == 1u) &&
+                                    ((dr.flags & kRadMguardFlagCommitInplace) != 0u);
+        uint32_t* dst_r = row_state + static_cast<size_t>(r) * kRadMguardStateWords;
+        uint32_t* dst_s = commit_inplace
+                        ? (seq_state + static_cast<size_t>(seq_slot) * kRadMguardStateWords)
+                        : nullptr;
+        if (tid < static_cast<uint32_t>(kRadMguardStateWords)) {
+            uint32_t word = 0u;
+            if (tid < K) word = rad_mg_f32_to_u32(s_ema[tid]);
+            else if (tid == static_cast<uint32_t>(kRadMguardStateInitOff))  word = s_ema_init;
+            else if (tid == static_cast<uint32_t>(kRadMguardStateGroupOff)) word = static_cast<uint32_t>(s_act_grp);
+            dst_r[tid] = word;
+            if (dst_s) dst_s[tid] = word;
+        }
+
+        uint32_t* sp_row = sample_params_u32 + static_cast<size_t>(r) * kMgSpWords;
+        for (uint32_t w = tid; w < kMgSpWords; w += kMgGateThreads) sp_row[w] = 0u;
+        __syncthreads();
+
+        if (tid == 0u) {
+            row_gate[r].k_act = s_k_act;
+            row_gate[r].g     = s_g_out;
+            if (s_k_act >= 0 && s_g_out > 0.0f) {
+                int32_t tk = dr.top_k;
+                if (tk < 1) tk = 1;
+                if (tk > kRadMguardMaxTopK) tk = kRadMguardMaxTopK;
+                sp_row[kMgSpFlagsWord] = 0u;
+                sp_row[kMgSpTopKWord]  = static_cast<uint32_t>(tk);
+            } else {
+                sp_row[kMgSpFlagsWord] = RAD_SP_GREEDY;
+                sp_row[kMgSpTopKWord]  = 0u;
+            }
+        }
+        __syncthreads();
+    }
+    (void)max_rows;
+}
+
+__global__ __launch_bounds__(kMgApplyThreads) void bw_mguard_apply_kernel(
+    float* __restrict__ logits, uint32_t lg_ld,
+    const int32_t* __restrict__ cand_idx, uint32_t ci_ld,
+    const float* __restrict__ cand_val, uint32_t cv_ld,
+    const RadMguardGate* __restrict__ row_gate,
+    const RadMguardRowDesc* __restrict__ row_desc,
+    const uint32_t* __restrict__ cfg_u32,
+    const uint8_t* __restrict__ token_class, uint32_t tc_cap,
+    const float* __restrict__ class_lut, uint32_t lut_ld, uint32_t lut_rows, uint32_t lut_cols,
+    const uint8_t* __restrict__ class_is_script,
+    uint32_t M, uint32_t n_vocab, uint32_t n_cand, int64_t vocab_off) {
+    __shared__ int32_t  s_id[kRadMguardMaxTopK];
+    __shared__ float    s_rz[kRadMguardMaxTopK];
+    __shared__ float    s_pen[kRadMguardMaxTopK];
+    __shared__ uint8_t  s_nat[kRadMguardMaxTopK];
+    __shared__ uint32_t s_cfg_raw[kRadMguardCfgWords];
+    __shared__ float    s_w_margin;
+    __shared__ int32_t  s_bad;
+
+    const uint32_t m   = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    if (m >= M) return;
+
+    const RadMguardGate gt = row_gate[m];
+    if (gt.k_act < 0 || !(gt.g > 0.0f) || !isfinite(gt.g)) return;
+
+    if (tid < static_cast<uint32_t>(kRadMguardCfgWords)) s_cfg_raw[tid] = cfg_u32[tid];
+    if (tid == 0u) { s_w_margin = 0.0f; s_bad = 0; }
+    __syncthreads();
+
+    const RadMguardCfg& cfg = *reinterpret_cast<const RadMguardCfg*>(s_cfg_raw);
+    if (!bw_mg_cfg_valid_apply(cfg)) return;
+
+    const uint32_t K = cfg.n_groups;
+    const uint32_t U = cfg.n_classes;
+    const uint32_t V = cfg.n_vocab;
+    if (K > lut_cols || U > lut_rows || V > tc_cap) return;
+    if (static_cast<uint32_t>(gt.k_act) >= K) return;
+
+    const RadMguardRowDesc& dr = row_desc[m];
+    const bool prelax = (dr.flags & kRadMguardFlagPromptRelax) != 0u;
+    int32_t tk = dr.top_k;
+    if (tk < 1) tk = 1;
+    if (tk > kRadMguardMaxTopK) tk = kRadMguardMaxTopK;
+    const uint32_t k_lim  = static_cast<uint32_t>(tk);
+    const uint32_t scan_n = (n_cand < k_lim) ? n_cand : k_lim;
+
+    const int32_t* ci_row = cand_idx + static_cast<size_t>(m) * ci_ld;
+    const float*   cv_row = cand_val + static_cast<size_t>(m) * cv_ld;
+
+    for (uint32_t j = tid; j < scan_n; j += kMgApplyThreads) {
+        const int32_t id = ci_row[j];
+        const float   v  = cv_row[j];
+        if (id < 0 || static_cast<uint32_t>(id) >= V || !isfinite(v)) {
+            s_id[j]  = -1;
+            s_rz[j]  = -INFINITY;
+            s_pen[j] = 0.0f;
+            s_nat[j] = 0u;
+            continue;
+        }
+        const float rz = v * cfg.logit_scale;
+        if (!isfinite(rz)) {
+            atomicExch(&s_bad, 1);
+            s_id[j]  = -1;
+            s_rz[j]  = -INFINITY;
+            s_pen[j] = 0.0f;
+            s_nat[j] = 0u;
+            continue;
+        }
+        const uint8_t cls = token_class[id];
+        const bool relaxed = prelax && rad_mg_is_prompt_relaxed(dr.prompt_relaxed_mask, cls);
+        float pen = 0.0f;
+        if (!relaxed && static_cast<uint32_t>(cls) < U) {
+            const float raw_p = class_lut[static_cast<size_t>(cls) * lut_ld + static_cast<uint32_t>(gt.k_act)];
+            if (raw_p < 0.0f && isfinite(raw_p)) pen = raw_p;
+        }
+        const bool nat = (pen == 0.0f) && (static_cast<uint32_t>(cls) < U) &&
+                         ((class_is_script[cls] & kRadMguardClsTrueNative) != 0u) && !relaxed;
+        const bool widen = (static_cast<uint32_t>(cls) < U) &&
+                           ((class_is_script[cls] & kRadMguardClsForeignWiden) != 0u) && !relaxed;
+        s_id[j]  = id;
+        s_rz[j]  = rz;
+        s_pen[j] = pen;
+        s_nat[j] = static_cast<uint8_t>((nat ? 1u : 0u) | (widen ? 2u : 0u));
+    }
+    __syncthreads();
+
+    if (tid == 0u && s_bad == 0) {
+        for (uint32_t j = 1u; j < scan_n; ++j) {
+            const int32_t id = s_id[j];
+            if (id < 0) continue;
+            for (uint32_t p = 0u; p < j; ++p) {
+                if (s_id[p] == id) { s_id[j] = -1; break; }
+            }
+        }
+        int32_t top1_j = -1;
+        float   z_top  = -INFINITY;
+        for (uint32_t j = 0u; j < scan_n; ++j) {
+            const int32_t id = s_id[j];
+            if (id < 0) continue;
+            const float rz = s_rz[j];
+            if (top1_j < 0 || rz > z_top || (rz == z_top && id < s_id[top1_j])) {
+                z_top  = rz;
+                top1_j = static_cast<int32_t>(j);
+            }
+        }
+        if (top1_j >= 0) {
+            float w_margin = 1.0f;
+            if (s_pen[top1_j] < 0.0f) {
+                bool  has_nat  = false;
+                float z_native = -INFINITY;
+                for (uint32_t j = 0u; j < scan_n; ++j) {
+                    if (s_id[j] >= 0 && (s_nat[j] & 1u) != 0u && (!has_nat || s_rz[j] > z_native)) {
+                        has_nat  = true;
+                        z_native = s_rz[j];
+                    }
+                }
+                if (!has_nat) {
+                    w_margin = 0.0f;
+                } else {
+                    float gap = z_top - z_native;
+                    if (gap < 0.0f) gap = 0.0f;
+                    float p_native = 0.0f;
+                    if (cfg.native_prob_min > 0.0f) {
+                        double z_sum = 0.0, nat_sum = 0.0;
+                        for (uint32_t j = 0u; j < scan_n; ++j) {
+                            if (s_id[j] < 0) continue;
+                            const double w = exp(static_cast<double>(s_rz[j]) - static_cast<double>(z_top));
+                            z_sum += w;
+                            if ((s_nat[j] & 1u) != 0u) nat_sum += w;
+                        }
+                        p_native = (z_sum > 0.0) ? static_cast<float>(nat_sum / z_sum) : 0.0f;
+                    }
+                    float m_lo = cfg.margin_lo;
+                    float m_hi = cfg.margin_hi;
+                    if (((dr.flags & kRadMguardFlagPromptAnchored) != 0u) &&
+                        ((s_nat[top1_j] & 2u) != 0u) &&
+                        cfg.margin_hi_anchored > m_hi) {
+                        if (cfg.margin_lo_anchored > m_lo) m_lo = cfg.margin_lo_anchored;
+                        m_hi = (cfg.margin_hi_anchored > m_lo) ? cfg.margin_hi_anchored : m_lo;
+                    }
+                    if (gap <= m_lo ||
+                        (cfg.native_prob_min > 0.0f && p_native >= cfg.native_prob_min)) {
+                        w_margin = 1.0f;
+                    } else if (gap < m_hi) {
+                        const float span = (m_hi - m_lo > 1e-6f) ? (m_hi - m_lo) : 1e-6f;
+                        w_margin = (m_hi - gap) / span;
+                        if (w_margin < 0.0f) w_margin = 0.0f;
+                        if (w_margin > 1.0f) w_margin = 1.0f;
+                    } else {
+                        w_margin = 0.0f;
+                    }
+                }
+            }
+            s_w_margin = w_margin;
+        }
+    }
+    __syncthreads();
+
+    const float w_margin = s_w_margin;
+    if (!(w_margin > 0.0f)) return;
+
+    const float eff_scale = (gt.g * w_margin) / cfg.logit_scale;
+    float* lg_row = logits + static_cast<size_t>(m) * lg_ld;
+    for (uint32_t j = tid; j < scan_n; j += kMgApplyThreads) {
+        const int32_t id = s_id[j];
+        if (id < 0 || !(s_pen[j] < 0.0f)) continue;
+        const float delta = eff_scale * s_pen[j];
+        if (!(delta < 0.0f) || !isfinite(delta)) continue;
+        const int64_t lcol = static_cast<int64_t>(id) - vocab_off;
+        if (lcol < 0 || lcol >= static_cast<int64_t>(n_vocab)) continue;
+        const float cur = lg_row[lcol];
+        if (!isfinite(cur)) continue;
+        lg_row[lcol] = cur + delta;
+    }
+}
+
+}  /* namespace */
+
+extern "C" int bw_rad_sample_mguard_gate(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 8) return RAD_E_INVAL;
+    const RadTensor* hid   = rad_arg_in(a, 0);
+    const RadTensor* aproj = rad_arg_in(a, 1);
+    const RadTensor* tcfg  = rad_arg_in(a, 2);
+    const RadTensor* rdesc = rad_arg_in(a, 3);
+    const RadTensor* sstat = rad_arg_in(a, 4);
+    const RadTensor* rstat = rad_arg_in(a, 5);
+    const RadTensor* rgate = rad_arg_in(a, 6);
+    const RadTensor* sprm  = rad_arg_in(a, 7);
+    const RadTensor* comm  = (a->n_t > 8) ? rad_arg_in(a, 8) : nullptr;
+    if (!hid || !aproj || !tcfg || !rdesc || !sstat || !rstat || !rgate || !sprm)
+        return RAD_E_INVAL;
+
+    uint32_t h_dtype = 0u;
+    if (hid->dtype == RAD_BF16)      h_dtype = 0u;
+    else if (hid->dtype == RAD_F16)  h_dtype = 1u;
+    else if (hid->dtype == RAD_F32)  h_dtype = 2u;
+    else return RAD_E_DTYPE;
+
+    uint32_t a_dtype = 0u;
+    if (aproj->dtype == RAD_BF16)     a_dtype = 0u;
+    else if (aproj->dtype == RAD_F32) a_dtype = 1u;
+    else return RAD_E_DTYPE;
+
+    if ((tcfg->dtype != RAD_U32 && tcfg->dtype != RAD_I32) ||
+        (rdesc->dtype != RAD_U32 && rdesc->dtype != RAD_I32) ||
+        (sstat->dtype != RAD_U32 && sstat->dtype != RAD_I32) ||
+        (rstat->dtype != RAD_U32 && rstat->dtype != RAD_I32) ||
+        (rgate->dtype != RAD_U32 && rgate->dtype != RAD_I32) ||
+        (sprm->dtype != RAD_U32 && sprm->dtype != RAD_I32))
+        return RAD_E_DTYPE;
+    if (comm && comm->dtype != RAD_I32) return RAD_E_DTYPE;
+    if (!bw::is_contig_tensor(tcfg) || !bw::is_contig_tensor(rdesc) || !bw::is_contig_tensor(sstat) ||
+        !bw::is_contig_tensor(rstat) || !bw::is_contig_tensor(rgate) || !bw::is_contig_tensor(sprm))
+        return RAD_E_STRIDE;
+
+    const int64_t D = rad_args_geti_or(a, "d_model", hid->rank >= 2 ? hid->shape[hid->rank - 1] : 0);
+    const int64_t K = rad_args_geti_or(a, "n_groups", aproj->rank >= 2 ? aproj->shape[0] : 0);
+    if (D <= 0 || K <= 0 || K > kRadMguardMaxGroups || !bw_mg_u32_ok(D)) return RAD_E_SHAPE;
+
+    if (hid->rank < 2 || hid->shape[hid->rank - 1] != D ||
+        aproj->rank < 2 || aproj->shape[aproj->rank - 1] != D)
+        return RAD_E_SHAPE;
+    int64_t M = 0, Ka = 0;
+    const int64_t h_ld = bw_mg_rows_pitch(hid, D, &M);
+    const int64_t a_ld = bw_mg_rows_pitch(aproj, D, &Ka);
+    if (h_ld < 0 || a_ld < 0) return RAD_E_STRIDE;
+    if (M <= 0 || Ka < K || !bw::grid_fits_1d(M) || !bw_mg_u32_ok(h_ld) || !bw_mg_u32_ok(a_ld))
+        return RAD_E_SHAPE;
+    if (rad_tensor_numel(tcfg) < kRadMguardCfgWords ||
+        rad_tensor_numel(rdesc) < M * kRadMguardRowDescWords ||
+        rad_tensor_numel(rgate) < M * kRadMguardGateWords ||
+        rad_tensor_numel(sprm) < M * static_cast<int64_t>(kMgSpWords))
+        return RAD_E_SHAPE;
+
+    const int64_t max_seqs = rad_tensor_numel(sstat) / kRadMguardStateWords;
+    const int64_t max_rows = rad_tensor_numel(rstat) / kRadMguardStateWords;
+    if (max_seqs <= 0 || max_rows < M || !bw_mg_u32_ok(max_seqs) || !bw_mg_u32_ok(max_rows))
+        return RAD_E_SHAPE;
+
+    bw::drain_stale_error("bw_sample_mguard_gate");
+    cudaStream_t cs = bw::to_cuda_stream(s);
+
+    if (comm) {
+        if (comm->rank != 2 || comm->shape[1] != 2) return RAD_E_SHAPE;
+        int64_t C = 0;
+        const int64_t c_ld = bw_mg_rows_pitch(comm, 2, &C);
+        if (c_ld < 0) return RAD_E_STRIDE;
+        if (C < 0 || (C > 0 && !bw::grid_fits_1d(C)) || !bw_mg_u32_ok(c_ld)) return RAD_E_SHAPE;
+        if (C > 0) {
+            bw_mguard_commit_kernel<<<static_cast<unsigned>(C), kMgCommitThreads, 0, cs>>>(
+                static_cast<const int32_t*>(comm->data), static_cast<uint32_t>(c_ld), static_cast<uint32_t>(C),
+                static_cast<const uint32_t*>(rstat->data), static_cast<uint32_t>(max_rows),
+                static_cast<uint32_t*>(sstat->data), static_cast<uint32_t>(max_seqs));
+            const int rc = bw::check_cuda(cudaGetLastError());
+            if (rc != RAD_OK) return rc;
+        }
+    }
+
+    bw_mguard_gate_kernel<<<static_cast<unsigned>(M), kMgGateThreads, 0, cs>>>(
+        hid->data, h_dtype, static_cast<uint32_t>(h_ld),
+        aproj->data, a_dtype, static_cast<uint32_t>(a_ld),
+        static_cast<const uint32_t*>(tcfg->data),
+        static_cast<const RadMguardRowDesc*>(rdesc->data),
+        static_cast<uint32_t*>(sstat->data), static_cast<uint32_t>(max_seqs),
+        static_cast<uint32_t*>(rstat->data), static_cast<uint32_t>(max_rows),
+        static_cast<RadMguardGate*>(rgate->data),
+        static_cast<uint32_t*>(sprm->data),
+        static_cast<uint32_t>(M), static_cast<uint32_t>(D), static_cast<uint32_t>(K));
+    return bw::check_cuda(cudaGetLastError());
+}
+
+extern "C" int bw_rad_sample_mguard_apply(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 9) return RAD_E_INVAL;
+    const RadTensor* lg    = rad_arg_in(a, 0);
+    const RadTensor* ci    = rad_arg_in(a, 1);
+    const RadTensor* cv    = rad_arg_in(a, 2);
+    const RadTensor* rgate = rad_arg_in(a, 3);
+    const RadTensor* rdesc = rad_arg_in(a, 4);
+    const RadTensor* tcfg  = rad_arg_in(a, 5);
+    const RadTensor* tcls  = rad_arg_in(a, 6);
+    const RadTensor* clut  = rad_arg_in(a, 7);
+    const RadTensor* cscr  = rad_arg_in(a, 8);
+    if (!lg || !ci || !cv || !rgate || !rdesc || !tcfg || !tcls || !clut || !cscr)
+        return RAD_E_INVAL;
+
+    if (lg->dtype != RAD_F32 || cv->dtype != RAD_F32 || clut->dtype != RAD_F32) return RAD_E_DTYPE;
+    if (ci->dtype != RAD_I32) return RAD_E_DTYPE;
+    if ((rgate->dtype != RAD_U32 && rgate->dtype != RAD_I32) ||
+        (rdesc->dtype != RAD_U32 && rdesc->dtype != RAD_I32) ||
+        (tcfg->dtype != RAD_U32 && tcfg->dtype != RAD_I32))
+        return RAD_E_DTYPE;
+    if (tcls->dtype != RAD_U8 || cscr->dtype != RAD_U8) return RAD_E_DTYPE;
+    if (!bw::is_contig_tensor(rgate) || !bw::is_contig_tensor(rdesc) ||
+        !bw::is_contig_tensor(tcfg) || !bw::is_contig_tensor(tcls) || !bw::is_contig_tensor(cscr))
+        return RAD_E_STRIDE;
+
+    const int64_t n_vocab = rad_args_geti_or(a, "n_vocab", lg->rank >= 2 ? lg->shape[lg->rank - 1] : 0);
+    const int64_t n_cand  = rad_args_geti_or(a, "n_cand", ci->rank >= 2 ? ci->shape[ci->rank - 1] : 0);
+    const int64_t voff    = rad_args_geti_or(a, "vocab_off", 0);
+    if (n_vocab <= 0 || n_cand <= 0 || voff < 0 || !bw_mg_u32_ok(n_vocab) || !bw_mg_u32_ok(n_cand))
+        return RAD_E_SHAPE;
+
+    if (lg->rank < 2 || lg->shape[lg->rank - 1] != n_vocab ||
+        ci->rank < 2 || ci->shape[ci->rank - 1] != n_cand ||
+        cv->rank < 2 || cv->shape[cv->rank - 1] != n_cand)
+        return RAD_E_SHAPE;
+    int64_t M = 0, Mi = 0, Mv = 0, U_rows = 0;
+    const int64_t lg_ld = bw_mg_rows_pitch(lg, n_vocab, &M);
+    const int64_t ci_ld = bw_mg_rows_pitch(ci, n_cand, &Mi);
+    const int64_t cv_ld = bw_mg_rows_pitch(cv, n_cand, &Mv);
+    if (lg_ld < 0 || ci_ld < 0 || cv_ld < 0) return RAD_E_STRIDE;
+    if (M <= 0 || Mi < M || Mv < M || !bw::grid_fits_1d(M) ||
+        !bw_mg_u32_ok(lg_ld) || !bw_mg_u32_ok(ci_ld) || !bw_mg_u32_ok(cv_ld))
+        return RAD_E_SHAPE;
+
+    if (clut->rank < 2 || clut->shape[clut->rank - 1] <= 0) return RAD_E_SHAPE;
+    const int64_t lut_cols = clut->shape[clut->rank - 1];
+    const int64_t lut_ld   = bw_mg_rows_pitch(clut, lut_cols, &U_rows);
+    if (lut_ld < 0) return RAD_E_STRIDE;
+    if (U_rows <= 0 || !bw_mg_u32_ok(lut_ld) || !bw_mg_u32_ok(U_rows) || !bw_mg_u32_ok(lut_cols))
+        return RAD_E_SHAPE;
+    if (rad_tensor_numel(rgate) < M * kRadMguardGateWords ||
+        rad_tensor_numel(rdesc) < M * kRadMguardRowDescWords ||
+        rad_tensor_numel(tcfg) < kRadMguardCfgWords ||
+        rad_tensor_numel(cscr) < kRadMguardMaxClasses)
+        return RAD_E_SHAPE;
+
+    const int64_t tc_cap = rad_tensor_numel(tcls);
+    if (tc_cap <= 0 || !bw_mg_u32_ok(tc_cap)) return RAD_E_SHAPE;
+
+    bw::drain_stale_error("bw_sample_mguard_apply");
+    bw_mguard_apply_kernel<<<static_cast<unsigned>(M), kMgApplyThreads, 0, bw::to_cuda_stream(s)>>>(
+        static_cast<float*>(lg->data), static_cast<uint32_t>(lg_ld),
+        static_cast<const int32_t*>(ci->data), static_cast<uint32_t>(ci_ld),
+        static_cast<const float*>(cv->data), static_cast<uint32_t>(cv_ld),
+        static_cast<const RadMguardGate*>(rgate->data),
+        static_cast<const RadMguardRowDesc*>(rdesc->data),
+        static_cast<const uint32_t*>(tcfg->data),
+        static_cast<const uint8_t*>(tcls->data), static_cast<uint32_t>(tc_cap),
+        static_cast<const float*>(clut->data), static_cast<uint32_t>(lut_ld),
+        static_cast<uint32_t>(U_rows), static_cast<uint32_t>(lut_cols),
+        static_cast<const uint8_t*>(cscr->data),
+        static_cast<uint32_t>(M), static_cast<uint32_t>(n_vocab), static_cast<uint32_t>(n_cand), voff);
     return bw::check_cuda(cudaGetLastError());
 }

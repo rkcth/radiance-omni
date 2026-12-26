@@ -27,6 +27,11 @@ extern "C" {
 #define BW_KTQI_MOE_OVF_HDR_BYTES 256u
 #define BW_KTQI_MOE_RW            16
 
+/* Shared MAD codebook grid step: 4 * K_INV where K_INV = fp16 0x1EEE (887 * 2^-17).
+ * Adding 2 to the normal FP16 exponent multiplies by 4 exactly: fp16 0x26EE (887 * 2^-15). */
+#define BW_KTQI_MAD_K_INV_F16     0x1EEEu
+#define BW_KTQI_MAD_STEP_F16      ((uint16_t)(BW_KTQI_MAD_K_INV_F16 + (2u << 10)))
+
 /* Overflow-safe unit table sizing (4 int32 header + 4 int32 per unit, aligned to 256 B). */
 static inline int64_t bw_ktqi_moe_max_units(int64_t T, int64_t n_expert, int64_t rw) {
     if (T <= 0 || rw <= 0) return 0;
@@ -96,6 +101,10 @@ int bw_rad_host_embed_lookup_packed(const RadArgs*, RadStream);
 
 #ifdef __cplusplus
 }  /* extern "C" */
+
+inline constexpr uint16_t kKtqiMadKInvF16 = BW_KTQI_MAD_K_INV_F16;
+inline constexpr uint16_t kKtqiMadStepF16 = BW_KTQI_MAD_STEP_F16;
+static_assert(kKtqiMadStepF16 == 0x26EEu, "4 * fp16(0x1EEE) must equal fp16(0x26EE)");
 #endif
 
 #endif /* RAD_BW_KTQI_MOE_H */

@@ -181,7 +181,10 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
 
     /* [wq; wk; wv; wo_gate] as one GEMM over the same input (sec.2 "Fusions": vLLM's wqkv_gate).
      * Four row parts, so a rank owns its heads' slice of each. */
-    RAD_ARCH_TRY(in.declare(b, nm, g, nm.f("blk.%d.gdp_in", l), cfg.in_dim(), g.n_embd,
+    char in_stem[64], out_stem[64];
+    std::snprintf(in_stem,  sizeof in_stem,  "blk.%d.gdp_in",  l);
+    std::snprintf(out_stem, sizeof out_stem, "blk.%d.gdp_out", l);
+    RAD_ARCH_TRY(in.declare(b, nm, g, in_stem, cfg.in_dim(), g.n_embd,
                             RAD_SHARD_ROW, grp, { s.wq, s.wk, s.wv, s.wo_gate }, w.h, w.in, 0,
                             { qd, kd, vd, zd }));
     op_ab = rw(b, RAD_OP(b, "gemm_nt",
@@ -200,7 +203,12 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                  { w.in }, { w.qkv });
 
     const double scale = 1.0 / std::sqrt((double)cfg.head_k);   /* sec.4: 128^-0.5 on q^ */
-    const char* gdp_upd_op = rad_op_declared(b, "nemo_gdp_update_rsplit")
+    /* OOT nemo_gdp_update_rsplit only stores 1 factor copy (rmax=14 at K=128,V=64,n=3). When
+     * max_spec >= rmax (e.g. DFlash2 d=15 -> 16 verify rows), use 2-factor-copy `gdp_update`. */
+    const int64_t gdp_rlen = 1 + n * (cfg.head_k + cfg.head_v + 1);
+    const int64_t gdp_rmax = gdp_rlen > 0 ? (cfg.head_v * cfg.head_k) / gdp_rlen : 0;
+    const bool rsplit_fits = (gdp_rmax > 0) && (1 + g.max_spec <= gdp_rmax);
+    const char* gdp_upd_op = (rsplit_fits && rad_op_declared(b, "nemo_gdp_update_rsplit"))
                                  ? "nemo_gdp_update_rsplit"
                                  : "gdp_update";
     op_update = rw(b, RAD_OP(b, gdp_upd_op,
@@ -222,8 +230,7 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                             RAD_WEIGHTS(w_a_log, w_dt_bias)),
                   { w.qkv, w.ab }, { w.core });
 
-    const char* on = nm.f("blk.%d.gdp_out", l);
-    if (!out.mapped) RAD_ARCH_TRY(out.probe(b, nm, g, on, { s.wo }));
+    if (!out.mapped) RAD_ARCH_TRY(out.probe(b, nm, g, out_stem, { s.wo }));
 
     /* Support per-linear int8 scale groups (128 or 256) so TP4 gdp_out (K/rank=384) can run
      * IQ8R group=128 natively while the rest of the trunk stays group=256. */
@@ -307,7 +314,7 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
             if (!op_update_fused22) return RAD_E_INVAL;
         }
     }
-    RAD_ARCH_TRY(out.declare(b, nm, g, on, g.n_embd, zd, RAD_SHARD_COL, grp, { s.wo }, w.o,
+    RAD_ARCH_TRY(out.declare(b, nm, g, out_stem, g.n_embd, zd, RAD_SHARD_COL, grp, { s.wo }, w.o,
                              w.out));
     if (own_reduce && g.world > 1) {
         op_ar = decl_all_reduce(b, g, w.out);

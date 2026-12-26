@@ -128,7 +128,11 @@ int64_t dt_bytes(uint32_t dt, int64_t n) {
         case RAD_F16: case RAD_BF16: case RAD_I16:           return n * 2;
         case RAD_I8: case RAD_U8: case RAD_BOOL:
         case RAD_F8E4M3: case RAD_F8E5M2:
-        case RAD_I4R: case RAD_I6R:                          return n;   /* cache rows are bytes */
+        case RAD_I4R: case RAD_I6R:
+#ifdef RAD_OMNI_ONLY
+        case RAD_I6_4R:
+#endif
+            return n;   /* cache rows are bytes */
         case RAD_I4: case RAD_FP4E2M1:                         return (n + 1) / 2;
         case RAD_I2:                                         return (n + 3) / 4;
         default:                                             return n * 4;
@@ -1966,6 +1970,19 @@ TEST(mla_latent_shape_keeps_queries_wide_and_appends_only_cache_metadata_bytes) 
           .d("scale", 1).s("dtype", "bf16").s("kv_dtype", "i6r");
     args = halved.get();
     CHECK_EQ(k->opd_shape(args->p, args->n_p, 1, &kv), RAD_E_UNSUPPORTED);
+#ifdef RAD_OMNI_ONLY
+    /* Asymmetric rotated KV (i6-4r) is refused by MLA shape & runtime (never read as raw bytes). */
+    A asym;
+    asym.i("M", 1).i("latent_dim", 512).i("heads", 1).i("blocks", 1).i("block_size", 4)
+        .d("scale", 1).s("dtype", "bf16").s("kv_dtype", "i6-4r");
+    args = asym.get();
+    CHECK_EQ(k->opd_shape(args->p, args->n_p, 1, &kv), RAD_E_UNSUPPORTED);
+    T aq(RAD_BF16, {1, 1, 512}), akv(RAD_I6_4R, {1, 1, 4, 324}), abt(RAD_I32, {1, 1}),
+      alen(RAD_I32, {1}), aout(RAD_BF16, {1, 1, 512});
+    CHECK_EQ(run("mla_attn", A().t(aq).t(akv).t(abt).t(alen).t(aout)
+          .i("M", 1).i("latent_dim", 512).i("heads", 1).i("blocks", 1).i("block_size", 4)
+          .d("scale", 1).s("dtype", "bf16").s("kv_dtype", "i6-4r")), RAD_E_DTYPE);
+#endif
 }
 
 TEST(dsa_score_relu_is_per_head_before_signed_weights_and_masks_invalid_history) {
@@ -6067,10 +6084,15 @@ std::vector<double> i4r_attend(const float* q, const std::vector<float>& K,
 }  /* namespace */
 
 TEST(op_kv_store_i4r_and_i6r_write_the_codecs_bytes) {
-    for (int bits : { 4, 6 }) {
-    const uint32_t DT = bits == 6 ? RAD_I6R : RAD_I4R;
-    const char* dts = bits == 6 ? "i6r" : "i4r";
-    const int64_t HD = 64, KVH = 2, BS = 4, NB = 3, M = 3, ROW = rad_kvr_row_bytes(HD, bits);
+    const uint32_t dts_list[] = {
+        RAD_I4R, RAD_I6R
+#ifdef RAD_OMNI_ONLY
+        , RAD_I6_4R
+#endif
+    };
+    for (uint32_t DT : dts_list) {
+    const char* dts = rad_dtype_name(DT);
+    const int64_t HD = 64, KVH = 2, BS = 4, NB = 3, M = 3, ROW = rad_kvr_row_bytes_dt(HD, DT);
     const std::vector<float> kf = i4r_draw(1, M * KVH, HD, 3, 15.0f);
     const std::vector<float> vf = i4r_draw(2, M * KVH, HD, 0, 1.0f);
     T k(RAD_BF16, {M, KVH, HD}); k.f(kf);
@@ -6089,9 +6111,9 @@ TEST(op_kv_store_i4r_and_i6r_write_the_codecs_bytes) {
             uint8_t* row = &want[(size_t)((((slots[t] / BS) * KVH + h) * BS + slots[t] % BS) * ROW)];
             float x[64];
             for (int64_t d = 0; d < HD; ++d) x[d] = bf16_to_f32(f32_to_bf16(kf[(size_t)((t * KVH + h) * HD + d)]));
-            rad_kvr_put(row, (int)HD, bits, 0, x);
+            rad_kvr_put_dt(row, (int)HD, DT, 0, x);
             for (int64_t d = 0; d < HD; ++d) x[d] = bf16_to_f32(f32_to_bf16(vf[(size_t)((t * KVH + h) * HD + d)]));
-            rad_kvr_put(row, (int)HD, bits, 1, x);
+            rad_kvr_put_dt(row, (int)HD, DT, 1, x);
         }
     CHECK(std::memcmp(kv.mem.data(), want.data(), want.size()) == 0);
 
@@ -6106,11 +6128,17 @@ TEST(op_kv_store_i4r_and_i6r_write_the_codecs_bytes) {
 TEST(op_attn_paged_i4r_and_i6r_rotate_the_query_and_unrotate_the_output) {
     /* One sequence, two query heads on one kv head, head_dim 64, pages of 4, 11 keys in 3 pages
      * placed out of order, a verify of 3 rows (causal). */
-    for (int bits : { 4, 6 })
+    const uint32_t dts_list[] = {
+        RAD_I4R, RAD_I6R
+#ifdef RAD_OMNI_ONLY
+        , RAD_I6_4R
+#endif
+    };
+    for (uint32_t DT : dts_list)
     for (int outl = 0; outl < 2; ++outl) {
-        const uint32_t DT = bits == 6 ? RAD_I6R : RAD_I4R;
+        const char* dts = rad_dtype_name(DT);
         const int64_t HD = 64, G = 2, BS = 4, NB = 4, CTX = 11, QL = 3;
-        const int64_t ROW = rad_kvr_row_bytes(HD, bits);
+        const int64_t ROW = rad_kvr_row_bytes_dt(HD, DT);
         const std::vector<float> K = i4r_draw(10 + outl, CTX, HD, outl ? 4 : 0, 12.0f);
         const std::vector<float> V = i4r_draw(20 + outl, CTX, HD, outl ? 2 : 0, 6.0f);
         const std::vector<float> Q = i4r_draw(30 + outl, QL * G, HD, 0, 1.0f);
@@ -6119,10 +6147,10 @@ TEST(op_attn_paged_i4r_and_i6r_rotate_the_query_and_unrotate_the_output) {
         std::vector<float> Kh((size_t)(CTX * HD)), Vh((size_t)(CTX * HD));
         for (int64_t j = 0; j < CTX; ++j) {
             uint8_t* row = &kv.mem[(size_t)((table[j / BS] * BS + j % BS) * ROW)];
-            rad_kvr_put(row, (int)HD, bits, 0, &K[(size_t)(j * HD)]);
-            rad_kvr_put(row, (int)HD, bits, 1, &V[(size_t)(j * HD)]);
-            rad_kvr_get(row, (int)HD, bits, 0, &Kh[(size_t)(j * HD)]);
-            rad_kvr_get(row, (int)HD, bits, 1, &Vh[(size_t)(j * HD)]);
+            rad_kvr_put_dt(row, (int)HD, DT, 0, &K[(size_t)(j * HD)]);
+            rad_kvr_put_dt(row, (int)HD, DT, 1, &V[(size_t)(j * HD)]);
+            rad_kvr_get_dt(row, (int)HD, DT, 0, &Kh[(size_t)(j * HD)]);
+            rad_kvr_get_dt(row, (int)HD, DT, 1, &Vh[(size_t)(j * HD)]);
         }
         T q(RAD_F32, {QL, G, HD}); q.f(Q);
         T bt(RAD_I32, {1, 3}); bt.n({ table[0], table[1], table[2] });
@@ -6131,7 +6159,7 @@ TEST(op_attn_paged_i4r_and_i6r_rotate_the_query_and_unrotate_the_output) {
         CHECK_OK(run("attn_paged", A().t(q).t(kv).t(bt).t(su).tnull().tnull().tnull().t(out)
               .i("q_len", QL).i("head_dim", HD).i("gqa", G).i("block_size", BS)
               .i("causal", 1).i("window", 0).s("q_dtype", "f32")
-              .s("kv_dtype", bits == 6 ? "i6r" : "i4r")));
+              .s("kv_dtype", dts)));
         const double scale = 1.0 / 8.0;
         double e_read = 0, e_exact = 0, nrm = 0;
         for (int64_t i = 0; i < QL; ++i)
@@ -6152,18 +6180,23 @@ TEST(op_attn_paged_i4r_and_i6r_rotate_the_query_and_unrotate_the_output) {
         /* Within the quantisation's reach of the exact attention, when both halves are rotated
          * (the default; RADIANCE_KV_I4R_ROTATE's ablations are meant to be worse on outliers):
          * 64 levels are about four times finer than 16. */
-        if (rad_kv_i4r_rot_mask() == 3) CHECK(std::sqrt(e_exact / nrm) < (bits == 6 ? 0.05 : 0.2));
+        if (rad_kv_i4r_rot_mask() == 3) CHECK(std::sqrt(e_exact / nrm) < (DT == RAD_I6R ? 0.05 : 0.2));
         if (std::getenv("RAD_I4R_STATS"))
             std::printf("  attn_paged %s, %s: rel err vs read-back %.2e, vs exact K/V %.3e\n",
-                        bits == 6 ? "i6r" : "i4r", outl ? "outlier K/V" : "random K/V",
+                        dts, outl ? "outlier K/V" : "random K/V",
                         std::sqrt(e_read / nrm), std::sqrt(e_exact / nrm));
     }
 }
 
 TEST(op_kv_store_streamed_i4r_and_i6r_write_both_planes_alike) {
-    for (int bits : { 4, 6 }) {
-    const uint32_t DT = bits == 6 ? RAD_I6R : RAD_I4R;
-    const int64_t HD = 64, KVH = 1, BS = 2, ROW = rad_kvr_row_bytes(HD, bits), BROW = KVH * BS * ROW;
+    const uint32_t dts_list[] = {
+        RAD_I4R, RAD_I6R
+#ifdef RAD_OMNI_ONLY
+        , RAD_I6_4R
+#endif
+    };
+    for (uint32_t DT : dts_list) {
+    const int64_t HD = 64, KVH = 1, BS = 2, ROW = rad_kvr_row_bytes_dt(HD, DT), BROW = KVH * BS * ROW;
     const std::vector<float> kf = i4r_draw(40, 2, HD, 2, 20.0f), vf = i4r_draw(41, 2, HD, 0, 1.0f);
     T k(RAD_BF16, {2, KVH, HD}); k.f(kf);
     T v(RAD_BF16, {2, KVH, HD}); v.f(vf);
@@ -6173,15 +6206,15 @@ TEST(op_kv_store_streamed_i4r_and_i6r_write_both_planes_alike) {
     T kv(DT, {1, KVH, BS, ROW});
     A a; a.t(k).t(v).t(sm).t(kv).t(res).t(host)
           .i("M", 2).i("head_dim", HD).i("n_head_kv", KVH).i("block_size", BS)
-          .s("kv_dtype", bits == 6 ? "i6r" : "i4r");
+          .s("kv_dtype", rad_dtype_name(DT));
     CHECK_OK(run("kv_store_streamed", a));
     uint8_t want[2][100];
     for (int t = 0; t < 2; ++t) {
         float x[64];
         for (int d = 0; d < HD; ++d) x[d] = bf16_to_f32(f32_to_bf16(kf[(size_t)(t * HD + d)]));
-        rad_kvr_put(want[t], (int)HD, bits, 0, x);
+        rad_kvr_put_dt(want[t], (int)HD, DT, 0, x);
         for (int d = 0; d < HD; ++d) x[d] = bf16_to_f32(f32_to_bf16(vf[(size_t)(t * HD + d)]));
-        rad_kvr_put(want[t], (int)HD, bits, 1, x);
+        rad_kvr_put_dt(want[t], (int)HD, DT, 1, x);
     }
     CHECK(std::memcmp(host.mem.data(), want[0], (size_t)ROW) == 0);                  /* block 0 pos 0 */
     CHECK(std::memcmp(host.mem.data() + BROW + ROW, want[1], (size_t)ROW) == 0);     /* block 1 pos 1 */
@@ -12919,10 +12952,15 @@ TEST(kv_resolve_a_reused_block_id_reads_its_new_owner_through_the_ring) {
  * ids come back, not how a row is written, so this is the rotated caches' whole streamed path at
  * the reference level. */
 TEST(kv_resolve_a_reused_block_id_reads_its_new_owner_through_the_ring_rotated) {
-    for (int bits : { 4, 6 }) {
-        const uint32_t DT = bits == 6 ? RAD_I6R : RAD_I4R;
-        const char* dts = bits == 6 ? "i6r" : "i4r";
-        const int64_t HD = 64, BS = 2, ROW = rad_kvr_row_bytes(HD, bits), BB = BS * ROW;
+    const uint32_t dts_list[] = {
+        RAD_I4R, RAD_I6R
+#ifdef RAD_OMNI_ONLY
+        , RAD_I6_4R
+#endif
+    };
+    for (uint32_t DT : dts_list) {
+        const char* dts = rad_dtype_name(DT);
+        const int64_t HD = 64, BS = 2, ROW = rad_kvr_row_bytes_dt(HD, DT), BB = BS * ROW;
         std::vector<float> kf((size_t)HD), vf((size_t)HD);
         for (int64_t d = 0; d < HD; ++d) {
             kf[(size_t)d] = (float)((d * 7) % 13 - 6) * (d == 9 ? 12.0f : 0.5f);
@@ -12943,9 +12981,9 @@ TEST(kv_resolve_a_reused_block_id_reads_its_new_owner_through_the_ring_rotated) 
         {
             float x[64];
             for (int64_t d = 0; d < HD; ++d) x[d] = bf16_to_f32(f32_to_bf16(kf[(size_t)d]));
-            rad_kvr_put(want.data(), (int)HD, bits, 0, x);
+            rad_kvr_put_dt(want.data(), (int)HD, DT, 0, x);
             for (int64_t d = 0; d < HD; ++d) x[d] = bf16_to_f32(f32_to_bf16(vf[(size_t)d]));
-            rad_kvr_put(want.data(), (int)HD, bits, 1, x);
+            rad_kvr_put_dt(want.data(), (int)HD, DT, 1, x);
         }
 
         KVF f(1, 2, 1, 1, BB);
@@ -12981,7 +13019,7 @@ TEST(kv_resolve_a_reused_block_id_reads_its_new_owner_through_the_ring_rotated) 
               .i("q_len", 1).i("head_dim", HD).i("gqa", 1).i("block_size", BS)
               .i("causal", 1).i("window", 0).s("q_dtype", "f32").s("kv_dtype", dts)));
         std::vector<float> vb((size_t)HD);
-        rad_kvr_get(want.data(), (int)HD, bits, 1, vb.data());
+        rad_kvr_get_dt(want.data(), (int)HD, DT, 1, vb.data());
         double e = 0, n = 0;
         for (int64_t d = 0; d < HD; ++d) {
             e += ((double)out.at(d) - vb[(size_t)d]) * ((double)out.at(d) - vb[(size_t)d]);
@@ -15852,4 +15890,151 @@ TEST(gdn_recurrent_f16_sr_is_deterministic_and_slot_invariant) {
         return std::vector<uint16_t>(raw, raw + V * K);
     };
     CHECK(run_tp(2, 0) == run_tp(1, 1));
+}
+
+/* GDP anchor two-factor-copy support: at NemoChonk geometry (K=128, V=64, n=3 -> 14 records per
+ * factor copy), width=6 must reject len=15/16 with RAD_E_SHAPE, while width=9 (fac0 at col 3,
+ * fac1 at col 6) must support up to 28 records and match sequential per-token prefill across
+ * multi-step replays straddling the 14-record boundary (na=15, na=16, na=0). */
+TEST(gdp_update_anchor_two_factor_copies_matches_sequential) {
+    const int64_t H = 2, K = 128, V = 64, nh = 3;
+    const double scale = 1.0 / std::sqrt((double)K);
+    auto fill_det = [](std::vector<float>& v, uint32_t seed, float amp) {
+        uint32_t s = seed;
+        for (float& x : v) {
+            s = s * 1664525u + 1013904223u;
+            x = amp * (((float)(s >> 8) / 16777216.0f) * 2.0f - 1.0f);
+        }
+    };
+
+    auto make_step = [&](int64_t len, uint32_t seed) {
+        struct StepData {
+            std::vector<float> q, k, v, a, b;
+        } d;
+        d.q.resize((size_t)(len * H * K));
+        d.k.resize((size_t)(len * H * nh * K));
+        d.v.resize((size_t)(len * H * nh * V));
+        d.a.resize((size_t)(len * H));
+        d.b.resize((size_t)(len * H * nh));
+        fill_det(d.q, seed + 1, 0.4f);
+        fill_det(d.k, seed + 2, 0.4f);
+        fill_det(d.v, seed + 3, 0.4f);
+        fill_det(d.a, seed + 4, 0.3f);
+        fill_det(d.b, seed + 5, 0.3f);
+        return d;
+    };
+
+    T alog(RAD_F32, {H}), dtb(RAD_F32, {H});
+    alog.f({ -1.2f, -0.7f });
+    dtb.f({ 0.1f, -0.2f });
+
+    /* Width=6 (1 factor copy -> max 14 records) must reject len=15 with RAD_E_SHAPE. */
+    {
+        const int64_t len = 15;
+        auto d = make_step(len, 100);
+        T q(RAD_BF16, {len, H, K}), k(RAD_BF16, {len, H, nh, K}), v(RAD_BF16, {len, H, nh, V});
+        T av(RAD_BF16, {len, H}), bv(RAD_BF16, {len, H, nh}), o(RAD_BF16, {len, H, V});
+        q.f(d.q); k.f(d.k); v.f(d.v); av.f(d.a); bv.f(d.b);
+        T st(RAD_F32, {2, H, V, K});
+        st.f(std::vector<float>((size_t)(2 * H * V * K), 0.0f));
+        T idx(RAD_I32, {1, 6}); idx.n({0, 0, 0, 1, 1, 1});
+        T cu(RAD_I32, {2}); cu.n({0, len});
+        T na(RAD_I32, {1}); na.n({1});
+        T init(RAD_I32, {1}); init.n({0});
+        A args;
+        args.t(q).t(k).t(v).t(av).t(bv).t(alog).t(dtb).t(st).t(idx).t(cu).t(na).t(init).t(o)
+            .i("M", len).i("heads", H).i("head_k", K).i("head_v", V).i("householder", nh)
+            .d("scale", scale).d("l2_eps", 1e-6).s("mode", "verify").s("state_form", "anchor")
+            .s("dtype", "bf16");
+        CHECK_EQ(run("gdp_update", args), RAD_E_SHAPE);
+    }
+
+    /* Width=9 (2 factor copies -> max 28 records): run 4 steps with len=16/16/16/28 and replays
+     * na=0 (cold), na=15 (straddles 14), na=16 (straddles 14), na=0 (zero-replay warm), checking
+     * every output row and committed anchor state against sequential prefill reference. */
+    T st_anc(RAD_F32, {3, H, V, K});
+    st_anc.f(std::vector<float>((size_t)(3 * H * V * K), 0.0f));
+    T st_ref(RAD_F32, {1, H, V, K});
+    st_ref.f(std::vector<float>((size_t)(H * V * K), 0.0f));
+
+    auto step1 = make_step(16, 200);
+    auto step2 = make_step(16, 300);
+    auto step3 = make_step(16, 400);
+    auto step4 = make_step(28, 500);
+
+    auto run_anchor = [&](const decltype(step1)& d, int64_t len, int64_t na_v, int64_t init_v) {
+        T q(RAD_BF16, {len, H, K}), k(RAD_BF16, {len, H, nh, K}), v(RAD_BF16, {len, H, nh, V});
+        T av(RAD_BF16, {len, H}), bv(RAD_BF16, {len, H, nh}), o(RAD_BF16, {len, H, V});
+        q.f(d.q); k.f(d.k); v.f(d.v); av.f(d.a); bv.f(d.b);
+        T idx(RAD_I32, {1, 9}); idx.n({0, 0, 0, 1, 1, 1, 2, 2, 2});
+        T cu(RAD_I32, {2}); cu.n({0, len});
+        T na(RAD_I32, {1}); na.n({na_v});
+        T init(RAD_I32, {1}); init.n({init_v});
+        A args;
+        args.t(q).t(k).t(v).t(av).t(bv).t(alog).t(dtb).t(st_anc).t(idx).t(cu).t(na).t(init).t(o)
+            .i("M", len).i("heads", H).i("head_k", K).i("head_v", V).i("householder", nh)
+            .d("scale", scale).d("l2_eps", 1e-6).s("mode", "verify").s("state_form", "anchor")
+            .s("dtype", "bf16");
+        CHECK_EQ(run("gdp_update", args), RAD_OK);
+        std::vector<float> out((size_t)(len * H * V));
+        for (size_t i = 0; i < out.size(); ++i) out[i] = o.at((int64_t)i);
+        return out;
+    };
+
+    auto run_seq = [&](const decltype(step1)& d, int64_t len, int64_t commit_n, int64_t init_v) {
+        /* Copy committed state before speculative tokens; run full window on a scratch copy for
+         * output, and advance st_ref by commit_n accepted tokens. */
+        T st_tmp(RAD_F32, {1, H, V, K});
+        std::memcpy(st_tmp.t.data, st_ref.t.data, (size_t)(H * V * K) * sizeof(float));
+        T q(RAD_BF16, {len, H, K}), k(RAD_BF16, {len, H, nh, K}), v(RAD_BF16, {len, H, nh, V});
+        T av(RAD_BF16, {len, H}), bv(RAD_BF16, {len, H, nh}), o(RAD_BF16, {len, H, V});
+        q.f(d.q); k.f(d.k); v.f(d.v); av.f(d.a); bv.f(d.b);
+        T idx(RAD_I32, {1, 1}); idx.n({0});
+        T cu(RAD_I32, {2}); cu.n({0, len});
+        T na(RAD_I32, {1}); na.n({1});
+        T init(RAD_I32, {1}); init.n({init_v});
+        A args;
+        args.t(q).t(k).t(v).t(av).t(bv).t(alog).t(dtb).t(st_tmp).t(idx).t(cu).t(na).t(init).t(o)
+            .i("M", len).i("heads", H).i("head_k", K).i("head_v", V).i("householder", nh)
+            .d("scale", scale).d("l2_eps", 1e-6).s("mode", "prefill").s("state_form", "per_candidate")
+            .s("dtype", "bf16");
+        CHECK_EQ(run("gdp_update", args), RAD_OK);
+        if (commit_n > 0) {
+            T q2(RAD_BF16, {commit_n, H, K}), k2(RAD_BF16, {commit_n, H, nh, K}),
+              v2(RAD_BF16, {commit_n, H, nh, V}), a2(RAD_BF16, {commit_n, H}),
+              b2(RAD_BF16, {commit_n, H, nh}), o2(RAD_BF16, {commit_n, H, V});
+            q2.f(std::vector<float>(d.q.begin(), d.q.begin() + commit_n * H * K));
+            k2.f(std::vector<float>(d.k.begin(), d.k.begin() + commit_n * H * nh * K));
+            v2.f(std::vector<float>(d.v.begin(), d.v.begin() + commit_n * H * nh * V));
+            a2.f(std::vector<float>(d.a.begin(), d.a.begin() + commit_n * H));
+            b2.f(std::vector<float>(d.b.begin(), d.b.begin() + commit_n * H * nh));
+            T cu2(RAD_I32, {2}); cu2.n({0, commit_n});
+            A a_c;
+            a_c.t(q2).t(k2).t(v2).t(a2).t(b2).t(alog).t(dtb).t(st_ref).t(idx).t(cu2).t(na)
+               .t(init).t(o2)
+               .i("M", commit_n).i("heads", H).i("head_k", K).i("head_v", V).i("householder", nh)
+               .d("scale", scale).d("l2_eps", 1e-6).s("mode", "prefill")
+               .s("state_form", "per_candidate").s("dtype", "bf16");
+            CHECK_EQ(run("gdp_update", a_c), RAD_OK);
+        }
+        std::vector<float> out((size_t)(len * H * V));
+        for (size_t i = 0; i < out.size(); ++i) out[i] = o.at((int64_t)i);
+        return out;
+    };
+
+    auto check_close = [](const std::vector<float>& got, const std::vector<float>& want) {
+        REQUIRE_EQ(got.size(), want.size());
+        float md = 0.0f;
+        for (size_t i = 0; i < got.size(); ++i) md = std::max(md, std::fabs(got[i] - want[i]));
+        CHECK(md <= 1e-4f);
+    };
+
+    /* Step 1: cold start, 16 rows written (0..13 -> fac0, 14..15 -> fac1), 15 accepted next. */
+    check_close(run_anchor(step1, 16, 0, 0), run_seq(step1, 16, 15, 0));
+    /* Step 2: warm replay na=15 (straddles fac0/fac1), 16 rows written, 16 accepted next. */
+    check_close(run_anchor(step2, 16, 15, 1), run_seq(step2, 16, 16, 1));
+    /* Step 3: warm replay na=16 (all 16 replayed across fac0/fac1), 16 rows written, 0 accepted. */
+    check_close(run_anchor(step3, 16, 16, 1), run_seq(step3, 16, 0, 1));
+    /* Step 4: warm replay na=0 (zero replay), full 28-row capacity (14 in fac0 + 14 in fac1). */
+    check_close(run_anchor(step4, 28, 0, 1), run_seq(step4, 28, 0, 1));
 }

@@ -135,6 +135,7 @@ static inline const DeviceBackend* dev() {
 
 bool        device_is_host()      { return std::strcmp(dev()->name, "host") == 0; }
 const char* device_backend_name() { return dev()->name; }
+const char* device_backend_name_if_initialized() { return g_backend ? g_backend->name : nullptr; }
 
 }  /* namespace rad */
 
@@ -1027,24 +1028,40 @@ void rad_dev_host_wrote(void)                     { dev()->host_wrote(); }
  * speculative step and kept it, 150 MiB with a larger segment. Left out of the budget, it is
  * taken from the margin: serving ran with 27-65 MiB of a card free. 5 MiB a CU (the R9700 reports
  * 32), 160 MiB, over the measured. */
-extern "C" int64_t rad_dev_resident_scratch_bytes(const RadDeviceProps* p) {
+extern "C" int64_t rad_dev_resident_scratch_bytes_for(const RadDeviceProps* p,
+                                                      int64_t cap_vram_bytes) {
     if (!p || p->is_host_backend || p->unified) return 0;
     /* CUDA devices lazily allocate driver/module/VMM overhead, cuBLASLt workspaces, CUDA Graph
      * exec pools, and per-SM local-memory stacks on first kernel dispatch. Live RTX PRO 6000
      * (188 SMs, 96 GB) profiling showed ~1.69 GiB unbudgeted overhead at boot plus ~1 GiB of
      * runtime CUDA Graph + per-SM local memory, hitting OOM when only 192 MiB was reserved.
-     * Reserve max(512 MiB, n_cu * 16 MiB) capped at 5% of total VRAM (3008 MiB on 188-SM 96 GB
-     * RTX PRO 6000; 819 MiB on 70-SM 16 GB RTX 5070 Ti). */
+     * Reserve max(512 MiB, n_cu * 16 MiB) capped at max(512 MiB, 5% of effective VRAM) where
+     * effective VRAM honors min(phys_vram, cap_vram_bytes) when --gpu-memory-mib or a fleet
+     * claim caps the budget (3008 MiB on uncapped 188-SM 96 GB RTX PRO 6000; 768 MiB under
+     * --gpu-memory-mib 15360; 819 MiB on 70-SM 16 GB RTX 5070 Ti; 512 MiB floor below 10 GiB). */
     if (std::strncmp(p->arch, "sm_", 3) == 0) {
+        constexpr int64_t kFloor = 512LL * 1024 * 1024;
         const int64_t by_sm = (int64_t)p->n_cu * (16LL * 1024 * 1024);
-        int64_t want = by_sm > (512LL * 1024 * 1024) ? by_sm : (512LL * 1024 * 1024);
-        if (p->vram_bytes > 0) {
-            const int64_t cap = p->vram_bytes / 20;  /* <= 5% of VRAM */
-            if (cap > (512LL * 1024 * 1024) && want > cap) want = cap;
+        int64_t want = by_sm > kFloor ? by_sm : kFloor;
+        int64_t eff_vram = p->vram_bytes;
+        const bool capped = (cap_vram_bytes > 0 && (eff_vram <= 0 || cap_vram_bytes < eff_vram));
+        if (capped) eff_vram = cap_vram_bytes;
+        if (eff_vram > 0) {
+            const int64_t cap = eff_vram / 20;  /* <= 5% of effective VRAM */
+            if (capped) {
+                const int64_t lim = cap > kFloor ? cap : kFloor;
+                if (want > lim) want = lim;
+            } else if (cap > kFloor && want > cap) {
+                want = cap;
+            }
         }
         return want;
     }
     return (int64_t)p->n_cu * (5LL * 1024 * 1024);
+}
+
+extern "C" int64_t rad_dev_resident_scratch_bytes(const RadDeviceProps* p) {
+    return rad_dev_resident_scratch_bytes_for(p, 0);
 }
 
 /* Whether launches chain, by engine: rad_dev_chain_infer on a thread of an engine (EngineScope)

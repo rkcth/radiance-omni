@@ -1,15 +1,16 @@
 # syntax=docker/dockerfile:1
 #
-# NVIDIA Blackwell (sm_120) CUDA container build for radiance-omni, designed for CPU-only
-# free GitHub Actions runners (nvcc compiles sm_120 SASS + forward PTX without a GPU) as
-# well as local builds.
+# NVIDIA Ada Lovelace (sm_89) & Blackwell (sm_120) unified CUDA container build for radiance-omni,
+# designed for CPU-only free GitHub Actions runners (nvcc compiles sm_89 SASS + sm_120 SASS +
+# compute_120 PTX without a GPU) as well as local builds.
 #
-# Supports both workstation/server RTX PRO 6000 (96 GB, GB202) and consumer RTX 5070 Ti /
-# RTX 5090 (GB203/GB202) via CMAKE_CUDA_ARCHITECTURES="120" (CMake emits both native
-# sm_120 SASS and forward-compatible compute_120 PTX in one pass).
+# Supports single-GPU Ada Lovelace (RTX 4090 / 4080 / 4070 Ti Super / L40S, sm_89) AND
+# Blackwell (RTX 5060 Ti / 5070 Ti / 5080 / 5090 / RTX PRO 6000, sm_120) via
+# CMAKE_CUDA_ARCHITECTURES="89-real;120-real;120-virtual" (driver >= 570; multi-GPU 2x 4090 is
+# Experimental until live multi-GPU P2P/host-mailbox verification passes).
 #
-#   docker buildx build -f docker/Dockerfile.blackwell -t radiance-omni:blackwell .
-#   docker run --rm --gpus all -v /srv/models:/models:ro radiance-omni:blackwell --help
+#   docker buildx build -f docker/Dockerfile.blackwell -t radiance-omni:cuda .
+#   docker run --rm --gpus all --ulimit core=0:0 -e NVIDIA_DISABLE_REQUIRE=1 -v /srv/models:/models:ro radiance-omni:cuda --help
 
 ARG CUDA_VERSION=12.8.1
 ARG UBUNTU_VERSION=24.04
@@ -56,7 +57,10 @@ RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       cmake ninja-build pkg-config g++-14 gawk libdav1d7 libwebp7 libopenh264-7 \
       libopenblas-dev ccache \
- && rm -rf /var/lib/apt/lists/*
+ && rm -rf /var/lib/apt/lists/* \
+ && cmake_ver="$(cmake --version | awk 'NR==1{print $3}')" \
+ && { dpkg --compare-versions "${cmake_ver}" ge "3.28" \
+      || { echo "ERROR: CMake >= 3.28 required for deterministic 89-real;120-real;120-virtual fatbin, got ${cmake_ver}" >&2; exit 1; }; }
 
 COPY --from=ffmpeg /opt/ffmpeg /opt/ffmpeg
 RUN echo /opt/ffmpeg/lib > /etc/ld.so.conf.d/ffmpeg.conf && ldconfig
@@ -66,7 +70,7 @@ ENV CC=gcc-14 CXX=g++-14 PKG_CONFIG_PATH=/opt/ffmpeg/lib/pkgconfig
 WORKDIR /src
 COPY . .
 
-ARG CUDA_ARCHITECTURES="120"
+ARG CUDA_ARCHITECTURES="89-real;120-real;120-virtual"
 ARG CUDA_JOBS=2
 ARG JOBS=4
 ARG RUN_TESTS=1
@@ -119,13 +123,13 @@ RUN set -e; \
 
 # ---------------------------------------------------------------------------------------- runtime
 FROM docker.io/nvidia/cuda:${CUDA_VERSION}-runtime-ubuntu${UBUNTU_VERSION} AS runtime
-ARG CUDA_ARCHITECTURES="120"
+ARG CUDA_ARCHITECTURES="89-real;120-real;120-virtual"
 ARG CUDA_VERSION=12.8.1
 ARG VERSION=dev
 ARG REVISION=unknown
 
 LABEL org.opencontainers.image.title="radiance-omni" \
-      org.opencontainers.image.description="LLM inference engine for NVIDIA Blackwell (sm_120) GPUs (radiance-omni)" \
+      org.opencontainers.image.description="LLM inference engine for NVIDIA Ada (sm_89) & Blackwell (sm_120) GPUs (radiance-omni)" \
       org.opencontainers.image.source="https://github.com/rkcth/radiance-omni" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${REVISION}" \
@@ -137,7 +141,9 @@ RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       libstdc++6 libgomp1 libdav1d7 libwebp7 libopenh264-7 libopenblas0-pthread \
       curl jq ca-certificates python3 \
- && rm -rf /var/lib/apt/lists/* \
+ && { apt-get purge -y --allow-change-held-packages 'cuda-compat-*' 2>/dev/null || true; } \
+ && rm -rf /usr/local/cuda*/compat /etc/ld.so.conf.d/*cuda-compat*.conf /var/lib/apt/lists/* \
+ && ldconfig \
  && mkdir -p /opt/ffmpeg/lib /usr/share/doc/ffmpeg /data
 
 COPY --from=build /stage/opt/radiance /opt/radiance
@@ -166,7 +172,11 @@ RUN set -e; \
 
 ENV PATH=/opt/radiance/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     NVIDIA_VISIBLE_DEVICES=all \
-    NVIDIA_DRIVER_CAPABILITIES=compute,utility
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility \
+    NVIDIA_REQUIRE_CUDA="" \
+    NVIDIA_DISABLE_REQUIRE=1 \
+    CUDA_DEVICE_ORDER=PCI_BUS_ID \
+    CUDA_MODULE_LOADING=LAZY
 
 WORKDIR /data
 EXPOSE 8000

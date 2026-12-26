@@ -1426,6 +1426,80 @@ int Engine::run_server() {
                  restoration_->decl().clip_frames ? ", and clips on /v1/videos" : "");
     }
 
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY — DO NOT UPSTREAM: Native C++ in-runtime `omni_5` tool loop runtime.
+     * With `--omni-defaults` active (default), resolve_auto_defaults() sets `--omni-tools auto`
+     * which resolves per-model via `ModelDefaultProfile::omni_tools_default` (`qwen4-35b-a3b -> omni_5`,
+     * other profiles -> `off`). `--omni-tools off` or `--no-omni-defaults` cleanly opts out. */
+    if (!embedding_ && !gen_) {
+        server::OmniToolsConfig otc;
+        (void)server::parse_omni_tools_mode(cfg_.omni_tools_mode, &otc.mode);
+        otc.kb_path = cfg_.omni_kb_path;
+        otc.skillpacks_dir = cfg_.omni_skillpacks_dir;
+        otc.no_kb = cfg_.omni_no_kb;
+        auto split_csv_srv = [](const std::string& s) {
+            std::vector<std::string> out;
+            size_t p = 0;
+            while (p < s.size()) {
+                const size_t c = s.find(',', p);
+                std::string tok = (c == std::string::npos) ? s.substr(p) : s.substr(p, c - p);
+                if (!tok.empty()) out.push_back(std::move(tok));
+                if (c == std::string::npos) break;
+                p = c + 1;
+            }
+            return out;
+        };
+        otc.enable_packs = split_csv_srv(cfg_.omni_enable_packs);
+        otc.disable_packs = split_csv_srv(cfg_.omni_disable_packs);
+        otc.disable_tools = split_csv_srv(cfg_.omni_disable_tools);
+        (void)server::parse_drop_prior_think_mode(cfg_.omni_drop_prior_think, &otc.drop_prior_think);
+        otc.max_tool_rounds = cfg_.omni_max_tool_rounds;
+        otc.lua_timeout_ms = cfg_.omni_lua_timeout_ms;
+        otc.lua_workers = cfg_.omni_lua_workers;
+        otc.cos_exec_cli_path = cfg_.omni_cos_cli;
+
+        server::OmniToolsMode profile_default = server::OmniToolsMode::Off;
+        if (const rad::omni::ModelDefaultProfile* prof = rad::omni::match_model_profile(
+                meta_.arch_id ? meta_.arch_id : "", meta_.name ? meta_.name : "",
+                rad::omni::effective_model_gqa(meta_.n_head, meta_.n_head_kv, cfg_.tp))) {
+            (void)server::parse_omni_tools_mode(prof->omni_tools_default, &profile_default);
+        }
+
+        std::shared_ptr<coproc::KbCoprocessor> preloaded_kb;
+        if (omni_kb_load_fut_.valid()) {
+            try {
+                preloaded_kb = omni_kb_load_fut_.get();
+            } catch (const std::exception& e) {
+                RAD_WARN("omni-tools: async KB preload failed (%s); falling back to sync init",
+                         e.what());
+            } catch (...) {
+                RAD_WARN("omni-tools: async KB preload failed (unknown exception); falling back to sync init");
+            }
+        }
+        auto omni_rt = std::make_shared<server::OmniToolRuntime>();
+        const bool explicit_active = (otc.mode == server::OmniToolsMode::Omni5 ||
+                                      otc.mode == server::OmniToolsMode::Omni4NoLua);
+        if (omni_rt->init(otc, o.max_seqs, profile_default, std::move(preloaded_kb))) {
+            if (omni_rt->effective_mode() != server::OmniToolsMode::Off) {
+                d.omni_tools = omni_rt;
+                std::string tlist;
+                for (const std::string& tn : omni_rt->active_tool_names())
+                    tlist += (tlist.empty() ? "" : ", ") + tn;
+                RAD_INFO("omni-tools: native C++ runtime active (mode=%s, tools=[%s], kb_docs=%zu, "
+                         "lua_workers=%d, drop_prior_think=%s)",
+                         server::omni_tools_mode_name(omni_rt->effective_mode()), tlist.c_str(),
+                         omni_rt->kb_doc_count(), omni_rt->lua_worker_count(),
+                         server::drop_prior_think_mode_name(otc.drop_prior_think));
+            }
+        } else if (explicit_active) {
+            RAD_ERR("--omni-tools %s failed to initialize native omni tool runtime (check KB / "
+                    "cos_exec_cli assets or --omni-disable-tools)",
+                    cfg_.omni_tools_mode.c_str());
+            return RAD_E_INVAL;
+        }
+    }
+#endif
+
     server::Server srv(d, o);
     {
         std::lock_guard<std::mutex> lk(srv_mu_);

@@ -299,7 +299,7 @@ static const RadConstraint cPixtralPatch[] = { C_IN("dtype","bf16"), C_EQ("K",58
 static const RadConstraint cPosembResample[] = { C_GE("S_h", 1), C_GE("S_w", 1), C_GE("T_h", 1),
                                                 C_GE("T_w", 1), C_GE("n", 1), C_IN("dtype", "bf16 f32") };
 static const RadConstraint cQkNormRopeGate[] = {
-    C_IN("q_dtype", "bf16"), C_LE("head_dim", 256), C_DIV("head_dim", 32),
+    C_IN("q_dtype", "bf16"), C_IN("head_dim", "64 128 256 512"),
 };
 static const RadConstraint cQkNormRopeGateKv[] = {
     C_IN("q_dtype", "bf16"), C_LE("head_dim", 256), C_DIV("head_dim", 32),

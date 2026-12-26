@@ -2898,9 +2898,10 @@ void test_m7_hardening_and_coverage() {
         assert(count_op(b, "dflash_tree") == 1);
     }
 
-    /* 2. use_bidirectional_attention = "vision" + max_out_rows + kv_cache_dtype i8 (served) / i4r (rejected). */
+    /* 2. use_bidirectional_attention = "vision" + max_out_rows + kv_cache_dtype i8/i4r/i6r (served). */
     struct KvCase { int dt; const char* name; bool ok; };
-    for (const KvCase kdt : { KvCase{ RAD_I8, "i8", true }, KvCase{ RAD_I4R, "i4r", false } }) {
+    for (const KvCase kdt : { KvCase{ RAD_I8, "i8", true }, KvCase{ RAD_I4R, "i4r", true },
+                              KvCase{ RAD_I6R, "i6r", true } }) {
         fill_container(0, 12, 40);
         std::vector<const char*> keys(std::begin(k_keys), std::end(k_keys));
         std::vector<const char*> vals(std::begin(k_vals), std::end(k_vals));
@@ -2931,11 +2932,24 @@ void test_m7_hardening_and_coverage() {
             for (const auto& op : b.ops)
                 if (op.op == "attn_paged" && pstr(&op, "kv_dtype") == kdt.name) ++saw_attn_kv;
             assert(saw_attn_kv > 0);
-        } else {
-            assert(rc == RAD_E_UNSUPPORTED);
-            assert(err.find("rotated int4 cache") != std::string::npos);
-            assert(b.kv_groups.empty());
         }
+    }
+    /* Negative control: non-power-of-2 head_dim (192) must be rejected for i4r/i6r. */
+    for (int bad_dt : { (int)RAD_I4R, (int)RAD_I6R }) {
+        fill_container(0, 12, 40);
+        std::vector<const char*> keys(std::begin(k_keys), std::end(k_keys));
+        std::vector<const char*> vals(std::begin(k_vals), std::end(k_vals));
+        for (size_t i = 0; i < keys.size(); ++i)
+            if (std::strcmp(keys[i], "global_head_dim") == 0) vals[i] = "192";
+        RadModelMeta meta = make_meta(keys, vals);
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx();
+        ctx.kv_dtype = bad_dt;
+        int rc = 0;
+        std::string err = stderr_of([&] { rc = gemma4_ktq::declare(&b, &meta, &ctx); });
+        assert(rc == RAD_E_UNSUPPORTED);
+        assert(err.find("power-of-2") != std::string::npos);
+        assert(b.kv_groups.empty());
     }
 
     /* 3. Gemma4Audio (E4B audio conformer) + Gemma4UnifiedVision (12B unified vision embedder). */

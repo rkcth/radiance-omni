@@ -28,6 +28,9 @@
 #include "oai.h"
 #include "sink.h"
 #include "ttc.h"
+#ifdef RAD_OMNI_ONLY
+#include "omni_tools.h"
+#endif
 
 #include <atomic>
 #include <condition_variable>
@@ -153,6 +156,12 @@ struct Deps {
         std::function<bool(std::string_view tag)>     has_tag;
     };
     CoprocSwitch coproc;
+
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY — DO NOT UPSTREAM: Native C++ in-runtime `omni_5` tool runtime (shared KB
+     * snapshot, thread_local math/sym, isolated Lua worker pool). Null when disabled. */
+    std::shared_ptr<OmniToolRuntime> omni_tools;
+#endif
 
     struct Handoff {
         std::string prefill_model;
@@ -491,6 +500,26 @@ private:
                                             ApiShape shape = ApiShape::OpenAI);
     /* A parsed generation request, in any API's shape: admitted, run, answered in `r.shape`. */
     HttpResponse serve(const HttpRequest& req, OaiRequest& r);
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY — DO NOT UPSTREAM: Unified chat entry point across OpenAI / Anthropic /
+     * Responses APIs that runs the zero-overhead bypass gate and native `omni_5` tool loop. */
+    HttpResponse serve_chat_json(
+        const HttpRequest& req, ApiShape shape, const std::string& chat_body,
+        bool has_non_function_tools, const char* id_prefix,
+        const std::string& session_label = "", bool context_management = false,
+        const std::string& echo_json = "",
+        const std::map<std::string, std::pair<std::string, std::string>>& tool_namespace = {});
+    HttpResponse serve_omni_tool_loop(const HttpRequest& req,
+                                      std::shared_ptr<OmniLoopState> st,
+                                      OaiRequest round0_req,
+                                      OmniToolsMode eff_mode);
+    static void parse_reply_into_choice_helper(
+        const OaiRequest& r, const std::string& text, ChoiceOut* c,
+        bool think_close_gated,
+        const std::vector<size_t>& think_close_ends,
+        const std::vector<size_t>& think_close_forced_indices,
+        const std::vector<size_t>& think_close_forced_ungated);
+#endif
     json native_result(const OaiRequest& r, const Generation& g, const std::string& content);
 
     /* ------------------------------------------------------------------ images.cpp */

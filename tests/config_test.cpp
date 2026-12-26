@@ -832,6 +832,17 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--hats-think-loop-exit", { "on" } },
         { "--hats-route-sampling", { "off" } },
         { "--hats-tools-neutral", { "on" } },
+        { "--omni-tools", { "omni_5" } },
+        { "--omni-kb-path", { "/tmp/kb" } },
+        { "--omni-skillpacks-dir", { "/tmp/sp" } },
+        { "--omni-enable-packs", { "vulkan" } },
+        { "--omni-disable-packs", { "music" } },
+        { "--omni-disable-tools", { "omni_lua" } },
+        { "--omni-drop-prior-think", { "always" } },
+        { "--omni-max-tool-rounds", { "8" } },
+        { "--omni-lua-timeout-ms", { "5000" } },
+        { "--omni-lua-workers", { "2" } },
+        { "--omni-cos-cli", { "/opt/radiance/bin/cos_exec_cli" } },
 #endif
         { "--lpm-sibling-window", { "16" } },
         { "--msg-boundary-ckpt", { "on" } },
@@ -1230,11 +1241,24 @@ TEST(the_kv_cache_dtype_is_one_of_five_names) {
     CHECK_EQ(c.kv_cache_dtype, std::string("i4r"));
     CHECK_EQ(parse({ "--kv-cache-dtype", "i6r" }, &c), RAD_OK);
     CHECK_EQ(c.kv_cache_dtype, std::string("i6r"));
+#ifdef RAD_OMNI_ONLY
+    CHECK_EQ(parse({ "--kv-cache-dtype", "i6-4r" }, &c), RAD_OK);
+    CHECK_EQ(c.kv_cache_dtype, std::string("i6-4r"));
+    CHECK_EQ(parse({ "--kv-cache-dtype", "i64r" }, &c), RAD_OK);
+    CHECK_EQ(c.kv_cache_dtype, std::string("i6-4r"));
+#else
+    CHECK_EQ(parse({ "--kv-cache-dtype", "i6-4r" }, &c), RAD_E_INVAL);
+    CHECK_EQ(parse({ "--kv-cache-dtype", "i64r" }, &c), RAD_E_INVAL);
+#endif
     for (const char* bad : { "i4", "i6", "i5r" }) {
         int rc = RAD_OK;
         const std::string err = stderr_of([&] { rc = parse({ "--kv-cache-dtype", bad }, &c); });
         CHECK_EQ(rc, RAD_E_INVAL);
+#ifdef RAD_OMNI_ONLY
+        CHECK(err.find("bf16, i8, i6r, i6-4r, i4r or fp8") != std::string::npos);
+#else
         CHECK(err.find("bf16, i8, i6r, i4r or fp8") != std::string::npos);
+#endif
     }
     CHECK_EQ(parse({ "--kv-cache-dtype", "i8" }, &c), RAD_OK);
     CHECK_EQ(c.kv_cache_dtype, std::string("i8"));

@@ -730,23 +730,47 @@ double max_abs_diff_bf16(const std::vector<uint16_t>& a, const std::vector<uint1
 }  /* namespace */
 
 TEST(routing_and_static_split_kv_envelope) {
-    /* Low-batch decode (q_len * gqa < 16) stays on warp / Split-KV FlashDecoding path. */
+    /* Single-token decode (q_len == 1, even at gqa == 16) and low-batch decode (q_len * gqa < 16)
+     * stay on warp / GQA / Split-KV FlashDecoding path (avoids BM=64 batch-decode serialization). */
     CHECK(!bw_attn::use_tensor_core_path(1, 1, 128, RAD_BF16, RAD_BF16));
     CHECK(!bw_attn::use_tensor_core_path(1, 8, 128, RAD_BF16, RAD_BF16));
     CHECK(!bw_attn::use_tensor_core_path(3, 4, 128, RAD_BF16, RAD_I8));
     CHECK(!bw_attn::use_tensor_core_path(1, 15, 128, RAD_BF16, RAD_F8E4M3));
+    CHECK(!bw_attn::use_tensor_core_path(1, 16, 128, RAD_BF16, RAD_BF16));
+    CHECK(!bw_attn::use_tensor_core_path(1, 16, 512, RAD_BF16, RAD_I6R));
 
-    /* Prefill / verify / high-GQA (q_len * gqa >= 16) routes to Tensor-Core path. */
-    CHECK(bw_attn::use_tensor_core_path(1, 16, 128, RAD_BF16, RAD_BF16));
+    /* Prefill / verify / multi-token high-GQA (q_len >= 2 && q_len * gqa >= 16) routes to TC. */
+    CHECK(bw_attn::use_tensor_core_path(2, 16, 128, RAD_BF16, RAD_BF16));
+    CHECK(bw_attn::use_tensor_core_path(2, 16, 512, RAD_BF16, RAD_I6R));
     CHECK(bw_attn::use_tensor_core_path(4, 4, 128, RAD_BF16, RAD_I8));
     CHECK(bw_attn::use_tensor_core_path(16, 1, 64, RAD_BF16, RAD_F8E4M3));
     CHECK(bw_attn::use_tensor_core_path(512, 8, 256, RAD_BF16, RAD_BF16));
 
-    /* F32/F16 queries or head_dim > 256 keep exact warp/Split-KV path. */
+    /* F32/F16 queries, F32 KV, or head_dim > 512 keep exact warp/Split-KV path;
+     * HD == 512 and rotated i4r/i6r (HD in {64,128,256,512}) route to Tensor-Core FA2 / tc512. */
     CHECK(!bw_attn::use_tensor_core_path(64, 4, 128, RAD_F32, RAD_BF16));
     CHECK(!bw_attn::use_tensor_core_path(64, 4, 128, RAD_F16, RAD_F16));
-    CHECK(!bw_attn::use_tensor_core_path(64, 4, 512, RAD_BF16, RAD_BF16));
+    CHECK(bw_attn::use_tensor_core_path(64, 4, 512, RAD_BF16, RAD_BF16));
+    CHECK(!bw_attn::use_tensor_core_path(64, 4, 768, RAD_BF16, RAD_BF16));
     CHECK(!bw_attn::use_tensor_core_path(64, 4, 128, RAD_BF16, RAD_F32));
+    CHECK(bw_attn::use_tensor_core_path(16, 4, 64, RAD_BF16, RAD_I4R));
+    CHECK(bw_attn::use_tensor_core_path(16, 4, 128, RAD_BF16, RAD_I6R));
+    CHECK(bw_attn::use_tensor_core_path(16, 4, 256, RAD_BF16, RAD_I4R));
+    CHECK(bw_attn::use_tensor_core_path(16, 4, 512, RAD_BF16, RAD_I6R));
+    CHECK(!bw_attn::use_tensor_core_path(16, 4, 32, RAD_BF16, RAD_I4R));
+    CHECK(!bw_attn::use_tensor_core_path(16, 4, 96, RAD_BF16, RAD_I6R));
+#ifdef RAD_OMNI_ONLY
+    CHECK(!bw_attn::use_tensor_core_path(1, 16, 128, RAD_BF16, RAD_I6_4R));
+    CHECK(!bw_attn::use_tensor_core_path(1, 16, 512, RAD_BF16, RAD_I6_4R));
+    CHECK(bw_attn::use_tensor_core_path(2, 16, 128, RAD_BF16, RAD_I6_4R));
+    CHECK(bw_attn::use_tensor_core_path(2, 16, 512, RAD_BF16, RAD_I6_4R));
+    CHECK(bw_attn::use_tensor_core_path(16, 4, 64, RAD_BF16, RAD_I6_4R));
+    CHECK(bw_attn::use_tensor_core_path(16, 4, 128, RAD_BF16, RAD_I6_4R));
+    CHECK(bw_attn::use_tensor_core_path(16, 4, 256, RAD_BF16, RAD_I6_4R));
+    CHECK(bw_attn::use_tensor_core_path(16, 4, 512, RAD_BF16, RAD_I6_4R));
+    CHECK(!bw_attn::use_tensor_core_path(16, 4, 32, RAD_BF16, RAD_I6_4R));
+    CHECK(!bw_attn::use_tensor_core_path(16, 4, 96, RAD_BF16, RAD_I6_4R));
+#endif
 
     /* Effective q_len for uniform vs ragged batches. */
     CHECK_EQ(bw_attn::effective_q_len(8, 8, false), 1);
@@ -755,12 +779,33 @@ TEST(routing_and_static_split_kv_envelope) {
 
     /* Static declare-time split-KV envelope is deterministic and bounded. */
     const auto env = bw_attn::compute_split_kv_envelope(4, 1, 32, 128, 8192);
-    CHECK(env.max_splits >= 8 && env.max_splits <= bw_attn::kMaxKvSplits);
+    CHECK(env.max_splits >= 24 && env.max_splits <= bw_attn::kMaxKvSplits);
     CHECK(env.scratch_bytes > 0 && (env.scratch_bytes % 256) == 0);
-    /* TC path always requests 1 split (0 scratch); decode uses static splits bounded by envelope. */
+    /* choose_launch_splits returns 1 when tc_active=true; decode uses static splits bounded by
+     * envelope and scales up for high-GQA low-kv_heads models (e.g. Muse gqa=16, kv_heads=2). */
     CHECK_EQ(bw_attn::choose_launch_splits(4, 32, 8192, 128, env.scratch_bytes, true), 1);
     const int sp = bw_attn::choose_launch_splits(4, 32, 8192, 128, env.scratch_bytes, false);
     CHECK(sp >= 2 && sp <= env.max_splits);
+    const auto env_muse = bw_attn::compute_split_kv_envelope(32, 1, 32, 128, 32768);
+    const int sp_gqa16 = bw_attn::choose_launch_splits(1, 32, 32768, 128, env_muse.scratch_bytes, false, 2);
+    CHECK(sp_gqa16 >= 32 && sp_gqa16 <= bw_attn::kMaxKvSplits);
+
+    /* BUG-4: choose_tc_splits() splits low-grid long-context TC verify launches across SMs while
+     * leaving large prefills, short contexts, and HD=512 at 1 split (zero combine overhead). */
+    /* Muse 1.5 DFlash2 verify (q_len=16, gqa=16, kv_heads=2, HD=128, ctx=32768): 8 base tiles -> >= 16 splits. */
+    const int tc_muse = bw_attn::choose_tc_splits(16, 1, 2, 32, 16, 128, 32768, env_muse.scratch_bytes, false);
+    CHECK(tc_muse >= 16 && tc_muse <= bw_attn::kMaxKvSplits);
+    /* Qwen4 DFlash2 verify (q_len=8, gqa=8, kv_heads=2, HD=256, ctx=32768): 4 base tiles -> >= 24 splits. */
+    const auto env_q4 = bw_attn::compute_split_kv_envelope(32, 1, 16, 256, 32768);
+    const int tc_q4 = bw_attn::choose_tc_splits(8, 1, 2, 16, 8, 256, 32768, env_q4.scratch_bytes, false);
+    CHECK(tc_q4 >= 24 && tc_q4 <= bw_attn::kMaxKvSplits);
+    /* Ragged mixed batch (has_cu=true, rows=16, ctx=4096) also splits cleanly. */
+    CHECK(bw_attn::choose_tc_splits(16, 2, 2, 32, 16, 128, 4096, env_muse.scratch_bytes, true) >= 2);
+    /* Large prefill (rows=512), short context (ctx=512), HD=512, and zero scratch stay at 1 split. */
+    CHECK_EQ(bw_attn::choose_tc_splits(512, 1, 2, 32, 16, 128, 32768, env_muse.scratch_bytes, false), 1);
+    CHECK_EQ(bw_attn::choose_tc_splits(16, 1, 2, 32, 16, 128, 512, env_muse.scratch_bytes, false), 1);
+    CHECK_EQ(bw_attn::choose_tc_splits(16, 1, 2, 32, 16, 512, 32768, env_muse.scratch_bytes, false), 1);
+    CHECK_EQ(bw_attn::choose_tc_splits(16, 1, 2, 32, 16, 128, 32768, 0, false), 1);
 }
 
 TEST(exact_e4m3_and_i8_to_bf16_conversion_all_256_codes) {

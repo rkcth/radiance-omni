@@ -21,7 +21,7 @@
  *
  * What is stored is not the head's K (or V) but its rotation y = R x, R = H D / sqrt(HD): D flips
  * the sign of element i where bit i of RAD_KV_I4R_SIGNS is set, H is the Sylvester Hadamard matrix
- * of order HD (a power of two, at most 256). R is orthogonal, so a reader needs no per-token
+ * of order HD (a power of two, 32 to 512). R is orthogonal, so a reader needs no per-token
  * inverse: q . k = (R q) . (R k) and sum_i a_i v_i = R^T sum_i a_i (R v_i). An attention over an
  * i4r or i6r group rotates its query once and un-rotates its output once a (token, head) row; its operands
  * and its output stay in the model's basis, as at every other cache dtype.
@@ -70,20 +70,23 @@
 extern "C" {
 #endif
 
-#define RAD_KV_I4R_MAX_HD 256
+#define RAD_KV_I4R_MAX_HD 512
 #define RAD_KV_I4R_LANES  32
 #define RAD_KV_I4R_CANDS  16
 
 /* D: bit i set flips element i. Fixed forever: a cache written under one table is read under it
- * (splitmix64 from 0x4934524b56313234, "I4RKV124"). */
-static const uint32_t RAD_KV_I4R_SIGNS[8] = {
+ * (splitmix64 from 0x4934524b56313234, "I4RKV124"; words 0..7 frozen for HD <= 256, words 8..15
+ * continue the exact splitmix64 recurrence for WHT-512). */
+static const uint32_t RAD_KV_I4R_SIGNS[16] = {
     0xa80e5d37u, 0xa09eeca0u, 0x74da0220u, 0x1e739660u,
-    0x63a4ec35u, 0x42061f18u, 0x392919a2u, 0xb850ed2eu
+    0x63a4ec35u, 0x42061f18u, 0x392919a2u, 0xb850ed2eu,
+    0xe092ee23u, 0xb5dffac3u, 0x9c27b8fbu, 0xe2aba263u,
+    0x6623ebc2u, 0x97c09972u, 0x4c5032b8u, 0x830307c7u
 };
 
 /* A token's row in a head, bytes. */
 static inline int64_t rad_kv_i4r_row_bytes(int64_t head_dim) { return head_dim + 4; }   /* i4r */
-/* The head widths the format is defined at: a power of two, 32 to 256. */
+/* The head widths the format is defined at: a power of two, 32 to 512. */
 static inline int rad_kv_i4r_hd_ok(int64_t head_dim) {
     return head_dim >= 32 && head_dim <= RAD_KV_I4R_MAX_HD && (head_dim & (head_dim - 1)) == 0;
 }
@@ -150,15 +153,52 @@ static inline const char* rad_kv_i4r_rot_name(int m) {
 static inline int rad_kvr_bits(uint32_t dtype) {
     return dtype == RAD_I4R ? 4 : dtype == RAD_I6R ? 6 : 0;
 }
+/* Per-half code widths for symmetric (i4r, i6r) and asymmetric (OMNI-ONLY i6-4r: 6-bit K,
+ * 4-bit V) rotated KV caches. Returns 0 for non-rotated dtypes. */
+static inline int rad_kvr_k_bits(uint32_t dtype) {
+    if (dtype == RAD_I4R) return 4;
+    if (dtype == RAD_I6R) return 6;
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY — DO NOT UPSTREAM: i6-4r has 6-bit K and 4-bit V. */
+    if (dtype == RAD_I6_4R) return 6;
+#endif
+    return 0;
+}
+static inline int rad_kvr_v_bits(uint32_t dtype) {
+    if (dtype == RAD_I4R) return 4;
+    if (dtype == RAD_I6R) return 6;
+#ifdef RAD_OMNI_ONLY
+    if (dtype == RAD_I6_4R) return 4;
+#endif
+    return 0;
+}
+static inline int rad_kvr_is_rot_kv(uint32_t dtype) {
+    return rad_kvr_k_bits(dtype) != 0;
+}
+static inline int rad_kvr_half_bits(uint32_t dtype, int half) {
+    return half == 0 ? rad_kvr_k_bits(dtype) : rad_kvr_v_bits(dtype);
+}
 /* A token's row in a head, bytes: the codes of K and V, then two f16 scales. */
 static inline int64_t rad_kvr_row_bytes(int64_t head_dim, int bits) {
     return head_dim * bits / 4 + 4;
 }
+static inline int64_t rad_kvr_row_bytes_kv(int64_t head_dim, int k_bits, int v_bits) {
+    return head_dim * (k_bits + v_bits) / 8 + 4;
+}
+static inline int64_t rad_kvr_row_bytes_dt(int64_t head_dim, uint32_t dtype) {
+    return rad_kvr_row_bytes_kv(head_dim, rad_kvr_k_bits(dtype), rad_kvr_v_bits(dtype));
+}
 /* Where a half's (0 K, 1 V) low nibbles, high pairs (6 bits only) and scale start in a row. */
 static inline int64_t rad_kvr_lo_off(int64_t n, int half) { return (int64_t)half * (n / 2); }
 static inline int64_t rad_kvr_hi_off(int64_t n, int half) { return n + (int64_t)half * (n / 4); }
+static inline int64_t rad_kvr_hi_off_kv(int64_t n, int k_bits, int half) {
+    return half == 0 ? n : n + (k_bits == 6 ? n / 4 : 0);
+}
 static inline int64_t rad_kvr_scale_off(int64_t n, int bits, int half) {
     return n * bits / 4 + 2 * half;
+}
+static inline int64_t rad_kvr_scale_off_kv(int64_t n, int k_bits, int v_bits, int half) {
+    return n * (k_bits + v_bits) / 8 + 2 * half;
 }
 /* The codes, two's complement: -8..7 at 4 bits, -32..31 at 6. */
 static inline int rad_kvr_cmin(int bits) { return -(1 << (bits - 1)); }
@@ -248,39 +288,89 @@ static inline uint16_t rad_kvr_quant(const float* y, int n, int bits, uint8_t* l
     return best;
 }
 
-/* One head of K (half 0) or V (half 1) into its token's row `row` (rad_kvr_row_bytes): x is the
- * head in the model's basis, rotated first when `rot` is set. Touches only that half's bytes. */
-static inline void rad_kvr_put_rot(uint8_t* row, int n, int bits, int half, const float* x, int rot) {
+/* One head of K (half 0) or V (half 1) into its token's row `row` (rad_kvr_row_bytes_kv): x is
+ * the head in the model's basis, rotated first when `rot` is set. Touches only that half's bytes.
+ * For asymmetric i6-4r (k_bits=6, v_bits=4), K writes [0, n/2), [n, n + n/4), and scale at
+ * n + n/4; V writes [n/2, n) and scale at n + n/4 + 2 (never touching a high-pair plane). */
+static inline void rad_kvr_put_rot_kv(uint8_t* row, int n, int k_bits, int v_bits, int half,
+                                      const float* x, int rot) {
+    const int bits = half == 0 ? k_bits : v_bits;
     float y[RAD_KV_I4R_MAX_HD];
     memcpy(y, x, (size_t)n * sizeof(float));
     if (rot) rad_kv_i4r_fwd(y, n);
     const uint16_t sh = rad_kvr_quant(y, n, bits, row + rad_kvr_lo_off(n, half),
-                                      bits == 6 ? row + rad_kvr_hi_off(n, half) : (uint8_t*)0);
-    memcpy(row + rad_kvr_scale_off(n, bits, half), &sh, 2);
+                                      bits == 6 ? row + rad_kvr_hi_off_kv(n, k_bits, half) : (uint8_t*)0);
+    memcpy(row + rad_kvr_scale_off_kv(n, k_bits, v_bits, half), &sh, 2);
+}
+static inline void rad_kvr_put_kv(uint8_t* row, int n, int k_bits, int v_bits, int half,
+                                  const float* x) {
+    rad_kvr_put_rot_kv(row, n, k_bits, v_bits, half, x, (rad_kv_i4r_rot_mask() >> half) & 1);
+}
+static inline void rad_kvr_put_rot_dt(uint8_t* row, int n, uint32_t dtype, int half,
+                                      const float* x, int rot) {
+    rad_kvr_put_rot_kv(row, n, rad_kvr_k_bits(dtype), rad_kvr_v_bits(dtype), half, x, rot);
+}
+static inline void rad_kvr_put_dt(uint8_t* row, int n, uint32_t dtype, int half, const float* x) {
+    rad_kvr_put_kv(row, n, rad_kvr_k_bits(dtype), rad_kvr_v_bits(dtype), half, x);
+}
+static inline void rad_kvr_put_rot(uint8_t* row, int n, int bits, int half, const float* x, int rot) {
+    rad_kvr_put_rot_kv(row, n, bits, bits, half, x, rot);
 }
 /* ... rotated as the process's setting says (rad_kv_i4r_rot_mask). */
 static inline void rad_kvr_put(uint8_t* row, int n, int bits, int half, const float* x) {
     rad_kvr_put_rot(row, n, bits, half, x, (rad_kv_i4r_rot_mask() >> half) & 1);
 }
 /* The scale of K (half 0) or V (half 1) in a row. */
-static inline float rad_kvr_scale(const uint8_t* row, int n, int bits, int half) {
+static inline float rad_kvr_scale_kv(const uint8_t* row, int n, int k_bits, int v_bits, int half) {
     uint16_t h;
-    memcpy(&h, row + rad_kvr_scale_off(n, bits, half), 2);
+    memcpy(&h, row + rad_kvr_scale_off_kv(n, k_bits, v_bits, half), 2);
     return rad_f16_to_f32(h);
 }
+static inline float rad_kvr_scale_dt(const uint8_t* row, int n, uint32_t dtype, int half) {
+    return rad_kvr_scale_kv(row, n, rad_kvr_k_bits(dtype), rad_kvr_v_bits(dtype), half);
+}
+static inline float rad_kvr_scale(const uint8_t* row, int n, int bits, int half) {
+    return rad_kvr_scale_kv(row, n, bits, bits, half);
+}
 /* Element d's code of K (half 0) or V (half 1) in a row. */
+static inline int rad_kvr_code_kv(const uint8_t* row, int n, int k_bits, int v_bits, int half, int d) {
+    const int bits = half == 0 ? k_bits : v_bits;
+    return rad_kvr_code_at(row + rad_kvr_lo_off(n, half),
+                           bits == 6 ? row + rad_kvr_hi_off_kv(n, k_bits, half) : (const uint8_t*)0, bits, d);
+}
+static inline int rad_kvr_code_dt(const uint8_t* row, int n, uint32_t dtype, int half, int d) {
+    return rad_kvr_code_kv(row, n, rad_kvr_k_bits(dtype), rad_kvr_v_bits(dtype), half, d);
+}
 static inline int rad_kvr_code(const uint8_t* row, int n, int bits, int half, int d) {
-    return rad_kvr_code_at(row + rad_kvr_lo_off(n, half), row + rad_kvr_hi_off(n, half), bits, d);
+    return rad_kvr_code_kv(row, n, bits, bits, half, d);
 }
 /* A row's K or V in the rotated basis: y[d] = (c + 0.5) * scale. */
+static inline void rad_kvr_get_rot_kv(const uint8_t* row, int n, int k_bits, int v_bits, int half,
+                                      float* y) {
+    const float s = rad_kvr_scale_kv(row, n, k_bits, v_bits, half);
+    for (int d = 0; d < n; ++d) y[d] = rad_kvr_level(rad_kvr_code_kv(row, n, k_bits, v_bits, half, d), s);
+}
+static inline void rad_kvr_get_rot_dt(const uint8_t* row, int n, uint32_t dtype, int half, float* y) {
+    rad_kvr_get_rot_kv(row, n, rad_kvr_k_bits(dtype), rad_kvr_v_bits(dtype), half, y);
+}
 static inline void rad_kvr_get_rot(const uint8_t* row, int n, int bits, int half, float* y) {
-    const float s = rad_kvr_scale(row, n, bits, half);
-    for (int d = 0; d < n; ++d) y[d] = rad_kvr_level(rad_kvr_code(row, n, bits, half, d), s);
+    rad_kvr_get_rot_kv(row, n, bits, bits, half, y);
 }
 /* ... and in the model's basis (un-rotated where `rot` says it was stored rotated). */
-static inline void rad_kvr_get_mode(const uint8_t* row, int n, int bits, int half, float* x, int rot) {
-    rad_kvr_get_rot(row, n, bits, half, x);
+static inline void rad_kvr_get_mode_kv(const uint8_t* row, int n, int k_bits, int v_bits, int half,
+                                       float* x, int rot) {
+    rad_kvr_get_rot_kv(row, n, k_bits, v_bits, half, x);
     if (rot) rad_kv_i4r_inv(x, n);
+}
+static inline void rad_kvr_get_mode_dt(const uint8_t* row, int n, uint32_t dtype, int half,
+                                       float* x, int rot) {
+    rad_kvr_get_mode_kv(row, n, rad_kvr_k_bits(dtype), rad_kvr_v_bits(dtype), half, x, rot);
+}
+static inline void rad_kvr_get_dt(const uint8_t* row, int n, uint32_t dtype, int half, float* x) {
+    rad_kvr_get_mode_dt(row, n, dtype, half, x, (rad_kv_i4r_rot_mask() >> half) & 1);
+}
+static inline void rad_kvr_get_mode(const uint8_t* row, int n, int bits, int half, float* x, int rot) {
+    rad_kvr_get_mode_kv(row, n, bits, bits, half, x, rot);
 }
 static inline void rad_kvr_get(const uint8_t* row, int n, int bits, int half, float* x) {
     rad_kvr_get_mode(row, n, bits, half, x, (rad_kv_i4r_rot_mask() >> half) & 1);

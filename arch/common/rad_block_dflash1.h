@@ -211,7 +211,7 @@ struct Dflash1 {
         bool any_full = false, any_swa = false;
         for (int64_t l = 0; l < g.n_layer; ++l) (c.full[l] ? any_full : any_swa) = true;
         auto ask = [&](int causal, int64_t window) {
-            const rad_op h = RAD_OP(b, "attn_paged_qrow",
+            const rad_op h = RAD_OP_OPT(b, "attn_paged_qrow",
                      RAD_PARAMS(RAD_RANGE("q_len", 1, c.block), RAD_INT("head_dim", g.head_dim),
                                 RAD_INT("gqa", g.gqa()), RAD_INT("causal", causal),
                                 RAD_INT("window", window), RAD_INT("n_head", g.n_head),
@@ -1330,7 +1330,11 @@ inline int Dflash1::declare_drafter(RadBuilder* b, const RadModelMeta* meta,
     dc.kv_rep = kv_rep_for(dg);
     if (dc.kv_rep > 1 && rad_op_declared(b, "attn_paged_qrow")) {
         Geom pg = dg;
-        pg.kv_dtype = rad_dtype_name(rad_kv_cache_dtype(ctx, RAD_BF16));
+        /* Match drafter_kv_group() below: rotated trunk caches (i4r/i6r/i6-4r) map to i8 on drafters. */
+        const uint32_t dkv = (ctx && rad_kvr_is_rot_kv((uint32_t)ctx->kv_dtype))
+                                 ? (uint32_t)RAD_I8
+                                 : rad_kv_cache_dtype(ctx, RAD_BF16);
+        pg.kv_dtype = rad_dtype_name(dkv);
         if (qrow_serves(b, pg, dc)) {
             dc.kv_rep = 1;
             dc.qrow   = true;

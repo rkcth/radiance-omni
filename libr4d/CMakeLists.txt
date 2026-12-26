@@ -77,6 +77,8 @@ set(R4D_UNITS
   # decoder. One kernel per geometry covers every q_len and reads q at any row pitch
   # (attn_paged_qrow).
   "r4d_attn_paged_window|"
+  # Fused Q/K/V norm + RoPE + rotated i4r/i6r KV store (Gemma 4 h256/h512 & h128).
+  "r4d_qkv_norm_rope_i4r|"
   # Two queries per KV head at head_dim 128 only (Qwen3-1.7B's 16 over 8, Qwen3-ASR's decoder):
   # the gqa8 body with the ratio set.
   "r4d_attn_paged_h128_gqa2|"

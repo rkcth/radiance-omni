@@ -7,6 +7,13 @@
  */
 #include "bw_plugin.h"
 
+extern "C" __attribute__((weak)) const char* bw_build_target(void) {
+    return "host";
+}
+extern "C" __attribute__((weak)) int bw_arch_supported(int /*major*/, int /*minor*/) {
+    return 0;
+}
+
 #define BW_WEAK_STUB(fn) \
     extern "C" __attribute__((weak)) int fn(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 
@@ -28,11 +35,23 @@ BW_WEAK_STUB(bw_rad_gather_rows)
 BW_WEAK_STUB(bw_rad_cast)
 BW_WEAK_STUB(bw_rad_rope)
 BW_WEAK_STUB(bw_rad_kv_store)
+BW_WEAK_STUB(bw_rad_kv_store_streamed)
 BW_WEAK_STUB(bw_rad_qkv_norm_rope)
 BW_WEAK_STUB(bw_rad_qkv_norm_rope_kv_store)
 BW_WEAK_STUB(bw_rad_qk_norm_rope_gate)
 BW_WEAK_STUB(bw_rad_qk_norm_rope_gate_kv_store)
+BW_WEAK_STUB(bw_rad_qk_norm_rope_gate_kv_store_streamed)
+BW_WEAK_STUB(bw_rad_kv_resolve)
 BW_WEAK_STUB(bw_rad_attn_paged)
+BW_WEAK_STUB(bw_rad_attn_paged_lse)
+BW_WEAK_STUB(bw_rad_attn_paged_ahead)
+/* OMNI-ONLY — DO NOT UPSTREAM: Multilingual Vocab Guard v2 */
+BW_WEAK_STUB(bw_rad_sample_mguard_gate)
+BW_WEAK_STUB(bw_rad_sample_mguard_apply)
+BW_WEAK_STUB(bw_rad_dflash_tree)
+BW_WEAK_STUB(bw_rad_dfly2_init_block)
+BW_WEAK_STUB(bw_rad_dfly2_intra_merge)
+BW_WEAK_STUB(bw_rad_dfly2_block_gated_attn)
 BW_WEAK_STUB(bw_rad_gemm_nt)
 BW_WEAK_STUB(bw_rad_logits_gemm)
 BW_WEAK_STUB(bw_rad_logits_gemm_i8)
@@ -265,6 +284,7 @@ extern "C" __attribute__((weak)) int64_t bw_rad_moe_gather_scratch(const RadArgs
 extern "C" __attribute__((weak)) int64_t bw_rad_attn_paged_scratch(const RadArgs*) { return 0; }
 extern "C" __attribute__((weak)) int64_t bw_rad_mla_attn_scratch(const RadArgs*) { return 0; }
 extern "C" __attribute__((weak)) int64_t bw_rad_mla_attn_sparse_scratch(const RadArgs*) { return 0; }
+extern "C" __attribute__((weak)) int64_t bw_rad_kv_resolve_scratch(const RadArgs*) { return 0; }
 extern "C" __attribute__((weak)) uint64_t bw_gemm_lt_hits(void) { return 0; }
 extern "C" __attribute__((weak)) uint64_t bw_gemm_fallback_hits(void) { return 0; }
 extern "C" __attribute__((weak)) void*    bw_shared_lt_handle(int, int) { return nullptr; }

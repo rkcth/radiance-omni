@@ -1,17 +1,19 @@
 /* declare_matrix_test.cpp -- real Builder + real kernel .so + real architecture plugin + real
- * libquant recipe declare matrix across GPU backends (libr4d, libr3d, libhalo).
+ * libquant recipe declare matrix across GPU backends (libr4d, libr3d, libhalo, libbw).
  *
  * Unlike arch_test (which mocks rad_decl_op without running kernel layout hooks), this test loads
  * each built GPU kernel library beside libgeneric and libref into a real rad::Registry (with no
  * physical GPU required: code_device == -1, Builder::set_instances(false)), applies real recipes
  * via libquant to obtain authentic RadEncodings (trellis IQR-V4, rotated i8 IQ8R, block FP8,
  * OCP MXFP4, plain BF16), drives each architecture plugin's declare(), and fails if any device
- * band resolves to no kernel.
+ * band resolves to no kernel. On CPU-only hosts where CUDA libbw.so is absent, "libbw" falls back
+ * cleanly to testkernels/bwprobe/bw_schema_probe.so so Blackwell declare-matrix regressions are
+ * caught on every host CI run.
  *
  * Environment overrides:
  *   RAD_DECLARE_MATRIX_KERNELS_DIR  directory to scan for GPU kernel .so files (defaults to
  *                                   RAD_MATRIX_HOME/kernels)
- *   RAD_DECLARE_MATRIX_ONLY         optional stem filter (e.g. "libr4d", "libr3d", "libhalo")
+ *   RAD_DECLARE_MATRIX_ONLY         optional stem filter (e.g. "libr4d", "libr3d", "libhalo", "libbw")
  */
 #include "rad_test.h"
 
@@ -20,6 +22,7 @@
 #include "format/recipe.h"
 #include "plugin/registry.h"
 #include "ktqi_encoding.h"
+#include "rad_kv_i4r.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -71,6 +74,23 @@ std::string read_file_text(const std::string& path) {
     return ss.str();
 }
 
+std::string resolve_gpu_lib_path(const std::string& kdir, const std::string& stem) {
+    const fs::path direct = fs::path(kdir) / (stem + ".so");
+    if (fs::exists(direct)) return direct.string();
+    if (stem == "libbw") {
+        const char* env_dir = std::getenv("RAD_DECLARE_MATRIX_KERNELS_DIR");
+        fs::path base_dir = fs::path(RAD_MATRIX_HOME);
+        if (env_dir && *env_dir) {
+            fs::path norm = fs::path(kdir).lexically_normal();
+            if (!norm.has_filename()) norm = norm.parent_path();
+            base_dir = norm.parent_path();
+        }
+        const fs::path probe = base_dir / "testkernels" / "bwprobe" / "bw_schema_probe.so";
+        if (fs::exists(probe)) return probe.string();
+    }
+    return {};
+}
+
 std::vector<std::string> discover_gpu_libs(std::string* kdir_out) {
     const char* env_dir = std::getenv("RAD_DECLARE_MATRIX_KERNELS_DIR");
     const std::string kdir = (env_dir && *env_dir)
@@ -80,10 +100,9 @@ std::vector<std::string> discover_gpu_libs(std::string* kdir_out) {
     const char* only = std::getenv("RAD_DECLARE_MATRIX_ONLY");
 
     std::vector<std::string> found;
-    for (const char* stem : { "libr4d", "libr3d", "libhalo" }) {
+    for (const char* stem : { "libr4d", "libr3d", "libhalo", "libbw" }) {
         if (only && *only && std::strcmp(only, stem) != 0) continue;
-        const fs::path p = fs::path(kdir) / (std::string(stem) + ".so");
-        if (fs::exists(p)) found.push_back(stem);
+        if (!resolve_gpu_lib_path(kdir, stem).empty()) found.push_back(stem);
     }
     return found;
 }
@@ -96,8 +115,13 @@ struct BackendEnv {
     bool init(const std::string& kdir, const std::string& stem) {
         lib_stem = stem;
         const std::string home = RAD_MATRIX_HOME;
-        const std::string gpu_so = kdir + "/" + stem + ".so";
-        const std::string gen_so = home + "/kernels/libgeneric.so";
+        const std::string gpu_so = (stem == "bw_schema_probe")
+            ? (home + "/testkernels/bwprobe/bw_schema_probe.so")
+            : resolve_gpu_lib_path(kdir, stem);
+        if (gpu_so.empty()) return false;
+        const std::string gen_so = fs::exists(fs::path(kdir) / "libgeneric.so")
+            ? (kdir + "/libgeneric.so")
+            : (home + "/kernels/libgeneric.so");
         const std::string ref_so = home + "/kernels/libref.so";
         const std::string qnt_so = home + "/quantizers/libquant.so";
 
@@ -244,7 +268,9 @@ void check_declare_case(BackendEnv& env, const std::string& case_name,
     if (rc != RAD_OK || frc != RAD_OK || !b2.errors().empty() || !misses.empty()) {
         std::ostringstream os;
         os << "[" << env.lib_stem << "] " << case_name << " (arch=" << arch_stem
-           << " tp=" << tp << " kv=" << (kv_dtype == RAD_I8 ? "i8" : "bf16") << "): ";
+           << " tp=" << tp << " kv="
+           << rad_dtype_name(kv_dtype)
+           << "): ";
         if (rc != RAD_OK) os << "declare=" << rad_strerror(rc) << " ";
         if (frc != RAD_OK && frc != rc) os << "finish=" << rad_strerror(frc) << " ";
         if (!b2.errors().empty()) os << "err='" << b2.errors().front() << "' ";
@@ -670,17 +696,48 @@ TEST(declare_matrix_qwen4_35b_a3b) {
         REQUIRE(iq8r.load_file("qwen4-35b-a3b-iq8r.recipe", env.reg, &why));
         REQUIRE(iq8r.load_text(kQwen4PlainAuxRecipe, "inline:qwen4-aux", env.reg, &why));
 
-        for (uint32_t kv : { (uint32_t)RAD_BF16, (uint32_t)RAD_I8 }) {
+        const bool audit_all = std::getenv("RAD_DECLARE_MATRIX_ALL_ARCHS") != nullptr;
+        const std::vector<uint32_t> kvs = {
+            (uint32_t)RAD_BF16, (uint32_t)RAD_I8, (uint32_t)RAD_I6R, (uint32_t)RAD_I4R
+#ifdef RAD_OMNI_ONLY
+            , (uint32_t)RAD_I6_4R
+#endif
+        };
+        for (uint32_t kv : kvs) {
+            if (rad_kvr_is_rot_kv(kv) && lib != "libr4d" && lib != "libbw") continue;
             for (int tp : { 1, 2 }) {
-                check_declare_case(env, "qwen4-35b-a3b-iqr-v4-df2", "qwen4exp_fp8",
-                                   qwen4_35b_a3b_meta(true), iqr_v4, kv, tp, /*max_spec=*/7);
-                check_declare_case(env, "qwen4-35b-a3b-iq5r-df2", "qwen4exp_fp8",
-                                   qwen4_35b_a3b_meta(true), iq5r, kv, tp, /*max_spec=*/7);
-                check_declare_case(env, "qwen4-35b-a3b-iq8r-df2", "qwen4exp_fp8",
-                                   qwen4_35b_a3b_meta(true), iq8r, kv, tp, /*max_spec=*/7);
+                /* On libbw (v3.2.0 Phase 0C audit):
+                 *   - qwen4-35b-a3b-iq5r-df2 tp=1 (bf16 & i8 KV) passes 100% today!
+                 *   - Remaining Phase 2/4 libbw parity gaps:
+                 *       * hc_read mix=e4m3 (used by iqr-v4 & iq8r recipes; iq5r uses bf16 mix)
+                 *       * moe_gemm_q dtype=w4nl64a8i8h (legacy nl64 LUT recipe)
+                 *       * ar_hc_write (TP=2 p2p fused all-reduce + hc_write)
+                 *       * mtp_enter (serial MTP path in qwen4-35b-a3b-iqr-v4-mtp)
+                 *     Set RAD_DECLARE_MATRIX_ALL_ARCHS=1 to audit these known future gaps. */
+                const bool bw_gap_tp2 = (lib == "libbw" && tp > 1 && !audit_all);
+                const bool bw_gap_e4m3_nl64 = (lib == "libbw" && !audit_all);
+                if (!bw_gap_tp2) {
+                    check_declare_case(env, "qwen4-35b-a3b-iq5r-df2", "qwen4exp_fp8",
+                                       qwen4_35b_a3b_meta(true), iq5r, kv, tp, /*max_spec=*/7);
+                    /* Qwen3.8-Flash-Next (gqa=12 at TP=1/2, head_dim=256) on both libr4d & libbw. */
+                    MetaKV fn = qwen4_35b_a3b_meta(true);
+                    fn.m.name = "matrix-qwen38-flash-next";
+                    fn.m.n_head = 24;
+                    fn.m.n_head_kv = 2;
+                    check_declare_case(env, "qwen38-flash-next-iq5r-df2", "qwen4exp_fp8",
+                                       fn, iq5r, kv, tp, /*max_spec=*/7);
+                }
+                if (!bw_gap_e4m3_nl64) {
+                    check_declare_case(env, "qwen4-35b-a3b-iqr-v4-df2", "qwen4exp_fp8",
+                                       qwen4_35b_a3b_meta(true), iqr_v4, kv, tp, /*max_spec=*/7);
+                    check_declare_case(env, "qwen4-35b-a3b-iq8r-df2", "qwen4exp_fp8",
+                                       qwen4_35b_a3b_meta(true), iq8r, kv, tp, /*max_spec=*/7);
+                }
             }
-            check_declare_case(env, "qwen4-35b-a3b-iqr-v4-mtp", "qwen4exp_fp8",
-                               qwen4_35b_a3b_meta(false), iqr_v4, kv, 1, /*max_spec=*/3);
+            if (lib != "libbw" || audit_all) {
+                check_declare_case(env, "qwen4-35b-a3b-iqr-v4-mtp", "qwen4exp_fp8",
+                                   qwen4_35b_a3b_meta(false), iqr_v4, kv, 1, /*max_spec=*/3);
+            }
         }
     }
 }
@@ -703,15 +760,33 @@ TEST(declare_matrix_qwen35_dense_and_moe) {
             "inline:q35-iq4r-aux", env.reg, &why));
         REQUIRE(iqr_moe.load_text(kQwen35IqrV4MoeRecipe, "inline:q35-iqr-v4", env.reg, &why));
 
-        for (uint32_t kv : { (uint32_t)RAD_BF16, (uint32_t)RAD_I8 }) {
+        const bool audit_all = std::getenv("RAD_DECLARE_MATRIX_ALL_ARCHS") != nullptr;
+        const std::vector<uint32_t> kvs = {
+            (uint32_t)RAD_BF16, (uint32_t)RAD_I8, (uint32_t)RAD_I6R, (uint32_t)RAD_I4R
+#ifdef RAD_OMNI_ONLY
+            , (uint32_t)RAD_I6_4R
+#endif
+        };
+        for (uint32_t kv : kvs) {
+            if (rad_kvr_is_rot_kv(kv) && lib != "libr4d" && lib != "libbw") continue;
             for (int tp : { 1, 2 }) {
+                /* On libbw (v3.2.0 Phase 0C audit):
+                 *   - qwen35-27b-iq8r-df2 tp=1, qwen35-27b-iq4r-v4 tp=1, and qwen35-35b-moe-iq8r tp=1
+                 *     all pass 100% today on both bf16 & i8 KV!
+                 *   - Remaining Phase 2/4 libbw parity gaps:
+                 *       * ar_rmsnorm_quant_fp8 (TP=2 p2p fused AR+rmsnorm+quant_fp8 in qwen35_fp8)
+                 *       * moe_gemm_q dtype=w4nl64a8i8h (legacy nl64 LUT recipe in qwen35-35b-moe-iqr-v4)
+                 *     Set RAD_DECLARE_MATRIX_ALL_ARCHS=1 to audit these known future gaps. */
+                if (lib == "libbw" && tp > 1 && !audit_all) continue;
                 check_declare_case(env, "qwen35-27b-iq8r-df2", "qwen35_fp8",
                                    qwen35_27b_meta(true, "w8a8_fwht128"), iq8r, kv, tp, /*max_spec=*/7);
                 check_declare_case(env, "qwen35-27b-iq4r-v4", "qwen35_fp8",
                                    qwen35_27b_meta(false, "w8a8_fwht128"), iqr_dense, kv, tp);
             }
-            check_declare_case(env, "qwen35-35b-moe-iqr-v4", "qwen35_fp8",
-                               qwen35_35b_moe_meta("w8a8_fwht128"), iqr_moe, kv, 1);
+            if (lib != "libbw" || audit_all) {
+                check_declare_case(env, "qwen35-35b-moe-iqr-v4", "qwen35_fp8",
+                                   qwen35_35b_moe_meta("w8a8_fwht128"), iqr_moe, kv, 1);
+            }
             check_declare_case(env, "qwen35-35b-moe-iq8r", "qwen35_fp8",
                                qwen35_35b_moe_meta("w8a8_fwht128"), iq8r, kv, 1);
         }
@@ -731,7 +806,14 @@ TEST(declare_matrix_gemma4) {
         REQUIRE(gem4_i8g.load_file("gemma4-12b-i8g.recipe", env.reg, &why));
         REQUIRE(gem4_moe_iq8r.load_file("gemma4-26b-a4b-iq8r-v4-i8e.recipe", env.reg, &why));
 
-        for (uint32_t kv : { (uint32_t)RAD_BF16, (uint32_t)RAD_I8 }) {
+        const std::vector<uint32_t> kvs = {
+            (uint32_t)RAD_BF16, (uint32_t)RAD_I8, (uint32_t)RAD_I6R, (uint32_t)RAD_I4R
+#ifdef RAD_OMNI_ONLY
+            , (uint32_t)RAD_I6_4R
+#endif
+        };
+        for (uint32_t kv : kvs) {
+            if (rad_kvr_is_rot_kv(kv) && lib != "libr4d" && lib != "libbw") continue;
             check_declare_case(env, "gemma4-31b-bf16", "gemma4_bf16",
                                gemma4_31b_meta("bf16"), empty_r, kv, 1);
             check_declare_case(env, "gemma4-31b-i8g", "gemma4_bf16",
@@ -796,19 +878,13 @@ TEST(declare_matrix_ernie55_and_nemochonk) {
             }
         }
     }
-    if (tested == 0) SKIP("ernie55/mistrallarge5 device kernels are libr4d-only (set RAD_DECLARE_MATRIX_ALL_ARCHS=1 to audit other backends)");
+    if (tested == 0) SKIP("ernie55 device kernels are libr4d-only (mistrallarge5 is covered on libbw in declare_matrix_mistrallarge5_blackwell; set RAD_DECLARE_MATRIX_ALL_ARCHS=1 to audit other backends)");
 }
 
 /* Phase 1 EXL3 / KTQ: Gemma-4-31B-it KTQ declaration with control_vector OFF and HATS/CAST active. */
 TEST(declare_matrix_gemma4_ktq) {
     std::string kdir;
-    auto libs = discover_gpu_libs(&kdir);
-    const char* only = std::getenv("RAD_DECLARE_MATRIX_ONLY");
-    if ((!only || !*only || std::strcmp(only, "libbw") == 0) &&
-        fs::exists(fs::path(kdir) / "libbw.so") &&
-        std::find(libs.begin(), libs.end(), "libbw") == libs.end()) {
-        libs.push_back("libbw");
-    }
+    const auto libs = discover_gpu_libs(&kdir);
     if (libs.empty()) SKIP("no GPU kernel library found in %s", kdir.c_str());
 
     int tested = 0;
@@ -932,7 +1008,14 @@ TEST(declare_matrix_gemma4_ktq) {
             }
         };
 
-        for (uint32_t kv : { (uint32_t)RAD_BF16, (uint32_t)RAD_I8 }) {
+        const std::vector<uint32_t> kvs = {
+            (uint32_t)RAD_BF16, (uint32_t)RAD_I8, (uint32_t)RAD_I6R, (uint32_t)RAD_I4R
+#ifdef RAD_OMNI_ONLY
+            , (uint32_t)RAD_I6_4R
+#endif
+        };
+        for (uint32_t kv : kvs) {
+            if (rad_kvr_is_rot_kv(kv) && lib != "libr4d" && lib != "libbw") continue;
             run_ktq_case("gemma4-31b-ktq-base", kv, 1, nullptr);
         }
         /* HATS/CAST v3+ active (dir == nullptr -> b_proj_on == 0, b_cast_on != 0). */
@@ -1047,13 +1130,7 @@ static MetaKV muse15_30b_meta(const char* quant, bool with_vision, bool with_dfl
 
 TEST(declare_matrix_museglimmer) {
     std::string kdir;
-    auto libs = discover_gpu_libs(&kdir);
-    const char* only = std::getenv("RAD_DECLARE_MATRIX_ONLY");
-    if ((!only || !*only || std::strcmp(only, "libbw") == 0) &&
-        fs::exists(fs::path(kdir) / "libbw.so") &&
-        std::find(libs.begin(), libs.end(), "libbw") == libs.end()) {
-        libs.push_back("libbw");
-    }
+    const auto libs = discover_gpu_libs(&kdir);
     if (libs.empty()) SKIP("no GPU kernel library found in %s", kdir.c_str());
 
     const int64_t E = 6656, n_layers = 8, n_routes = 2, n_experts = 2, max_slots = 256;
@@ -1079,7 +1156,8 @@ TEST(declare_matrix_museglimmer) {
         REQUIRE(ap != nullptr && ap->arch_declare != nullptr);
 
         auto run_case = [&](const char* label, const char* recipe_file, int tp,
-                            bool vision, bool df2, const RadControlVector* cvec) {
+                            bool vision, bool df2, const RadControlVector* cvec,
+                            uint32_t kv_dt = RAD_I8) {
             std::string why;
             CompiledRecipe cr;
             REQUIRE(cr.load_file(recipe_file, env.reg, &why));
@@ -1090,7 +1168,7 @@ TEST(declare_matrix_museglimmer) {
             c2.max_tok = 2048; c2.max_seqs = 8; c2.max_ctx = 32768;
             c2.max_spec = df2 ? 15 : 0;
             c2.max_enc_patches = vision ? 4096 : 0;
-            c2.kv_dtype = RAD_I8;
+            c2.kv_dtype = kv_dt;
             c2.cvec = cvec;
 
             Builder b2(env.reg, *meta, c2);
@@ -1136,19 +1214,21 @@ TEST(declare_matrix_museglimmer) {
         run_case("muse15-iq8r-vis-tp2",           "museglimmer-30b-iq8r.recipe",               2, true, false, nullptr);
         run_case("muse15-iq4r-s-v4-i8vis-cast-1", "museglimmer-30b-iq4r-s-v4-i8vision.recipe", 1, true, true,  &cv);
         run_case("muse15-iq4r-s-v4-i8vis-cast-2", "museglimmer-30b-iq4r-s-v4-i8vision.recipe", 2, true, true,  &cv);
+        if (lib == "libr4d" || lib == "libbw") {
+            run_case("muse15-iq4r-vis-dflash-tp1-i6r", "museglimmer-30b-iq4r-s-v4-i8vision.recipe", 1, true, true, &cv, RAD_I6R);
+            run_case("muse15-iq4r-vis-dflash-tp2-i4r", "museglimmer-30b-iq4r-s-v4-i8vision.recipe", 2, true, true, &cv, RAD_I4R);
+#ifdef RAD_OMNI_ONLY
+            run_case("muse15-iq4r-vis-dflash-tp1-i64r", "museglimmer-30b-iq4r-s-v4-i8vision.recipe", 1, true, true, &cv, RAD_I6_4R);
+            run_case("muse15-iq4r-vis-dflash-tp2-i64r", "museglimmer-30b-iq4r-s-v4-i8vision.recipe", 2, true, true, &cv, RAD_I6_4R);
+#endif
+        }
     }
     if (tested == 0) SKIP("no libr4d or libbw kernel library found in %s", kdir.c_str());
 }
 
 TEST(declare_matrix_museglimmer_ktq) {
     std::string kdir;
-    auto libs = discover_gpu_libs(&kdir);
-    const char* only = std::getenv("RAD_DECLARE_MATRIX_ONLY");
-    if ((!only || !*only || std::strcmp(only, "libbw") == 0) &&
-        fs::exists(fs::path(kdir) / "libbw.so") &&
-        std::find(libs.begin(), libs.end(), "libbw") == libs.end()) {
-        libs.push_back("libbw");
-    }
+    const auto libs = discover_gpu_libs(&kdir);
     if (libs.empty()) SKIP("no GPU kernel library found in %s", kdir.c_str());
 
     const int64_t E = 6656, n_layers = 8, n_routes = 2, n_experts = 2, max_slots = 256;
@@ -1175,7 +1255,7 @@ TEST(declare_matrix_museglimmer_ktq) {
         REQUIRE(ap != nullptr && ap->arch_declare != nullptr);
 
         auto run_ktq_case = [&](const char* label, int tp, bool vision, bool df2,
-                                const RadControlVector* cvec) {
+                                const RadControlVector* cvec, uint32_t kv_dt = RAD_I8) {
             std::string why;
             CompiledRecipe aux_cr;
             REQUIRE(aux_cr.load_text(
@@ -1202,7 +1282,7 @@ TEST(declare_matrix_museglimmer_ktq) {
             c2.max_tok = 2048; c2.max_seqs = 8; c2.max_ctx = 32768;
             c2.max_spec = df2 ? 15 : 0;
             c2.max_enc_patches = vision ? 4096 : 0;
-            c2.kv_dtype = RAD_I8;
+            c2.kv_dtype = kv_dt;
             c2.cvec = cvec;
 
             Builder b2(env.reg, *meta, c2);
@@ -1309,6 +1389,14 @@ TEST(declare_matrix_museglimmer_ktq) {
         run_ktq_case("muse15-ktq-vis-df2-tp2", 2, true, true, nullptr);
         run_ktq_case("muse15-ktq-cast-tp1",    1, true, true, &cv);
         run_ktq_case("muse15-ktq-cast-tp2",    2, true, true, &cv);
+        if (lib == "libr4d" || lib == "libbw") {
+            run_ktq_case("muse15-ktq-vis-df2-tp1-i6r", 1, true, true, nullptr, RAD_I6R);
+            run_ktq_case("muse15-ktq-vis-df2-tp2-i4r", 2, true, true, nullptr, RAD_I4R);
+#ifdef RAD_OMNI_ONLY
+            run_ktq_case("muse15-ktq-vis-df2-tp1-i64r", 1, true, true, nullptr, RAD_I6_4R);
+            run_ktq_case("muse15-ktq-vis-df2-tp2-i64r", 2, true, true, nullptr, RAD_I6_4R);
+#endif
+        }
     }
     if (tested == 0) SKIP("no libr4d+ktqi or libbw kernel library found in %s", kdir.c_str());
 }
@@ -1317,13 +1405,7 @@ TEST(declare_matrix_museglimmer_ktq) {
  * and NemoChonk KTQ MoE (libr4d+ktqi; non-KTQ MistralLarge5 ops are libr4d-only). */
 TEST(declare_matrix_ktq_phase2_moe) {
     std::string kdir;
-    auto libs = discover_gpu_libs(&kdir);
-    const char* only = std::getenv("RAD_DECLARE_MATRIX_ONLY");
-    if ((!only || !*only || std::strcmp(only, "libbw") == 0) &&
-        fs::exists(fs::path(kdir) / "libbw.so") &&
-        std::find(libs.begin(), libs.end(), "libbw") == libs.end()) {
-        libs.push_back("libbw");
-    }
+    const auto libs = discover_gpu_libs(&kdir);
     if (libs.empty()) SKIP("no GPU kernel library found in %s", kdir.c_str());
 
     int tested = 0;
@@ -1421,14 +1503,15 @@ TEST(declare_matrix_ktq_phase2_moe) {
             const Plugin* ap = env.arch_plugin("qwen4_ktq");
             REQUIRE(ap != nullptr && ap->arch_declare != nullptr);
 
-            auto run_qwen4_ktq = [&](const char* label, const RadControlVector* cv) {
+            auto run_qwen4_ktq = [&](const char* label, const RadControlVector* cv,
+                                     uint32_t kv_dt = RAD_BF16) {
                 MetaKV mk = qwen4_35b_a3b_meta(/*with_dflash=*/false);
                 mk.m.quant = "ktq";
                 mk.set("ktq.act.*", "a8g128");
                 const RadModelMeta* meta = mk.meta();
                 RadBuildCtx c2{};
                 c2.rank = 0; c2.world_size = 1; c2.max_tok = 2048; c2.max_seqs = 8;
-                c2.max_ctx = 32768; c2.max_spec = 0; c2.kv_dtype = RAD_BF16;
+                c2.max_ctx = 32768; c2.max_spec = 0; c2.kv_dtype = kv_dt;
                 c2.cvec = cv;
 
                 Builder b2(env.reg, *meta, c2);
@@ -1528,6 +1611,9 @@ TEST(declare_matrix_ktq_phase2_moe) {
             };
 
             run_qwen4_ktq("qwen4-35b-a3b-ktq-base", nullptr);
+#ifdef RAD_OMNI_ONLY
+            run_qwen4_ktq("qwen4-35b-a3b-ktq-i6-4r", nullptr, RAD_I6_4R);
+#endif
             const int64_t E = 2048, n_layers = 4, n_routes = 2, n_experts = 2, max_slots = 256;
             std::vector<float>   cast_dir((size_t)(n_layers * n_experts * E), 0.1f);
             std::vector<float>   cast_router((size_t)((1 + n_routes) * E + 2 * n_routes), 0.1f);
@@ -1674,13 +1760,7 @@ TEST(declare_matrix_ktq_phase2_moe) {
  * and Qwen 3.5 MoE (qwen35moe KTQ + HATS/CAST v3+) across BOTH libr4d+ktqi AND real libbw.so. */
 TEST(declare_matrix_qwen35_ktq) {
     std::string kdir;
-    auto libs = discover_gpu_libs(&kdir);
-    const char* only = std::getenv("RAD_DECLARE_MATRIX_ONLY");
-    if ((!only || !*only || std::strcmp(only, "libbw") == 0) &&
-        fs::exists(fs::path(kdir) / "libbw.so") &&
-        std::find(libs.begin(), libs.end(), "libbw") == libs.end()) {
-        libs.push_back("libbw");
-    }
+    const auto libs = discover_gpu_libs(&kdir);
     if (libs.empty()) SKIP("no GPU kernel library found in %s", kdir.c_str());
 
     int tested = 0;
@@ -1993,13 +2073,7 @@ TEST(declare_matrix_qwen35_ktq) {
  * bf16 & fp8 KV cache, Pixtral vision, MTP, and HATS/CAST v3+ steering. */
 TEST(declare_matrix_mistrallarge5_blackwell) {
     std::string kdir;
-    auto libs = discover_gpu_libs(&kdir);
-    const char* only = std::getenv("RAD_DECLARE_MATRIX_ONLY");
-    if ((!only || !*only || std::strcmp(only, "libbw") == 0) &&
-        fs::exists(fs::path(kdir) / "libbw.so") &&
-        std::find(libs.begin(), libs.end(), "libbw") == libs.end()) {
-        libs.push_back("libbw");
-    }
+    const auto libs = discover_gpu_libs(&kdir);
     if (libs.empty()) SKIP("no GPU kernel library found in %s", kdir.c_str());
 
     const int64_t E = 3072, n_layers = 9, n_routes = 2, n_experts = 2, max_slots = 256;
@@ -2025,7 +2099,7 @@ TEST(declare_matrix_mistrallarge5_blackwell) {
         REQUIRE(ap != nullptr && ap->arch_declare != nullptr);
 
         std::string why;
-        CompiledRecipe chonk_native, chonk_iq8r_head;
+        CompiledRecipe chonk_native, chonk_iq8r_head, chonk_iq8r_df2_u2, chonk_iq8r_df2_shared;
         REQUIRE(chonk_native.load_text(kNemochonkNativeRecipe, "inline:chonk-native", env.reg, &why));
         REQUIRE(chonk_native.load_text(
             "mtp.blk.*.ffn_gate_up_exps.*.weight rtn codes=fp4_e2m1 group=32 scale=e8m0\n"
@@ -2039,14 +2113,51 @@ TEST(declare_matrix_mistrallarge5_blackwell) {
             "mtp.blk.*.ffn_gate_up_exps.*.weight rtn codes=fp4_e2m1 group=32 scale=e8m0\n"
             "mtp.blk.*.ffn_down_exps.*.weight    rtn codes=fp4_e2m1 group=32 scale=e8m0\n",
             "inline:chonk-head-mxfp4", env.reg, &why));
+        REQUIRE(chonk_iq8r_df2_u2.load_file("nemochonk-nano-iq8r-dflash2.recipe", env.reg, &why));
+        REQUIRE(chonk_iq8r_df2_u2.load_text(
+            "blk.*.ffn_gate_up_exps.*.weight     rtn codes=fp4_e2m1 group=32 scale=e8m0\n"
+            "blk.*.ffn_down_exps.*.weight        rtn codes=fp4_e2m1 group=32 scale=e8m0\n",
+            "inline:chonk-df2-mxfp4", env.reg, &why));
+        REQUIRE(chonk_iq8r_df2_shared.load_file("nemochonk-nano-iq8r-dflash2.recipe", env.reg, &why));
+        REQUIRE(chonk_iq8r_df2_shared.load_text(
+            "blk.*.ffn_gate_up_exps.*.weight     rtn codes=fp4_e2m1 group=32 scale=e8m0\n"
+            "blk.*.ffn_down_exps.*.weight        rtn codes=fp4_e2m1 group=32 scale=e8m0\n",
+            "inline:chonk-df2-shared-mxfp4", env.reg, &why));
 
         auto run_ml5 = [&](const char* label, const CompiledRecipe& cr, bool iq8r_meta,
                            int tp, uint32_t kv_dtype, bool with_vision, int max_spec,
-                           const RadControlVector* cvec) {
+                           const RadControlVector* cvec, bool with_df2 = false,
+                           bool df2_shared_head = false) {
             MetaKV mk = nemochonk_meta(with_vision);
             if (iq8r_meta) {
                 mk.set("quantization_config.quant_method", "w8a8")
                   .set("quantization_config.fmt", "fwht128");
+            }
+            if (with_df2) {
+                mk.set("mtp.n_layers", "0")
+                  .set("mtp.depth", "0")
+                  .set("draft.architectures", "DFlash2DraftModel")
+                  .set("draft.num_hidden_layers", "5")
+                  .set("draft.hidden_size", "3072")
+                  .set("draft.intermediate_size", "6144")
+                  .set("draft.num_attention_heads", "16")
+                  .set("draft.num_key_value_heads", "2")
+                  .set("draft.head_dim", "128")
+                  .set("draft.sliding_window", "2048")
+                  .set("draft.use_sliding_window", "1")
+                  .set("draft.layer_types",
+                       "sliding_attention,sliding_attention,sliding_attention,sliding_attention,sliding_attention")
+                  .set("draft.is_causal", "1")
+                  .set("draft.rms_norm_eps", "1e-6")
+                  .set("draft.rope_theta", "10000.0")
+                  .set("draft.dflash_config.block_size", "16")
+                  .set("draft.dflash_config.mask_token_id", "999")
+                  .set("draft.dflash_config.conv_kernel_size", "2")
+                  .set("draft.dflash_config.conv_group_size", "16")
+                  .set("draft.dflash_config.selector_rank", "256")
+                  .set("draft.dflash_config.selector_top_k", "32")
+                  .set("draft.dflash_config.tap_mode", "readout")
+                  .set("draft.dflash_config.target_layer_ids", "3,5,9");
             }
             const RadModelMeta* meta = mk.meta();
             RadBuildCtx c2{};
@@ -2062,6 +2173,7 @@ TEST(declare_matrix_mistrallarge5_blackwell) {
             b2.set_allow_unsized_sources(true);
             b2.set_sources([&](const std::string& name, const Program&, WeightSource* out) -> int {
                 if (name.rfind("output.k", 0) == 0) return RAD_E_NOTFOUND;
+                if (df2_shared_head && name == "dflash.draft_head.weight") return RAD_E_NOTFOUND;
                 if (!cr.recipe.match(name)) return RAD_E_NOTFOUND;
                 const int64_t dummy_shape[RAD_MAX_RANK] = { 2048, 2048, 0, 0 };
                 cr.encoding_for(name, RAD_BF16, 2, dummy_shape, &out->enc);
@@ -2093,6 +2205,7 @@ TEST(declare_matrix_mistrallarge5_blackwell) {
             }
             bool saw_gdp = false, saw_sdsa = false, saw_wres = false;
             bool saw_pixtral = false, saw_embed_attn = false, saw_cr = false, saw_ca = false;
+            bool saw_df_conv = false, saw_df_sel = false;
             for (const auto& op : b2.program().ops) {
                 if (op.op == "gdp_chunk") saw_gdp = true;
                 if (op.op == "mqa_attn_sparse") saw_sdsa = true;
@@ -2102,12 +2215,29 @@ TEST(declare_matrix_mistrallarge5_blackwell) {
                 if (op.op == "embed_attn") saw_embed_attn = true;
                 if (op.op == "hc_cast_route") saw_cr = true;
                 if (op.op == "hc_cast_add") saw_ca = true;
+                if (op.op == "dflash_conv") saw_df_conv = true;
+                if (op.op == "dflash_select") saw_df_sel = true;
             }
             CHECK(saw_gdp);
             CHECK(saw_sdsa);
             CHECK(saw_wres);
             if (with_vision) { CHECK(saw_pixtral); CHECK(saw_embed_attn); }
             if (cvec) { CHECK(saw_cr); CHECK(saw_ca); }
+            if (with_df2 && max_spec > 0) {
+                CHECK(saw_df_conv);
+                CHECK(saw_df_sel);
+                /* Verify GDP linear group got per-group anchor_rec_per_slot=14, max_factor=2. */
+                bool saw_gdp_group = false;
+                for (size_t gi = 1; gi < b2.program().kv_groups.size(); ++gi) {
+                    const auto& kgi = b2.program().kv_groups[gi];
+                    if (kgi.decl.kind == RAD_KV_LINEAR) {
+                        saw_gdp_group = true;
+                        CHECK_EQ(kgi.anchor_rec_per_slot, 14ll);
+                        CHECK_EQ(kgi.anchor_max_factor_copies, 2ll);
+                    }
+                }
+                CHECK(saw_gdp_group);
+            }
         };
 
         for (int tp : { 1, 2 }) {
@@ -2117,9 +2247,260 @@ TEST(declare_matrix_mistrallarge5_blackwell) {
             }
             run_ml5("ml5-bf16-hats-cast",        chonk_native,    false, tp, RAD_F8E4M3, true,  3, &cv);
             run_ml5("ml5-iq8r-hats-cast",        chonk_iq8r_head, true,  tp, RAD_F8E4M3, true,  3, &cv);
+            run_ml5("ml5-iq8r-df2-u2-d15",       chonk_iq8r_df2_u2,     true, tp, RAD_F8E4M3, true, 15, nullptr, true, false);
+            run_ml5("ml5-iq8r-df2-u2-d7",        chonk_iq8r_df2_u2,     true, tp, RAD_F8E4M3, true,  7, nullptr, true, false);
+            run_ml5("ml5-iq8r-df2-shared-d15",   chonk_iq8r_df2_shared, true, tp, RAD_F8E4M3, true, 15, nullptr, true, true);
         }
     }
     if (tested == 0) SKIP("no libr4d or libbw kernel library found in %s", kdir.c_str());
+}
+
+/* Live Host-RAM Sparse-KV Streaming (--kv-resident): verify kv_store_streamed,
+ * qk_norm_rope_gate_kv_store_streamed, and kv_resolve declare & resolve with zero device holes
+ * on BOTH libr4d and libbw across bf16, i8, i6r, and i4r KV caches. */
+TEST(declare_matrix_kvstream_sparse) {
+    std::string kdir;
+    const auto libs = discover_gpu_libs(&kdir);
+    if (libs.empty()) SKIP("no GPU kernel library found in %s", kdir.c_str());
+
+    int tested = 0;
+    for (const std::string& lib : libs) {
+        if (lib != "libr4d" && lib != "libbw") continue;
+        ++tested;
+        BackendEnv env;
+        REQUIRE(env.init(kdir, lib));
+        const Plugin* ap = env.arch_plugin("qwen4exp_fp8");
+        REQUIRE(ap != nullptr && ap->arch_declare != nullptr);
+
+        std::string why;
+        CompiledRecipe iq5r;
+        REQUIRE(iq5r.load_file("qwen4-35b-a3b-iq5r-df2.recipe", env.reg, &why));
+        REQUIRE(iq5r.load_text(kQwen4PlainAuxRecipe, "inline:qwen4-aux", env.reg, &why));
+
+        const uint32_t kKvStreamDts[] = {
+            (uint32_t)RAD_BF16, (uint32_t)RAD_I8, (uint32_t)RAD_I6R, (uint32_t)RAD_I4R,
+#ifdef RAD_OMNI_ONLY
+            (uint32_t)RAD_I6_4R,
+#endif
+        };
+        for (uint32_t kv_dt : kKvStreamDts) {
+            MetaKV mk = qwen4_35b_a3b_meta(/*with_df2=*/true);
+            const RadModelMeta* meta = mk.meta();
+            RadBuildCtx c2{};
+            c2.rank = 0;
+            c2.world_size = 1;
+            c2.max_tok = 2048;
+            c2.max_seqs = 4;
+            c2.max_ctx = 65536;
+            c2.max_spec = 7;
+            c2.kv_dtype = kv_dt;
+            c2.kv_stream_ok = 1;
+            c2.kv_resident_blocks = 16384;
+
+            Builder b2(env.reg, *meta, c2);
+            b2.set_instances(false);
+            b2.set_allow_unsized_sources(true);
+            b2.set_sources([&](const std::string& name, const Program&, WeightSource* out) -> int {
+                if (name.rfind("output.k", 0) == 0) return RAD_E_NOTFOUND;
+                if (!iq5r.recipe.match(name)) return RAD_E_NOTFOUND;
+                const int64_t dummy_shape[RAD_MAX_RANK] = { 2048, 2048, 0, 0 };
+                iq5r.encoding_for(name, RAD_BF16, 2, dummy_shape, &out->enc);
+                out->rank = 0;
+                return RAD_OK;
+            });
+
+            const int rc = ap->arch_declare(&b2, meta, &c2);
+            const int frc = rc == RAD_OK ? b2.finish() : rc;
+            const auto misses = b2.program().device_holes(/*host_backend=*/false);
+            if (rc != RAD_OK || frc != RAD_OK || !b2.errors().empty() || !misses.empty()) {
+                std::ostringstream os;
+                os << "[" << env.lib_stem << "] qwen4-35b-kvstream kv=" << rad_dtype_name(kv_dt)
+                   << ": rc=" << rc << " frc=" << frc
+                   << " errs=" << b2.errors().size() << " misses=" << misses.size();
+                if (!b2.errors().empty()) os << " err='" << b2.errors().front() << "'";
+                for (size_t i = 0; i < std::min<size_t>(misses.size(), 8); ++i)
+                    os << "\n    " << misses[i]->line();
+                ::radtest::fail(__FILE__, __LINE__, os.str());
+                continue;
+            }
+            bool saw_resolve = false, saw_store = false, saw_folded = false;
+            for (const auto& op : b2.program().ops) {
+                if (op.op == "kv_resolve") saw_resolve = true;
+                if (op.op == "kv_store_streamed") saw_store = true;
+                if (op.op == "qk_norm_rope_gate_kv_store_streamed") saw_folded = true;
+            }
+            CHECK(saw_resolve);
+            CHECK(saw_store);
+            CHECK(saw_folded);
+        }
+
+        /* Also verify libbw directly resolves fp8_e4m3 (GLM-5.3 MLA), i8+rope_dim (HyV4-Flash MLA),
+         * fused fp8_e4m3 + f16/f32 q_dtype, and kv_resolve for MLA block sizes via Registry::select. */
+        if (lib == "libbw") {
+            auto check_sel = [&](const char* op, const Geometry& g, const char* expect_row) {
+                const KernelRow* k = env.reg.select(op, g, RAD_DOMAIN_DEVICE);
+                CHECK(k != nullptr && k->info != nullptr);
+                if (k && k->info && expect_row) CHECK(std::string(k->info->name) == expect_row);
+            };
+            {
+                Geometry g;
+                g.set_i("M", 64); g.set_i("head_dim", 288); g.set_i("n_head_kv", 1);
+                g.set_i("block_size", 16); g.set_s("kv_dtype", "fp8_e4m3");
+                check_sel("kv_store_streamed", g, "bw_kv_store_streamed");
+            }
+            {
+                Geometry g;
+                g.set_i("M", 64); g.set_i("head_dim", 288); g.set_i("n_head_kv", 1);
+                g.set_i("block_size", 16); g.set_s("kv_dtype", "i8"); g.set_i("rope_dim", 64);
+                check_sel("kv_store_streamed", g, "bw_kv_store_streamed");
+            }
+            {
+                Geometry g;
+                g.set_i("M", 64); g.set_i("head_dim", 256); g.set_i("n_head", 16);
+                g.set_i("n_head_kv", 2); g.set_i("rot", 64); g.set_s("q_dtype", "bf16");
+                g.set_i("block_size", 16); g.set_s("kv_dtype", "fp8_e4m3");
+                check_sel("qk_norm_rope_gate_kv_store_streamed", g, "bw_qk_norm_rope_gate_kv_store_streamed");
+            }
+            {
+                Geometry g;
+                g.set_i("M", 64); g.set_i("head_dim", 128); g.set_i("n_head", 16);
+                g.set_i("n_head_kv", 2); g.set_i("rot", 64); g.set_s("q_dtype", "f16");
+                g.set_i("block_size", 16); g.set_s("kv_dtype", "i8");
+                check_sel("qk_norm_rope_gate_kv_store_streamed", g, "bw_qk_norm_rope_gate_kv_store_streamed");
+            }
+            {
+                Geometry g;
+                g.set_i("M", 1); g.set_i("blocks", 65536); g.set_i("slots", 8192);
+                g.set_i("sel_pitch", 2049); g.set_i("block_bytes", 10496);
+                check_sel("kv_resolve", g, "bw_kv_resolve");
+            }
+        }
+    }
+    if (tested == 0) SKIP("no libr4d or libbw kernel library found in %s", kdir.c_str());
+}
+
+/* Qwen3.8-Flash-Next (`qwen4exp_fp8`) + incoai DFlash2 (`tap_mode=hc_mean`, 5L, 32Q/8KV h128,
+ * SWA=2048, selector_rank=256, selector_top_k=16): verifies `pool_rows` (k=4 on `b_h`) and every
+ * DFlash2 op resolve with zero device-band misses on BOTH libr4d and libbw / bw_schema_probe. */
+TEST(declare_matrix_qwen38_flash_next_dflash2_hc_mean) {
+    std::string kdir;
+    auto libs = discover_gpu_libs(&kdir);
+    const char* only = std::getenv("RAD_DECLARE_MATRIX_ONLY");
+    if ((!only || !*only || std::strcmp(only, "libbw") == 0) &&
+        fs::exists(fs::path(kdir) / "libbw.so") &&
+        std::find(libs.begin(), libs.end(), "libbw") == libs.end()) {
+        libs.push_back("libbw");
+    } else if ((!only || !*only || std::strcmp(only, "bw_schema_probe") == 0) &&
+               fs::exists(fs::path(RAD_MATRIX_HOME) / "testkernels/bwprobe/bw_schema_probe.so") &&
+               std::find(libs.begin(), libs.end(), "libbw") == libs.end()) {
+        libs.push_back("bw_schema_probe");
+    }
+
+    auto qfn_hcmean_meta = []() {
+        RadModelMeta m{};
+        m.arch_id     = "qwen4exp";
+        m.name        = "matrix-qwen38-flash-next-df2-hcmean";
+        m.quant       = "";
+        m.n_layers    = 4;
+        m.n_embd      = 2560;
+        m.n_head      = 24;
+        m.n_head_kv   = 2;
+        m.head_dim    = 256;
+        m.n_ff        = 640;
+        m.n_vocab     = 248320;
+        m.n_ctx_train = 262144;
+        m.rms_eps     = 1e-6f;
+        m.rope_theta  = 1e7f;
+        m.rope_scale  = 1.0f;
+        MetaKV kv(m);
+        kv.set("full_attention_interval", "4")
+          .set("hc_count", "4")
+          .set("hc_lowrank", "320")
+          .set("heads_per_ngram", "8")
+          .set("hidden_act", "silu")
+          .set("indexer_budget", "2048")
+          .set("indexer_compress_ratio", "4")
+          .set("indexer_head_dim", "128")
+          .set("indexer_n_heads", "4")
+          .set("layer_types", "linear_attention linear_attention linear_attention full_attention")
+          .set("linear_conv_kernel_dim", "4")
+          .set("linear_key_head_dim", "128")
+          .set("linear_num_key_heads", "16")
+          .set("linear_num_value_heads", "48")
+          .set("linear_value_head_dim", "128")
+          .set("make_ngram_vocab_size_divisible_by", "128")
+          .set("moe_intermediate_size", "640")
+          .set("mtp_num_hidden_layers", "0")
+          .set("ngram_size", "3")
+          .set("ngram_vocab_size_base", "20000000")
+          .set("num_experts", "512")
+          .set("num_experts_per_tok", "10")
+          .set("output_gate_type", "sigmoid")
+          .set("partial_rotary_factor", "0.25")
+          .set("ple_conv_kernel_size", "4")
+          .set("ple_embed_dim", "2560")
+          .set("ple_layer_ids", "2")
+          .set("shared_expert_intermediate_size", "640")
+          .set("split_ngram_parts", "128")
+          .set("rope_parameters.partial_rotary_factor", "0.25")
+          .set("eos_token_id", "248044")
+          .set("draft.architectures", "DFlash2DraftModel")
+          .set("draft.num_hidden_layers", "5")
+          .set("draft.hidden_size", "2560")
+          .set("draft.head_dim", "128")
+          .set("draft.num_attention_heads", "32")
+          .set("draft.num_key_value_heads", "8")
+          .set("draft.intermediate_size", "7680")
+          .set("draft.rms_norm_eps", "1e-06")
+          .set("draft.rope_theta", "10000")
+          .set("draft.vocab_size", "248320")
+          .set("draft.is_causal", "0")
+          .set("draft.use_sliding_window", "1")
+          .set("draft.sliding_window", "2048")
+          .set("draft.dflash_config.tap_mode", "hc_mean")
+          .set("draft.dflash_config.target_layer_ids", "0 1 2 3")
+          .set("draft.dflash_config.block_size", "8")
+          .set("draft.dflash_config.mask_token_id", "248077")
+          .set("draft.dflash_config.selector_rank", "256")
+          .set("draft.dflash_config.selector_top_k", "16")
+          .set("draft.dflash_config.conv_kernel_size", "2")
+          .set("draft.dflash_config.conv_group_size", "16");
+        return kv;
+    };
+
+    int tested = 0;
+    for (const std::string& lib : libs) {
+        if (lib != "libr4d" && lib != "libbw" && lib != "bw_schema_probe") continue;
+        ++tested;
+        BackendEnv env;
+        REQUIRE(env.init(kdir, lib));
+        std::string why;
+        CompiledRecipe qfn_df2;
+        REQUIRE(qfn_df2.load_file("qwen38-flash-next-dflash2.recipe", env.reg, &why));
+        if (lib == "libr4d") {
+            REQUIRE(qfn_df2.load_file("qwen4exp-w4nl64-i8-hc8m.recipe", env.reg, &why));
+            REQUIRE(qfn_df2.load_text(kQwen4PlainAuxRecipe, "inline:qwen4-aux", env.reg, &why));
+            for (uint32_t kv : { (uint32_t)RAD_BF16, (uint32_t)RAD_I8 }) {
+                for (int tp : { 1, 2 }) {
+                    check_declare_case(env, "qwen38-flash-next-df2-hcmean", "qwen4exp_fp8",
+                                       qfn_hcmean_meta(), qfn_df2, kv, tp, /*max_spec=*/7);
+                }
+            }
+        } else {
+            /* Blackwell (libbw / bw_schema_probe): IQ8R trunk + BF16 HC mix + hc_mean DFlash2. */
+            REQUIRE(qfn_df2.load_text(
+                "*_hc_down.weight cast dtype=bf16\n"
+                "*_hc_up.weight   cast dtype=bf16\n",
+                "inline:bw-hc-bf16", env.reg, &why));
+            REQUIRE(qfn_df2.load_file("qwen4-35b-a3b-iq8r.recipe", env.reg, &why));
+            REQUIRE(qfn_df2.load_text(kQwen4PlainAuxRecipe, "inline:qwen4-aux", env.reg, &why));
+            for (uint32_t kv : { (uint32_t)RAD_BF16, (uint32_t)RAD_I8 }) {
+                check_declare_case(env, "qwen38-flash-next-df2-hcmean-bw", "qwen4exp_fp8",
+                                   qfn_hcmean_meta(), qfn_df2, kv, /*tp=*/1, /*max_spec=*/7);
+            }
+        }
+    }
+    if (tested == 0) SKIP("no libr4d, libbw, or bw_schema_probe kernel library found in %s", kdir.c_str());
 }
 
 RAD_TEST_MAIN()

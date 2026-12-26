@@ -91,7 +91,7 @@ static_assert(alignof(RadMguardRowDesc) == 4u && alignof(RadMguardCfg) == 4u &&
               "mguard wire POD structs must have 4-byte alignment matching RAD_U32/RAD_I32");
 #endif
 
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
 #define RAD_MG_HD __host__ __device__ __forceinline__
 #else
 #define RAD_MG_HD static inline
@@ -100,6 +100,8 @@ static_assert(alignof(RadMguardRowDesc) == 4u && alignof(RadMguardCfg) == 4u &&
 RAD_MG_HD float rad_mg_u32_to_f32(uint32_t u) {
 #if defined(__HIP_DEVICE_COMPILE__)
     return __builtin_bit_cast(float, u);
+#elif defined(__CUDA_ARCH__)
+    return __uint_as_float(u);
 #else
     float f = 0.0f;
     std::memcpy(&f, &u, sizeof(float));
@@ -110,6 +112,8 @@ RAD_MG_HD float rad_mg_u32_to_f32(uint32_t u) {
 RAD_MG_HD uint32_t rad_mg_f32_to_u32(float f) {
 #if defined(__HIP_DEVICE_COMPILE__)
     return __builtin_bit_cast(uint32_t, f);
+#elif defined(__CUDA_ARCH__)
+    return __float_as_uint(f);
 #else
     uint32_t u = 0;
     std::memcpy(&u, &f, sizeof(uint32_t));

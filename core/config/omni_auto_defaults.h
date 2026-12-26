@@ -44,7 +44,15 @@ constexpr int64_t kVram32GbTierMinBytes     = 28ll << 30;  /* >= 28 GiB/card => 
 constexpr int64_t kVram32GbTierMaxBytes     = 36ll << 30;  /* <= 36 GiB/card => 24-32 GB VRAM tier */
 constexpr int64_t kVram80GbTierMinBytes     = 80ll << 30;  /* >= 80 GiB/card => 96 GB+ VRAM tier (RTX PRO 6000 / H100) */
 constexpr int64_t kTightKvHeadroomBytes     =  6ll << 30;  /* < 6 GiB remaining after static weights on 32 GB tp=1 / 16 GB vision offload */
+constexpr int64_t kTightStatic16GbBytes     = 10ll << 30;  /* legacy constant retained for ABI/test clarity; superseded by kLiveTightHeadroomBytes */
+constexpr int64_t kLiveTightHeadroomBytes   =  9ll << 29;  /* 4.5 GiB live headroom: (free_vram - static_weights) < 4.5 GiB -> max_tok=256, mm_max_patches=2048 */
+constexpr int64_t kLiveLayerOffloadBytes    =  3ll << 29;  /* 1.5 GiB live headroom: static_weights > free_vram - 1.5 GiB -> auto layer_offload tiering */
+constexpr int64_t kBaseGpuHeadroomMiB       = 96;          /* stock default Config::gpu_headroom_mib */
+constexpr int64_t kLiveLayerOffloadReserveMiB = 1536;      /* 1.5 GiB live reserve via --gpu-headroom-mib when dense layer_offload engages */
 constexpr int64_t kMaxTok16GbCap            = 512;         /* shrinks activation arena ~7.5x (~4.35 GiB -> ~536 MiB) on 16 GB cards */
+constexpr int64_t kMaxTok16GbTightStaticCap = 256;         /* tight-static 16 GB (>= 10 GiB static): halves logits+GDN arena (~0.85 -> ~0.42 GiB) */
+constexpr int64_t kBaseMmMaxPatches         = 16384;       /* stock default --mm-max-patches when a vision tower is present */
+constexpr int64_t kMmMaxPatches16GbTightCap = 2048;        /* tight-static 16 GB (>= 10 GiB static): cuts ViT activation+staging (~1.40 -> ~0.18 GiB) */
 
 constexpr int64_t kBaseMaxNumSeqs           = 256;         /* stock base --max-num-seqs */
 constexpr int64_t kMaxSeqs16Gb              = 2;           /* <= 18 GiB/card */
@@ -56,6 +64,8 @@ constexpr int64_t kMaxCtx24GbCap            = 65536;       /* (18, 28) GiB/card 
 constexpr int64_t kMaxCtx32GbCap            = 131072;      /* [28, 80) GiB/card */
 constexpr int64_t kMaxCtx80GbCap            = 262144;      /* >= 80 GiB/card (96 GB RTX PRO 6000 / H100) */
 constexpr int64_t kMaxCtxStepFloor          = 8192;        /* step-down floor (clamped to model_n_ctx_train) */
+constexpr int64_t kPleNgramDefaultBytes     = 40ll << 30;  /* conservative 40 GiB fallback when PLE n-gram table size is unprobed */
+constexpr int64_t kPleNgramRamHeadroomBytes = 24ll << 30;  /* host RAM headroom required above PLE n-gram table to keep RAM placement */
 
 enum class DefaultSource : uint8_t {
     BaseDefault        = 0,  /* "base-default"         -- stock base default */
@@ -103,6 +113,11 @@ struct ResolvedModelProfile {
     KvTestStatus          kv_test_status = KvTestStatus::UntestedSafeBf16;
     std::string           kv_cache_dtype = "bf16";
     std::string           kv_evidence;
+    std::string           active_backend         = "none";
+    std::string           verified_i64r_backends = "none";
+    std::string           verified_i6r_backends  = "none";
+    std::string           verified_i4r_backends  = "none";
+    std::string           kv_fallback_reason;
     ModelSamplingDefaults recommended_sampling{};
     std::string           sampling_evidence;
     SamplingParams        effective_sampling{};
@@ -132,20 +147,28 @@ struct AutoPolicyContext {
     int64_t      static_weight_bytes_per_card = -1; /* estimated resident non-expert GPU weight bytes per card (< 0 => unknown; excludes vision tower when tower_placement == Ram) */
     int64_t      expert_weight_bytes_per_card = 0;  /* estimated routed MoE expert bytes per card (0 => dense) */
     int64_t      vision_tower_bytes_per_card  = 0;  /* active unsharded encoder tower bytes per card whenever media is enabled (0 => no tower / media off) */
+    int          vision_tower_present         = -1; /* -1 => infer from vision_tower_bytes_per_card > 0; 0 => no active vision encoder (text-only/audio-only/no decoder); 1 => active vision encoder */
     bool         static_weights_include_vision = true; /* true when static_weight_bytes_per_card includes vision_tower_bytes_per_card */
     int64_t      embed_bytes_per_card         = 0;  /* estimated RAM-placed token embedding bytes per card (0 => VRAM / tied / none) */
+    int64_t      ple_ngram_bytes              = 0;  /* exact probed unsharded PLE n-gram table bytes from container/checkpoint (0 => conservative 40 GiB fallback) */
     int64_t      kv_bytes_per_tok_bf16        = 0;  /* estimated per-card paged KV bytes/tok at bf16 (scaled by resolved kv_cache_dtype; 0 => unknown) */
     int64_t      kv_fixed_bytes_per_seq       = 0;  /* estimated per-card fixed linear/conv state bytes per seq (0 => none/unknown) */
     int64_t      kv_window_bytes_per_seq_bf16 = 0;  /* estimated per-card sliding-window KV bytes per seq at bf16 (scaled by resolved kv_cache_dtype; 0 => none) */
     int64_t      est_overhead_bytes_per_card  = 0;  /* optional fixed card overhead override (arena+staging+queues+drift; <= 0 => tier default) */
-    bool         has_kv_i8_ops                = true;  /* backend supports i8 kv_store + attn_paged */
-    bool         has_kv_i6r_ops               = false; /* backend supports rotated i6r kv_store + attn_paged for this geometry */
-    bool         has_kv_i4r_ops               = false; /* backend supports rotated i4r kv_store + attn_paged for this geometry */
+    bool         has_kv_i8_ops                = true;  /* backend supports i8 kv_store + attn_paged across active KV groups */
+    bool         has_kv_i6r_ops               = false; /* backend supports rotated i6r across active KV groups */
+    bool         has_kv_i64r_ops              = false; /* backend supports rotated asymmetric i6-4r across active KV groups (OMNI-ONLY) */
+    bool         has_kv_i4r_ops               = false; /* backend supports rotated i4r across active KV groups */
+    std::string  kv_i8_probe_fail_reason;              /* exact missing op/group reason when !has_kv_i8_ops (zero paths) */
+    std::string  kv_i6r_probe_fail_reason;             /* exact missing op/group reason when !has_kv_i6r_ops (zero paths) */
+    std::string  kv_i64r_probe_fail_reason;            /* exact missing op/group reason when !has_kv_i64r_ops (zero paths) */
+    std::string  kv_i4r_probe_fail_reason;             /* exact missing op/group reason when !has_kv_i4r_ops (zero paths) */
     bool         is_embedding_model           = false; /* true for non-causal embedding/reranker/classifier models (never cap max_tok) */
     std::string  container_kind;       /* "rad", "omni", "checkpoint", "unknown" (never a path) */
     bool         is_omni_container     = false;
     bool         omni_has_default_hats = false;
     bool         has_dflash2           = false;
+    bool         dflash2_is_causal     = false; /* DFlash2 drafter attention is causal (is_causal=1) */
     bool         has_dflash2_act_i8    = false; /* rotated-int8 DFlash2 + gated_had_quant_i8g kernel available */
     int          dflash2_kv_heads      = 0;
     bool         has_hc                = false; /* model uses multi-stream HyperConn (n_hc > 1) */

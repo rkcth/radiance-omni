@@ -1,0 +1,292 @@
+# OMNI-ONLY — DO NOT UPSTREAM (Omni-Only: true (do not upstream))
+name: Release Native Linux Packages (.tar.zst + .deb)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: 'Native Linux package targets to build'
+        type: choice
+        default: 'both'
+        options:
+          - both
+          - cuda12
+          - rocm
+      version:
+        description: 'Package version (default: git tag without leading v, or 3.2.0-dev)'
+        type: string
+        default: ''
+      cuda_architectures:
+        description: 'CUDA architectures (Strategy 2 baseline)'
+        type: string
+        default: '89-real;120-real;120-virtual'
+      gpu_targets:
+        description: 'AMD ROCm RAD_GPU_TARGETS'
+        type: string
+        default: 'gfx1201;gfx12-generic;gfx11-generic;gfx1151'
+
+permissions: {}
+
+concurrency:
+  group: release-linux-packages-${{ github.ref }}-${{ inputs.targets || 'all' }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build-native-cuda:
+    name: Build & Audit NVIDIA CUDA 12 Native (.tar.zst + .deb)
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    permissions:
+      contents: read
+    if: >-
+      github.event_name != 'workflow_dispatch' ||
+      inputs.targets == 'both' ||
+      inputs.targets == 'cuda12'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Free runner disk space
+        uses: jlumbroso/free-disk-space@54081f13883c7ac678899ad31493340774002f8c # v1.3.1
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: false
+          docker-images: true
+          swap-storage: false
+
+      - name: Configure swap safety net
+        run: |
+          sudo fallocate -l 8G /mnt/ci-swapfile
+          sudo chmod 600 /mnt/ci-swapfile
+          sudo mkswap /mnt/ci-swapfile
+          sudo swapon /mnt/ci-swapfile
+          df -h
+
+      - name: Compute and validate build inputs
+        id: meta
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_CUDA_ARCHITECTURES: ${{ inputs.cuda_architectures }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          elif [[ -n "${INPUT_VERSION}" ]]; then
+            VER="${INPUT_VERSION#v}"
+          else
+            VER="3.2.0-dev"
+          fi
+          if [[ ! "${VER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9]+)*$ ]]; then
+            echo "Invalid package version: ${VER}" >&2
+            exit 1
+          fi
+          ARCHES="${INPUT_CUDA_ARCHITECTURES:-89-real;120-real;120-virtual}"
+          if [[ ! "${ARCHES}" =~ ^[A-Za-z0-9_.;-]+$ ]]; then
+            echo "Invalid cuda_architectures: ${ARCHES}" >&2
+            exit 1
+          fi
+          echo "version=${VER}" >> "${GITHUB_OUTPUT}"
+          echo "cuda_architectures=${ARCHES}" >> "${GITHUB_OUTPUT}"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@b5ca514318bd6ebac0fb2aedd5d36ec1b5c232a2 # v3.10.0
+
+      - name: Build Ubuntu 22.04 relocatable NVIDIA tarball & .deb
+        uses: docker/build-push-action@14487ce63c7a62a4a324b0bfb37086795e31c6c1 # v6.16.0
+        with:
+          context: .
+          file: docker/Dockerfile.native-cuda
+          target: export
+          outputs: type=local,dest=./dist/cuda12
+          build-args: |
+            VERSION=${{ steps.meta.outputs.version }}
+            CUDA_ARCHITECTURES=${{ steps.meta.outputs.cuda_architectures }}
+            CUDA_JOBS=2
+            JOBS=4
+          cache-from: type=gha,scope=native-cuda12
+          cache-to: type=gha,mode=min,scope=native-cuda12
+
+      - name: Audit NVIDIA tarball & install.sh lifecycle in clean Ubuntu 22.04 container
+        env:
+          PKG_VER: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          docker run --rm --ulimit core=0:0 -e HSA_ENABLE_COREDUMP=0 \
+            -v "${PWD}/dist/cuda12:/dist:ro" \
+            -v "${PWD}/scripts:/scripts:ro" \
+            -v "${PWD}/install.sh:/install.sh:ro" \
+            ubuntu:22.04 \
+            sh -ec 'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends binutils zstd python3 >/dev/null && TB="/dist/radiance-omni-v${1}-linux-x86_64-cuda12.tar.zst" && SHA="$(sha256sum "$TB" | awk "{print \$1}")" && sh /scripts/audit_tarball_elf.sh "$TB" --backend cuda12 --max-mib 300 && sh /install.sh --tarball "$TB" --sha256 "$SHA" --bin-dir /tmp/testbin --data-dir /tmp/testdata --no-doctor && /tmp/testbin/radiance --help >/dev/null && sh /install.sh --tarball "$TB" --sha256 "$SHA" --bin-dir /tmp/testbin --data-dir /tmp/testdata --no-doctor && sh /install.sh --rollback --bin-dir /tmp/testbin --data-dir /tmp/testdata && sh /install.sh --uninstall --bin-dir /tmp/testbin --data-dir /tmp/testdata' _ "${PKG_VER}"
+
+      - name: Verify NVIDIA .deb lintian, install & remove in clean Ubuntu 22.04
+        env:
+          PKG_VER: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          docker run --rm --ulimit core=0:0 -e HSA_ENABLE_COREDUMP=0 \
+            -v "${PWD}/dist/cuda12:/dist:ro" \
+            ubuntu:22.04 \
+            sh -ec 'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends lintian && DEB="/dist/radiance-omni-cuda_${1}-1_amd64.deb" && lintian --fail-on error --no-tag-display-limit "$DEB" && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$DEB" && /usr/bin/radiance --help >/dev/null && /usr/bin/radiance-omni --version && apt-get remove -y -qq radiance-omni-cuda' _ "${PKG_VER}"
+
+      - name: Upload CUDA native artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-cuda12
+          path: dist/cuda12/*
+
+  build-native-rocm:
+    name: Build & Audit AMD ROCm Native (.tar.zst + .deb)
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    permissions:
+      contents: read
+    if: >-
+      github.event_name != 'workflow_dispatch' ||
+      inputs.targets == 'both' ||
+      inputs.targets == 'rocm'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Free runner disk space
+        uses: jlumbroso/free-disk-space@54081f13883c7ac678899ad31493340774002f8c # v1.3.1
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: false
+          docker-images: true
+          swap-storage: false
+
+      - name: Configure swap safety net
+        run: |
+          sudo fallocate -l 8G /mnt/ci-swapfile
+          sudo chmod 600 /mnt/ci-swapfile
+          sudo mkswap /mnt/ci-swapfile
+          sudo swapon /mnt/ci-swapfile
+          df -h
+
+      - name: Compute and validate build inputs
+        id: meta
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_GPU_TARGETS: ${{ inputs.gpu_targets }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          elif [[ -n "${INPUT_VERSION}" ]]; then
+            VER="${INPUT_VERSION#v}"
+          else
+            VER="3.2.0-dev"
+          fi
+          if [[ ! "${VER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9]+)*$ ]]; then
+            echo "Invalid package version: ${VER}" >&2
+            exit 1
+          fi
+          TARGETS="${INPUT_GPU_TARGETS:-gfx1201;gfx12-generic;gfx11-generic;gfx1151}"
+          if [[ ! "${TARGETS}" =~ ^[A-Za-z0-9_.;-]+$ ]]; then
+            echo "Invalid gpu_targets: ${TARGETS}" >&2
+            exit 1
+          fi
+          echo "version=${VER}" >> "${GITHUB_OUTPUT}"
+          echo "gpu_targets=${TARGETS}" >> "${GITHUB_OUTPUT}"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@b5ca514318bd6ebac0fb2aedd5d36ec1b5c232a2 # v3.10.0
+
+      - name: Build Ubuntu 22.04 relocatable AMD ROCm tarball & .deb
+        uses: docker/build-push-action@14487ce63c7a62a4a324b0bfb37086795e31c6c1 # v6.16.0
+        with:
+          context: .
+          file: docker/Dockerfile.native-rocm
+          target: export
+          outputs: type=local,dest=./dist/rocm
+          build-args: |
+            VERSION=${{ steps.meta.outputs.version }}
+            GPU_TARGETS=${{ steps.meta.outputs.gpu_targets }}
+            JOBS=4
+          cache-from: type=gha,scope=native-rocm
+          cache-to: type=gha,mode=min,scope=native-rocm
+
+      - name: Audit AMD ROCm tarball & install.sh lifecycle in clean Ubuntu 22.04 container
+        env:
+          PKG_VER: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          docker run --rm --ulimit core=0:0 -e HSA_ENABLE_COREDUMP=0 \
+            -v "${PWD}/dist/rocm:/dist:ro" \
+            -v "${PWD}/scripts:/scripts:ro" \
+            -v "${PWD}/install.sh:/install.sh:ro" \
+            ubuntu:22.04 \
+            sh -ec 'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends binutils zstd python3 >/dev/null && TB="/dist/radiance-omni-v${1}-linux-x86_64-rocm.tar.zst" && SHA="$(sha256sum "$TB" | awk "{print \$1}")" && sh /scripts/audit_tarball_elf.sh "$TB" --backend rocm --max-mib 300 && sh /install.sh --tarball "$TB" --sha256 "$SHA" --bin-dir /tmp/testbin --data-dir /tmp/testdata --no-doctor && /tmp/testbin/radiance --help >/dev/null && sh /install.sh --uninstall --bin-dir /tmp/testbin --data-dir /tmp/testdata' _ "${PKG_VER}"
+
+      - name: Verify AMD ROCm .deb lintian, install & remove in clean Ubuntu 22.04
+        env:
+          PKG_VER: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          docker run --rm --ulimit core=0:0 -e HSA_ENABLE_COREDUMP=0 \
+            -v "${PWD}/dist/rocm:/dist:ro" \
+            ubuntu:22.04 \
+            sh -ec 'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends lintian && DEB="/dist/radiance-omni-rocm_${1}-1_amd64.deb" && lintian --fail-on error --no-tag-display-limit "$DEB" && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$DEB" && /usr/bin/radiance --help >/dev/null && /usr/bin/radiance-omni --version && apt-get remove -y -qq radiance-omni-rocm' _ "${PKG_VER}"
+
+      - name: Upload ROCm native artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-rocm
+          path: dist/rocm/*
+
+  publish-release:
+    name: Generate SHA256SUMS.txt & Publish Release Assets
+    runs-on: ubuntu-latest
+    needs: [build-native-cuda, build-native-rocm]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - name: Download built artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: release-assets
+
+      - name: Verify cross-upgrade cuda <-> rocm .deb packages
+        run: |
+          set -euo pipefail
+          mkdir -p combined
+          cp release-assets/*/*.tar.zst release-assets/*/*.deb combined/
+          docker run --rm --ulimit core=0:0 -e HSA_ENABLE_COREDUMP=0 \
+            -v "${PWD}/combined:/dist:ro" \
+            ubuntu:22.04 \
+            sh -ec 'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq /dist/radiance-omni-cuda_*_amd64.deb && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq /dist/radiance-omni-rocm_*_amd64.deb && /usr/bin/radiance --help >/dev/null'
+
+      - name: Generate combined SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          (cd combined && sha256sum *.tar.zst *.deb | sort -k2 > SHA256SUMS.txt)
+          cat combined/SHA256SUMS.txt
+
+      - name: Create GitHub Release (if missing) & upload assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release create "${GITHUB_REF_NAME}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "Radiance Omni ${GITHUB_REF_NAME}" \
+              --generate-notes
+          fi
+          gh release upload "${GITHUB_REF_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            combined/*.tar.zst combined/*.deb combined/SHA256SUMS.txt --clobber

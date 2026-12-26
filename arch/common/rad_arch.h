@@ -12,6 +12,7 @@
 #define RAD_ARCH_H
 
 #include "rad_builder.h"
+#include "rad_kv_i4r.h"
 #include "rad_device.h"
 #include "rad_runtime.h"
 #include "rad_yarn.h"
@@ -1158,18 +1159,18 @@ inline rad_op decl_all_reduce_exact(RadBuilder* b, const Geom& g, rad_buf x) {
  * declare with no word of why. The refusal returns RAD_DT_INVALID, which rad_decl_kv_group refuses
  * in turn. */
 static inline uint32_t rad_kv_cache_dtype(const RadBuildCtx* c, uint32_t dflt) {
-    if (c && (c->kv_dtype == RAD_I4R || c->kv_dtype == RAD_I6R)) {
-        const int six = c->kv_dtype == RAD_I6R;
+    if (c && rad_kvr_is_rot_kv((uint32_t)c->kv_dtype)) {
+        const char* nm = rad_dtype_name((uint32_t)c->kv_dtype);
         fprintf(stderr, "radiance: --kv-cache-dtype %s: this model's attention has no rotated "
-                        "int%d cache; i8 is the 8-bit cache every paged attention serves\n",
-                six ? "i6r" : "i4r", six ? 6 : 4);
+                        "low-bit cache; i8 is the 8-bit cache every paged attention serves\n",
+                nm ? nm : "unknown");
         return RAD_DT_INVALID;
     }
     return (c && c->kv_dtype != RAD_DT_INVALID) ? (uint32_t)c->kv_dtype : dflt;
 }
-/* rad_kv_cache_dtype for a plugin whose attention rows serve the rotated int4 and int6 caches. */
+/* rad_kv_cache_dtype for a plugin whose attention rows serve the rotated int4 / int6 / i6-4r caches. */
 static inline uint32_t rad_kv_cache_dtype_i4r(const RadBuildCtx* c, uint32_t dflt) {
-    if (c && (c->kv_dtype == RAD_I4R || c->kv_dtype == RAD_I6R)) return (uint32_t)c->kv_dtype;
+    if (c && rad_kvr_is_rot_kv((uint32_t)c->kv_dtype)) return (uint32_t)c->kv_dtype;
     return rad_kv_cache_dtype(c, dflt);
 }
 /* Divide, refusing (with a message naming `what`) rather than rounding, before any weight is
@@ -2112,11 +2113,14 @@ inline int drafter_geom(Geom& dg, const Geom& target, const RadModelMeta* meta, 
  * dg.kv_dtype. Under a rotated trunk (i4r / i6r) the drafter keeps the int8 cache: the rotated
  * rows are at the trunk's geometry only, and the drafter's few layers hold little of the pool. */
 inline int drafter_kv_group(RadBuilder* b, Names& nm, const RadBuildCtx* ctx, Geom& dg,
-                            int64_t window, int base_layer, rad_kvgroup* out) {
+                            int64_t window, int base_layer, rad_kvgroup* out,
+                            uint32_t kv_dtype_override = 0) {
     RadKVGroupDecl d{};
     d.kind      = window > 0 ? RAD_KV_WINDOW : RAD_KV_FULL;
-    d.dtype     = (ctx && (ctx->kv_dtype == RAD_I4R || ctx->kv_dtype == RAD_I6R))
-                      ? (uint32_t)RAD_I8 : rad_kv_cache_dtype(ctx, RAD_BF16);
+    d.dtype     = kv_dtype_override
+                      ? kv_dtype_override
+                      : ((ctx && rad_kvr_is_rot_kv((uint32_t)ctx->kv_dtype))
+                             ? (uint32_t)RAD_I8 : rad_kv_cache_dtype(ctx, RAD_BF16));
     d.window    = window;
     d.n_head_kv = dg.n_head_kv;
     d.head_dim  = dg.head_dim;

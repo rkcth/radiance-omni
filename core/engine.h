@@ -26,6 +26,7 @@
 #include "cvec_softshield.h"
 #include "npack_runtime.h"
 #include "coproc_runtime.h"
+#include <future>
 #include <map>
 #include <set>
 #include "build/startup.h"
@@ -65,6 +66,10 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+
+#ifdef RAD_OMNI_ONLY
+namespace coproc { class KbCoprocessor; }
+#endif
 
 namespace rad {
 
@@ -942,6 +947,7 @@ private:
         int32_t* p = nullptr;
         int64_t  n = 0;
         int32_t* reserve(int64_t count);
+        void reset();
         ~Readback();
     };
     Readback             readback_;
@@ -957,6 +963,7 @@ private:
         PinnedBytes(PinnedBytes&&) = delete;
         PinnedBytes& operator=(PinnedBytes&&) = delete;
         void* reserve(int64_t want);
+        void reset();
         ~PinnedBytes();
     };
     PinnedBytes          enc_readback_;
@@ -1319,6 +1326,7 @@ private:
     int         p2p_measured_ = -1;  /* 1 peer to peer, 0 through host memory, -1 not asked */
     std::string p2p_blocked_;
     bool        has_ngram_ = false;  /* the model carries an n-gram table */
+    bool        mm_auto_disabled_no_decoder_ = false; /* --mm-max-patches auto-resolved to 0 due to !RAD_WITH_FFMPEG */
     std::string prefix_off_why_;     /* why the engine itself turned prefix caching off, or "" */
 
     /* ---- control vectors (core/cvec.h). `cvec_` is the host table, loaded
@@ -1637,6 +1645,10 @@ private:
     int  xstats_open();
     void xstats_close();
     void rank_loop(int rank);
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY — DO NOT UPSTREAM: Async offline KB snapshot load overlapped with GPU init. */
+    std::future<std::shared_ptr<coproc::KbCoprocessor>> omni_kb_load_fut_;
+#endif
 };
 
 /* Returns true iff a multi-rank TP Program guarantees bitwise-identical pre-lm_head `hidden`
@@ -1645,5 +1657,13 @@ private:
  * exact all-reduce kernels (refusing lossy `wht6`/`ti8` and non-deterministic ring/tree/RCCL
  * collectives). */
 bool mguard_tp_gpu_exact_ok(int tp_wire_exact, const Program& prog);
+
+/* Decision helper for --vision-tower-placement ram when a model declares 0 encoder tower bytes:
+ * returns true (ignore with warning and fall back to vram) when --mm-max-patches auto-resolved to
+ * 0 solely because this build lacks a media decoder (!RAD_WITH_FFMPEG) and the user did not
+ * explicitly pass --mm-max-patches 0. Returns false (caller emits RAD_E_INVAL) otherwise. */
+bool vision_tower_ram_ignore_no_decoder(int64_t mm_max_patches,
+                                        bool mm_auto_disabled_no_decoder,
+                                        bool mm_user_explicit);
 
 }  /* namespace rad */

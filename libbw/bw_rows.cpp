@@ -12,6 +12,7 @@
 #include "embed_packed.h"
 #include "rad_spechub.h"
 #include "bw_ar_logic.h"
+#include "mguard_schemas.h"
 
 #include <cstring>
 
@@ -98,6 +99,18 @@ static const RadParamSpec pKvStore[] = {
 static const RadOperandSpec oKvStore[] = {
     OPD("k"), OPD("v"), OPD("slot_mapping"), INOUT("kv_cache")
 };
+static const RadOperandSpec oKvStoreStreamed[] = {
+    OPD("k"), OPD("v"), OPD("slot_mapping"), INOUT("kv_cache"),
+    INOUT("res"), INOUT("host"), INOUT_O("slot_block")
+};
+
+static const RadParamSpec pKvResolve[] = {
+    P_INT("M"), P_INT("blocks"), P_INT("slots"), P_INT("sel_pitch"), P_INT("block_bytes")
+};
+static const RadOperandSpec oKvResolve[] = {
+    INOUT("sel"), OPD("nsel"), INOUT("res"), INOUT("slot_block"),
+    INOUT("slot_state"), INOUT("ctl"), OPD("host"), INOUT("kv_cache")
+};
 
 static const RadParamSpec pAttnPaged[] = {
     P_INT("q_len"), P_INT("head_dim"), P_INT("gqa"), P_INTD("block_size"), P_INT("causal"),
@@ -107,6 +120,10 @@ static const RadParamSpec pAttnPaged[] = {
 static const RadOperandSpec oAttnPaged[] = {
     OPD("q"), OPD("kv_cache"), OPD("block_table"), OPD("seqused"),
     OPD_O("k_descale"), OPD_O("v_descale"), OPD_O("cu_seqlens"), OUT("out")
+};
+static const RadOperandSpec oAttnPagedLse[] = {
+    OPD("q"), OPD("kv_cache"), OPD("block_table"), OPD("seqused"),
+    OPD_O("k_descale"), OPD_O("v_descale"), OPD_O("cu_seqlens"), OUT("out"), OUT("lse")
 };
 
 static const RadParamSpec   pGemm[] = { P_INT("M"), P_INT("N"), P_INT("K"), P_STR("dtype") };
@@ -193,6 +210,12 @@ static const RadOperandSpec oQkNormRopeGateKv[] = {
     WGT_O("q_w"), WGT("k_w"), OUT_O("q_out"), OUT("k_out"), OUT_O("gate_out"),
     OPD("v"), OPD("slot_mapping"), INOUT("kv_cache")
 };
+static const RadOperandSpec oQkNormRopeGateKvStreamed[] = {
+    OPD_O("q_gate"), OPD("k"), OPD("cos_sin"), OPD("positions"),
+    WGT_O("q_w"), WGT("k_w"), OUT_O("q_out"), OUT("k_out"), OUT_O("gate_out"),
+    OPD("v"), OPD("slot_mapping"), INOUT("kv_cache"),
+    INOUT("res"), INOUT("host"), INOUT_O("slot_block")
+};
 
 /* DFlash2 & selection ops */
 static const RadParamSpec   pDflashConv[] = { P_INT("T"), P_INT("hidden_size"), P_INT("taps"),
@@ -206,6 +229,31 @@ static const RadParamSpec   pDflashSelect[] = { P_INT("M"), P_INT("steps"), P_IN
 static const RadOperandSpec oDflashSelect[] = { OPD("cand"), OPD("unary"), OPD_O("hp"),
                                                 OPD("anchor"), WGT("pred"), WGT("succ"),
                                                 OUT("tokens") };
+
+static const RadParamSpec   pDflashTree[]   = { P_INT("M"), P_INT("steps"), P_INT("top_k"),
+                                                P_INT("rank"), P_INT("n_vocab"),
+                                                P_INTO("anchor_stride"), P_INT("nodes"),
+                                                P_F64O("temp"), P_STR("dtype") };
+static const RadOperandSpec oDflashTree[]   = { OPD("cand"), OPD("unary"), OPD_O("hp"),
+                                                OPD("anchor"), WGT("pred"), WGT("succ"),
+                                                OUT("tokens"), OUT("parents") };
+
+static const RadParamSpec   pDfly2InitBlock[]   = { P_INT("M"), P_INT("block"), P_INT("n"), P_STR("dtype") };
+static const RadOperandSpec oDfly2InitBlock[]   = { OPD("anchor_emb"), OPD_O("mtp_delta"), WGT_O("mtp_gate"),
+                                                    WGT("mask_emb"), OUT("out") };
+
+static const RadParamSpec   pDfly2IntraMerge[]  = { P_INT("M"), P_INT("block"), P_INT("n_head"),
+                                                    P_INT("n_head_kv"), P_INT("head_dim"), P_INT("causal"),
+                                                    P_STR("dtype"), P_F64O("scale") };
+static const RadOperandSpec oDfly2IntraMerge[]  = { OPD("q"), OPD("k_d"), OPD("v_d"), OPD("ctx_out"),
+                                                    OPD("ctx_lse"), OPD_O("gate"), OUT("out") };
+
+static const RadParamSpec   pDfly2BlockGated[]  = { P_INT("M"), P_INT("slot"), P_INT("max_slots"),
+                                                    P_INT("n_head"), P_INT("n_head_kv"), P_INT("head_dim"),
+                                                    P_STR("dtype"), P_F64O("scale") };
+static const RadOperandSpec oDfly2BlockGated[]  = { OPD("q"), OPD("k_blk"), OPD("v_blk"), OPD("ctx_out"),
+                                                    OPD("gate_in"), WGT("rel_bias"), WGT("sink"),
+                                                    WGT("gate_bias"), OUT("out") };
 
 static const RadParamSpec   pRowTopk[]      = { P_INT("M"), P_INT("N"), P_INT("R"), P_INTO("vocab_off"),
                                                 P_STR("dtype") };
@@ -719,12 +767,20 @@ static const RadOpSchema kBwSchemas[] = {
     { "gather_rows",            ARR(pMnD),             ARR(oGather),          "Row gather on Blackwell sm_120." },
     { "cast",                   ARR(pCast),            ARR(oUnary),           "Exact RTNE dtype cast on Blackwell sm_120." },
     { "rope",                   ARR(pRope),            ARR(oRope),            "Rotary position embedding on Blackwell sm_120." },
-    { "kv_store",               ARR(pKvStore),         ARR(oKvStore),         "Paged KV cache store on Blackwell sm_120." },
+    { "kv_store",                   ARR(pKvStore),          ARR(oKvStore),          "Paged KV cache store on Ada sm_89 & Blackwell sm_120." },
+    { "kv_store_streamed",          ARR(pKvStore),          ARR(oKvStoreStreamed),  "Streamed paged KV cache store (pinned host mirror always + resident VRAM ring slot) on Ada sm_89 & Blackwell sm_120." },
+    { "kv_resolve",                 ARR(pKvResolve),        ARR(oKvResolve),        "Device-resident sparse-KV residency map, CLOCK eviction, and PCIe host->VRAM miss copy on Ada sm_89 & Blackwell sm_120." },
     { "qkv_norm_rope",              ARR(pQkvNormRope),      ARR(oQkvNormRope),      "Fused per-head QK RMSNorm + NeoX RoPE on separate Q/K/V on Blackwell sm_120." },
     { "qkv_norm_rope_kv_store",     ARR(pQkvNormRopeKv),    ARR(oQkvNormRopeKv),    "Fused per-head QK RMSNorm + NeoX RoPE + paged KV store on Blackwell sm_120." },
     { "qk_norm_rope_gate",          ARR(pQkNormRopeGate),   ARR(oQkNormRopeGate),   "Fused [q|gate] split + QK RMSNorm + table NeoX RoPE on Blackwell sm_120." },
-    { "qk_norm_rope_gate_kv_store", ARR(pQkNormRopeGateKv), ARR(oQkNormRopeGateKv), "Fused [q|gate] split + QK RMSNorm + table NeoX RoPE + paged KV store on Blackwell sm_120." },
+    { "qk_norm_rope_gate_kv_store",          ARR(pQkNormRopeGateKv), ARR(oQkNormRopeGateKv),         "Fused [q|gate] split + QK RMSNorm + table NeoX RoPE + paged KV store on Ada sm_89 & Blackwell sm_120." },
+    { "qk_norm_rope_gate_kv_store_streamed", ARR(pQkNormRopeGateKv), ARR(oQkNormRopeGateKvStreamed), "Fused [q|gate] split + QK RMSNorm + table NeoX RoPE + streamed KV store (host mirror + resident ring) on Ada sm_89 & Blackwell sm_120." },
     { "attn_paged",             ARR(pAttnPaged),       ARR(oAttnPaged),       "Paged FlashAttention-style warp-cooperative attention on Blackwell sm_120." },
+    { "attn_paged_lse",         ARR(pAttnPaged),       ARR(oAttnPagedLse),    "Paged FlashAttention + Split-KV also emitting per-(row, head) natural-log softmax LSE on Blackwell sm_120." },
+    { "attn_paged_qrow",        ARR(pAttnPaged),       ARR(oAttnPaged),       "Paged FlashAttention reading q at its own row pitch on Blackwell sm_120." },
+    { "attn_paged_qrow_tree",   ARR(pAttnPaged),       ARR(oAttnPagedTree),   "Paged speculative tree FlashAttention reading q at its own row pitch on Blackwell sm_120." },
+    { "attn_paged_ahead",       ARR(pAttnPaged),       ARR(oAttnPaged),       "Non-causal paged attention with behind-only sliding window on Blackwell sm_120." },
+    { "attn_paged_qrow_ahead",  ARR(pAttnPaged),       ARR(oAttnPaged),       "Non-causal paged attention with behind-only window reading q at its own row pitch on Blackwell sm_120." },
     { "gemm_nt",                ARR(pGemm),            ARR(oGemm),            "cuBLASLt BF16/FP16/F32 dense GEMM (Y = A @ B^T) on Blackwell sm_120." },
     { "gemm_nt_q",              ARR(pGemmQ),           ARR(oGemmQ),           "Quantized GEMM (IQR-V4 TrellisMad, i8a8/i8a8h/IQ8R, w2a8, w8a8) on Blackwell sm_120." },
     { "logits_gemm",            ARR(pLogits),          ARR(oLogits),          "LM head logits projection (BF16/F16/F32 and INT8) on Blackwell sm_120." },
@@ -738,6 +794,10 @@ static const RadOpSchema kBwSchemas[] = {
     { "quant_act_i8",           ARR(pQuant),           ARR(oQuant),           "Per-row symmetric INT8 quantizer + optional group asum on Blackwell sm_120." },
     { "dflash_conv",            ARR(pDflashConv),      ARR(oDflashConv),      "DFlash2 grouped dynamic causal depthwise conv on Blackwell sm_120." },
     { "dflash_select",          ARR(pDflashSelect),    ARR(oDflashSelect),    "DFlash2 low-rank greedy candidate lattice walk on Blackwell sm_120." },
+    { "dflash_tree",            ARR(pDflashTree),      ARR(oDflashTree),      "DFlash2 best-first speculative tree growth over candidate lattice on Blackwell sm_120." },
+    { "dfly2_init_block",       ARR(pDfly2InitBlock),  ARR(oDfly2InitBlock),  "DFly2-KV draft block initialization on Blackwell sm_120." },
+    { "dfly2_intra_merge",      ARR(pDfly2IntraMerge), ARR(oDfly2IntraMerge), "DFly2-KV online-softmax merge of paged context attention with ephemeral intra-block KV on Blackwell sm_120." },
+    { "dfly2_block_gated_attn", ARR(pDfly2BlockGated), ARR(oDfly2BlockGated), "DFly2-KV attentive correction causal intra-block read with relative bias, sink, and tanh gate on Blackwell sm_120." },
     { "row_topk",               ARR(pRowTopk),         ARR(oRowTopk),         "Exact per-row descending top-R selection on Blackwell sm_120." },
     { "row_topk_merge",         ARR(pRowTopkMerge),    ARR(oRowTopkMerge),    "Exact multi-rank top-R merge on Blackwell sm_120." },
     { "logit_rerank",           ARR(pLogitRerank),     ARR(oLogitRerank),     "Exact candidate rescoring against BF16 or INT8 LM head on Blackwell sm_120." },
@@ -756,6 +816,9 @@ static const RadOpSchema kBwSchemas[] = {
     { "sample_reject",          ARR(pMCand),           ARR(oReject),          "Exact stochastic rejection sampling with residual resampling on Blackwell sm_120." },
     { "sample_argmax",          ARR(pMVocab),          ARR(oArgmax),          "Greedy argmax sampling on Blackwell sm_120." },
     { "sample_logprobs",        ARR(pLogprobs),        ARR(oLogprobs),        "Raw distribution logprobs summary on Blackwell sm_120." },
+    /* OMNI-ONLY — DO NOT UPSTREAM: Multilingual Vocab Guard v2 */
+    { "sample_mguard_gate",     ARR(kMguardSp_mguard_gate),  ARR(kMguardSo_mguard_gate),  "Zero-sync GPU Multilingual Vocab Guard Stage 1 on Blackwell sm_120." },
+    { "sample_mguard_apply",    ARR(kMguardSp_mguard_apply), ARR(kMguardSo_mguard_apply), "Zero-sync GPU Multilingual Vocab Guard Stage 2 on Blackwell sm_120." },
     { "hc_project",             ARR(pHcProject),       ARR(oHcProject),       "Control-vector projection & CAST conditional probe on Blackwell sm_120." },
     { "hc_cast_route",          ARR(pHcCastRoute),     ARR(oHcCastRoute),     "CAST v3+ ridge router (full-stream + OOD whitening) on Blackwell sm_120." },
     { "hc_cast_add",            ARR(pHcCastAdd),       ARR(oHcCastAdd),       "CAST v3+ steering injection (norm-preserving + target-cos + geodesic-cos + token gates) on Blackwell sm_120." },
@@ -977,6 +1040,19 @@ static const RadConstraint cQkvNormRopeKv[] = {
     { "dtype",      RAD_C_IN,  0,   "bf16,f16,f32" },
     { "kv_dtype",   RAD_C_IN,  0,   "bf16,f16,f32,fp8_e4m3,i8" },
 };
+#ifdef RAD_OMNI_ONLY
+/* OMNI-ONLY — DO NOT UPSTREAM: include asymmetric 6-bit K / 4-bit V rotated KV (i6-4r). */
+#define BW_ROT_KV_DTYPES "i4r,i6r,i6-4r"
+#else
+#define BW_ROT_KV_DTYPES "i4r,i6r"
+#endif
+
+static const RadConstraint cQkvNormRopeKvRot[] = {
+    { "head_dim",   RAD_C_IN,  0,   "32,64,128,256,512" },
+    { "block_size", RAD_C_GE,  1,   nullptr },
+    { "dtype",      RAD_C_IN,  0,   "bf16,f16,f32" },
+    { "kv_dtype",   RAD_C_IN,  0,   BW_ROT_KV_DTYPES },
+};
 static const RadConstraint cQkNormRopeGate[] = {
     { "head_dim",   RAD_C_GE,  2,   nullptr },
     { "head_dim",   RAD_C_LE,  512, nullptr },
@@ -991,6 +1067,26 @@ static const RadConstraint cQkNormRopeGateKv[] = {
     { "block_size", RAD_C_GE,  1,   nullptr },
     { "kv_dtype",   RAD_C_IN,  0,   "bf16,f16,f32,fp8_e4m3,i8" },
 };
+static const RadConstraint cQkNormRopeGateKvRot[] = {
+    { "head_dim",   RAD_C_IN,  0,   "32,64,128,256,512" },
+    { "q_dtype",    RAD_C_IN,  0,   "bf16,f16,f32" },
+    { "block_size", RAD_C_GE,  1,   nullptr },
+    { "kv_dtype",   RAD_C_IN,  0,   BW_ROT_KV_DTYPES },
+};
+static const RadConstraint cQkNormRopeGateKvStreamed[] = {
+    { "head_dim",   RAD_C_GE,  2,   nullptr },
+    { "head_dim",   RAD_C_LE,  512, nullptr },
+    { "head_dim",   RAD_C_DIV, 2,   nullptr },
+    { "q_dtype",    RAD_C_IN,  0,   "bf16,f16,f32" },
+    { "block_size", RAD_C_GE,  1,   nullptr },
+    { "kv_dtype",   RAD_C_IN,  0,   "bf16,fp8_e4m3,i8" },
+};
+static const RadConstraint cQkNormRopeGateKvStreamedRot[] = {
+    { "head_dim",   RAD_C_IN,  0,   "32,64,128,256,512" },
+    { "q_dtype",    RAD_C_IN,  0,   "bf16,f16,f32" },
+    { "block_size", RAD_C_GE,  1,   nullptr },
+    { "kv_dtype",   RAD_C_IN,  0,   BW_ROT_KV_DTYPES },
+};
 static const RadConstraint cQuantI8[] = {
     { "dtype", RAD_C_IN,  0,  "bf16,f16,f32" },
     { "n",     RAD_C_DIV, 16, nullptr },
@@ -1002,6 +1098,59 @@ static const RadConstraint cDflashConv[] = {
 static const RadConstraint cDflashSelect[] = {
     { "dtype", RAD_C_IN, 0, "bf16,f16,f32" },
     { "M",     RAD_C_GE, 1, nullptr },
+};
+static const RadConstraint cDflashTree[] = {
+    { "dtype", RAD_C_IN, 0,   "bf16,f16,f32" },
+    { "M",     RAD_C_GE, 1,   nullptr },
+    { "steps", RAD_C_GE, 1,   nullptr },
+    { "steps", RAD_C_LE, 255, nullptr },
+    { "top_k", RAD_C_GE, 1,   nullptr },
+    { "top_k", RAD_C_LE, 64,  nullptr },
+    { "rank",  RAD_C_GE, 1,   nullptr },
+    { "rank",  RAD_C_LE, 512, nullptr },
+    { "nodes", RAD_C_GE, 1,   nullptr },
+    { "nodes", RAD_C_LE, 64,  nullptr },
+};
+static const RadConstraint cDfly2InitBlock[] = {
+    { "M",     RAD_C_GE, 1,  nullptr },
+    { "block", RAD_C_GE, 1,  nullptr },
+    { "block", RAD_C_LE, 64, nullptr },
+    { "n",     RAD_C_GE, 1,  nullptr },
+    { "dtype", RAD_C_IN, 0,  "bf16,f16,f32" },
+};
+static const RadConstraint cDfly2IntraMerge[] = {
+    { "M",         RAD_C_GE, 1,    nullptr },
+    { "block",     RAD_C_GE, 1,    nullptr },
+    { "block",     RAD_C_LE, 64,   nullptr },
+    { "n_head",    RAD_C_GE, 1,    nullptr },
+    { "n_head_kv", RAD_C_GE, 1,    nullptr },
+    { "head_dim",  RAD_C_GE, 1,    nullptr },
+    { "head_dim",  RAD_C_LE, 2048, nullptr },
+    { "dtype",     RAD_C_IN, 0,    "bf16,f16,f32" },
+};
+static const RadConstraint cDfly2BlockGated[] = {
+    { "M",         RAD_C_GE, 1,    nullptr },
+    { "slot",      RAD_C_GE, 0,    nullptr },
+    { "max_slots", RAD_C_GE, 1,    nullptr },
+    { "max_slots", RAD_C_LE, 64,   nullptr },
+    { "n_head",    RAD_C_GE, 1,    nullptr },
+    { "n_head_kv", RAD_C_GE, 1,    nullptr },
+    { "head_dim",  RAD_C_GE, 1,    nullptr },
+    { "head_dim",  RAD_C_LE, 2048, nullptr },
+    { "dtype",     RAD_C_IN, 0,    "bf16,f16,f32" },
+};
+/* OMNI-ONLY — DO NOT UPSTREAM: Multilingual Vocab Guard v2 */
+static const RadConstraint cSampleMguardGate[] = {
+    { "M",        RAD_C_GE, 1,  nullptr },
+    { "d_model",  RAD_C_GE, 1,  nullptr },
+    { "n_groups", RAD_C_GE, 1,  nullptr },
+    { "n_groups", RAD_C_LE, 64, nullptr },
+};
+static const RadConstraint cSampleMguardApply[] = {
+    { "M",       RAD_C_GE, 1,    nullptr },
+    { "n_vocab", RAD_C_GE, 1,    nullptr },
+    { "n_cand",  RAD_C_GE, 1,    nullptr },
+    { "n_cand",  RAD_C_LE, 4096, nullptr },
 };
 static const RadConstraint cRowTopk[] = {
     { "dtype", RAD_C_IN, 0, "bf16,f16,f32" },
@@ -1026,6 +1175,26 @@ static const RadConstraint cKvStore[] = {
     { "block_size", RAD_C_GE, 1,   nullptr },
     { "kv_dtype",   RAD_C_IN,  0, "bf16,f16,fp8_e4m3,i8" },
 };
+static const RadConstraint cKvStoreRot[] = {
+    { "block_size", RAD_C_GE, 1,   nullptr },
+    { "head_dim",   RAD_C_IN,  0, "32,64,128,256,512" },
+    { "kv_dtype",   RAD_C_IN,  0, BW_ROT_KV_DTYPES },
+};
+static const RadConstraint cKvStoreStreamed[] = {
+    { "block_size", RAD_C_GE, 1,   nullptr },
+    { "kv_dtype",   RAD_C_IN,  0, "bf16,fp8_e4m3,i8" },
+};
+static const RadConstraint cKvStoreStreamedRot[] = {
+    { "block_size", RAD_C_GE, 1,   nullptr },
+    { "head_dim",   RAD_C_IN,  0, "32,64,128,256,512" },
+    { "kv_dtype",   RAD_C_IN,  0, BW_ROT_KV_DTYPES },
+};
+static const RadConstraint cKvResolve[] = {
+    { "blocks",      RAD_C_GE, 1, nullptr },
+    { "slots",       RAD_C_GE, 1, nullptr },
+    { "sel_pitch",   RAD_C_GE, 1, nullptr },
+    { "block_bytes", RAD_C_GE, 1, nullptr },
+};
 static const RadConstraint cAttnPagedClean[] = {
     { "block_size", RAD_C_GE, 1,   nullptr },
     { "head_dim",   RAD_C_GE, 32,  nullptr },
@@ -1034,6 +1203,35 @@ static const RadConstraint cAttnPagedClean[] = {
     { "gqa",        RAD_C_LE, 16, nullptr },
     { "q_dtype",    RAD_C_IN,  0, "bf16,f16,f32" },
     { "kv_dtype",   RAD_C_IN,  0, "bf16,f16,fp8_e4m3,i8" },
+};
+static const RadConstraint cAttnPagedRot[] = {
+    { "block_size", RAD_C_GE, 1,   nullptr },
+    { "head_dim",   RAD_C_IN,  0, "32,64,128,256,512" },
+    { "gqa",        RAD_C_GE,  1, nullptr },
+    { "gqa",        RAD_C_LE, 16, nullptr },
+    { "q_dtype",    RAD_C_IN,  0, "bf16,f16,f32" },
+    { "kv_dtype",   RAD_C_IN,  0, BW_ROT_KV_DTYPES },
+};
+static const RadConstraint cAttnPagedAhead[] = {
+    { "block_size", RAD_C_GE, 1,   nullptr },
+    { "head_dim",   RAD_C_GE, 32,  nullptr },
+    { "head_dim",   RAD_C_LE, 512, nullptr },
+    { "gqa",        RAD_C_GE,  1, nullptr },
+    { "gqa",        RAD_C_LE, 16, nullptr },
+    { "causal",     RAD_C_EQ,  0, nullptr },
+    { "window",     RAD_C_GE,  1, nullptr },
+    { "q_dtype",    RAD_C_IN,  0, "bf16,f16,f32" },
+    { "kv_dtype",   RAD_C_IN,  0, "bf16,f16,fp8_e4m3,i8" },
+};
+static const RadConstraint cAttnPagedAheadRot[] = {
+    { "block_size", RAD_C_GE, 1,   nullptr },
+    { "head_dim",   RAD_C_IN,  0, "32,64,128,256,512" },
+    { "gqa",        RAD_C_GE,  1, nullptr },
+    { "gqa",        RAD_C_LE, 16, nullptr },
+    { "causal",     RAD_C_EQ,  0, nullptr },
+    { "window",     RAD_C_GE,  1, nullptr },
+    { "q_dtype",    RAD_C_IN,  0, "bf16,f16,f32" },
+    { "kv_dtype",   RAD_C_IN,  0, BW_ROT_KV_DTYPES },
 };
 static const RadConstraint cDequantW4[] = {
     { "dtype", RAD_C_IN, 0, "bf16,f16,f32" },
@@ -1225,6 +1423,16 @@ static const RadConstraint cAttnPagedTree[] = {
     { "q_dtype",    RAD_C_IN,  0,  "bf16,f16,f32" },
     { "kv_dtype",   RAD_C_IN,  0,  "bf16,f16,fp8_e4m3,i8" },
 };
+static const RadConstraint cAttnPagedTreeRot[] = {
+    { "block_size", RAD_C_GE, 1,   nullptr },
+    { "head_dim",   RAD_C_IN,  0,  "32,64,128,256,512" },
+    { "gqa",        RAD_C_GE,  1,  nullptr },
+    { "gqa",        RAD_C_LE, 16,  nullptr },
+    { "q_len",      RAD_C_LE, 64,  nullptr },
+    { "causal",     RAD_C_EQ,  1,  nullptr },
+    { "q_dtype",    RAD_C_IN,  0,  "bf16,f16,f32" },
+    { "kv_dtype",   RAD_C_IN,  0,  BW_ROT_KV_DTYPES },
+};
 static const RadConstraint cAttnDense[] = {
     { "head_dim", RAD_C_GE, 1,   nullptr },
     { "head_dim", RAD_C_LE, 512, nullptr },
@@ -1234,14 +1442,20 @@ static const RadConstraint cMlaProject[] = {
     { "mode",  RAD_C_IN, 0, "absorb,expand" },
     { "dtype", RAD_C_IN, 0, "bf16" },
 };
+/* Note: glm5next omits "kv_dtype" when serving bf16 (matching libr4d/r4d_rows.cpp:cMlaAttn), so
+ * cMlaAttn leaves kv_dtype optional while bw_shape_mla_attn & bw_rad_mla_attn fail closed on
+ * rotated KV dtypes (RAD_E_UNSUPPORTED / RAD_E_DTYPE). cMlaAttnSparse callers always state
+ * kv_dtype and are constrained directly here. */
 static const RadConstraint cMlaAttn[] = {
     { "latent_dim", RAD_C_LE, 2048, nullptr },
     { "dtype",      RAD_C_IN, 0,    "bf16,f16,f32" },
 };
+/* bw_rad_mla_attn_sparse supports bf16/f16/f32/fp8_e4m3 only (no i8 or rotated KV). */
 static const RadConstraint cMlaAttnSparse[] = {
     { "latent_dim", RAD_C_LE, 2048, nullptr },
     { "rope_dim",   RAD_C_LE, 512,  nullptr },
     { "dtype",      RAD_C_IN, 0,    "bf16,f16,f32" },
+    { "kv_dtype",   RAD_C_IN, 0,    "bf16,f16,f32,fp8_e4m3" },
 };
 static const RadConstraint cQsaBlockKey[] = {
     { "n",     RAD_C_LE, 256, nullptr },
@@ -1611,12 +1825,31 @@ static const RadKernelInfo kBwKernels[] = {
 
     /* Attention & RoPE & KV */
     BW_ROW("bw_rope",                   "rope",                   "attn",   "sm_120 RoPE (neox/gptj/mrope)",      BW_PRIO_ONLY,       cRope,           bw_rad_rope,                   bw_shape_rope,                   0),
-    BW_ROW("bw_kv_store",               "kv_store",               "attn",   "sm_120 paged KV store",              BW_PRIO_ONLY,       cKvStore,        bw_rad_kv_store,               bw_shape_kv_store,               0),
+    BW_ROW("bw_kv_store",               "kv_store",               "attn",   "sm_89/120 paged KV store",              BW_PRIO_ONLY,       cKvStore,        bw_rad_kv_store,               bw_shape_kv_store,               0),
+    BW_ROW("bw_kv_store_rot",           "kv_store",               "attn",   "sm_89/120 Hadamard-rotated i4r/i6r KV store", BW_PRIO_ONLY, cKvStoreRot,     bw_rad_kv_store,               bw_shape_kv_store,               0),
+    BW_ROW("bw_kv_store_streamed",      "kv_store_streamed",      "attn",   "sm_89/120 streamed paged KV store",     BW_PRIO_ONLY,       cKvStoreStreamed, bw_rad_kv_store_streamed,     bw_shape_kv_store_streamed,      0),
+    BW_ROW("bw_kv_store_streamed_rot",  "kv_store_streamed",      "attn",   "sm_89/120 streamed i4r/i6r KV store",   BW_PRIO_ONLY,       cKvStoreStreamedRot, bw_rad_kv_store_streamed,  bw_shape_kv_store_streamed,      0),
+    BW_ROW_EX("bw_kv_resolve",          "kv_resolve",             "attn",   "sm_89/120 sparse-KV residency & PCIe miss copy", BW_PRIO_ONLY, cKvResolve, nullptr, bw_rad_kv_resolve, bw_rad_kv_resolve_scratch, bw_shape_kv_resolve, 0),
     BW_ROW("bw_qkv_norm_rope",              "qkv_norm_rope",              "attn", "sm_120 fused QK norm+RoPE (sep Q/K/V)", BW_PRIO_ONLY, cQkvNormRope,      bw_rad_qkv_norm_rope,              bw_shape_qkv_norm_rope,              0),
     BW_ROW("bw_qkv_norm_rope_kv_store",     "qkv_norm_rope_kv_store",     "attn", "sm_120 fused QK norm+RoPE+KV store",    BW_PRIO_ONLY, cQkvNormRopeKv,    bw_rad_qkv_norm_rope_kv_store,     bw_shape_qkv_norm_rope_kv_store,     0),
+    BW_ROW("bw_qkv_norm_rope_kv_store_rot", "qkv_norm_rope_kv_store",     "attn", "sm_120 fused QK norm+RoPE+i4r/i6r KV",  BW_PRIO_ONLY, cQkvNormRopeKvRot, bw_rad_qkv_norm_rope_kv_store,     bw_shape_qkv_norm_rope_kv_store,     0),
     BW_ROW("bw_qk_norm_rope_gate",          "qk_norm_rope_gate",          "attn", "sm_120 fused [q|gate] norm+table RoPE", BW_PRIO_ONLY, cQkNormRopeGate,   bw_rad_qk_norm_rope_gate,          bw_shape_qk_norm_rope_gate,          0),
     BW_ROW("bw_qk_norm_rope_gate_kv_store", "qk_norm_rope_gate_kv_store", "attn", "sm_120 fused [q|gate] norm+RoPE+KV",    BW_PRIO_ONLY, cQkNormRopeGateKv, bw_rad_qk_norm_rope_gate_kv_store, bw_shape_qk_norm_rope_gate_kv_store, 0),
+    BW_ROW("bw_qk_norm_rope_gate_kv_store_rot", "qk_norm_rope_gate_kv_store", "attn", "sm_120 fused [q|gate] norm+RoPE+i4r/i6r KV", BW_PRIO_ONLY, cQkNormRopeGateKvRot, bw_rad_qk_norm_rope_gate_kv_store, bw_shape_qk_norm_rope_gate_kv_store, 0),
+    BW_ROW("bw_qk_norm_rope_gate_kv_store_streamed",     "qk_norm_rope_gate_kv_store_streamed", "attn", "sm_89/120 fused [q|gate] norm+RoPE+streamed KV",         BW_PRIO_ONLY, cQkNormRopeGateKvStreamed,    bw_rad_qk_norm_rope_gate_kv_store_streamed, bw_shape_qk_norm_rope_gate_kv_store_streamed, 0),
+    BW_ROW("bw_qk_norm_rope_gate_kv_store_streamed_rot", "qk_norm_rope_gate_kv_store_streamed", "attn", "sm_89/120 fused [q|gate] norm+RoPE+streamed i4r/i6r KV", BW_PRIO_ONLY, cQkNormRopeGateKvStreamedRot, bw_rad_qk_norm_rope_gate_kv_store_streamed, bw_shape_qk_norm_rope_gate_kv_store_streamed, 0),
     BW_ROW_EX("bw_attn_paged",          "attn_paged",             "attn",   "sm_120 paged FlashAttention + Split-KV", BW_PRIO_ATTN_PAGED, cAttnPagedClean, nullptr, bw_rad_attn_paged, bw_rad_attn_paged_scratch, bw_shape_attn_paged, 0),
+    BW_ROW_EX("bw_attn_paged_rot",      "attn_paged",             "attn",   "sm_120 Hadamard-rotated i4r/i6r paged FA2 + Split-KV", BW_PRIO_ATTN_PAGED, cAttnPagedRot, nullptr, bw_rad_attn_paged, bw_rad_attn_paged_scratch, bw_shape_attn_paged, 0),
+    BW_ROW_EX("bw_attn_paged_lse",      "attn_paged_lse",         "attn",   "sm_120 paged FlashAttention + LSE",      BW_PRIO_ATTN_PAGED, cAttnPagedClean, nullptr, bw_rad_attn_paged_lse, bw_rad_attn_paged_scratch, bw_shape_attn_paged_lse, 0),
+    BW_ROW_EX("bw_attn_paged_lse_rot",  "attn_paged_lse",         "attn",   "sm_120 i4r/i6r paged FA2 + LSE",         BW_PRIO_ATTN_PAGED, cAttnPagedRot,   nullptr, bw_rad_attn_paged_lse, bw_rad_attn_paged_scratch, bw_shape_attn_paged_lse, 0),
+    BW_ROW_EX("bw_attn_paged_qrow",     "attn_paged_qrow",        "attn",   "sm_120 paged FA2 (strided Q pitch)",     BW_PRIO_ATTN_PAGED, cAttnPagedClean, nullptr, bw_rad_attn_paged, bw_rad_attn_paged_scratch, nullptr, 0),
+    BW_ROW_EX("bw_attn_paged_qrow_rot", "attn_paged_qrow",        "attn",   "sm_120 i4r/i6r paged FA2 (strided Q)",   BW_PRIO_ATTN_PAGED, cAttnPagedRot,   nullptr, bw_rad_attn_paged, bw_rad_attn_paged_scratch, nullptr, 0),
+    BW_ROW_EX("bw_attn_paged_qrow_tree",     "attn_paged_qrow_tree", "attn", "sm_120 paged tree FA2 (strided Q)",     BW_PRIO_ATTN_PAGED, cAttnPagedTree,    nullptr, bw_rad_attn_paged_tree, bw_rad_attn_paged_scratch, nullptr, 0),
+    BW_ROW_EX("bw_attn_paged_qrow_tree_rot", "attn_paged_qrow_tree", "attn", "sm_120 i4r/i6r tree FA2 (strided Q)",   BW_PRIO_ATTN_PAGED, cAttnPagedTreeRot, nullptr, bw_rad_attn_paged_tree, bw_rad_attn_paged_scratch, nullptr, 0),
+    BW_ROW_EX("bw_attn_paged_ahead",         "attn_paged_ahead",     "attn", "sm_120 non-causal behind-window FA2",   BW_PRIO_ATTN_PAGED, cAttnPagedAhead,    nullptr, bw_rad_attn_paged_ahead, bw_rad_attn_paged_scratch, nullptr, 0),
+    BW_ROW_EX("bw_attn_paged_ahead_rot",     "attn_paged_ahead",     "attn", "sm_120 i4r/i6r behind-window FA2",      BW_PRIO_ATTN_PAGED, cAttnPagedAheadRot, nullptr, bw_rad_attn_paged_ahead, bw_rad_attn_paged_scratch, nullptr, 0),
+    BW_ROW_EX("bw_attn_paged_qrow_ahead",    "attn_paged_qrow_ahead","attn", "sm_120 behind-window FA2 (strided Q)",  BW_PRIO_ATTN_PAGED, cAttnPagedAhead,    nullptr, bw_rad_attn_paged_ahead, bw_rad_attn_paged_scratch, nullptr, 0),
+    BW_ROW_EX("bw_attn_paged_qrow_ahead_rot","attn_paged_qrow_ahead","attn", "sm_120 i4r/i6r behind-window (strided Q)", BW_PRIO_ATTN_PAGED, cAttnPagedAheadRot, nullptr, bw_rad_attn_paged_ahead, bw_rad_attn_paged_scratch, nullptr, 0),
 
     /* Dense & quantized GEMMs */
     BW_ROW_EX("bw_gemm_nt",             "gemm_nt",                "gemm",   "sm_120 cuBLASLt dense GEMM",         BW_PRIO_GEMM_DENSE, cGemmDense,      bw_rad_gemm_init, bw_rad_gemm_nt,     bw_rad_gemm_scratch, bw_shape_gemm_nt,     0),
@@ -1646,6 +1879,10 @@ static const RadKernelInfo kBwKernels[] = {
     /* DFlash2 speculative decoding & selection */
     BW_ROW("bw_dflash_conv",            "dflash_conv",            "dflash", "sm_120 DFlash2 grouped causal conv", BW_PRIO_ONLY,       cDflashConv,     bw_rad_dflash_conv,           bw_shape_dflash_conv,           0),
     BW_ROW("bw_dflash_select",          "dflash_select",          "dflash", "sm_120 DFlash2 lattice selector",    BW_PRIO_ONLY,       cDflashSelect,   bw_rad_dflash_select,         bw_shape_dflash_select,         0),
+    BW_ROW("bw_dflash_tree",            "dflash_tree",            "draft",  "sm_120 DFlash2 best-first tree",     BW_PRIO_ONLY,       cDflashTree,     bw_rad_dflash_tree,           bw_shape_dflash_tree,           0),
+    BW_ROW("bw_dfly2_init_block",       "dfly2_init_block",       "draft",  "sm_120 DFly2-KV draft block init",   BW_PRIO_ONLY,       cDfly2InitBlock, bw_rad_dfly2_init_block,      bw_shape_dfly2_init_block,      0),
+    BW_ROW("bw_dfly2_intra_merge",      "dfly2_intra_merge",      "draft",  "sm_120 DFly2-KV intra-block merge",  BW_PRIO_ONLY,       cDfly2IntraMerge,bw_rad_dfly2_intra_merge,     bw_shape_dfly2_intra_merge,     0),
+    BW_ROW("bw_dfly2_block_gated_attn", "dfly2_block_gated_attn", "draft",  "sm_120 DFly2-KV block gated attn",   BW_PRIO_ONLY,       cDfly2BlockGated,bw_rad_dfly2_block_gated_attn,bw_shape_dfly2_block_gated_attn,0),
     BW_ROW_EX("bw_row_topk",            "row_topk",               "select", "sm_120 exact per-row top-R",         BW_PRIO_ONLY,       cRowTopk,        nullptr, bw_rad_row_topk, bw_rad_row_topk_scratch, bw_shape_row_topk, 0),
     BW_ROW("bw_row_topk_merge",         "row_topk_merge",         "select", "sm_120 multi-rank top-R merge",      BW_PRIO_ONLY,       cRowTopkMerge,   bw_rad_row_topk_merge,        bw_shape_row_topk_merge,        0),
     BW_ROW_FULL("bw_logit_rerank_i8",   "logit_rerank",           "select", "sm_120 INT8 head candidate rerank",  BW_PRIO_RERANK_I8,  cLogitRerankI8,  nullptr, bw_rad_logit_rerank_i8, nullptr, bw_rad_layout_i8_logits, bw_rad_relayout_i8_logits, nullptr, bw_rad_unrelayout_i8_logits, 0),
@@ -1667,6 +1904,9 @@ static const RadKernelInfo kBwKernels[] = {
     BW_ROW("bw_sample_reject",          "sample_reject",          "sample", "sm_120 exact rejection sampling",    BW_PRIO_ONLY,       cNone,           bw_rad_sample_reject,         bw_shape_sample_reject,         0),
     BW_ROW("bw_sample_argmax",          "sample_argmax",          "sample", "sm_120 greedy argmax",               BW_PRIO_ONLY,       cNone,           bw_rad_sample_argmax,         bw_shape_sample_argmax,         0),
     BW_ROW("bw_sample_logprobs",        "sample_logprobs",        "sample", "sm_120 logprobs summary",            BW_PRIO_ONLY,       cNone,           bw_rad_sample_logprobs,       bw_shape_sample_logprobs,       0),
+    /* OMNI-ONLY — DO NOT UPSTREAM: Multilingual Vocab Guard v2 */
+    BW_ROW("bw_sample_mguard_gate",     "sample_mguard_gate",     "sample", "sm_120 multilingual vocab guard stage 1", BW_PRIO_ONLY,  cSampleMguardGate,  bw_rad_sample_mguard_gate,  nullptr,                        0),
+    BW_ROW("bw_sample_mguard_apply",    "sample_mguard_apply",    "sample", "sm_120 multilingual vocab guard stage 2", BW_PRIO_ONLY,  cSampleMguardApply, bw_rad_sample_mguard_apply, nullptr,                        0),
 
     /* HATS / CAST v3+ */
     BW_ROW("bw_hc_project",             "hc_project",             "norm",   "sm_120 HATS/cvec projection",        BW_PRIO_ONLY,       cFloatDt,        bw_rad_hc_project,            bw_shape_hc_project,            RAD_KERNEL_CAP_CVEC_ROW_OFFSET | RAD_KERNEL_CAP_CVEC_ADD),
@@ -1777,6 +2017,7 @@ static const RadKernelInfo kBwKernels[] = {
 
     /* Wave B2A: Tree/Dense Attention, MLA, & QSA Sparse-KV */
     BW_ROW_EX("bw_attn_paged_tree",             "attn_paged_tree",                "attn", "sm_120 speculative tree FlashDecoding", BW_PRIO_ATTN_PAGED, cAttnPagedTree, nullptr, bw_rad_attn_paged_tree, bw_rad_attn_paged_scratch, bw_shape_attn_paged_tree, 0),
+    BW_ROW_EX("bw_attn_paged_tree_rot",         "attn_paged_tree",                "attn", "sm_120 i4r/i6r speculative tree FlashDecoding", BW_PRIO_ATTN_PAGED, cAttnPagedTreeRot, nullptr, bw_rad_attn_paged_tree, bw_rad_attn_paged_scratch, bw_shape_attn_paged_tree, 0),
     BW_ROW("bw_attn_dense",                     "attn_dense",                     "attn", "sm_120 varlen dense/ViT FlashAttention",BW_PRIO_ONLY,       cAttnDense,    bw_rad_attn_dense,                bw_shape_attn_dense,           0),
     BW_ROW_EX("bw_mla_project",                 "mla_project",                    "attn", "sm_120 MLA absorb/expand projection",   BW_PRIO_ONLY,       cMlaProject,   bw_rad_gemm_init, bw_rad_mla_project, nullptr, bw_shape_mla_project, 0),
     BW_ROW_EX("bw_mla_attn",                    "mla_attn",                       "attn", "sm_120 MLA paged Split-KV attention",   BW_PRIO_ONLY,       cMlaAttn,      nullptr, bw_rad_mla_attn,        bw_rad_mla_attn_scratch,        bw_shape_mla_attn,        0),
@@ -1789,6 +2030,7 @@ static const RadKernelInfo kBwKernels[] = {
 
     /* Wave B2B: DeepSeek-V4.1 Sparse-KV / Indexer / Engram, Sinks, Markov Greedy, Pair Argmax, Plane Embed */
     BW_ROW_EX("bw_attn_paged_sink",             "attn_paged_sink",                "attn", "sm_120 paged attention + sinks",        BW_PRIO_ATTN_PAGED, cAttnPagedClean, nullptr, bw_rad_attn_paged_sink, bw_rad_attn_paged_scratch, bw_shape_attn_paged_sink, 0),
+    BW_ROW_EX("bw_attn_paged_sink_rot",         "attn_paged_sink",                "attn", "sm_120 i4r/i6r paged attention + sinks",BW_PRIO_ATTN_PAGED, cAttnPagedRot,   nullptr, bw_rad_attn_paged_sink, bw_rad_attn_paged_scratch, bw_shape_attn_paged_sink, 0),
     BW_ROW("bw_dflash_markov_greedy",           "dflash_markov_greedy",           "draft","sm_120 full-vocab Markov greedy BF16",  BW_PRIO_ONLY,       cFloatDt,      bw_rad_dflash_markov_greedy,      bw_shape_dflash_markov_greedy, 0),
     BW_ROW("bw_dflash_markov_greedy_f32",       "dflash_markov_greedy_f32",       "draft","sm_120 full-vocab Markov greedy F32",   BW_PRIO_ONLY,       cFloatDt,      bw_rad_dflash_markov_greedy_f32,  bw_shape_dflash_markov_f32,    0),
     BW_ROW("bw_pair_argmax",                    "pair_argmax",                    "moe",  "sm_120 packed-pair top-1 argmax",       BW_PRIO_ONLY,       cFloatDt,      bw_rad_pair_argmax,               bw_shape_pair_argmax,          0),
