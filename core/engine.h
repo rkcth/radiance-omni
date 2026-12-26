@@ -72,6 +72,7 @@ namespace coproc { class KbCoprocessor; }
 #endif
 
 namespace rad {
+namespace ds41vision { class Cache; }
 
 /* While on, the sweeps' pinned staging is kept for the next sweep, for a process that restores
  * models again and again; off frees what is kept. `sweep_buffers_trim` drops what is currently
@@ -724,6 +725,8 @@ private:
 
     /* One scheduler for every rank: one decision per step, one batch, shared by pointer. */
     Scheduler                     sched_;
+    std::shared_ptr<ds41vision::Cache> vision_cache_;  /* owned by this model, used by the step thread */
+    void                          clear_vision_cache();
     std::unique_ptr<IKVManager>   kv_iface_;
     std::unique_ptr<IPrefixCache> pc_iface_;
 

@@ -1,4 +1,5 @@
 #include "server.h"
+#include "request_scope.h"
 #include "loras.h"
 #include "server_priv.h"
 
@@ -634,7 +635,8 @@ void Server::log_admitted(const OaiRequest& r) const {
 /* ------------------------------------------------------------------ submission */
 
 int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiError* err,
-                       const std::function<bool()>* gone) {
+                       const HttpRequest* http, const std::function<bool()>* gone_override) {
+    const auto* gone = gone_override ? gone_override : (http ? &http->closed : nullptr);
     const int64_t n_choices = r.n_choices();
     if (n_choices <= 0 || n_choices > queue_depth_) {
         *err = err_bad("prompt", "invalid choice count");
@@ -841,6 +843,18 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
     std::vector<Request> rqs;
     rqs.reserve(r.prompts.size() * (size_t)r.n);
     const size_t first = gens->size();
+    /* Compute the DS4.1 vision-cache scope once per HTTP request (avoiding repeated full-body
+     * JSON parses across multi-prompt batches). Text-decoder HATS/CAST does not alter ViT
+     * embeddings, so only LoRA adapters disable vision-cache tagging. */
+    std::optional<ds41vision::Scope> vision_scope;
+    if (http && lora_slot < 0 && ds41vision::budget()) {
+        for (const auto& pr : r.prompts) {
+            if (pr.media && ds41vision::has_typed_ds41_image(*pr.media)) {
+                vision_scope = ds41vision::identity(*http);
+                break;
+            }
+        }
+    }
     for (size_t p = 0; p < r.prompts.size(); ++p) {
         /* Disaggregated prefill: plain text only; an adapter, control vector, CAST, or npack ring
          * changes what a block holds, and the prefill end ran none of them. */
@@ -952,6 +966,8 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
             rq.priority = r.priority;
             rq.stream = r.stream;
             rq.media = r.prompts[p].media;
+            if (vision_scope && k == 0 && rq.media)
+                ds41vision::mark_with_scope(*rq.media, *vision_scope);
             rq.history_end = r.prompts[p].history_end;
             rq.n_msg_boundary_hints = r.prompts[p].n_msg_boundary_hints;
             for (int32_t hi = 0; hi < rq.n_msg_boundary_hints && hi < Request::kMaxMsgBoundaryHints;
@@ -1665,7 +1681,7 @@ HttpResponse Server::blocking_completion(const HttpRequest& req, OaiRequest& r,
         gens = std::move(*pre_submitted);
     } else {
         ApiError err;
-        const int sub = submit_all(r, &gens, &err, &req.closed);
+        const int sub = submit_all(r, &gens, &err, &req);
         if (sub < 0) {
             if (sub == RAD_E_CANCELLED)
                 if (auto no = abandoned(req, gens, r.n_choices(), r.shape, &r)) return *no;
@@ -1910,7 +1926,7 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r,
         st->gens = std::move(*pre_submitted);
     } else {
         ApiError err;
-        const int sub = submit_all(st->r, &st->gens, &err, &req.closed);
+        const int sub = submit_all(st->r, &st->gens, &err, &req);
         if (sub < 0) {
             if (sub == RAD_E_CANCELLED)
                 if (auto no = abandoned(req, st->gens, r.n_choices(), r.shape, &st->r)) return *no;

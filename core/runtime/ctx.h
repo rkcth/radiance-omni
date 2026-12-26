@@ -856,7 +856,7 @@ private:
      * the CPU, so run_pass keeps no recording made under it (the audit would see other stretches). */
     bool ct_unready_ = false;
     void ct_free(CtState& x);
-    bool ct_bind(int layer, const RadCpuTail& d);
+    bool ct_bind(int layer, const RadCpuTail& d, int64_t* n_ok);
     int  ct_refresh_slot(int32_t slot);
     int  ct_refresh_live(WeightTable& t);
     void xp_serve(XpState& x);

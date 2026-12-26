@@ -781,6 +781,7 @@ int Engine::park(int64_t drain_ms, const PageOut& req, PageResult* got, std::str
         }
         (void)sched_.drop_vram_prefix_cache();
     } else enc_cache_.clear();
+    clear_vision_cache();
     const auto t2 = clk::now();
     const int rc = page_out();
     got->quiet_s = secs(t0, t1);

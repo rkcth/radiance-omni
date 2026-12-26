@@ -47,9 +47,9 @@ set(RAD_SUITE_TEXT_TESTS
     precompiled_test readout_test spark25_chat_test text_split_test text_test tokenizer_regex_test
     trigger_test wire_test)
 set(RAD_SUITE_FORMAT_TESTS
-    checkpoint_test encoding_test format_test gen_config_test gen_lora_test hf_model_test
-    lora_ops_test lora_test quant_algo_test quant_ggml_test quant_m2xfp_test quant_test
-    radfile_keep_test recipe_test torch_zip_test)
+    checkpoint_test encoding_test format_test gen_config_test gen_lora_test ggml_dequant_test
+    hf_model_test lora_ops_test lora_test quant_algo_test quant_ggml_test quant_m2xfp_test
+    quant_test radfile_keep_test recipe_test torch_zip_test)
 set(RAD_SUITE_MISC_TESTS
     clef_test history_test hsdecide_test inkling2_vision_test laya_test mica_test mm_test mtp_couple_plan_test
     projection_test spechub_accept_test spechub_cooperative_test spechub_couple_test
@@ -1034,10 +1034,15 @@ endif()
 # its acquire. No card needed; it recompiles the kernels (minutes), hence `slow`.
 find_package(Python3 QUIET COMPONENTS Interpreter)
 if(RAD_HIP_FOUND AND Python3_FOUND AND CMAKE_EXPORT_COMPILE_COMMANDS)
+  cmake_host_system_information(RESULT rad_audit_j QUERY NUMBER_OF_LOGICAL_CORES)
+  if(NOT rad_audit_j OR rad_audit_j GREATER 24)
+    set(rad_audit_j 24)
+  endif()
   add_test(NAME chain_scalar_audit
            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/chain_scalar_audit.py
                    ${CMAKE_BINARY_DIR} ${CMAKE_BINARY_DIR}/chain_scalar_audit --check)
-  set_tests_properties(chain_scalar_audit PROPERTIES LABELS "slow" TIMEOUT 1800)
+  set_tests_properties(chain_scalar_audit PROPERTIES LABELS "slow" TIMEOUT 1800
+                       PROCESSORS ${rad_audit_j} ENVIRONMENT "J=${rad_audit_j}")
 endif()
 
 # ================================================================== libhalo's interface parity
@@ -1478,3 +1483,7 @@ foreach(cost IN ITEMS kbench_ref:500 r4d_selftest:350 halo_selftest:350 r3d_self
     set_tests_properties(${t} PROPERTIES COST ${c})
   endif()
 endforeach()
+
+if(TEST vision_cache_test)
+  set_tests_properties(vision_cache_test PROPERTIES ENVIRONMENT "RADIANCE_DS41_VISION_MIB=16")
+endif()

@@ -1115,7 +1115,16 @@ def main(argv=None):
             pass
         return (True, s)
 
-    with cf.ThreadPoolExecutor(int(os.environ.get("J", "24"))) as ex:
+    j_env = os.environ.get("J")
+    if j_env:
+        J = max(1, int(j_env))
+    else:
+        try:
+            J = max(1, min(24, len(os.sched_getaffinity(0))))
+        except AttributeError:
+            J = max(1, min(24, os.cpu_count() or 4))
+
+    with cf.ThreadPoolExecutor(J) as ex:
         results = list(ex.map(run, units))
     compile_fails = sum(1 for ok, _ in results if not ok)
     sfs = [path for ok, path in results if ok]

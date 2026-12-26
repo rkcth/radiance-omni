@@ -489,7 +489,10 @@ TEST(a_stalled_drain_dies_on_its_deadline) {
     const int fd = s.open("GET /health HTTP/1.1\r\nHost: t\r\nContent-Length: 200\r\n\r\n"
                           "xxxxxxxxxxxxxxxx", 12);
     REQUIRE(fd >= 0);
-    CHECK(has(status_line(fd), " 200 "));    /* health answered before the drain began */
+    /* Drain the complete /health response (headers + body) before waiting for the anti-smuggling
+     * drain's deadline EOF; status_line() can leave the body buffered if headers and body arrive
+     * in separate TCP segments, causing the following recv() to read 1 byte immediately. */
+    CHECK_EQ(read_reply(fd).status, 200);    /* health answered before the drain began */
     const auto t0 = std::chrono::steady_clock::now();
     char c;
     const ssize_t n = ::recv(fd, &c, 1, 0);  /* ends when the drain gives up, not at 30 s */
@@ -600,7 +603,10 @@ TEST(a_client_closing_its_socket_cancels_its_request) {
 
     const int bf = s.open(post("/v1/completions", R"({"prompt":"hi"})"));
     REQUIRE(bf >= 0);
-    CHECK(eventually([&] { return s.srv->in_flight() == 1; }));
+    CHECK(eventually([&] {
+        std::lock_guard<std::mutex> lk(s.sched.mu);
+        return s.sched.submitted.size() == 2;
+    }));
     ::close(bf);
     s.fds.erase(std::find(s.fds.begin(), s.fds.end(), bf));
     CHECK(eventually([&] { return s.srv->in_flight() == 0; }));

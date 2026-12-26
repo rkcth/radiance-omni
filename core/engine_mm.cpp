@@ -17,6 +17,7 @@
 
 #include "mm/encoder_cache.h"
 #include "mm/processor.h"
+#include "vision_cache.h"
 
 #include <chrono>
 #include <cstdio>
@@ -26,6 +27,10 @@
 #include <unordered_map>
 
 namespace rad {
+
+void Engine::clear_vision_cache() {
+    if (vision_cache_) vision_cache_->clear();
+}
 
 void* Engine::PinnedBytes::reserve(int64_t want) {
     if (want <= 0) return p;
@@ -115,8 +120,22 @@ int Engine::run_encodes() {
         }
     } run_end{sched_, n_items, n_patches, t0};
 
-    /* Consult the cross-request encoder cache first and deduplicate identical uncached items
-     * within this batch so the vision/audio tower runs at most once per unique content key. */
+    /* Consult the per-scope DS4.1 vision cache first (when enabled for typed DS4.1 images),
+     * then the cross-request encoder cache, and deduplicate identical uncached items within this
+     * batch so the vision/audio tower runs at most once per unique content key. */
+    const bool reuse = ds41vision::budget() && !(dump_dir && *dump_dir) &&
+                       prog.encoder.span_rows && prog.encoder.patch_dim == 592;
+    if (reuse && !vision_cache_) {
+        try { vision_cache_ = std::make_shared<ds41vision::Cache>(ds41vision::budget()); }
+        catch (const std::bad_alloc&) { /* Continue with the normal encoder. */ }
+    }
+    if (reuse && vision_cache_) {
+        int64_t hits = 0;
+        for (auto& ip : items)
+            if (vision_cache_->restore(ip, prog.encoder)) ++hits;
+        if (hits) RAD_INFO("DS41 vision cache reused %lld image(s), %zu bytes retained",
+                           (long long)hits, vision_cache_->bytes());
+    }
     std::vector<std::pair<mm::Item*, mm::Item*>> same_batch_dups;
     std::unordered_map<mm::EncoderCacheKey, mm::Item*, mm::EncoderCacheKeyHash> batch_seen;
     std::unordered_map<const mm::Item*, mm::EncoderCacheKey> item_keys;
@@ -126,26 +145,29 @@ int Engine::run_encodes() {
     for (auto& ip : items) {
         if (!ip || ip->encoded || ip->cancelled.load(std::memory_order_acquire)) continue;
         const bool audio = ip->kind == mm::Kind::Audio;
-        const RadEncoderDecl& e = audio ? prog.audio_encoder : prog.encoder;
-        const std::string& enc_name = audio ? prog.audio_encoder_name : prog.encoder_name;
-        const mm::EncoderCacheKey key = mm::EncoderCache::make_key(*ip, e, enc_name);
-        if (key.valid_key() && ip->seg_done == 0 &&
-            enc_cache_.lookup(key, ip.get(), /*count_miss=*/false)) {
-            ip->encoded = true;
-            ip->pixels.clear();
-            ip->pixels.shrink_to_fit();
-            ++n_cache_hits;
-            if (dump_dir && *dump_dir) dump(*ip, ".bf16", ip->embd.data(), ip->embd.size());
-            continue;
-        }
-        if (key.valid_key()) {
-            auto seen = batch_seen.find(key);
-            if (seen != batch_seen.end()) {
-                same_batch_dups.emplace_back(ip.get(), seen->second);
+        const bool ds41_scoped = reuse && !audio && !ip->types.empty();
+        if (!ds41_scoped) {
+            const RadEncoderDecl& e = audio ? prog.audio_encoder : prog.encoder;
+            const std::string& enc_name = audio ? prog.audio_encoder_name : prog.encoder_name;
+            const mm::EncoderCacheKey key = mm::EncoderCache::make_key(*ip, e, enc_name);
+            if (key.valid_key() && ip->seg_done == 0 &&
+                enc_cache_.lookup(key, ip.get(), /*count_miss=*/false)) {
+                ip->encoded = true;
+                ip->pixels.clear();
+                ip->pixels.shrink_to_fit();
+                ++n_cache_hits;
+                if (dump_dir && *dump_dir) dump(*ip, ".bf16", ip->embd.data(), ip->embd.size());
                 continue;
             }
-            batch_seen.emplace(key, ip.get());
-            item_keys.emplace(ip.get(), key);
+            if (key.valid_key()) {
+                auto seen = batch_seen.find(key);
+                if (seen != batch_seen.end()) {
+                    same_batch_dups.emplace_back(ip.get(), seen->second);
+                    continue;
+                }
+                batch_seen.emplace(key, ip.get());
+                item_keys.emplace(ip.get(), key);
+            }
         }
         if (!first_unencoded) first_unencoded = ip.get();
     }
@@ -158,7 +180,8 @@ int Engine::run_encodes() {
 
     /* Pick the encoder of the first unencoded item and run at most one pass so concurrent decode
      * sequences are not stalled across a multi-item or multi-segment backlog. */
-    const bool audio = first_unencoded->kind == mm::Kind::Audio;
+    const mm::Kind pass_kind = first_unencoded->kind;
+    const bool audio = pass_kind == mm::Kind::Audio;
     const RadEncoderDecl& enc = audio ? prog.audio_encoder : prog.encoder;
     const std::string& enc_name = audio ? prog.audio_encoder_name : prog.encoder_name;
     if (enc.modalities == 0) {
@@ -226,7 +249,7 @@ int Engine::run_encodes() {
         if (!ip) continue;
         mm::Item& it = *ip;
         if (it.cancelled.load(std::memory_order_acquire) ||
-            it.encoded || (it.kind == mm::Kind::Audio) != audio || is_live_dup(&it)) continue;
+            it.encoded || it.kind != pass_kind || is_live_dup(&it)) continue;
         if (it.seg_done >= it.n_seg) {
             auto kit = item_keys.find(&it);
             if (kit != item_keys.end() && kit->second.valid_key())
@@ -383,6 +406,14 @@ int Engine::run_encodes() {
         const int64_t plane_bytes = total_rows * row_bytes;
         void* span_ptr = (!typed.empty() && enc.span_rows)
             ? r0.ctx.buf_ptr(enc.span_rows) : nullptr;
+        if (!typed.empty()) {
+            bool need_span = false;
+            for (const TypedPart& t : typed)
+                for (size_t ty : t.it->types)
+                    if (ty != 1 && ty <= 3) { need_span = true; break; }
+            if ((enc.span_rows && !span_ptr) || (need_span && !span_ptr))
+                return finish_copies(RAD_E_STATE);
+        }
         const bool have_span = span_ptr != nullptr;
         const int64_t span_bytes = have_span ? 4 * row_bytes : 0;
         const int64_t host_bytes = plane_bytes * (1 + enc.n_aux) + span_bytes;
@@ -489,6 +520,14 @@ int Engine::run_encodes() {
         n_patches = np;
         for (const BatchBuilder::EncoderPart& p : parts) {
             mm::Item& it = *const_cast<mm::Item*>(p.item);
+            if (reuse && vision_cache_ && !audio && p.seg0 == 0 && p.n_seg == 1) {
+                for (const auto& ip : items) {
+                    if (ip.get() == &it) {
+                        vision_cache_->remember(ip, enc);
+                        break;
+                    }
+                }
+            }
             it.seg_done = p.seg0 + p.n_seg;
             if (it.seg_done >= it.n_seg && !it.encoded) {
                 auto kit = item_keys.find(&it);

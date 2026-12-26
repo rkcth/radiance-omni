@@ -668,6 +668,86 @@ TEST(reuse_only_copies_matching_planes_and_refuses_fresh_conversion) {
     CHECK(tiny::read_text(d / "ok.rad") == tiny::read_text(w.base));
 }
 
+/* --reuse skips safetensors shards absent from disk when every weight in them is untouched and
+ * matches the --reuse container, and copies the vocab when tokenizer.json is absent; a recipe
+ * mismatch against an absent shard is refused cleanly. */
+TEST(reuse_with_missing_untouched_shard_copies_untouched_weights_and_vocab) {
+    World& w = world();
+    REQUIRE(w.ok);
+    tiny::TempDir d("convert_missing_shard");
+    const std::string ck = d / "llama";
+    REQUIRE_EQ(mkdir(ck.c_str(), 0755), 0);
+    REQUIRE(copy_file(w.ckpt + "/config.json", ck + "/config.json"));
+    /* Intentionally omit tokenizer.json so vocab is reused from w.base too. */
+    std::vector<tiny::Tensor> all = tiny::read_safetensors(w.ckpt + "/model.safetensors");
+    REQUIRE(all.size() >= 4);
+    std::vector<tiny::Tensor> s0;
+    std::string wmap = "{\n  \"weight_map\": {\n";
+    for (size_t i = 0; i < all.size(); ++i) {
+        const bool keep_present = (i < 2);
+        if (keep_present) s0.push_back(all[i]);
+        wmap += "    \"" + all[i].name + "\": \"" +
+                (keep_present ? "model-00001-of-00002.safetensors"
+                              : "model-00002-of-00002.safetensors") +
+                "\"" + (i + 1 < all.size() ? ",\n" : "\n");
+    }
+    wmap += "  }\n}\n";
+    REQUIRE(tiny::write_safetensors(ck + "/model-00001-of-00002.safetensors", s0));
+    REQUIRE(tiny::write_text(ck + "/model.safetensors.index.json", wmap));
+
+    std::string log;
+    REQUIRE_EQ(convert(ck, { "-o", d / "reused.rad", "--recipe", w.recipe, "--reuse", w.base },
+                       &log), 0);
+    CHECK(has(log, "shard(s) absent"));
+    CHECK(has(log, "vocab    copied from"));
+    RadFile base, reused;
+    REQUIRE_EQ(base.open(w.base.c_str()), RAD_OK);
+    REQUIRE_EQ(reused.open((d / "reused.rad").c_str()), RAD_OK);
+    REQUIRE_EQ(reused.entry_count(), base.entry_count());
+    for (int64_t i = 0; i < base.entry_count(); ++i) {
+        const RadFileEntry& be = base.entry(i);
+        const RadFileEntry* re = reused.find(base.str(be.name));
+        REQUIRE(re != nullptr);
+        CHECK(rad_enc_equal(&base.encoding(be), &reused.encoding(*re)));
+        REQUIRE_EQ(re->n_planes, be.n_planes);
+        for (uint32_t k = 0; k < be.n_planes; ++k) {
+            const RadFilePlane& bp = base.plane(be, (int)k);
+            const RadFilePlane& rp = reused.plane(*re, (int)k);
+            REQUIRE_EQ(rp.bytes, bp.bytes);
+            CHECK_EQ(std::memcmp(base.data(bp), reused.data(rp), (size_t)bp.bytes), 0);
+        }
+    }
+    REQUIRE(base.vocab() && reused.vocab());
+    CHECK_EQ(reused.vocab().h->n_tokens, base.vocab().h->n_tokens);
+    CHECK_EQ(reused.vocab().h->n_merges, base.vocab().h->n_merges);
+    CHECK_EQ(reused.vocab().h->n_steps, base.vocab().h->n_steps);
+    for (uint32_t t = 0; t < base.vocab().h->n_tokens; ++t)
+        CHECK_EQ(std::string(reused.str(reused.vocab().tok_text[t])),
+                 std::string(base.str(base.vocab().tok_text[t])));
+
+    /* A recipe change on a weight whose shard is absent must be refused cleanly. */
+    REQUIRE(tiny::write_text(d / "mismatch.recipe",
+                             std::string("blk.*.ffn_down.weight rtn codes=i8 group=128 scale=bf16 "
+                                         "transform=fwht128 clamp=sym rule=search\n") +
+                                 tiny::kLlamaI8Recipe));
+    CHECK(convert(ck, { "-o", d / "bad.rad", "--recipe", d / "mismatch.recipe",
+                        "--reuse", w.base }, &log) != 0);
+    CHECK(!exists(d / "bad.rad"));
+
+    /* Dropping the recipe rule for a quantized weight whose shard is absent must also be refused
+     * (cannot silently keep the old quantized weight when the new run asks for unquantized!). */
+    CHECK(convert(ck, { "-o", d / "bad_unquant.rad", "--reuse", w.base }, &log) != 0);
+    CHECK(!exists(d / "bad_unquant.rad"));
+
+    /* A tensor missing from a PRESENT shard must NOT be silently replaced from --reuse just
+     * because another shard is absent. */
+    std::vector<tiny::Tensor> s0_truncated(s0.begin(), s0.begin() + 1);
+    REQUIRE(tiny::write_safetensors(ck + "/model-00001-of-00002.safetensors", s0_truncated));
+    CHECK(convert(ck, { "-o", d / "bad_corrupt.rad", "--recipe", w.recipe, "--reuse", w.base },
+                  &log) != 0);
+    CHECK(!exists(d / "bad_corrupt.rad"));
+}
+
 /* --reuse matches on how a weight was converted, not on its source bytes, so a changed tensor is
  * copied stale unless --changed names it; named, exactly the weights that read it are converted
  * again. */
@@ -1301,6 +1381,37 @@ TEST(plan_only_writes_nothing) {
     CHECK_EQ(convert(w.ckpt, { "-o", d / "p.rad", "--recipe", w.recipe, "--plan-only" }, &log), 0);
     CHECK(has(log, "nothing was written"));
     CHECK(!exists(d / "p.rad"));
+}
+
+/* The plan's summary counts a `cast` rule apart from the quantisers': a cast changes a weight's
+ * dtype and none of its values. Adding a cast rule for the norms leaves the quantised count where
+ * it was, and the weights it takes move from "kept as the checkpoint holds them" to "cast". */
+TEST(the_plan_summary_counts_cast_rules_apart_from_quantised_ones) {
+    World& w = world();
+    REQUIRE(w.ok);
+    tiny::TempDir d("convert_pc");
+    const std::string cast = d / "cast.recipe";
+    REQUIRE(tiny::write_text(cast, std::string(tiny::kLlamaI8Recipe) +
+                                       "blk.*.attn_norm.weight  cast dtype=f32\n"));
+    std::string base_log, log;
+    CHECK_EQ(convert(w.ckpt, { "-o", d / "a.rad", "--recipe", w.recipe, "--plan-only" }, &base_log), 0);
+    CHECK_EQ(convert(w.ckpt, { "-o", d / "b.rad", "--recipe", cast, "--plan-only" }, &log), 0);
+    CHECK(!has(base_log, "cast by the recipe"));
+    CHECK(has(log, "cast by the recipe (to f32)"));
+    /* "plan     N weight(s): Q quantised by the recipe, C cast by the recipe (to f32), K kept ..." */
+    auto number_after = [](const std::string& l, const std::string& what) {
+        const size_t at = l.find(what);
+        return at == std::string::npos ? -1LL : std::atoll(l.c_str() + at + what.size());
+    };
+    const long long q0 = number_after(base_log, "weight(s): ");
+    const long long k0 = number_after(base_log, "quantised by the recipe, ");
+    const long long q1 = number_after(log, "weight(s): ");
+    const long long c1 = number_after(log, "quantised by the recipe, ");
+    const long long k1 = number_after(log, "(to f32), ");
+    CHECK(q0 > 0);
+    CHECK_EQ(q1, q0);
+    CHECK(c1 > 0);
+    CHECK_EQ(k1 + c1, k0);
 }
 
 /* Inkling 2's routed experts as the release stores them: e2m1 codes, an e4m3 scale per 16 of K and an

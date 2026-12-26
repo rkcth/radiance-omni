@@ -13,9 +13,16 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <climits>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
+#include <fstream>
 #include <map>
+#include <set>
+#include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -39,6 +46,10 @@ void usage() {
         "                     that no table and no plane names, one `offset bytes` a line, and\n"
         "                     stop: what `rad-convert --in-place --replace` left behind. Nothing\n"
         "                     reads them, so `fallocate --punch-hole` gives their disk back.\n"
+        "      --weights-dump OUT  write every weight's header line (name, quantiser, options,\n"
+        "                     encoding, shape, layer, expert, slot, plane sizes) and plane bytes to\n"
+        "                     OUT: two files hold a weight identically when these match\n"
+        "      --only FILE    with --weights-dump: the weights FILE names, one per line\n"
         "      --planes GLOB  print the planes of every weight whose name the glob matches, one\n"
         "                     `offset bytes name` a line, and stop\n"
         "      --plugins      print every plugin the $RADIANCE_HOME search path offers, as the\n"
@@ -511,6 +522,61 @@ int print_planes(const RadFile& f, const std::string& glob) {
     return 0;
 }
 
+/* ------------------------------------------------------------------ --weights-dump */
+
+/* One entry after the other, in directory order: a text header line, then the planes' bytes.
+ * Nothing in it depends on where the entry sits, so a weight dumps the same from any file that
+ * holds it. */
+int dump_weights(const RadFile& f, const std::string& in_path, const std::string& out,
+                 const std::set<std::string>* only) {
+    struct stat in_st{}, out_st{};
+    if (::stat(in_path.c_str(), &in_st) == 0 && ::stat(out.c_str(), &out_st) == 0 &&
+        in_st.st_dev == out_st.st_dev && in_st.st_ino == out_st.st_ino) {
+        std::fprintf(stderr, "rad-info: --weights-dump %s refuses to overwrite the input container\n",
+                     out.c_str());
+        return 1;
+    }
+    const int fd = ::open(out.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (fd < 0) { std::perror(out.c_str()); return 1; }
+    FILE* o = ::fdopen(fd, "wb");
+    if (!o) { ::close(fd); std::perror(out.c_str()); return 1; }
+    bool ok = true;
+    constexpr uint64_t kChunkBytes = 4u << 20;
+    std::vector<uint8_t> buf(kChunkBytes);
+    for (int64_t i = 0; i < f.entry_count() && ok; ++i) {
+        const RadFileEntry& e = f.entry(i);
+        const std::string name = f.str(e.name);
+        if (only && !only->count(name)) continue;
+        const RadEncoding& enc = f.encoding(e);
+        std::string line = "W " + name + "\t" + f.str(e.quantizer) + "\t" + f.str(e.options) + "\t" +
+                           enc.scheme + "/" + enc.transform + "\trank " + std::to_string(e.rank) + " shape";
+        for (uint32_t d = 0; d < e.rank; ++d) line += " " + std::to_string(e.shape[d]);
+        line += "\tlayer " + std::to_string(e.layer) + " expert " + std::to_string(e.expert) +
+                " slot " + std::to_string(e.slot) + "\tplanes";
+        for (uint32_t k = 0; k < e.n_planes; ++k)
+            line += std::string(" ") + enc.plane[k].role + ":" + std::to_string(f.plane(e, (int)k).bytes);
+        line += "\n";
+        ok = std::fwrite(line.data(), 1, line.size(), o) == line.size();
+        for (uint32_t k = 0; k < e.n_planes && ok; ++k) {
+            const RadFilePlane& p = f.plane(e, (int)k);
+            if (p.offset > (uint64_t)INT64_MAX || p.bytes > (uint64_t)INT64_MAX - p.offset) {
+                ok = false;
+                break;
+            }
+            uint64_t off = 0;
+            while (off < p.bytes && ok) {
+                const uint64_t take = std::min<uint64_t>(kChunkBytes, p.bytes - off);
+                ok = f.read_at(buf.data(), (int64_t)take, (int64_t)(p.offset + off)) >= 0 &&
+                     std::fwrite(buf.data(), 1, (size_t)take, o) == (size_t)take;
+                off += take;
+            }
+        }
+    }
+    if (std::fclose(o) != 0) ok = false;
+    if (!ok) { std::fprintf(stderr, "rad-info: --weights-dump %s failed\n", out.c_str()); return 1; }
+    return 0;
+}
+
 }  /* namespace */
 
 int main(int argc, char** argv) {
@@ -520,7 +586,7 @@ int main(int argc, char** argv) {
     std::string home = rad_home();
     int  top = 20;
     int64_t unref_min = -1;
-    std::string planes_glob;
+    std::string planes_glob, weights_dump, only_file;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -540,6 +606,8 @@ int main(int argc, char** argv) {
                 unref_min = rad_flag_int("rad-info", "--unreferenced", argv[++i], 1, INT64_MAX);
         }
         else if (a == "--planes") planes_glob = next("--planes");
+        else if (a == "--weights-dump") weights_dump = next("--weights-dump");
+        else if (a == "--only") only_file = next("--only");
         else if (a == "--plugins") plugins = true;
         else if (a == "--home") home = next("--home");
         else if (!a.empty() && a[0] == '-') {
@@ -550,6 +618,10 @@ int main(int argc, char** argv) {
     }
     if (plugins) return print_plugins(home);
     if (path.empty()) { usage(); return 2; }
+    if (!only_file.empty() && weights_dump.empty()) {
+        std::fprintf(stderr, "rad-info: --only selects weights for --weights-dump\n");
+        return 2;
+    }
 
     RadFile f;
     int s = f.open(path.c_str());
@@ -562,6 +634,18 @@ int main(int argc, char** argv) {
     }
     if (unref_min >= 0) return print_unreferenced(f, unref_min);
     if (!planes_glob.empty()) return print_planes(f, planes_glob);
+    if (!weights_dump.empty()) {
+        std::set<std::string> names;
+        if (!only_file.empty()) {
+            std::ifstream in(only_file);
+            if (!in) { std::perror(only_file.c_str()); return 1; }
+            for (std::string n; std::getline(in, n); ) {
+                if (!n.empty() && n.back() == '\r') n.pop_back();
+                if (!n.empty()) names.insert(n);
+            }
+        }
+        return dump_weights(f, path, weights_dump, only_file.empty() ? nullptr : &names);
+    }
     if (only_meta)  { print_meta(f);  return 0; }
     if (only_vocab) { print_vocab(f); return 0; }
 

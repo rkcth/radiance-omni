@@ -910,7 +910,7 @@ HttpResponse Server::serve_omni_tool_loop(const HttpRequest& req,
                 const std::function<bool()> gone_fn = [&]() {
                     return is_cancelled() || stopping_.load(std::memory_order_acquire);
                 };
-                const int sub = submit_all(cur_req, &gens, &serr, &gone_fn);
+                const int sub = submit_all(cur_req, &gens, &serr, nullptr, &gone_fn);
                 if (sub < 0) {
                     retire(gens);
                     /* Check stopping_ BEFORE RAD_E_CANCELLED so server stop emits 503/error SSE,
@@ -1303,7 +1303,7 @@ HttpResponse Server::serve_omni_tool_loop(const HttpRequest& req,
     std::vector<Generation> pre_r0_gens;
     {
         ApiError serr;
-        const int sub = submit_all(round0_req, &pre_r0_gens, &serr, &req.closed);
+        const int sub = submit_all(round0_req, &pre_r0_gens, &serr, &req);
         if (sub < 0) {
             retire(pre_r0_gens);
             pre_slot.reset();
