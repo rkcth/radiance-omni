@@ -1385,9 +1385,12 @@ extern "C" int RAD_SHAPES_FN(shape_attn_paged)(const RadParam* p, int n_p, int o
     const int64_t nblk = (ctx + bs - 1) / bs;
     const uint32_t Q  = dt_act(p, n_p, "q_dtype");
     const uint32_t KV = dt_act(p, n_p, "kv_dtype");
+    if (rad_kvr_is_rot_kv(KV)) return RAD_E_UNSUPPORTED;
+    RadOpdDesc kvd = opd(KV, nblk, kvh, bs, KV == (uint32_t)RAD_I8 ? 2 * hd + 4 : 2 * hd);
+    if (KV == (uint32_t)RAD_I8) kvd.fill = (uint32_t)RAD_FILL_KV_SCALES;
     const RadOpdDesc l[] = {
         opd(Q, q_len, nh, hd),
-        opd(KV, nblk, kvh, bs, 2 * hd),
+        kvd,
         /* A block-table entry indexes n_blocks; it is read-side, so it may repeat. */
         opd_idx(1, nblk, nblk),
         /* Fixed at ctx, not drawn: a shorter context would make causal attention read a missing
@@ -1511,6 +1514,7 @@ extern "C" int RAD_SHAPES_FN(shape_qk_norm_rope_gate)(const RadParam* p, int n_p
      * `pos_i64` keys declare the same, so they decide what is allocated here. The issuing arch
      * passes cs_f32 = 1. */
     const uint32_t CS = pi(p, n_p, "cs_f32", 0) ? (uint32_t)RAD_F32 : (uint32_t)RAD_BF16;
+    const bool no_norm = pi(p, n_p, "no_norm", 0) != 0;
     const RadOpdDesc l[] = {
         /* The whole projection, q and gate interleaved per head; the kernel splits it. Flat: the
          * shim folds trailing extents into one row pitch. Absent in the k-only form (`n_head` 0);
@@ -1523,8 +1527,8 @@ extern "C" int RAD_SHAPES_FN(shape_qk_norm_rope_gate)(const RadParam* p, int n_p
         opd_idx(M, 0, M),
         /* The QK norm gains, one per head channel: f32 in every architecture plugin here (vLLM's
          * are bf16). The shim requires both to agree, since one flag serves both. */
-        nq ? opd((uint32_t)RAD_F32, hd) : opd_none(),
-        opd((uint32_t)RAD_F32, hd),
+        (!no_norm && nq) ? opd((uint32_t)RAD_F32, hd) : opd_none(),
+        no_norm ? opd_none() : opd((uint32_t)RAD_F32, hd),
         nq ? opd(Q, M, nq * hd) : opd_none(),
         opd(Q, M, nkv * hd),
         /* `gate_out` absent, as the fp8 gated attention block passes it: `gate_quant_fp8` reads
@@ -2187,6 +2191,8 @@ extern "C" int RAD_SHAPES_FN(shape_row_topk)(const RadParam* p, int n_p, int ope
          * int32 id memcpy'd into the first float slot beside its value, id -1 for an unfilled
          * slot. f32 because the id travels as a bit pattern while the value must be a float. */
         opd((uint32_t)RAD_F32, M, R, 2),
+        /* `ids`, optional shortlist token-id table; absent for plain top-R. */
+        opd_none(),
     };
     RAD_SHAPE_PICK(l);
 }

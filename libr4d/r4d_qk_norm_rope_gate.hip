@@ -255,6 +255,7 @@ enum { QK_QGATE = 0, QK_K, QK_COSSIN, QK_POS, QK_WQ, QK_WK, QK_QOUT, QK_KOUT, QK
 /* The body of both forms; KVF is the kv_store fold and `kvs` its cache, already checked. */
 template <int KVF>
 static int qk_body(const RadArgs* args, RadStream stream, const QkKvStore& kvs) {
+  if (r4d_geti_or(args, "no_norm", 0) != 0) return R4D_NO(RAD_E_UNSUPPORTED);
   const bool chain = r4d_geti_or(args, "chain", 0) != 0;   // the chained form (r4d_chain.h)
   const RadTensor* qg = r4d_opt(args, QK_QGATE);
   const RadTensor* k  = r4d_opt(args, QK_K);

@@ -170,49 +170,51 @@ static const RadOperandSpec oGateQuantFp8[]  = { OPD("gate"), OPD("x"), OUT("q")
 static const RadParamSpec pQkvNormRope[] = {
     P_INT("M"), P_INT("head_dim"), P_INT("n_head"), P_INT("n_head_kv"),
     P_F64("theta"), P_F64("eps"), P_F64O("scale"), P_STRO("mode"),
-    P_INTO("rotary_dim"), P_STRO("ladder"), P_F64O("wadd"), P_INTO("v_from_k"),
-    P_INTO("v_norm"), P_STR("dtype")
+    P_INTO("rotary_dim"), P_STRO("ladder"), P_F64O("wadd"), P_F64O("q_mult"),
+    P_INTO("v_from_k"), P_INTO("v_norm"), P_STR("dtype"),
+    P_F64O("yarn_factor"), P_F64O("yarn_low"), P_F64O("yarn_high"), P_F64O("yarn_magnitude")
 };
 static const RadOperandSpec oQkvNormRope[] = {
-    INOUT("q"), INOUT("k"), INOUT("v"), OPD("positions"), WGT("q_w"), WGT("k_w")
+    INOUT("q"), INOUT("k"), INOUT("v"), OPD_O("positions"), WGT_O("q_w"), WGT_O("k_w")
 };
 
 static const RadParamSpec pQkvNormRopeKv[] = {
     P_INT("M"), P_INT("head_dim"), P_INT("n_head"), P_INT("n_head_kv"),
     P_F64("theta"), P_F64("eps"), P_F64O("scale"), P_STRO("mode"),
-    P_INTO("rotary_dim"), P_STRO("ladder"), P_F64O("wadd"), P_INTO("v_from_k"),
-    P_STR("dtype"), P_INTO("v_norm"), P_INT("block_size"), P_STR("kv_dtype"),
-    P_F64O("k_scale"), P_F64O("v_scale")
+    P_INTO("rotary_dim"), P_STRO("ladder"), P_F64O("wadd"), P_F64O("q_mult"),
+    P_INTO("v_from_k"), P_STR("dtype"), P_INTO("v_norm"), P_INT("block_size"),
+    P_STR("kv_dtype"), P_F64O("k_scale"), P_F64O("v_scale"),
+    P_F64O("yarn_factor"), P_F64O("yarn_low"), P_F64O("yarn_high"), P_F64O("yarn_magnitude")
 };
 static const RadOperandSpec oQkvNormRopeKv[] = {
-    INOUT("q"), INOUT("k"), INOUT("v"), OPD("positions"),
-    WGT("q_w"), WGT("k_w"), OPD("slot_mapping"), INOUT("kv_cache")
+    INOUT("q"), INOUT("k"), INOUT("v"), OPD_O("positions"),
+    WGT_O("q_w"), WGT_O("k_w"), OPD("slot_mapping"), INOUT("kv_cache")
 };
 
 static const RadParamSpec pQkNormRopeGate[] = {
     P_INT("M"), P_INT("head_dim"), P_INT("n_head"), P_INT("n_head_kv"),
     P_INT("rot"), P_STR("q_dtype"), P_F64O("eps"), P_F64O("wadd"),
-    P_INTO("cs_f32"), P_INTO("pos_i64")
+    P_INTO("cs_f32"), P_INTO("pos_i64"), P_INTO("no_norm")
 };
 static const RadOperandSpec oQkNormRopeGate[] = {
     OPD_O("q_gate"), OPD("k"), OPD("cos_sin"), OPD("positions"),
-    WGT_O("q_w"), WGT("k_w"), OUT_O("q_out"), OUT("k_out"), OUT_O("gate_out")
+    WGT_O("q_w"), WGT_O("k_w"), OUT_O("q_out"), OUT("k_out"), OUT_O("gate_out")
 };
 
 static const RadParamSpec pQkNormRopeGateKv[] = {
     P_INT("M"), P_INT("head_dim"), P_INT("n_head"), P_INT("n_head_kv"),
     P_INT("rot"), P_STR("q_dtype"), P_F64O("eps"), P_F64O("wadd"),
-    P_INTO("cs_f32"), P_INTO("pos_i64"), P_INT("block_size"), P_STR("kv_dtype"),
-    P_F64O("k_scale"), P_F64O("v_scale")
+    P_INTO("cs_f32"), P_INTO("pos_i64"), P_INTO("no_norm"), P_INT("block_size"),
+    P_STR("kv_dtype"), P_F64O("k_scale"), P_F64O("v_scale")
 };
 static const RadOperandSpec oQkNormRopeGateKv[] = {
     OPD_O("q_gate"), OPD("k"), OPD("cos_sin"), OPD("positions"),
-    WGT_O("q_w"), WGT("k_w"), OUT_O("q_out"), OUT("k_out"), OUT_O("gate_out"),
+    WGT_O("q_w"), WGT_O("k_w"), OUT_O("q_out"), OUT("k_out"), OUT_O("gate_out"),
     OPD("v"), OPD("slot_mapping"), INOUT("kv_cache")
 };
 static const RadOperandSpec oQkNormRopeGateKvStreamed[] = {
     OPD_O("q_gate"), OPD("k"), OPD("cos_sin"), OPD("positions"),
-    WGT_O("q_w"), WGT("k_w"), OUT_O("q_out"), OUT("k_out"), OUT_O("gate_out"),
+    WGT_O("q_w"), WGT_O("k_w"), OUT_O("q_out"), OUT("k_out"), OUT_O("gate_out"),
     OPD("v"), OPD("slot_mapping"), INOUT("kv_cache"),
     INOUT("res"), INOUT("host"), INOUT_O("slot_block")
 };
@@ -257,7 +259,7 @@ static const RadOperandSpec oDfly2BlockGated[]  = { OPD("q"), OPD("k_blk"), OPD(
 
 static const RadParamSpec   pRowTopk[]      = { P_INT("M"), P_INT("N"), P_INT("R"), P_INTO("vocab_off"),
                                                 P_STR("dtype") };
-static const RadOperandSpec oRowTopk[]      = { OPD("x"), OUT("idx"), OUT("val"), OUT_O("pairs") };
+static const RadOperandSpec oRowTopk[]      = { OPD("x"), OUT("idx"), OUT("val"), OUT_O("pairs"), OPD_O("ids") };
 
 static const RadParamSpec   pRowTopkMerge[] = { P_INT("M"), P_INT("R"), P_INT("world_size"),
                                                 P_STR("dtype") };
@@ -456,7 +458,7 @@ static const RadOperandSpec oConv1dDw[]      = { OPD("x"), WGT("w"), OPD("cu_seq
 static const RadParamSpec   pRouter[]              = { P_INT("M"), P_INT("n_expert"), P_INT("top_k"), P_INT("norm"), P_STR("dtype") };
 static const RadOperandSpec oRouter[]              = { OPD("logits"), OUT("expert_ids"), OUT("expert_w") };
 static const RadParamSpec   pRouterSigmoid[]       = { P_INT("M"), P_INT("n_expert"), P_INT("top_k"), P_INT("norm"),
-                                                       P_F64("route_scale"), P_STR("dtype") };
+                                                       P_F64("route_scale"), P_STR("dtype"), P_INTO("logit_bias") };
 static const RadOperandSpec oRouterSigmoid[]       = { OPD("logits"), WGT("bias"), OUT("ids"), OUT("weights") };
 static const RadParamSpec   pRouterScored[]        = { P_INT("M"), P_INT("n_expert"), P_INT("top_k"), P_INT("norm"),
                                                        P_F64("route_scale"), P_STR("score"), P_STR("dtype") };
@@ -650,7 +652,7 @@ static const RadOperandSpec oGdpGateHad[]  = { OPD("z"), OPD("o"), WGT("w"), OUT
 static const RadParamSpec   pGdpUpdate[]   = { P_INT("M"), P_INT("heads"), P_INT("head_k"),
                                                P_INT("head_v"), P_INT("householder"), P_F64("scale"),
                                                P_F64("l2_eps"), P_STR("mode"), P_STR("dtype"),
-                                               P_STRO("state_form"), P_F64O("norm_eps") };
+                                               P_STRO("state_form"), P_F64O("norm_eps"), P_F64O("lower_bound") };
 static const RadOperandSpec oGdpUpdate[]   = { OPD("q"), OPD("k"), OPD("v"), OPD_O("a"), OPD_O("b"),
                                                WGT("A_log"), WGT("dt_bias"), INOUT("state"),
                                                OPD("state_idx"), OPD("cu"), OPD_O("num_accepted"),
@@ -661,7 +663,8 @@ static const RadOperandSpec oGdpUpdate[]   = { OPD("q"), OPD("k"), OPD("v"), OPD
 
 static const RadParamSpec   pGdpChunk[]    = { P_INT("M"), P_INT("heads"), P_INT("head_k"),
                                                P_INT("head_v"), P_INT("householder"), P_INTO("chunk"),
-                                               P_F64("scale"), P_F64("l2_eps"), P_STR("dtype") };
+                                               P_F64("scale"), P_F64("l2_eps"), P_STR("dtype"),
+                                               P_F64O("lower_bound") };
 static const RadOperandSpec oGdpChunk[]    = { OPD("q"), OPD("k"), OPD("v"), OPD("a"), OPD("b"),
                                                WGT("A_log"), WGT("dt_bias"), INOUT("state"),
                                                OPD("state_idx"), OPD("cu"), OPD_O("has_init"), OUT("o") };
@@ -1337,7 +1340,7 @@ static const RadConstraint cRouterSigmoid512[] = {
     { "n_expert", RAD_C_LE, 512, nullptr },
 };
 static const RadConstraint cRouterScored[] = {
-    { "score",    RAD_C_IN, 0,   "sigmoid,sqrtsoftplus,softmax" },
+    { "score",    RAD_C_IN, 0,   "sigmoid,sigmoid_logit,sqrtsoftplus,softmax" },
     { "dtype",    RAD_C_IN, 0,   "bf16,f16,f32" },
     { "n_expert", RAD_C_LE, 512, nullptr },
 };

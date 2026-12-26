@@ -73,7 +73,7 @@ private:
     size_t clip_window_ = 0;
     std::vector<uint8_t> clip_rgb_;
     std::array<int32_t, 25> clip_dims_{};
-    RadVideoGenBatch video_{};
+    VideoGenPass video_pass_{};   /* rad_video_gen_cont reads beside video_ */
     RadBatch clip_batch_{};
 
     int device_ = 0;

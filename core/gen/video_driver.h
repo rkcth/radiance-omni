@@ -172,7 +172,7 @@ private:
     float*              audio_host_ = nullptr;
     int64_t             audio_bytes_ = 0;
     float*              duration_host_ = nullptr;   /* duration_out's readback, f32 [1] */
-    std::vector<RadVideoGenBatch> vout_;
+    std::vector<VideoGenPass> vout_;
 };
 
 }  /* namespace gen */

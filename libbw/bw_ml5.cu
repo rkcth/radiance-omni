@@ -776,9 +776,9 @@ struct BwGdpParams {
 
     bw::TensorView acc_v, init_v, cidx_v;
 
-    float    scale, eps, norm_eps;
+    float    scale, eps, norm_eps, lower;
     uint32_t alog_dt, dtb_dt, onw_dt, cw_dt, cs_dt, in_x_dt, ab_w_dt;
-    uint32_t verify, anchor, has_conv, has_ab, has_gate, pad0;
+    uint32_t verify, anchor, has_conv, has_ab, has_gate;
 };
 static_assert(sizeof(BwGdpParams) % 8 == 0, "BwGdpParams must have zero implicit padding");
 static_assert(std::is_trivially_copyable<BwGdpParams>::value,
@@ -1033,7 +1033,7 @@ __global__ __launch_bounds__(kGdpThreads) void bw_gdp_kernel(BwGdpParams p) {
         const int64_t fslot = (ti < rmax) ? fac0_slot : fac1_slot;
         const int64_t loc   = (ti < rmax) ? ti : (ti - rmax);
         gdp_eval_ab_block(p, t, h, s_ab);
-        const float decay = s_ab[0];
+        const float decay = (s_ab[0] < p.lower) ? p.lower : s_ab[0];
         const float alpha = expf(decay);
 
         if (p.anchor && tid == 0) gdp_rec_put(p, fslot, h, loc * R, decay);
@@ -1225,12 +1225,13 @@ static int gdp_launch_common(const RadArgs* a, RadStream s, int acc_at, bool ver
     p.scale    = static_cast<float>(rad_args_getf_or(a, "scale", 1.0));
     p.eps      = static_cast<float>(rad_args_getf_or(a, "l2_eps", 1e-6));
     p.norm_eps = static_cast<float>(rad_args_getf_or(a, "norm_eps", 1e-5));
+    p.lower    = static_cast<float>(rad_args_getf_or(a, "lower_bound", -INFINITY));
     p.verify   = verify ? 1u : 0u;
     p.anchor   = anchor ? 1u : 0u;
 
     if (p.H < 1 || p.K < 1 || p.K > kGdpMaxDim || p.V < 1 || p.V > kGdpMaxDim ||
         p.n < 1 || p.n > kGdpMaxN || !std::isfinite(p.scale) || !std::isfinite(p.eps) ||
-        p.eps <= 0.0f)
+        p.eps <= 0.0f || std::isnan(p.lower) || p.lower > 0.0f)
         return RAD_E_SHAPE;
 
     const RadTensor& cu = a->t[9];

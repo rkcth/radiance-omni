@@ -2742,7 +2742,7 @@ TEST(op_vocabulary) {
         /* The image generator's (arch/qwenimage21): a DiT's modulation and gates, the per-lane
          * sampler state, the VAE's convolutions and shortcuts, attention over a cached prefix. */
         "ln_mod", "gate_add", "timestep_embed", "gather_rows2", "lane_gather", "lane_store",
-        "randn_lanes", "flow_euler", "chan_affine", "conv2d_nhwc", "im2col_nhwc", "l2norm_chan",
+        "randn_lanes", "flow_euler", "flow_sampler", "chan_affine", "conv2d_nhwc", "im2col_nhwc", "l2norm_chan",
         "d2s_add", "s2d_avg_add", "to_rgba8", "gelu_tanh", "scatter_add_rows", "attn_prefix_self",
         /* SDXL's (arch/sdxl): CLIP-L's activation and the k-diffusion sampler over a
          * discrete-time denoiser. */
@@ -14358,6 +14358,7 @@ std::vector<Geo> geometries() {
         G("randn_lanes", "M", 4, a.i("M", R).i("n", 8).i("stride", 4).s("dtype", "bf16")),
         G("flow_euler", "M", 4, a.i("M", R).i("n", 8).i("stride", 4).s("dtype", "bf16")),
         G("flow_euler", "M", 4, a.i("M", R).i("n", 8).i("stride", 4).s("dtype", "bf16").i("renorm", 1)),
+        G("flow_sampler", "M", 4, a.i("M", R).i("n", 8).i("stride", 4).s("dtype", "bf16")),
         G("kd_input", "M", 4, a.i("M", R).i("n", 4).i("stride", 4).s("dtype", "bf16")),
         G("kd_step", "M", 4, a.i("M", R).i("n", 4).i("stride", 4).s("pred", "eps")
                              .s("dtype", "bf16")),
@@ -14690,7 +14691,10 @@ bool undrawable(const char* op) {
            !std::strcmp(op, "hc_npack_socket_inject") || !std::strcmp(op, "hc_npack_cast_gate") ||
            /* ktq_hpack requires a valid CRC32 canonical Huffman header + offset table, tested in
             * embed_packed_test. */
-           !std::strcmp(op, "embed_lookup_packed");
+           !std::strcmp(op, "embed_lookup_packed") ||
+           /* flow_sampler refuses sampler id 2 and the inpaint flag, both of which a random draw
+            * of its sampler / flags operands would produce. */
+           !std::strcmp(op, "flow_sampler");
 }
 
 uint32_t lcg(uint32_t* s) { *s = *s * 1664525u + 1013904223u; return *s >> 8; }
@@ -14781,6 +14785,9 @@ void fill_operand(const RadOpdDesc& d, int64_t rows, int64_t prev_lead, uint32_t
         }
     }
     for (int64_t i = 0; i < n; ++i) st_dt(t.dtype, t.data, i, v[(size_t)i]);
+    /* A cache's codes, then each row's two scales (RAD_FILL_KV_SCALES). */
+    if (d.fill == RAD_FILL_KV_SCALES && d.rank > 0 && rad_dtype_bits(t.dtype) == 8)
+        rad_fill_kv_scales((uint8_t*)t.data, n / d.shape[d.rank - 1], d.shape[d.rank - 1], seed);
 }
 
 /* Describes every operand of `op` with the parameters in `a`; RAD_E_UNSUPPORTED when the

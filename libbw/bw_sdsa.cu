@@ -109,6 +109,14 @@ static_assert(std::is_trivially_copyable<SdsaRowsOf>::value, "SdsaRowsOf must be
 
 static inline SdsaRowsOf sdsa_rows_of_n(const RadTensor& t, int64_t n) {
     SdsaRowsOf r{ 0, 1, 0, 0 };
+    if (t.rank == 3 && t.shape[1] == 1 && t.shape[0] >= 1 && t.shape[2] >= n &&
+        (t.shape[2] % n) == 0 && t.stride[2] == 1 && t.stride[0] >= t.shape[2]) {
+        r.per   = t.shape[2] / n;
+        r.rows  = t.shape[0] * r.per;
+        r.rs    = t.stride[0];
+        r.piece = n;
+        return r;
+    }
     if (t.rank != 2 || t.shape[0] < 1 || t.shape[1] < n || (t.shape[1] % n) != 0 ||
         t.stride[1] != 1 || t.stride[0] < t.shape[1])
         return r;

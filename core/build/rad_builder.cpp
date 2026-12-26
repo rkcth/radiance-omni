@@ -259,7 +259,23 @@ rad_weight Builder::decl_weight(const char* name, const RadWeightDecl* d) {
         const bool reshape = w.n_sel == 1 && whole && pk.kind == RAD_PLANE_TILED &&
                              pk.block[0] == 1 && pk.block[1] == 1 &&
                              rad_dtype_bits(pk.dtype) >= 8 && fr * fc == vr * vc;
-        if (w.enc_known && !unsized && whole && !reshape && (k == 0 || w.n_sel == 1) &&
+        /* A view of another weight (`source` set) declared with fewer whole rows: a row
+         * selection, which rad_weight_row_order names (finish refuses the view if it does not).
+         * One plane of byte-or-wider elements, or several whose blocks are each one row (codes
+         * and their per-row group scales), so every plane's row r is the weight's row r. A
+         * weight under its own name keeps the extent check. */
+        const bool view = w.source != n;
+        bool row_planes = true;
+        for (int q = 0; q < w.n_sel; ++q) {
+            const RadEncPlane& pq = w.enc.plane[w.sel[q]];
+            row_planes = row_planes && pq.kind == RAD_PLANE_TILED && pq.block[0] == 1 &&
+                         rad_dtype_bits(pq.dtype) >= 8;
+        }
+        const int64_t lr = w.n_sel == 1 ? fr : sr, lc = w.n_sel == 1 ? fc : sc;
+        const bool select = view && w.enc_known && whole && !reshape && row_planes &&
+                            d->rank == 2 && lc == vc && vr < lr;
+        if (select) w.select_of = lr;
+        if (w.enc_known && !unsized && whole && !reshape && !select && (k == 0 || w.n_sel == 1) &&
             (w.n_sel == 1 ? (fr != vr || fc != vc) : (sr != vr || sc != vc)))
             return err(RAD_E_SHAPE, "weight '%s' is declared [%lld, %lld], and %s of '%s' is "
                                     "[%lld, %lld]", n.c_str(), (long long)vr, (long long)vc,
@@ -374,6 +390,20 @@ int Builder::lookup_source(const std::string& name, WeightSource* out) {
     if (st == RAD_OK) source_cache_.emplace(name, std::make_pair(st, ws));
     *out = ws;
     return st;
+}
+
+bool Builder::same_bf16_matrix(const char* a, const char* b, int64_t rows, int64_t cols) {
+    if (!a || !b || rows <= 0 || cols <= 0 || rows > INT64_MAX / 2 / cols ||
+        (lora_targets_ && !lora_targets_->empty())) return false;
+    const uint64_t bytes = (uint64_t)rows * cols * 2;
+    const RadEncoding plain = rad_enc_plain(RAD_BF16);
+    auto matrix = [&](const char* name, WeightSource& w) {
+        return lookup_source(scoped(name), &w) == RAD_OK && w.data && w.bytes == bytes &&
+               w.rank == 2 && w.shape[0] == rows && w.shape[1] == cols &&
+               rad_enc_equal(&w.enc, &plain);
+    };
+    WeightSource x, y;
+    return matrix(a, x) && matrix(b, y) && !std::memcmp(x.data, y.data, bytes);
 }
 
 int Builder::weight_encoding(const char* source, RadEncoding* out, int64_t* shape,
@@ -1163,17 +1193,20 @@ int Builder::weight_row_order(rad_weight h, const int32_t* order, int64_t n) {
             (long long)n, d.rank >= 1 ? (long long)d.shape[0] : 0LL, rad_dtype_name(d.dtype));
         return RAD_E_SHAPE;
     }
-    std::vector<uint8_t> seen((size_t)n, 0);
+    /* A permutation of the entry's rows, or for a view declared shorter (select_of) a selection
+     * among the plane's rows: each named at most once, inside the plane. */
+    const int64_t limit = w.select_of > 0 ? w.select_of : n;
+    std::vector<int32_t> sorted(order, order + n);
+    std::sort(sorted.begin(), sorted.end());
     for (int64_t i = 0; i < n; ++i) {
-        if (order[i] < 0 || order[i] >= n || seen[(size_t)order[i]]) {
-            err(RAD_E_INVAL, "weight '%s': the row order is not a permutation of [0, %lld) "
-                             "(row %lld names %d)", w.name.c_str(), (long long)n, (long long)i,
-                (int)order[i]);
+        if (sorted[i] < 0 || sorted[i] >= limit || (i && sorted[i] == sorted[i - 1])) {
+            err(RAD_E_INVAL, "weight '%s': the row order names row %d %s", w.name.c_str(),
+                (int)sorted[i], sorted[i] < 0 || sorted[i] >= limit ? "outside the entry"
+                                                                     : "twice");
             return RAD_E_INVAL;
         }
-        seen[(size_t)order[i]] = 1;
     }
-    bool ident = true;
+    bool ident = w.select_of == 0;
     for (int64_t i = 0; ident && i < n; ++i) ident = order[i] == i;
     if (ident) w.row_order.clear();
     else       w.row_order.assign(order, order + n);
@@ -2047,6 +2080,60 @@ int Builder::declare_audio_generator(const RadAudioGenDecl* d) {
 /* Validated at declare for the reasons the other generators are: an output buffer too small for
  * the largest chunk or the longest soundtrack, or a geometry whose frame count does not follow
  * from its chunks, would otherwise show at the first request. */
+int Builder::audio_voices(const char* const* voices, int32_t n_voices, int32_t voice_free) {
+    if (finished_) { err(RAD_E_STATE, "audio_voices after declare finished"); return RAD_E_STATE; }
+    if (!prog_.is_audio_generator()) {
+        err(RAD_E_STATE, "audio_voices before an audio generator is declared");
+        return RAD_E_STATE;
+    }
+    const auto& s = prog_.agen_str;
+    bool voice_slot = false;
+    for (const std::string* t : { &s.tmpl, &s.tmpl_plain, &s.tmpl_ref, &s.tmpl_ref_instruct })
+        voice_slot = voice_slot || t->find("{voice}") != std::string::npos;
+    std::vector<std::string> names;
+    bool ok = n_voices >= 0 && (n_voices == 0 || voices) && (voice_free == 0 || voice_free == 1) &&
+              voice_slot;
+    for (int32_t i = 0; ok && i < n_voices; ++i) {
+        const char* v = voices[i];
+        ok = v && *v && std::find(names.begin(), names.end(), v) == names.end();
+        if (ok) names.emplace_back(v);
+    }
+    if (!ok) {
+        err(RAD_E_INVAL, "audio_voices (%d named, voice_free %d): needs a {voice} slot in a "
+                         "template, distinct non-empty names and voice_free 0 or 1",
+            (int)n_voices, (int)voice_free);
+        return RAD_E_INVAL;
+    }
+    prog_.agen_str.voices = std::move(names);
+    prog_.audio_voice_free = voice_free;
+    return RAD_OK;
+}
+
+int Builder::video_long(int64_t max_long_chunks, int32_t long_overlap_chunks,
+                        int32_t keyframes_with_refs) {
+    if (finished_) { err(RAD_E_STATE, "video_long after declare finished"); return RAD_E_STATE; }
+    if (!prog_.is_video_generator()) {
+        err(RAD_E_STATE, "video_long before a video generator is declared");
+        return RAD_E_STATE;
+    }
+    const RadVideoGenDecl& d = prog_.video_gen;
+    if (max_long_chunks < 0 || long_overlap_chunks < 0 ||
+        (keyframes_with_refs != 0 && keyframes_with_refs != 1) ||
+        (max_long_chunks > 0 && max_long_chunks <= d.max_chunks) ||
+        (long_overlap_chunks > 0 && long_overlap_chunks >= d.max_chunks) ||
+        (max_long_chunks > d.max_chunks &&
+         (d.frames_tail < 0 || long_overlap_chunks >= d.max_chunks))) {
+        err(RAD_E_INVAL, "video_long: rolling-window settings out of range (max_long_chunks %lld, "
+                         "long_overlap_chunks %d, keyframes_with_refs %d)",
+            (long long)max_long_chunks, (int)long_overlap_chunks, (int)keyframes_with_refs);
+        return RAD_E_INVAL;
+    }
+    prog_.video_long.max_long_chunks = max_long_chunks;
+    prog_.video_long.long_overlap_chunks = long_overlap_chunks;
+    prog_.video_long.keyframes_with_refs = keyframes_with_refs;
+    return RAD_OK;
+}
+
 int Builder::declare_video_generator(const RadVideoGenDecl* d) {
     if (prog_.is_image_filter()) {
         err(RAD_E_STATE, "declare_video_generator: this program already declared the image filter '%s'; "
@@ -3356,6 +3443,14 @@ int Builder::finish() {
                     w.source.c_str(), rad_dtype_name(w.decl.dtype));
         }
 
+    for (size_t h = 1; h < prog_.weights.size(); ++h) {
+        const WeightInfo& w = prog_.weights[h];
+        if (w.select_of > 0 && w.row_order.empty())
+            err(RAD_E_SHAPE, "weight '%s' is declared %lld of the %lld rows of '%s' and names no "
+                             "rows (rad_weight_row_order)", w.name.c_str(),
+                (long long)w.decl.shape[0], (long long)w.select_of, w.source.c_str());
+    }
+
     if (prog_.drafter.kind == RAD_DRAFT_BLOCK && !prog_.drafter_tree &&
         (prog_.drafter.block < prog_.drafter.depth ||
          prog_.drafter.block > (int64_t)prog_.drafter.depth + 1))
@@ -3421,6 +3516,10 @@ static rad::Builder* B(RadBuilder* b) { return static_cast<rad::Builder*>(b); }
 rad_weight rad_decl_weight(RadBuilder* b, const char* name, const RadWeightDecl* d) {
     if (!b) return RAD_NULL_HANDLE;
     return B(b)->decl_weight(name, d);
+}
+
+int rad_same_bf16_matrix(RadBuilder* b, const char* lhs, const char* rhs, int64_t rows, int64_t cols) {
+    return b && B(b)->same_bf16_matrix(lhs, rhs, rows, cols);
 }
 
 int rad_weight_encoding(RadBuilder* b, const char* source, RadEncoding* out, int64_t* shape,
@@ -3659,6 +3758,12 @@ int rad_audio_kind(RadBuilder* b, int32_t kind) {
     return RAD_E_UNSUPPORTED;
 }
 
+int rad_audio_voices(RadBuilder* b, const char* const* voices, int32_t n_voices,
+                     int32_t voice_free) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->audio_voices(voices, n_voices, voice_free);
+}
+
 int rad_gen_recommend(RadBuilder* b, int64_t min_steps, int64_t max_steps, double min_cfg,
                       double max_cfg) {
     (void)min_steps; (void)max_steps; (void)min_cfg; (void)max_cfg;
@@ -3669,6 +3774,12 @@ int rad_gen_recommend(RadBuilder* b, int64_t min_steps, int64_t max_steps, doubl
 int rad_declare_video_generator(RadBuilder* b, const RadVideoGenDecl* d) {
     if (!b) return RAD_E_INVAL;
     return B(b)->declare_video_generator(d);
+}
+
+int rad_video_long(RadBuilder* b, int64_t max_long_chunks, int32_t long_overlap_chunks,
+                   int32_t keyframes_with_refs) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->video_long(max_long_chunks, long_overlap_chunks, keyframes_with_refs);
 }
 
 int rad_declare_shape_generator(RadBuilder* b, const RadShapeGenDecl* d) {

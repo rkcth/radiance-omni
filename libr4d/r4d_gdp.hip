@@ -90,7 +90,7 @@ struct GdpArgs {
   int is0, is1, iw;                  // state_idx strides and width
   int H, V, n, verify;
   int anchor;                        // state_form anchor: column 0 the anchor, column 3 the records
-  float scale, eps;
+  float scale, eps, lower;
   int N;                             // sequences (gdp_chunk's prep kernel walks cu)
   int cw_ld;
   int cs0, cs1, cs2;                 // slot, channel, token strides in bf16 elements
@@ -295,7 +295,8 @@ __device__ __forceinline__ void r4d_gdp_update_body(GdpArgs g) {
     if (z1 <= n) norm_vec(z1, kq1);
     lds_barrier();
     // ---- decay once, then the steps in order
-    const float gdec = neg_ea * softplus20(ax + dtb);
+    const float gdec_raw = neg_ea * softplus20(ax + dtb);
+    const float gdec = gdec_raw < g.lower ? g.lower : gdec_raw;
     const float alpha = gdp_expf(gdec);
 #pragma unroll
     for (int d = 0; d < 32; ++d) S[d] *= alpha;
@@ -1099,7 +1100,8 @@ __device__ __forceinline__ void r4d_gdp_anchor_v64_body(GdpArgs g) {
           const int t = b0 + t0 + a_ti;
           if (a_r == 0) {
             const float ax = bf16w_lo(ldg_u16(kab->a + (long)t * kab->ap + h));
-            const float gd = -expf(kab->alog[h]) * softplus20(ax + kab->dtb[h]);
+            const float gd_raw = -expf(kab->alog[h]) * softplus20(ax + kab->dtb[h]);
+            const float gd = gd_raw < kab->lower ? kab->lower : gd_raw;
             sm.upd.gdec[a_ti] = gd;
             sm.upd.alpha[a_ti] = gdp_expf(gd);
           } else {
@@ -1131,7 +1133,8 @@ __device__ __forceinline__ void r4d_gdp_anchor_v64_body(GdpArgs g) {
         }
         const float ab_val = bfv(bf_rne(sum));
         if (rc_r == 0) {
-          const float gd = neg_ea * softplus20(ab_val + dtb);
+          const float gd_raw = neg_ea * softplus20(ab_val + dtb);
+          const float gd = gd_raw < g.lower ? g.lower : gd_raw;
           sm.s_gdec[rc_c] = gd;
           sm.s_alpha[rc_c] = gdp_expf(gd);
         } else {
@@ -1203,7 +1206,8 @@ __device__ __forceinline__ void r4d_gdp_anchor_v64_body(GdpArgs g) {
             }
             const float ab_val = bfv(bf_rne(sum));
             if (tid == 0) {
-              const float gd = neg_ea * softplus20(ab_val + dtb);
+              const float gd_raw = neg_ea * softplus20(ab_val + dtb);
+          const float gd = gd_raw < g.lower ? g.lower : gd_raw;
               sm.s_gdec[ab_t] = gd;
               sm.s_alpha[ab_t] = gdp_expf(gd);
             } else {
@@ -1769,10 +1773,12 @@ __global__ __launch_bounds__(256) void r4d_gdp_chunk_kernel(GdpArgs g) {
       constexpr double kLog2E = 1.442695040888963407359924681001892137;
       const int i0 = 2 * lane, i1 = i0 + 1;
       const int st0 = c0 + i0, st1 = c0 + i1;
+      const float g0_raw = neg_ea * softplus20(bf16w_lo(pl0) + dtb);
       const float g0 = (i0 < Lc && st0 - divn(st0, n) * n == 0)
-                           ? neg_ea * softplus20(bf16w_lo(pl0) + dtb) : 0.f;
+                           ? (g0_raw < g.lower ? g.lower : g0_raw) : 0.f;
+      const float g1_raw = neg_ea * softplus20(bf16w_lo(pl1) + dtb);
       const float g1 = (i1 < Lc && st1 - divn(st1, n) * n == 0)
-                           ? neg_ea * softplus20(bf16w_lo(pl1) + dtb) : 0.f;
+                           ? (g1_raw < g.lower ? g.lower : g1_raw) : 0.f;
       const double l0 = (double)g0, l1 = l0 + (double)g1;
       double inc = l1;
 #pragma unroll
@@ -2477,7 +2483,8 @@ __global__ __launch_bounds__(256) void r4d_gdp_prep_kernel(GdpArgs g, GdpScr sc)
     const int i0 = 2 * lane, i1 = i0 + 1;
     if constexpr (HN == 2 || HN == 4) {
       const bool has_g0 = (HN == 2) ? (i0 < Lc) : (i0 < Lc && (lane & 1) == 0);
-      const float g0 = has_g0 ? neg_ea * softplus20(bf16w_lo(pl0) + dtb) : 0.f;
+      const float g0_raw = neg_ea * softplus20(bf16w_lo(pl0) + dtb);
+      const float g0 = has_g0 ? (g0_raw < g.lower ? g.lower : g0_raw) : 0.f;
       double inc = (double)g0;
 #pragma unroll
       for (int m = 1; m < 32; m <<= 1) {
@@ -2491,10 +2498,12 @@ __global__ __launch_bounds__(256) void r4d_gdp_prep_kernel(GdpArgs g, GdpScr sc)
       sm.eg[i0] = e0f; sm.eg[i1] = e0f;
     } else {
       const int st0 = c0 + i0, st1 = c0 + i1;
+      const float g0_raw = neg_ea * softplus20(bf16w_lo(pl0) + dtb);
       const float g0 = (i0 < Lc && st0 - divn_c<3>(st0) * 3 == 0)
-                           ? neg_ea * softplus20(bf16w_lo(pl0) + dtb) : 0.f;
+                           ? (g0_raw < g.lower ? g.lower : g0_raw) : 0.f;
+      const float g1_raw = neg_ea * softplus20(bf16w_lo(pl1) + dtb);
       const float g1 = (i1 < Lc && st1 - divn_c<3>(st1) * 3 == 0)
-                           ? neg_ea * softplus20(bf16w_lo(pl1) + dtb) : 0.f;
+                           ? (g1_raw < g.lower ? g.lower : g1_raw) : 0.f;
       const double l0 = (double)g0, l1 = l0 + (double)g1;
       double inc = l1;
 #pragma unroll
@@ -4349,7 +4358,10 @@ int gdp_launch(const RadArgs* a, RadStream s, bool chunk) {
   }
   g.scale = (float)r4d_getf(a, "scale", 1.0);
   g.eps = (float)r4d_getf(a, "l2_eps", 1e-6);
-  if (!std::isfinite(g.scale) || !std::isfinite(g.eps) || g.eps <= 0) return R4D_NO(RAD_E_SHAPE);
+  g.lower = (float)r4d_getf(a, "lower_bound", -INFINITY);
+  if (!std::isfinite(g.scale) || !std::isfinite(g.eps) || g.eps <= 0 || std::isnan(g.lower) ||
+      g.lower > 0.0f)
+    return R4D_NO(RAD_E_SHAPE);
 
   const RadTensor *q = r4d_opt(a, GP_Q), *k = r4d_opt(a, GP_K), *v = r4d_opt(a, GP_V),
                   *ga = r4d_opt(a, GP_A), *gb = r4d_opt(a, GP_B), *al = r4d_opt(a, GP_ALOG),

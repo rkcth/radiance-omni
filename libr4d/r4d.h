@@ -788,7 +788,8 @@ int  r4d_ar_rmsnorm_had_quant_i8g(long peer_scratch, long my_scratch, long peer_
                                   int r_ld, int y_ld, int q_ld, int s_ld, long stream,
                                   int nblocks, int nthreads, int drain, int acq, int wire,
                                   long loc_pack, long loc_scale_off, long stage = 0,
-                                  int group = 128, int chain = 0, long wp = 0);
+                                  int group = 128, int chain = 0, long wp = 0,
+                                  float post_eps = -1.0f);
 int  r4d_ar_gather_rmsnorm_had_quant_i8g(long peer_scratch, long my_scratch, long peer_flags,
                                          long my_flags, long seq_ctrs, long slot_stride16,
                                          long ye, long ew, long sorted_or_inv, long w,

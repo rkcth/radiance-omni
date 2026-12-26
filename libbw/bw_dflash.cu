@@ -284,6 +284,7 @@ __global__ __launch_bounds__(32) void bw_row_topk_stage2_kernel(
     void* __restrict__ idx_out, bw::TensorView iv,
     void* __restrict__ val_out, bw::TensorView vv,
     float* __restrict__ pairs, bw::TensorView pv,
+    const int32_t* __restrict__ ids_tab,
     int64_t M, int64_t N, int64_t R, int64_t n_cand, int64_t vocab_off) {
     const int64_t m = static_cast<int64_t>(blockIdx.x);
     if (m >= M) return;
@@ -315,7 +316,8 @@ __global__ __launch_bounds__(32) void bw_row_topk_stage2_kernel(
             float   ov    = -INFINITY;
             if (w != 0ull) {
                 const uint32_t col = bw_topk_key_idx(w);
-                gid64 = static_cast<int64_t>(col) + vocab_off;
+                gid64 = ids_tab ? static_cast<int64_t>(ids_tab[col])
+                                : static_cast<int64_t>(col) + vocab_off;
                 ov    = bw::ld_dt(xv.dtype, x, xb + static_cast<int64_t>(col) * xs);
             }
             bw::st_int(iv.dtype, idx_out, ib + r * is, gid64);
@@ -366,6 +368,7 @@ __global__ void bw_row_topk_kernel(const void* __restrict__ x, bw::TensorView xv
                                    void* __restrict__ idx_out, bw::TensorView iv,
                                    void* __restrict__ val_out, bw::TensorView vv,
                                    float* __restrict__ pairs, bw::TensorView pv,
+                                   const int32_t* __restrict__ ids_tab,
                                    int64_t M, int64_t N, int64_t R, int64_t vocab_off) {
     const int64_t m = static_cast<int64_t>(blockIdx.x);
     if (m >= M) return;
@@ -537,12 +540,14 @@ __global__ void bw_row_topk_kernel(const void* __restrict__ x, bw::TensorView xv
                     if (best.idx < 0) exhausted = true;
                 }
                 const bool ok = !exhausted && best.idx >= 0;
-                const int32_t gid = ok ? static_cast<int32_t>(best.idx + vocab_off) : -1;
+                const int64_t gid64 = ok ? (ids_tab ? static_cast<int64_t>(ids_tab[best.idx])
+                                                    : static_cast<int64_t>(best.idx) + vocab_off)
+                                         : -1;
                 const float   ov  = ok ? best.val : -INFINITY;
                 if (threadIdx.x == 0) {
-                    bw::st_int(iv.dtype, idx_out, ib + r * is, gid);
+                    bw::st_int(iv.dtype, idx_out, ib + r * is, gid64);
                     bw::st_dt(vv.dtype, val_out, vb + r * vs, ov);
-                    if (pairs) bw_write_pair(pairs, pv, m * R + r, gid, ov);
+                    if (pairs) bw_write_pair(pairs, pv, m * R + r, static_cast<int32_t>(gid64), ov);
                 }
                 if (ok) { prev_val = best.val; prev_idx = best.idx; }
                 __syncthreads();
@@ -574,12 +579,14 @@ __global__ void bw_row_topk_kernel(const void* __restrict__ x, bw::TensorView xv
             if (best.idx < 0) exhausted = true;
         }
         const bool ok = !exhausted && best.idx >= 0;
-        const int32_t gid = ok ? static_cast<int32_t>(best.idx + vocab_off) : -1;
+        const int64_t gid64 = ok ? (ids_tab ? static_cast<int64_t>(ids_tab[best.idx])
+                                            : static_cast<int64_t>(best.idx) + vocab_off)
+                                 : -1;
         const float   ov  = ok ? best.val : -INFINITY;
         if (threadIdx.x == 0) {
-            bw::st_int(iv.dtype, idx_out, ib + r * is, gid);
+            bw::st_int(iv.dtype, idx_out, ib + r * is, gid64);
             bw::st_dt(vv.dtype, val_out, vb + r * vs, ov);
-            if (pairs) bw_write_pair(pairs, pv, m * R + r, gid, ov);
+            if (pairs) bw_write_pair(pairs, pv, m * R + r, static_cast<int32_t>(gid64), ov);
         }
         if (ok) { prev_val = best.val; prev_idx = best.idx; }
         __syncthreads();
@@ -963,6 +970,7 @@ extern "C" int bw_rad_row_topk(const RadArgs* a, RadStream s) {
     const RadTensor* tidx  = rad_arg_in(a, 1);
     const RadTensor* tval  = rad_arg_in(a, 2);
     const RadTensor* pairs = rad_arg_in(a, 3);
+    const RadTensor* tids  = rad_arg_in(a, 4);
     if (!tx || !tidx || !tval) return RAD_E_INVAL;
 
     const int64_t N   = rad_args_geti_or(a, "N", rad_tensor_lastdim(tx));
@@ -974,6 +982,10 @@ extern "C" int bw_rad_row_topk(const RadArgs* a, RadStream s) {
         return RAD_E_SHAPE;
     if (pairs && (pairs->dtype != RAD_F32 || rad_tensor_numel(pairs) < M * R * 2))
         return RAD_E_SHAPE;
+    if (tids && (tids->dtype != RAD_I32 || tids->rank != 1 || tids->shape[0] < N ||
+                 tids->stride[0] != 1 || (reinterpret_cast<uintptr_t>(tids->data) & 3u) != 0u))
+        return RAD_E_SHAPE;
+    const int32_t* const ids_tab = tids ? static_cast<const int32_t*>(tids->data) : nullptr;
 
     bw::drain_stale_error("bw_row_topk");
     cudaStream_t cs = bw::to_cuda_stream(s);
@@ -1014,7 +1026,7 @@ extern "C" int bw_rad_row_topk(const RadArgs* a, RadStream s) {
                     partial, tx->data, bw::make_view(tx), tidx->data, bw::make_view(tidx),
                     tval->data, bw::make_view(tval),
                     pairs ? static_cast<float*>(pairs->data) : nullptr, bw::make_view(pairs),
-                    M, N, R, eff_nch * R, off);
+                    ids_tab, M, N, R, eff_nch * R, off);
             };
             if (R <= 8)       launch_2stage(std::integral_constant<int, 8>{});
             else if (R <= 16) launch_2stage(std::integral_constant<int, 16>{});
@@ -1029,7 +1041,7 @@ extern "C" int bw_rad_row_topk(const RadArgs* a, RadStream s) {
         tx->data, bw::make_view(tx), tidx->data, bw::make_view(tidx),
         tval->data, bw::make_view(tval),
         pairs ? static_cast<float*>(pairs->data) : nullptr, bw::make_view(pairs),
-        M, N, R, off);
+        ids_tab, M, N, R, off);
     return bw::check_cuda(cudaGetLastError());
 }
 

@@ -58,8 +58,8 @@ std::vector<Row> cpp_rows() {
     };
 }
 
-/* The layout at RAD_ABI_VERSION 52 / RAD_FORMAT_VER 2 (see the file header). */
-constexpr uint32_t kTableAbi = 52, kTableFormat = 2;
+/* The layout at RAD_ABI_VERSION 53 / RAD_FORMAT_VER 2 (see the file header). */
+constexpr uint32_t kTableAbi = 53, kTableFormat = 2;
 const AbiRow kTable[] = {
 #include "abi_layout_table.h"
 };
@@ -241,7 +241,8 @@ TEST(the_checkpoint_cut_fields_are_appended_past_the_old_ends) {
     CHECK_EQ(offsetof(RadArchProbe, ckpt_snap_ok), (size_t)124);
     CHECK_EQ(offsetof(RadArchProbe, gen_filter), (size_t)188);   /* ABI 49 */
     CHECK_EQ(offsetof(RadArchProbe, step_rows), (size_t)192);    /* ABI 52 */
-    CHECK_EQ(sizeof(RadArchProbe), (size_t)200);
+    CHECK_EQ(offsetof(RadArchProbe, control_vector_glp), (size_t)200); /* ABI 53 */
+    CHECK_EQ(sizeof(RadArchProbe), (size_t)208);
     CHECK_EQ(offsetof(RadBatch, ckpt_cut), (size_t)480);
     CHECK_EQ(offsetof(RadBatch, ckpt_cu), (size_t)488);
     CHECK_EQ(offsetof(RadBatch, vl_mask), (size_t)496);
@@ -260,7 +261,8 @@ TEST(the_checkpoint_cut_fields_are_appended_past_the_old_ends) {
 TEST(the_reference_fields_are_appended_past_the_generator_batchs_end) {
     CHECK_EQ(offsetof(RadGenBatch, ref_log_bias), (size_t)408);
     CHECK_EQ(offsetof(RadGenBatch, mode_sigma), (size_t)416);
-    CHECK_EQ(sizeof(RadGenBatch), (size_t)424);
+    CHECK_EQ(offsetof(RadGenBatch, sigma_prev2), (size_t)424);
+    CHECK_EQ(sizeof(RadGenBatch), (size_t)432);
 }
 
 /* ABI 45/48: a schedule's own lower bound sits past the generator declaration's old end,
@@ -280,7 +282,8 @@ TEST(the_logit_normal_schedule_and_qwen_positions_are_appended_past_the_declarat
     CHECK_EQ(offsetof(RadGeneratorDecl, rope_scheme), (size_t)448);
     CHECK_EQ(offsetof(RadGeneratorDecl, rope_img_offset), (size_t)452);
     CHECK_EQ(offsetof(RadGeneratorDecl, ref_latent_scale), (size_t)456);
-    CHECK_EQ(sizeof(RadGeneratorDecl), (size_t)536);             /* ABI 52 */
+    CHECK_EQ(offsetof(RadGeneratorDecl, text_rows), (size_t)536); /* ABI 53 */
+    CHECK_EQ(sizeof(RadGeneratorDecl), (size_t)544);             /* ABI 53 */
 }
 
 /* What sharding a model's replicated trunk trades, and what it answers with: the plugin's shard

@@ -542,7 +542,7 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
     uint16_t* y, uint8_t* __restrict__ q, float* __restrict__ s,
     int4* peer_base, const int4* my_base, unsigned int* peer_flags, unsigned int* my_flags,
     unsigned int* seq_ctrs, char* loc_pack, long loc_scale_off, int M, uint32_t n, uint32_t nkb,
-    float eps, float wadd, uint32_t r_ld, uint32_t y_ld, uint32_t q_ld, uint32_t s_ld,
+    float eps, float post_eps, float wadd, uint32_t r_ld, uint32_t y_ld, uint32_t q_ld, uint32_t s_ld,
     int slot_stride16, int drain, int acq, unsigned int nbw, long stage) {
     if (CH::on) r4d_chain_wait();
     __shared__ float lds[THR / kWave];
@@ -811,7 +811,7 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
                 if constexpr (THR == kR4dSumLanes) { const float av = bf2f(a); s1s += av * av; }
             }
             if constexpr (THR != kR4dSumLanes) { __syncthreads(); s1s = lanes_sumsq(xr, n); }
-            const float s1 = rsqrtf(block_sum<THR / kWave>(s1s, lds) / (float)n + eps);
+            const float s1 = rsqrtf(block_sum<THR / kWave>(s1s, lds) / (float)n + post_eps);
             __syncthreads();   // lds is reused by the second sum
             for (uint32_t i = tid; i < n; i += THR) {
                 const float g = WF32 ? ((const float*)wp)[i] : bf2f(((const uint16_t*)wp)[i]);
@@ -1061,7 +1061,9 @@ static int ar_rmsnorm_quant_launch(long peer_scratch, long my_scratch, long peer
                                    int nblocks, int nthreads, int drain, int acq, int wire,
                                    long loc_pack, long loc_scale_off, long wp, bool hi8,
                                    long stage, bool wide = false, bool chain = false,
-                                   bool qz = true) {
+                                   bool qz = true, float post_eps = -1.0f) {
+    if (std::isnan(post_eps)) return -2;
+    const float peps = post_eps >= 0.0f ? post_eps : eps;
     if (!x || !w || (qz ? (!q || !s) : !y)) return -1;
     if (!qz && (wp || hi8)) return -13;          // the bf16 form: both wires, no post-norm
     if (wp && !res) return -10;                  // a post-norm needs the stream
@@ -1103,7 +1105,7 @@ static int ar_rmsnorm_quant_launch(long peer_scratch, long my_scratch, long peer
                        (const int4*)my_scratch, (unsigned int*)peer_flags,                       \
                        (unsigned int*)my_flags, (unsigned int*)seq_ctrs, (char*)loc_pack,        \
                        (long)loc_scale_off, M, (uint32_t)n,                                      \
-                       (uint32_t)nkb, eps, wadd, (uint32_t)r_ld, (uint32_t)y_ld, (uint32_t)q_ld, \
+                       (uint32_t)nkb, eps, peps, wadd, (uint32_t)r_ld, (uint32_t)y_ld, (uint32_t)q_ld, \
                        (uint32_t)s_ld, (int)slot_stride16, drain, acq, (unsigned)nbw, stage)
 #define R4D_ARQ_H(wf, rs, T, W, PO, H, SUB, CH, QZ)                                              \
     do { if (pad) R4D_ARQ_HP(wf, rs, T, W, PO, H, (W == 6), SUB, CH, QZ);                        \
@@ -1159,13 +1161,14 @@ extern "C" int r4d_ar_rmsnorm_had_quant_i8g(long peer_scratch, long my_scratch, 
                                             int r_ld, int y_ld, int q_ld, int s_ld, long stream,
                                             int nblocks, int nthreads, int drain, int acq,
                                             int wire, long loc_pack, long loc_scale_off,
-                                            long stage, int group, int chain, long wp) {
+                                            long stage, int group, int chain, long wp,
+                                            float post_eps) {
     if (group != (int)kGroup && group != 2 * (int)kGroup) return -12;
     return ar_rmsnorm_quant_launch(peer_scratch, my_scratch, peer_flags, my_flags, seq_ctrs,
                                    slot_stride16, x, res, w, y, q, s, M, n, eps, wadd, w_f32,
                                    r_ld, y_ld, q_ld, s_ld, stream, nblocks, nthreads, drain, acq,
                                    wire, loc_pack, loc_scale_off, wp, true, stage,
-                                   group == 2 * (int)kGroup, chain != 0);
+                                   group == 2 * (int)kGroup, chain != 0, true, post_eps);
 }
 
 // The same all-reduce, residual add and norm with no quantiser (ar_rmsnorm), for a block whose

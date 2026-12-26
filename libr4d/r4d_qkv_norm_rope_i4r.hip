@@ -209,7 +209,8 @@ extern "C" int r4d_rad_qkv_norm_rope_kv_store_i4r(const RadArgs* a, RadStream st
     const RadTensor* kw = r4d_opt(a, QNR_KW);
     const RadTensor* sm = r4d_opt(a, QNR_SLOT);
     const RadTensor* kv = r4d_opt(a, QNR_CACHE);
-    if (!q || !k || !v || !ps || !qw || !kw || !sm || !kv) return R4D_NO(RAD_E_INVAL);
+    if (!q || !k || !v || !sm || !kv) return R4D_NO(RAD_E_INVAL);
+    if (!ps || !qw || !kw) return R4D_NO(RAD_E_UNSUPPORTED);
     if (q->dtype != RAD_BF16 || k->dtype != RAD_BF16 || v->dtype != RAD_BF16)
         return R4D_NO(RAD_E_DTYPE);
     if (ps->dtype != RAD_I32 || ps->rank != 1 || !r4d_contig(ps)) return R4D_NO(RAD_E_SHAPE);
@@ -243,6 +244,7 @@ extern "C" int r4d_rad_qkv_norm_rope_kv_store_i4r(const RadArgs* a, RadStream st
     const char* mode = r4d_gets(a, "mode");
     if (mode && std::strcmp(mode, "neox")) return R4D_NO(RAD_E_UNSUPPORTED);
     if (r4d_getf(a, "yarn_factor", 0.0) != 0.0) return R4D_NO(RAD_E_UNSUPPORTED);
+    if (r4d_getf(a, "q_mult", 1.0) != 1.0) return R4D_NO(RAD_E_UNSUPPORTED);
     const char* lad = r4d_gets(a, "ladder");
     long long den = rot;
     if (lad) {

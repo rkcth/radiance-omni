@@ -419,6 +419,7 @@ extern "C" int64_t gen_rad_rowtopk_scratch(const RadArgs* a) {
 }
 
 extern "C" int gen_rad_rowtopk(const RadArgs* a, RadStream stream) {
+    if (gen_opt(a, 4)) return GEN_NO(RAD_E_UNSUPPORTED);
     const RadTensor *x, *idx, *val;
     long long M, N, R;
     int RC, NCH, PT1;
@@ -627,6 +628,7 @@ extern "C" int64_t gen_rad_rowtopk_f32_scratch(const RadArgs* a) {
 }
 
 extern "C" int gen_rad_rowtopk_f32(const RadArgs* a, RadStream stream) {
+  if (gen_opt(a, 4)) return GEN_NO(RAD_E_UNSUPPORTED);
   const RadTensor* x;
   long long M, N, ld, R;
   int rc = topk_f32_params(a, &x, &M, &N, &ld, &R);
