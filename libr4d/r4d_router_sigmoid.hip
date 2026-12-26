@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <map>
 #include <mutex>
+#include <new>
 
 namespace {
 
@@ -1905,13 +1906,15 @@ struct RsgCtrBlock {
     unsigned int* base = nullptr;
     uint32_t next = 0;
     uint32_t live = 0;
+    RsgCtrBlock* next_blk = nullptr;
 };
 struct RsgInst {
     int dev = 0;
+    RsgCtrBlock* blk = nullptr;
     unsigned int* ctr = nullptr;
 };
 std::mutex g_rsg_mu;
-std::map<int, RsgCtrBlock> g_rsg_blocks;
+std::map<int, RsgCtrBlock*> g_rsg_blocks;
 
 }  // namespace
 
@@ -2021,8 +2024,11 @@ extern "C" int r4d_rad_router_sigmoid_gemm_topk_scatter_init(const RadParam*, in
     int dev = 0;
     if (hipGetDevice(&dev) != hipSuccess) return RAD_E_DEVICE;
     std::lock_guard<std::mutex> lk(g_rsg_mu);
-    RsgCtrBlock& blk = g_rsg_blocks[dev];
-    if (!blk.base) {
+    auto it = g_rsg_blocks.find(dev);
+    RsgCtrBlock* cur = (it != g_rsg_blocks.end()) ? it->second : nullptr;
+    RsgCtrBlock* target = cur;
+    bool fresh = false;
+    if (!target || target->next >= kRsgCtrSlots) {
         const size_t bytes = (size_t)kRsgCtrSlots * kRsgCtrStride * sizeof(unsigned int);
         void* p = nullptr;
         if (hipMalloc(&p, bytes) != hipSuccess) return RAD_E_NOMEM;
@@ -2030,15 +2036,43 @@ extern "C" int r4d_rad_router_sigmoid_gemm_topk_scatter_init(const RadParam*, in
             (void)hipFree(p);
             return RAD_E_DEVICE;
         }
-        blk.base = (unsigned int*)p;
-        blk.next = 0;
+        RsgCtrBlock* nb = new (std::nothrow) RsgCtrBlock;
+        if (!nb) {
+            (void)hipFree(p);
+            return RAD_E_NOMEM;
+        }
+        nb->base = (unsigned int*)p;
+        nb->next_blk = cur;
+        target = nb;
+        fresh = true;
     }
-    if (blk.next >= kRsgCtrSlots) return RAD_E_FULL;
-    RsgInst* in = new RsgInst;
+    RsgInst* in = new (std::nothrow) RsgInst;
+    if (!in) {
+        if (fresh) {
+            (void)hipFree(target->base);
+            delete target;
+        }
+        return RAD_E_NOMEM;
+    }
+    if (fresh) {
+        if (it != g_rsg_blocks.end()) {
+            it->second = target;
+        } else {
+            try {
+                g_rsg_blocks.emplace(dev, target);
+            } catch (...) {
+                (void)hipFree(target->base);
+                delete target;
+                delete in;
+                return RAD_E_NOMEM;
+            }
+        }
+    }
     in->dev = dev;
-    in->ctr = blk.base + (size_t)blk.next * kRsgCtrStride;
-    ++blk.next;
-    ++blk.live;
+    in->blk = target;
+    in->ctr = target->base + (size_t)target->next * kRsgCtrStride;
+    ++target->next;
+    ++target->live;
     *out = in;
     return RAD_OK;
 }
@@ -2047,14 +2081,31 @@ extern "C" void r4d_rad_router_sigmoid_gemm_topk_scatter_fini(void* inst) {
     RsgInst* in = (RsgInst*)inst;
     if (!in) return;
     std::lock_guard<std::mutex> lk(g_rsg_mu);
-    auto it = g_rsg_blocks.find(in->dev);
-    if (it != g_rsg_blocks.end() && it->second.live > 0 && --it->second.live == 0) {
-        int prev = 0;
-        const bool moved = hipGetDevice(&prev) == hipSuccess && prev != in->dev &&
-                           hipSetDevice(in->dev) == hipSuccess;
-        (void)hipFree(it->second.base);
-        if (moved) (void)hipSetDevice(prev);
-        g_rsg_blocks.erase(it);
+    RsgCtrBlock* blk = in->blk;
+    if (blk && blk->live > 0 && --blk->live == 0) {
+        auto it = g_rsg_blocks.find(in->dev);
+        const bool keep_spare_head = (it != g_rsg_blocks.end() && it->second == blk &&
+                                      blk->next < kRsgCtrSlots && blk->next_blk != nullptr);
+        if (!keep_spare_head) {
+            int prev = 0;
+            const bool moved = hipGetDevice(&prev) == hipSuccess && prev != in->dev &&
+                               hipSetDevice(in->dev) == hipSuccess;
+            (void)hipFree(blk->base);
+            if (it != g_rsg_blocks.end()) {
+                RsgCtrBlock** pp = &it->second;
+                while (*pp && *pp != blk) pp = &(*pp)->next_blk;
+                if (*pp == blk) *pp = blk->next_blk;
+                if (it->second && it->second->live == 0 && it->second->next_blk == nullptr) {
+                    RsgCtrBlock* spare = it->second;
+                    it->second = nullptr;
+                    (void)hipFree(spare->base);
+                    delete spare;
+                }
+                if (!it->second) g_rsg_blocks.erase(it);
+            }
+            if (moved) (void)hipSetDevice(prev);
+            delete blk;
+        }
     }
     delete in;
 }

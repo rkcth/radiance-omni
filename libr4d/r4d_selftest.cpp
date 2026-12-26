@@ -538,9 +538,9 @@ static void cross_check(const Plugin& pl) {
     ok("the tiled LoRA rows outrank the scalar rows they shadow (at every M)",
        p_lsc > 0 && p_lec > 0 && p_lsw > p_lsc && p_lsq > p_lsc && p_let > p_lec);
 
-    /* r4d_cfg_ar's fence rule (r4d_rows.cpp, kArFenceFromElems = 131072): a four-rank message
-     * of at least that many elements takes drain 1, a smaller one or any other width keeps the
-     * default drain 3. The world comes from the `world_size` parameter, else RadArgs. */
+    /* r4d_cfg_ar's fence rule (r4d_rows.cpp): four-rank collectives take drain 1 at every message
+     * size, while other rank counts keep the default drain 3. The world comes from the
+     * `world_size` parameter, else RadArgs. */
     void (*cfg_ar)(const RadArgs*, R4dArCfg*) = nullptr;
     if (sym(pl.h, "r4d_cfg_ar", &cfg_ar)) {
         auto drain = [&](int64_t numel, int world, bool param) {
@@ -566,11 +566,11 @@ static void cross_check(const Plugin& pl) {
             cfg_ar(&a, &c);
             return c.drain;
         };
-        ok("r4d_cfg_ar: four-rank messages from 131072 elements take the full fence (drain 1)",
+        ok("r4d_cfg_ar: four-rank messages at every size take the full fence (drain 1)",
            drain(131072, 4, true) == 1 && drain(1 << 22, 4, true) == 1 &&
-           drain(131072, 4, false) == 1);
-        ok("r4d_cfg_ar: smaller four-rank messages and other widths keep the store wait (drain 3)",
-           drain(131071, 4, true) == 3 && drain(5376, 4, true) == 3 &&
+           drain(131072, 4, false) == 1 && drain(131071, 4, true) == 1 &&
+           drain(5376, 4, true) == 1);
+        ok("r4d_cfg_ar: other rank counts keep the store wait (drain 3)",
            drain(1 << 22, 2, true) == 3 && drain(1 << 22, 2, false) == 3 &&
            drain(1 << 22, 8, true) == 3 && drain(1 << 22, 3, true) == 3);
     }
@@ -1443,6 +1443,29 @@ static void kv_len_trim_case(const Plugin& pl) {
        good ? std::string() : "out " + std::to_string(h[0]) + " " + std::to_string(h[1]) + " " +
                               std::to_string(h[2]) + " " + std::to_string(h[3]) +
                               ", want 1024 476 0 0");
+
+    /* Multi-workgroup check (default max-num-seqs = 256, plus non-multiple tail + negative clamp). */
+    std::vector<int32_t> used259(259);
+    for (int i = 0; i < 259; ++i) used259[i] = i * 10;
+    used259[0] = -5;
+    used259[1] = INT32_MIN;
+    void* d_out259 = dalloc(260 * sizeof(int32_t));
+    if (!d_out259) { ok(name, false, "hipMalloc(260) failed"); return; }
+    std::vector<int32_t> init_out(260, 0x12345678);
+    st_memcpy(d_out259, init_out.data(), 260 * sizeof(int32_t), hipMemcpyHostToDevice);
+    std::vector<RadTensor> ts259 = { TI32({ 259 }, used259), TI32({ 100 }, iota_i32(100)),
+        T(d_out259, RAD_I32, { 259 }) };
+    std::vector<RadParam> ps259 = { PI("trim", 100), PI("max_seqs", 259) };
+    run_case(r, ts259, ps259);
+    std::vector<int32_t> h259(260, -1);
+    st_memcpy(h259.data(), d_out259, 260 * sizeof(int32_t), hipMemcpyDeviceToHost);
+    bool good259 = (h259[259] == 0x12345678);
+    for (int i = 0; i < 259 && good259; ++i) {
+        const int32_t want = used259[i] > 100 ? used259[i] - 100 : 0;
+        if (h259[i] != want) good259 = false;
+    }
+    ok("kv_len_trim: max_seqs=259 multi-workgroup trim + partial-WG canary + negative clamp",
+       good259, good259 ? std::string() : "mismatch in 259-sequence output or canary");
 }
 
 static int64_t kvq_row_bytes(int64_t head_dim, int kvq);
@@ -3680,6 +3703,35 @@ static void router_gemm_fused_case(const Plugin& pl) {
         ok("router_gemm_topk_scatter init takes an instance", irc == RAD_OK && inst != nullptr,
            "rc=" + std::to_string(irc));
         if (irc != RAD_OK || !inst) return;
+        /* Regression: holding one instance live across >4096 init/fini cycles must spill onto a
+         * fresh slab instead of permanently returning RAD_E_FULL. */
+        int churn_rc = RAD_OK;
+        bool churn_nonnull = true;
+        for (int i = 0; i < 4500 && churn_rc == RAD_OK; ++i) {
+            void* tmp = nullptr;
+            churn_rc = rg->init(ip.data(), (int)ip.size(), 0, 1, &tmp);
+            if (churn_rc == RAD_OK && !tmp) { churn_nonnull = false; break; }
+            if (churn_rc == RAD_OK && tmp) rg->fini(tmp);
+        }
+        ok("router_gemm_topk_scatter survives >4096 init/fini churn with a live holder",
+           churn_rc == RAD_OK && churn_nonnull, "rc=" + std::to_string(churn_rc));
+        if (const RadKernelInfo* rsg = find(pl, "router_sigmoid_gemm_topk_scatter_bf16");
+            rsg && rsg->init && rsg->fini) {
+            void* rsg_hold = nullptr;
+            int rsg_rc = rsg->init(ip.data(), (int)ip.size(), 0, 1, &rsg_hold);
+            bool rsg_nonnull = (rsg_rc == RAD_OK && rsg_hold != nullptr);
+            if (rsg_nonnull) {
+                for (int i = 0; i < 4500 && rsg_rc == RAD_OK; ++i) {
+                    void* tmp = nullptr;
+                    rsg_rc = rsg->init(ip.data(), (int)ip.size(), 0, 1, &tmp);
+                    if (rsg_rc == RAD_OK && !tmp) { rsg_nonnull = false; break; }
+                    if (rsg_rc == RAD_OK && tmp) rsg->fini(tmp);
+                }
+                rsg->fini(rsg_hold);
+            }
+            ok("router_sigmoid_gemm_topk_scatter survives >4096 init/fini churn with a live holder",
+               rsg_rc == RAD_OK && rsg_nonnull, "rc=" + std::to_string(rsg_rc));
+        }
     }
 
     for (const RgCase& c : cfgs) {

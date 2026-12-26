@@ -43,6 +43,16 @@ RUN curl -fsSL "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz" -o 
       > /opt/ffmpeg/share/doc/ffmpeg/SOURCE \
  && rm -rf /tmp/ffmpeg.tar.xz "/tmp/ffmpeg-${FFMPEG_VERSION}"
 
+# --------------------------------------------------------------------------------------- kfd-uapi
+# Ubuntu 22.04's linux-libc-dev ships kernel 5.15 <linux/kfd_ioctl.h>, <linux/io_uring.h>, and
+# <linux/stat.h>, predating signal_event_data / AMDKFD_IOC_AVAILABLE_MEMORY (aql.cpp) and
+# IORING_SETUP_SINGLE_ISSUER / IORING_SETUP_DEFER_TASKRUN / STATX_DIOALIGN (avx_ngram.cpp).
+# Pull only the pure kernel UAPI headers from Ubuntu 24.04 so the build keeps glibc 2.35.
+FROM docker.io/ubuntu:24.04 AS kfd-uapi
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends linux-libc-dev \
+ && rm -rf /var/lib/apt/lists/*
+
 # ------------------------------------------------------------------------------------------ build
 FROM docker.io/rocm/dev-ubuntu-${UBUNTU_VERSION}:${ROCM_VERSION} AS build
 ARG PATCHELF_VERSION
@@ -72,6 +82,9 @@ RUN apt-get update \
  && rm -f /tmp/patchelf.tar.gz \
  && patchelf --version
 
+COPY --from=kfd-uapi /usr/include/linux/kfd_ioctl.h /usr/include/linux/kfd_ioctl.h
+COPY --from=kfd-uapi /usr/include/linux/io_uring.h /usr/include/linux/io_uring.h
+COPY --from=kfd-uapi /usr/include/linux/stat.h /usr/include/linux/stat.h
 COPY --from=ffmpeg /opt/ffmpeg /opt/ffmpeg
 ENV ROCM_PATH=/opt/rocm HIP_PATH=/opt/rocm CC=gcc-14 CXX=g++-14 \
     PKG_CONFIG_PATH=/opt/ffmpeg/lib/pkgconfig
