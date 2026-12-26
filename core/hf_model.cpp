@@ -23,6 +23,7 @@
 #include <cstring>
 #include <filesystem>
 #include <string>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
@@ -1034,6 +1035,94 @@ void probe_local_hardware(const Config& c, double* per_gpu_vram_gib, int* gpu_co
 
 #endif  /* RAD_OMNI_ONLY */
 
+/* Nearest existing ancestor is writable and traversable by the effective user. Used to detect
+ * unwritable $HOME values such as HOME=/ in non-root containers before hfget.sh fails with EACCES. */
+bool path_creatable_or_writable(const fs::path& p) {
+    std::error_code ec;
+    fs::path cur = p;
+    while (!cur.empty()) {
+        if (fs::exists(cur, ec))
+            return ::access(cur.c_str(), W_OK | X_OK) == 0;
+        const fs::path parent = cur.parent_path();
+        if (parent == cur) break;
+        cur = parent;
+    }
+    return false;
+}
+
+std::string strip_trailing_slashes(const char* p) {
+    std::string b(p);
+    while (b.size() > 1 && b.back() == '/') b.pop_back();
+    return b;
+}
+
+/* Verify a UID-scoped fallback directory under `base` (e.g. /tmp/radiance-<euid>/hf):
+ * `base` must be an existing directory owned by geteuid() or a root-owned sticky directory (like
+ * /tmp), and any pre-existing directory below `base` must be a non-symlink directory owned by
+ * geteuid() with no group/world write bits. */
+bool safe_tmp_fallback_dir(const fs::path& base, const fs::path& target) {
+    const uid_t me = ::geteuid();
+    struct stat bst{};
+    if (::stat(base.c_str(), &bst) != 0 || !S_ISDIR(bst.st_mode)) return false;
+    const bool base_trusted = (bst.st_uid == me) ||
+                              (bst.st_uid == 0 && (bst.st_mode & S_ISVTX) != 0);
+    if (!base_trusted) return false;
+    fs::path cur = target;
+    bool checked_writable = false;
+    while (!cur.empty() && cur != base) {
+        struct stat st{};
+        if (::lstat(cur.c_str(), &st) == 0) {
+            if (!S_ISDIR(st.st_mode) || st.st_uid != me ||
+                (st.st_mode & (S_IWGRP | S_IWOTH)) != 0)
+                return false;
+            if (!checked_writable) {
+                if (::access(cur.c_str(), W_OK | X_OK) != 0) return false;
+                checked_writable = true;
+            }
+        } else if (errno != ENOENT) {
+            return false;
+        }
+        const fs::path parent = cur.parent_path();
+        if (parent == cur) break;
+        cur = parent;
+    }
+    return checked_writable || ::access(base.c_str(), W_OK | X_OK) == 0;
+}
+
+/* Create a private 0700 directory (if absent) and verify with lstat() that it is a non-symlink
+ * directory owned by geteuid() with no group/world write bits. Used before invoking hfget.sh so
+ * standard umask 0002 cannot leave 0775 directories that safe_tmp_fallback_dir() would later
+ * reject, and so a pre-planted symlink in /tmp is caught before mkdir -p runs. */
+bool ensure_private_dir(const std::string& p) {
+    if (::mkdir(p.c_str(), 0700) != 0 && errno != EEXIST) return false;
+    struct stat st{};
+    if (::lstat(p.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) ||
+        st.st_uid != ::geteuid() || (st.st_mode & (S_IWGRP | S_IWOTH)) != 0)
+        return false;
+    return ::access(p.c_str(), W_OK | X_OK) == 0;
+}
+
+std::string join_subpath(const char* base, const char* sub) {
+    const std::string b = strip_trailing_slashes(base);
+    if (b == "/") return std::string(sub);
+    return b + sub;
+}
+
+/* When `root` is the UID-scoped /tmp fallback, create both /radiance-<euid> and /radiance-<euid>/hf
+ * with mode 0700 and lstat-verify them before handing `dest` to hfget.sh. */
+bool prepare_download_root(const std::string& root) {
+    const char* tmp = std::getenv("TMPDIR");
+    const std::string norm_base = strip_trailing_slashes((tmp && *tmp) ? tmp : "/tmp");
+    const std::string uid_root = join_subpath(
+        norm_base.c_str(), ("/radiance-" + std::to_string((unsigned long)::geteuid())).c_str());
+    const std::string hf_root = uid_root + "/hf";
+    if (root != hf_root) return true;
+    return safe_tmp_fallback_dir(fs::path(norm_base).lexically_normal(),
+                                 fs::path(hf_root).lexically_normal()) &&
+           ensure_private_dir(uid_root) &&
+           ensure_private_dir(hf_root);
+}
+
 }  /* namespace */
 
 bool hf_repo_id(const std::string& s) {
@@ -1050,9 +1139,19 @@ bool hf_repo_id(const std::string& s) {
 
 std::string hf_default_download_dir() {
     if (const char* x = std::getenv("XDG_CACHE_HOME"); x && *x)
-        return std::string(x) + "/radiance/hf";
-    if (const char* h = std::getenv("HOME"); h && *h)
-        return std::string(h) + "/.cache/radiance/hf";
+        return join_subpath(x, "/radiance/hf");
+    if (const char* h = std::getenv("HOME"); h && *h) {
+        const std::string dir = join_subpath(h, "/.cache/radiance/hf");
+        if (path_creatable_or_writable(dir)) return dir;
+        const char* tmp = std::getenv("TMPDIR");
+        const std::string norm_base = strip_trailing_slashes((tmp && *tmp) ? tmp : "/tmp");
+        const std::string sub = "/radiance-" + std::to_string((unsigned long)::geteuid()) + "/hf";
+        const std::string fallback = join_subpath(norm_base.c_str(), sub.c_str());
+        if (safe_tmp_fallback_dir(fs::path(norm_base).lexically_normal(),
+                                  fs::path(fallback).lexically_normal()))
+            return fallback;
+        return dir;
+    }
     return std::string();
 }
 
@@ -1797,6 +1896,11 @@ bool resolve_hf_model(Config& c) {
                 "name one with --download-dir", repo.c_str());
         return false;
     }
+    if (!prepare_download_root(root)) {
+        RAD_ERR("--model %s: download directory %s failed ownership/permission safety checks",
+                repo.c_str(), root.c_str());
+        return false;
+    }
     const std::string dest = root + "/" + repo;
     std::error_code ec;
     const bool cached = fs::is_regular_file(dest + "/.hfget-manifest", ec);
@@ -1843,6 +1947,12 @@ bool hf_fetch_vectors(const Config& c, std::string* out_dir) {
     if (dest.empty()) {
         RAD_WARN("control vectors: no download cache directory (set --download-dir, XDG_CACHE_HOME, "
                  "or HOME) to fetch %s", kHfVectorsRepo);
+        return false;
+    }
+    const std::string root = c.download_dir.empty() ? hf_default_download_dir() : c.download_dir;
+    if (!prepare_download_root(root)) {
+        RAD_WARN("control vectors: download directory %s failed ownership/permission safety checks",
+                 root.c_str());
         return false;
     }
     std::error_code ec;

@@ -51,7 +51,10 @@ services:
     # memory-policy calls (mbind, set_mempolicy, get_mempolicy). seccomp-radiance.json beside
     # this file is Docker's default plus those calls; set RADIANCE_SECCOMP=unconfined only if
     # debugging a driver-specific syscall issue.
+    cap_drop:
+      - ALL
     security_opt:
+      - no-new-privileges:true
       - seccomp=${RADIANCE_SECCOMP:-./seccomp-radiance.json}
     ulimits:
       memlock: -1

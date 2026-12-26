@@ -574,7 +574,7 @@ void TorchZipFile::close() {
 int TorchZipFile::open(const std::string& path, std::string* why) {
     close();
     path_ = path;
-    fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    fd_ = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd_ < 0) {
         *why = std::strerror(errno);
         return RAD_E_IO;
@@ -584,6 +584,11 @@ int TorchZipFile::open(const std::string& path, std::string* why) {
         *why = std::strerror(errno);
         close();
         return RAD_E_IO;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        *why = "not a regular file";
+        close();
+        return RAD_E_FORMAT;
     }
     bytes_ = (uint64_t)st.st_size;
     void* m = bytes_ ? ::mmap(nullptr, (size_t)bytes_, PROT_READ, MAP_PRIVATE, fd_, 0) : MAP_FAILED;

@@ -2316,7 +2316,7 @@ struct Config {
 /* Declared here because config.cpp is owned by the engine, and every tool parses the same flags,
  * so `rad-info --model X` and `radiance --model X` agree on what a flag means. */
 namespace rad {
-int  config_parse(int argc, char** argv, Config* c);
+int  config_parse(int argc, char** argv, Config* c, bool dry_run = false);
 void config_usage(const char* argv0);
 /* Relocatable default $RADIANCE_HOME: probes `<exe_dir>/../share/radiance` via /proc/self/exe
  * before falling back to compile-time RAD_DEFAULT_HOME. */

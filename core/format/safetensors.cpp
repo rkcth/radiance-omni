@@ -3,6 +3,7 @@
  * suffice. Anything else is an error naming the byte offset.
  */
 #include "safetensors.h"
+#include "util/json.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -228,7 +229,7 @@ int SafeTensorsFile::open_file(const std::string& path, const uint64_t* snapshot
     close();
     path_ = path;
 
-    fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | (snapshot_limit ? O_NONBLOCK : 0));
+    fd_ = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd_ < 0) { RAD_ERR("%s: %s", path.c_str(), std::strerror(errno)); return RAD_E_IO; }
 
     if (snapshot_limit) {
@@ -242,6 +243,8 @@ int SafeTensorsFile::open_file(const std::string& path, const uint64_t* snapshot
         struct stat st{};
         if (::fstat(fd_, &st) != 0) { RAD_ERR("%s: %s", path.c_str(), std::strerror(errno));
                                       close(); return RAD_E_IO; }
+        if (!S_ISREG(st.st_mode)) { RAD_ERR("%s: not a regular file", path.c_str());
+                                    close(); return RAD_E_FORMAT; }
         map_bytes_ = (uint64_t)st.st_size;
         if (map_bytes_ < 8) {
             RAD_ERR("%s: %llu bytes -- too short to be safetensors", path.c_str(),
@@ -408,40 +411,71 @@ int st_load_index(const std::string& path, std::unordered_map<std::string, std::
     if (!out) return RAD_E_INVAL;
     out->clear();
 
-    FILE* f = ::fopen(path.c_str(), "rb");
-    if (!f) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
         if (errno == ENOENT) return RAD_E_NOTFOUND;
         RAD_ERR("%s: %s", path.c_str(), std::strerror(errno));
         return RAD_E_IO;
     }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        ::close(fd);
+        RAD_ERR("%s: not a regular file", path.c_str());
+        return RAD_E_IO;
+    }
+    if (st.st_size < 0 || (uint64_t)st.st_size > kMaxContainerFile) {
+        ::close(fd);
+        RAD_ERR("%s: index exceeds %zu MiB limit", path.c_str(), (size_t)(kMaxContainerFile >> 20));
+        return RAD_E_FORMAT;
+    }
     std::string buf;
+    buf.reserve((size_t)st.st_size);
     char chunk[65536];
-    size_t n;
-    while ((n = ::fread(chunk, 1, sizeof chunk, f)) > 0) buf.append(chunk, n);
-    ::fclose(f);
+    for (;;) {
+        const ssize_t n = ::read(fd, chunk, sizeof chunk);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            RAD_ERR("%s: read error", path.c_str());
+            return RAD_E_IO;
+        }
+        if (n == 0) break;
+        if ((size_t)n > kMaxContainerFile - buf.size()) {
+            ::close(fd);
+            RAD_ERR("%s: index exceeds %zu MiB limit", path.c_str(), (size_t)(kMaxContainerFile >> 20));
+            return RAD_E_FORMAT;
+        }
+        buf.append(chunk, (size_t)n);
+    }
+    ::close(fd);
 
-    /* One key matters: "weight_map". Find it, then read the flat string->string object. */
-    size_t at = buf.find("\"weight_map\"");
-    if (at == std::string::npos) {
+    /* One key matters: "weight_map" (a top-level object of string->string entries). */
+    bool over = false, deep = false;
+    const Json j = Json::parse_container(buf, &over, &deep);
+    if (over || deep || j.is_discarded()) {
+        RAD_ERR("%s: %s", path.c_str(),
+                (over || deep) ? Json::bound_why(over, deep) : "malformed index JSON");
+        return RAD_E_FORMAT;
+    }
+    if (!j.is_object()) {
+        RAD_ERR("%s: index root is not an object", path.c_str());
+        return RAD_E_FORMAT;
+    }
+    const auto wm = j.find("weight_map");
+    if (wm == j.end()) {
         RAD_ERR("%s: no \"weight_map\" object", path.c_str());
         return RAD_E_FORMAT;
     }
-    at = buf.find('{', at);
-    if (at == std::string::npos) { RAD_ERR("%s: weight_map is not an object", path.c_str());
-                                   return RAD_E_FORMAT; }
-
-    const char* base = buf.data();
-    Scan sc{ buf.data() + at, buf.data() + buf.size(), {} };
-    if (!sc.eat('{')) return RAD_E_FORMAT;
-    while (!sc.peek('}')) {
-        std::string k, v;
-        if (!sc.str(&k, base) || !sc.eat(':') || !sc.str(&v, base)) {
-            RAD_ERR("%s: %s", path.c_str(), sc.err.empty() ? "malformed weight_map"
-                                                           : sc.err.c_str());
+    if (!wm->is_object()) {
+        RAD_ERR("%s: weight_map is not an object", path.c_str());
+        return RAD_E_FORMAT;
+    }
+    for (const auto& [k, v] : wm->items()) {
+        if (!v.is_string()) {
+            RAD_ERR("%s: weight_map entry '%s' is not a string", path.c_str(), k.c_str());
             return RAD_E_FORMAT;
         }
-        out->emplace(std::move(k), std::move(v));
-        if (!sc.eat(',')) break;
+        out->emplace(k, v.get_ref<const std::string&>());
     }
     RAD_DEBUG("%s: %zu tensor(s) across the shards", path.c_str(), out->size());
     return RAD_OK;

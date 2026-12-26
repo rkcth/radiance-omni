@@ -1872,4 +1872,61 @@ TEST(split_inkling_media_keeps_injected_control_tokens_inside_input_spans) {
     CHECK(!overlaps(gen_pos, p.prompt.size()));
 }
 
+TEST(jinja_security_budgets_and_sameas_identity) {
+    /* 1. Unparenthesized single test arg + Python identity `sameas` (Muse Glimmer 1.5). */
+    {
+        ChatTemplate t;
+        REQUIRE(t.load(
+            "{% set d = 0 %}{% if d is not sameas false %}ZERO_NOT_FALSE{% endif %}"
+            "{% if false is sameas false %}_F_IS_F{% endif %}"
+            "{% for m in messages %}{{ m.content }}{% endfor %}",
+            "", "") >= 0);
+        ChatPrompt p;
+        json msgs = json::array({ { { "role", "user" }, { "content", "!" } } });
+        CHECK_OK(t.apply(msgs, json(), ChatOptions(), &p));
+        CHECK_EQ(p.prompt, std::string("ZERO_NOT_FALSE_F_IS_F!"));
+    }
+
+    /* 2. String concatenation cap (64 MiB) is refused cleanly at load or apply without OOM. */
+    {
+        const std::string chunk(65536, 'a'); /* 64 KiB single part -> 2^11 parts = 128 MiB */
+        const std::string tmpl =
+            "{% for m in messages %}{% if m.content == 'BOMB' %}"
+            "{% set ns = namespace(s='" + chunk + "') %}"
+            "{% for i in range(11) %}{% set ns.s = ns.s ~ ns.s %}{% endfor %}"
+            "{{ ns.s }}{% else %}{{ m.content }}{% endif %}{% endfor %}";
+        ChatTemplate t;
+        REQUIRE(t.load(tmpl, "", "") >= 0);
+        ChatPrompt p;
+        json ok_msgs = json::array({ { { "role", "user" }, { "content", "hi" } } });
+        CHECK_OK(t.apply(ok_msgs, json(), ChatOptions(), &p));
+        CHECK_EQ(p.prompt, std::string("hi"));
+        json bomb_msgs = json::array({ { { "role", "user" }, { "content", "BOMB" } } });
+        CHECK(t.apply(bomb_msgs, json(), ChatOptions(), &p) < 0);
+    }
+
+    /* 3. Empty-string repeated concatenation does not explode string_part vectors into OOM. */
+    {
+        ChatTemplate t;
+        REQUIRE(t.load(
+            "{% set ns = namespace(s='') %}"
+            "{% for i in range(28) %}{% set ns.s = ns.s ~ ns.s %}{% endfor %}"
+            "{% for m in messages %}{{ ns.s }}{{ m.content }}{% endfor %}",
+            "", "") >= 0);
+        ChatPrompt p;
+        json msgs = json::array({ { { "role", "user" }, { "content", "ok" } } });
+        CHECK_OK(t.apply(msgs, json(), ChatOptions(), &p));
+        CHECK_EQ(p.prompt, std::string("ok"));
+    }
+
+    /* 4. Deeply chained logical negation `not not not ...` hits nest_guard cleanly. */
+    {
+        std::string tmpl = "{{ ";
+        for (int i = 0; i < 200; ++i) tmpl += "not ";
+        tmpl += "true }}{% for m in messages %}{{ m.content }}{% endfor %}";
+        ChatTemplate t;
+        CHECK(t.load(tmpl, "", "") < 0);
+    }
+}
+
 RAD_TEST_MAIN()

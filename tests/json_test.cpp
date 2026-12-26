@@ -462,4 +462,25 @@ TEST(json_pointer_unescaping_and_malformed_hops) {
     CHECK_EQ(j.at(Json::json_pointer("/tags/0")).get<std::string>(), std::string("x"));
 }
 
+TEST(deeply_nested_json_destroys_iteratively_without_stack_overflow) {
+    /* 10,000 nested arrays/objects would overflow the stack on recursive ~Json() under ASan. */
+    Json root = Json::array();
+    Json* cur = &root;
+    for (int i = 0; i < 10000; ++i) {
+        if ((i & 1) == 0) {
+            cur->push_back(Json::object());
+            cur = &(*cur)[0];
+        } else {
+            (*cur)["k"] = Json::array();
+            cur = &(*cur)["k"];
+        }
+    }
+    cur->push_back(42);
+    /* Overwrite via move-assignment and then destroy root via scope exit. */
+    Json other = Json::object();
+    other["ok"] = true;
+    root = std::move(other);
+    CHECK(root["ok"].get<bool>());
+}
+
 RAD_TEST_MAIN()

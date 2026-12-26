@@ -29,7 +29,11 @@ int run(FleetConfig& fc);
  * file and line. With `print`, logs each model's resolved options (the model's value, else the
  * server-wide one, else the plugin's default). A file that sets no plugin option is not checked and
  * reads no plugin: RAD_OK without scanning. */
-int check_plugin_options(const FleetConfig& fc, bool print, bool use_cache = false);
+/* With `allow_dlopen == false` (used by live reload and HTTP dry-run validation), validates
+ * strictly against the mutex-protected startup scan cache without calling dlopen() on any
+ * directory, failing closed if no startup scan was cached. */
+int check_plugin_options(const FleetConfig& fc, bool print, bool use_cache = false,
+                         bool allow_dlopen = true);
 
 /* The keys this build reads but does not act on yet, as one message naming them by YAML path, or
  * "". A file setting them is refused rather than half-honoured. */

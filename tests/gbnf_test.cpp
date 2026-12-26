@@ -3616,4 +3616,68 @@ TEST(deferred_think_grammar_reasoning_breaks_tool_required_parity) {
     }
 }
 
+TEST(json_schema_security_hardening_cyclic_refs_invalid_types_and_unique_items) {
+    std::string gbnf, err;
+
+    /* 1. Flat $defs chain of 140 $refs bypasses JSON nesting limits and must hit
+     *    kMaxSchemaRecursion (128) cleanly instead of overflowing the worker stack. */
+    {
+        std::string deep = R"({"$defs":{)";
+        for (int i = 0; i < 140; ++i) {
+            if (i > 0) deep += ",";
+            deep += "\"d" + std::to_string(i) + "\":";
+            if (i + 1 < 140)
+                deep += "{\"type\":\"array\",\"items\":{\"$ref\":\"#/$defs/d" +
+                        std::to_string(i + 1) + "\"}}";
+            else
+                deep += "{\"type\":\"string\"}";
+        }
+        deep += R"(},"type":"object","properties":{"x":{"$ref":"#/$defs/d0"}}})";
+        CHECK(grammar_from_json_schema(deep, "root", &gbnf, &err) < 0);
+        CHECK(err.find("recursion") != std::string::npos);
+    }
+
+    /* 2. Direct cyclic $ref chain inside allOf is detected and refused cleanly. */
+    const std::string cyclic_allof = R"({
+        "$defs": {
+            "a": { "$ref": "#/$defs/b" },
+            "b": { "$ref": "#/$defs/a" }
+        },
+        "allOf": [{ "$ref": "#/$defs/a" }]
+    })";
+    err.clear();
+    CHECK(grammar_from_json_schema(cyclic_allof, "root", &gbnf, &err) < 0);
+    CHECK(err.find("Cyclic") != std::string::npos);
+
+    /* 3. Non-string / unknown element in schema["type"] array is refused cleanly. */
+    err.clear();
+    CHECK(grammar_from_json_schema(R"({"type":["string", 123]})", "root", &gbnf, &err) < 0);
+    CHECK(!err.empty());
+    err.clear();
+    CHECK(grammar_from_json_schema(R"({"type":["string", "bogus"]})", "root", &gbnf, &err) < 0);
+    CHECK(!err.empty());
+
+    /* 4. uniqueItems: true on an array-shaped schema is refused (cannot enforce uniqueness). */
+    err.clear();
+    CHECK(grammar_from_json_schema(
+              R"({"type":"array","items":{"type":"string"},"uniqueItems":true})",
+              "root", &gbnf, &err) < 0);
+    CHECK(err.find("uniqueItems") != std::string::npos);
+
+    /* 5. uniqueItems: true with array keyword (items) and omitted type is also refused. */
+    err.clear();
+    CHECK(grammar_from_json_schema(
+              R"({"items":{"type":"integer"},"uniqueItems":true})",
+              "root", &gbnf, &err) < 0);
+    CHECK(err.find("uniqueItems") != std::string::npos);
+
+    /* 6. uniqueItems: false on an array is accepted cleanly. */
+    err.clear();
+    CHECK_EQ(grammar_from_json_schema(
+                 R"({"type":"array","items":{"type":"string"},"uniqueItems":false})",
+                 "root", &gbnf, &err),
+             RAD_OK);
+    CHECK(!gbnf.empty());
+}
+
 RAD_TEST_MAIN()

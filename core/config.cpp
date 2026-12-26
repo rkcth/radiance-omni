@@ -925,8 +925,9 @@ static const char* const kTemplateOwnNames[] = {
 /* --chat-template-kwargs: a JSON object, or @FILE holding one, merged key by key into `out`. */
 /* --reasoning-effort-budgets: {"<effort>": {"min-tokens": N, "max-tokens": N}, ...}. */
 static bool parse_reasoning_effort_budgets(const char* v, Config* c) {
-    const Json j = Json::parse(v, nullptr, false);
-    if (j.is_discarded() || !j.is_object()) {
+    bool over = false, deep = false;
+    const Json j = Json::parse_container(v, &over, &deep);
+    if (over || deep || j.is_discarded() || !j.is_object()) {
         RAD_ERR("--reasoning-effort-budgets takes a JSON object");
         return false;
     }
@@ -981,10 +982,15 @@ static std::string reasoning_effort_budgets_json(const Config& c) {
     return j.empty() ? std::string("none") : j.dump();
 }
 
-static bool parse_template_kwargs(const char* v, std::map<std::string, std::string>* out) {
+static bool parse_template_kwargs(const char* v, std::map<std::string, std::string>* out,
+                                  bool dry_run = false) {
     std::string text = v;
     std::string src = "--chat-template-kwargs";
     if (!text.empty() && text[0] == '@') {
+        if (dry_run) {
+            RAD_ERR("--chat-template-kwargs @FILE cannot be read during dry-run validation");
+            return false;
+        }
         const std::string path = text.substr(1);
         if (!read_file_bytes(path, &text)) {
             RAD_ERR("--chat-template-kwargs %s: cannot read %s", v, path.c_str());
@@ -992,8 +998,9 @@ static bool parse_template_kwargs(const char* v, std::map<std::string, std::stri
         }
         src += " " + path;
     }
-    const Json j = Json::parse(text, nullptr, false);
-    if (j.is_discarded() || !j.is_object()) {
+    bool over = false, deep = false;
+    const Json j = Json::parse_container(text, &over, &deep);
+    if (over || deep || j.is_discarded() || !j.is_object()) {
         RAD_ERR("%s takes a JSON object, such as '{\"enable_thinking\": false}'", src.c_str());
         return false;
     }
@@ -1016,7 +1023,7 @@ static bool parse_template_kwargs(const char* v, std::map<std::string, std::stri
 
 /* Returns 0 on success, 1 for --help (caller exits 0), negative on a bad argument. An unknown flag
  * is an error, not a warning, since a mistyped budget flag changes the plan. */
-int config_parse(int argc, char** argv, Config* c) {
+int config_parse(int argc, char** argv, Config* c, bool dry_run) {
     bool pool_all = false;   /* --host-pool-mib was given: a total, split among the ranks at the end */
     /* --help wins from anywhere on the line, even after an otherwise fatal argument. */
     for (int i = 1; i < argc; ++i)
@@ -1875,18 +1882,22 @@ int config_parse(int argc, char** argv, Config* c) {
             if (!(v = need(i))) return RAD_E_INVAL;
             if (!*v) { RAD_ERR("--api-key-env takes the name of an environment variable");
                        return RAD_E_INVAL; }
-            const char* k = std::getenv(v);
-            /* The empty --api-key refusal's sibling: a unit or compose file whose variable was
-             * never set must not start a server that looks guarded and answers everything
-             * keyless. The name is recorded so the config report can say where the key came
-             * from without showing it. */
-            if (!k || !*k) {
-                RAD_ERR("--api-key-env: %s is unset or empty; refusing to serve keyless under a "
-                        "guarded-looking command line", v);
-                return RAD_E_INVAL;
+            if (dry_run) {
+                c->api_key_env = v;
+            } else {
+                const char* k = std::getenv(v);
+                /* The empty --api-key refusal's sibling: a unit or compose file whose variable was
+                 * never set must not start a server that looks guarded and answers everything
+                 * keyless. The name is recorded so the config report can say where the key came
+                 * from without showing it. */
+                if (!k || !*k) {
+                    RAD_ERR("--api-key-env: %s is unset or empty; refusing to serve keyless under a "
+                            "guarded-looking command line", v);
+                    return RAD_E_INVAL;
+                }
+                c->api_key = k;
+                c->api_key_env = v;
             }
-            c->api_key = k;
-            c->api_key_env = v;
         }
         else if (S("--allow-host")) {
             if (!(v = need(i))) return RAD_E_INVAL;
@@ -2015,8 +2026,9 @@ int config_parse(int argc, char** argv, Config* c) {
         }
         else if (S("--dry-sequence-breakers")) {
             if (!(v = need(i))) return RAD_E_INVAL;
-            const Json j = Json::parse(v, nullptr, false);
-            bool strings = j.is_array();
+            bool over = false, deep = false;
+            const Json j = Json::parse_container(v, &over, &deep);
+            bool strings = !over && !deep && j.is_array();
             if (strings) for (const auto& e : j) strings = strings && e.is_string();
             if (!strings) {
                 RAD_ERR("--dry-sequence-breakers takes a JSON array of strings, such as "
@@ -2045,7 +2057,7 @@ int config_parse(int argc, char** argv, Config* c) {
         else if (S("--max-stop-strings"))      { if (!num(1, INT32_MAX, &c->max_stop_strings)) return RAD_E_INVAL; }
         else if (S("--max-stop-bytes"))        { if (!num(1, INT32_MAX, &c->max_stop_bytes)) return RAD_E_INVAL; }
         else if (S("--chat-template-kwargs"))  { if (!(v = need(i)) ||
-                                                     !parse_template_kwargs(v, &c->chat_template_kwargs))
+                                                     !parse_template_kwargs(v, &c->chat_template_kwargs, dry_run))
                                                      return RAD_E_INVAL; }
         else if (S("--reasoning-format")) {
             if (!(v = need(i))) return RAD_E_INVAL;
@@ -2639,7 +2651,7 @@ int config_parse(int argc, char** argv, Config* c) {
                     rank_given ? "--max-lora-rank" : "--lora-target-modules");
             return RAD_E_INVAL;
         }
-        if (!L.dir.empty()) {
+        if (!L.dir.empty() && !dry_run) {
             struct stat sb{};
             if (stat(L.dir.c_str(), &sb) != 0 || !S_ISDIR(sb.st_mode)) {
                 RAD_ERR("--lora-dir '%s' is not a directory", L.dir.c_str());

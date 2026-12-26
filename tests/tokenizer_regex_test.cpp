@@ -695,4 +695,29 @@ TEST(deeply_nested_groups_classes_and_inline_flags_are_refused) {
     CHECK_EQ(ok_c->match_at("a", 0), 1);
 }
 
+TEST(truncated_or_non_canonical_utf8_does_not_read_oob) {
+    /* Exercise both ASCII-accelerated and Unicode-class DFA paths on truncated multi-byte
+     * sequences at buffer end (ASan catches any 1..3-byte OOB read in decode_canon). */
+    auto re = compile(R"(\p{L}+|\p{N}+|[^\s\p{L}\p{N}]+|\s+)");
+    REQUIRE(re != nullptr);
+    const std::string inputs[] = {
+        std::string("\xC2", 1),
+        std::string("\xE0\xA0", 2),
+        std::string("\xF0\x90\x80", 3),
+        std::string("\xF8\x88\x80\x80", 4),
+        std::string("abc\xE2\x80", 5),
+        std::string("\xFF", 1),
+    };
+    for (const std::string& s : inputs) {
+        (void)re->match_at(s, 0);
+        if (s.size() > 1) (void)re->match_at(s, s.size() - 1);
+        std::vector<TokSpan> spans;
+        re->find_iter(s, spans);
+        for (const TokSpan& sp : spans) {
+            CHECK(sp.begin <= sp.end);
+            CHECK(sp.end <= s.size());
+        }
+    }
+}
+
 RAD_TEST_MAIN()

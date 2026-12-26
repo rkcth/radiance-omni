@@ -132,9 +132,15 @@ void string::mark_input_based_on(const string & other) {
 }
 
 string & string::append(const string & other) {
-    parts.reserve(parts.size() + other.parts.size());
+    /* RADIANCE: coalesce adjacent same-is_input parts (and fold duplicate empty parts) so repeated
+     * concatenation (e.g. `s = s ~ s` on `''` or `'a'`) cannot explode parts.size() into OOM while
+     * preserving exact byte spans and all_parts_are_input() semantics. */
     for (const auto & part : other.parts) {
-        parts.push_back(part);
+        if (!parts.empty() && parts.back().is_input == part.is_input) {
+            parts.back().val.append(part.val);
+        } else {
+            parts.push_back(part);
+        }
     }
     return *this;
 }

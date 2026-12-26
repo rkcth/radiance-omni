@@ -457,4 +457,79 @@ TEST(the_bridge_reads_the_binding_paged_group_and_sums_only_bytes) {
     CHECK_EQ(p.kv_tokens_max, (int64_t)(100 * 16));
 }
 
+TEST(readonly_remote_redacts_session_ids_labels_and_cvec_paths) {
+    StatsScheduler sched;
+    FakeTokenizer tok;
+    Deps d;
+    d.sched = &sched;
+    d.tok = &tok;
+    d.live = populated;
+    d.control_vector.json = [] {
+        return std::string(R"({
+            "available": true,
+            "file": "/srv/secret/vec.gguf",
+            "source": "/srv/secret/model.omni#hats",
+            "slots": [
+                {"name": "auto", "file": "/srv/secret/auto.hats", "source": "embedded"}
+            ],
+            "cognitive_softshield": {"enabled": true, "path": "/srv/secret/shield.npack"}
+        })");
+    };
+    ServerOptions o;
+    o.model_id = "dash";
+    o.host = "0.0.0.0";
+    o.dashboard_readonly_remote = true;
+    Server srv(d, o);
+
+    auto dispatch = [&](const char* path, const char* peer, const char* host) {
+        HttpRequest q;
+        q.method = "GET";
+        q.path = path;
+        q.peer = peer;
+        q.raw_peer = peer;
+        q.headers["Host"] = host;
+        return srv.router().dispatch(q);
+    };
+
+    /* Unprivileged LAN readonly caller sees redacted session id, no label, and no paths/sources. */
+    {
+        const HttpResponse r = dispatch("/sessions", "192.168.1.50:54321", "192.168.1.10:8000");
+        REQUIRE_EQ(r.status, 200);
+        const json j = json::parse(r.body);
+        REQUIRE_EQ(j["sessions"].size(), (size_t)1);
+        CHECK_EQ(j["sessions"][0]["id"].get<std::string>(), std::string("session-1"));
+        CHECK(!j["sessions"][0].contains("label"));
+    }
+    {
+        const HttpResponse r = dispatch("/stats", "192.168.1.50:54321", "192.168.1.10:8000");
+        REQUIRE_EQ(r.status, 200);
+        const json j = json::parse(r.body);
+        REQUIRE(j.contains("control_vector"));
+        const json& cv = j["control_vector"];
+        CHECK(!cv.contains("file"));
+        CHECK(!cv.contains("source"));
+        REQUIRE_EQ(cv["slots"].size(), (size_t)1);
+        CHECK(!cv["slots"][0].contains("file"));
+        CHECK(!cv["slots"][0].contains("source"));
+        CHECK(!cv["cognitive_softshield"].contains("path"));
+    }
+
+    /* Localhost operator still sees real session id, label, and cvec file/source paths. */
+    {
+        const HttpResponse r = dispatch("/sessions", "127.0.0.1:54321", "127.0.0.1:8000");
+        REQUIRE_EQ(r.status, 200);
+        const json j = json::parse(r.body);
+        CHECK_EQ(j["sessions"][0]["id"].get<int64_t>(), (int64_t)7);
+        CHECK_EQ(j["sessions"][0]["label"].get<std::string>(), std::string("conv-7"));
+    }
+    {
+        const HttpResponse r = dispatch("/stats", "127.0.0.1:54321", "127.0.0.1:8000");
+        REQUIRE_EQ(r.status, 200);
+        const json j = json::parse(r.body);
+        CHECK_EQ(j["control_vector"]["file"].get<std::string>(), std::string("/srv/secret/vec.gguf"));
+        CHECK_EQ(j["control_vector"]["source"].get<std::string>(), std::string("/srv/secret/model.omni#hats"));
+        CHECK_EQ(j["control_vector"]["slots"][0]["file"].get<std::string>(), std::string("/srv/secret/auto.hats"));
+    }
+}
+
 RAD_TEST_MAIN()

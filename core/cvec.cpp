@@ -1818,7 +1818,8 @@ int parse_package_json(const Json& j, const std::string& path, PackageJson* out,
     return RAD_OK;
 }
 
-int read_package_json(const std::string& gguf_path, PackageJson* out, std::string* why) {
+int read_package_json(const std::string& gguf_path, PackageJson* out, std::string* why,
+                      bool nofollow = false) {
     *out = PackageJson{};
     std::string stem = gguf_path;
     const size_t dot = stem.find_last_of('.');
@@ -1826,7 +1827,7 @@ int read_package_json(const std::string& gguf_path, PackageJson* out, std::strin
     if (dot != std::string::npos && (slash == std::string::npos || dot > slash))
         stem = stem.substr(0, dot);
     const std::string path = stem + ".json";
-    const int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | (nofollow ? O_NOFOLLOW : 0));
     if (fd < 0) return errno == ENOENT ? RAD_OK : RAD_E_IO;
     struct stat st{};
     constexpr int64_t kMaxPackageJsonBytes = 256 * 1024;
@@ -4187,9 +4188,9 @@ int control_vector_load_upload(const std::string& path, const std::string& arch,
         if (err) *err = "control vector " + path + ": " + why;
         return RAD_E_INVAL;
     };
-    /* Non-blocking, so a FIFO is refused below rather than waited on. */
-    const int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0) return fail(std::string("cannot open it: ") + std::strerror(errno));
+    /* Non-blocking and O_NOFOLLOW, so a FIFO or symlink is refused below rather than waited on or followed. */
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return fail("cannot open file");
     struct stat st{};
     if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
         ::close(fd);
@@ -4219,7 +4220,7 @@ int control_vector_load_upload(const std::string& path, const std::string& arch,
      * read_package_json() (no TOCTOU pre-stat). */
     PackageJson pj;
     std::string why;
-    if (read_package_json(path, &pj, &why) != RAD_OK) {
+    if (read_package_json(path, &pj, &why, /*nofollow=*/true) != RAD_OK) {
         if (err) *err = why.empty() ? "the JSON beside it could not be read" : why;
         return RAD_E_INVAL;
     }

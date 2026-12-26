@@ -39,6 +39,7 @@
 #include <optional>
 #include <thread>
 
+#include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
 #ifdef __GLIBC__
@@ -375,10 +376,19 @@ std::string sanitize_history_body_readonly(const std::string& body, bool is_flee
             changed = true;
         } else {
             if (j["live"].contains("control_vector") && j["live"]["control_vector"].is_object()) {
-                j["live"]["control_vector"].erase("file");
-                if (j["live"]["control_vector"].contains("cognitive_softshield") &&
-                    j["live"]["control_vector"]["cognitive_softshield"].is_object())
-                    j["live"]["control_vector"]["cognitive_softshield"].erase("path");
+                json& cv = j["live"]["control_vector"];
+                cv.erase("file");
+                cv.erase("source");
+                if (cv.contains("slots") && cv["slots"].is_array()) {
+                    for (json& sl : cv["slots"]) {
+                        if (sl.is_object()) {
+                            sl.erase("file");
+                            sl.erase("source");
+                        }
+                    }
+                }
+                if (cv.contains("cognitive_softshield") && cv["cognitive_softshield"].is_object())
+                    cv["cognitive_softshield"].erase("path");
                 changed = true;
             }
             if (j["live"].contains("multilingual_guard") && j["live"]["multilingual_guard"].is_object()) {
@@ -694,7 +704,8 @@ private:
     /* Why reload would refuse `text` as the fleet's file, or empty with it parsed into *out;
      * `origin` names the text in messages. Changes nothing: reload acts on it and
      * POST /admin/reload/check answers with it. */
-    std::string check(const std::string& text, const std::string& origin, FleetConfig* out);
+    std::string check(const std::string& text, const std::string& origin, FleetConfig* out,
+                      bool dry_run = false);
     std::string reload();
     void   stop_all();
     void   add_routes();
@@ -3289,26 +3300,23 @@ void Fleet::ttl_tick() {
     }
 }
 
-std::string Fleet::check(const std::string& text, const std::string& origin, FleetConfig* out) {
+std::string Fleet::check(const std::string& text, const std::string& origin, FleetConfig* out,
+                         bool dry_run) {
     FleetConfig& nf = *out;
     {
         LogErrors errors;
-        if (fleet::parse(text, origin, &nf) != RAD_OK)
+        if (fleet::parse(text, origin, &nf, dry_run) != RAD_OK)
             return "the file does not load: " + errors.text();
     }
     if (const std::string u = unsupported(nf); !u.empty())
         return "this build does not act on " + u + " yet";
-    /* Live reload reuses startup-cached plugin option schemas (never dlopen/dlclose live GPU plugins). */
-    {
-        LogErrors errors;
-        if (check_plugin_options(nf, false, /*use_cache=*/true) != RAD_OK)
-            return errors.text().empty()
-                       ? "plugin-options do not match what the plugins declare (see the log)"
-                       : "plugin-options do not match what the plugins declare: " + errors.text();
-    }
     const Config& a = fc_.models.front().cfg;
     const Config& b = nf.models.front().cfg;
-    if (a.host != b.host || a.port != b.port || a.api_key != b.api_key ||
+    const bool api_key_changed = dry_run && !b.api_key_env.empty() && b.api_key.empty()
+                                     ? (a.api_key_env != b.api_key_env)
+                                     : (a.api_key != b.api_key || a.api_key_env != b.api_key_env);
+    if (a.host != b.host || a.port != b.port || api_key_changed ||
+        a.radiance_home != b.radiance_home || a.kernel_hierarchy != b.kernel_hierarchy ||
         a.http_threads != b.http_threads || a.cors != b.cors || a.allow_hosts != b.allow_hosts ||
         a.dashboard_readonly_remote != b.dashboard_readonly_remote ||
         a.http_read_timeout_s != b.http_read_timeout_s ||
@@ -3320,6 +3328,16 @@ std::string Fleet::check(const std::string& text, const std::string& origin, Fle
         nf.capabilities_cache != fc_.capabilities_cache ||
         nf.cards != fc_.cards)
         return "server: and cards: changes need a restart";
+    /* Validate plugin-options only after confirming radiance_home / kernel_hierarchy did not
+     * change; live reload and HTTP dry-run validate strictly against the startup scan cache
+     * (never calling dlopen()/dlclose() on live GPU plugins). */
+    {
+        LogErrors errors;
+        if (check_plugin_options(nf, false, /*use_cache=*/true, /*allow_dlopen=*/false) != RAD_OK)
+            return errors.text().empty()
+                       ? "plugin-options do not match what the plugins declare (see the log)"
+                       : "plugin-options do not match what the plugins declare: " + errors.text();
+    }
     /* A loaded single-model engine has already split its pools against these reserves. */
     if (nf.card_headroom_mib != fc_.card_headroom_mib)
         return "memory.card-headroom-mib changes need a restart";
@@ -4062,10 +4080,13 @@ void Fleet::add_routes() {
      * itself. */
     front_.route("POST", "/admin/reload/check", [this, guard, ok, bad, run_cmd](const server::HttpRequest& q) {
         if (auto g = guard(q)) return *g;
+        constexpr size_t kMaxCheckBytes = 1u << 20;
+        if (q.body.size() > kMaxCheckBytes)
+            return bad(q, 413, "reload check body exceeds 1 MiB");
         auto out = std::make_shared<json>(json{ { "models", json::array() }, { "virtual", json::array() } });
         const auto r = run_cmd([this, out, text = q.body] {
             FleetConfig nf;
-            const std::string why = check(text, "<request body>", &nf);
+            const std::string why = check(text, "<request body>", &nf, /*dry_run=*/true);
             if (why.empty()) {
                 for (const ModelEntry& e : nf.models) (*out)["models"].push_back(e.name);
                 for (const VirtualEntry& v : nf.virtuals) (*out)["virtual"].push_back(v.name);
@@ -4299,8 +4320,12 @@ int Fleet::run() {
                     parse_sweep_pid(n, "radiance-ckpt-", &pid);
                 if (match && pid > 0 && pid <= (long long)INT_MAX &&
                     kill((pid_t)pid, 0) != 0 && errno == ESRCH) {
-                    std::error_code rec;
-                    fs::remove(it->path(), rec);
+                    struct stat st{};
+                    if (::lstat(it->path().c_str(), &st) == 0 && S_ISREG(st.st_mode) &&
+                        st.st_uid == ::geteuid()) {
+                        std::error_code rec;
+                        fs::remove(it->path(), rec);
+                    }
                 }
             }
         }
