@@ -82,6 +82,7 @@ RUN apt-get update \
  && patchelf --version
 
 COPY --from=kfd-uapi /usr/include/linux/kfd_ioctl.h /usr/include/linux/kfd_ioctl.h
+COPY --from=kfd-uapi /usr/include/linux/io_uring.h /usr/include/linux/io_uring.h
 COPY --from=ffmpeg /opt/ffmpeg /opt/ffmpeg
 ENV ROCM_PATH=/opt/rocm HIP_PATH=/opt/rocm CC=gcc-14 CXX=g++-14 \
     PKG_CONFIG_PATH=/opt/ffmpeg/lib/pkgconfig
