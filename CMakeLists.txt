@@ -7,6 +7,8 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+include(CheckPIESupported)
+check_pie_supported(OUTPUT_VARIABLE RAD_PIE_OUT LANGUAGES C CXX)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE RelWithDebInfo)
@@ -176,6 +178,53 @@ endif()
 
 add_compile_options(-Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
 
+# Host-only compiler and linker hardening (never passed to HIP or CUDA device translation units).
+include(CheckCCompilerFlag)
+include(CheckCXXCompilerFlag)
+include(CheckCSourceCompiles)
+include(CheckCXXSourceCompiles)
+foreach(_flag IN ITEMS
+    -fstack-protector-strong
+    -fstack-clash-protection
+    -ftrivial-auto-var-init=zero
+    -Wformat
+    -Wformat-security)
+  string(MAKE_C_IDENTIFIER "RAD_FLAG${_flag}" _var)
+  check_c_compiler_flag("${_flag}" "${_var}_C")
+  if(${_var}_C)
+    add_compile_options($<$<COMPILE_LANGUAGE:C>:${_flag}>)
+  endif()
+  check_cxx_compiler_flag("${_flag}" "${_var}_CXX")
+  if(${_var}_CXX)
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:${_flag}>)
+  endif()
+endforeach()
+if(NOT RAD_ASAN AND NOT RAD_TSAN)
+  set(_rad_saved_req_flags "${CMAKE_REQUIRED_FLAGS}")
+  set(CMAKE_REQUIRED_FLAGS "-O2 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3 -Werror")
+  check_c_source_compiles("#include <string.h>\nint main(void){char b[4];memcpy(b,\"hi\",3);return b[0];}" RAD_FORTIFY3_C)
+  check_cxx_source_compiles("#include <string.h>\nint main(void){char b[4];memcpy(b,\"hi\",3);return b[0];}" RAD_FORTIFY3_CXX)
+  set(CMAKE_REQUIRED_FLAGS "${_rad_saved_req_flags}")
+  if(RAD_FORTIFY3_C)
+    add_compile_options(
+      $<$<AND:$<COMPILE_LANGUAGE:C>,$<NOT:$<CONFIG:Debug>>>:-U_FORTIFY_SOURCE>
+      $<$<AND:$<COMPILE_LANGUAGE:C>,$<NOT:$<CONFIG:Debug>>>:-D_FORTIFY_SOURCE=3>)
+  else()
+    add_compile_options(
+      $<$<AND:$<COMPILE_LANGUAGE:C>,$<NOT:$<CONFIG:Debug>>>:-U_FORTIFY_SOURCE>
+      $<$<AND:$<COMPILE_LANGUAGE:C>,$<NOT:$<CONFIG:Debug>>>:-D_FORTIFY_SOURCE=2>)
+  endif()
+  if(RAD_FORTIFY3_CXX)
+    add_compile_options(
+      $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CONFIG:Debug>>>:-U_FORTIFY_SOURCE>
+      $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CONFIG:Debug>>>:-D_FORTIFY_SOURCE=3>)
+  else()
+    add_compile_options(
+      $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CONFIG:Debug>>>:-U_FORTIFY_SOURCE>
+      $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CONFIG:Debug>>>:-D_FORTIFY_SOURCE=2>)
+  endif()
+endif()
+
 # A GNU build-id on every binary: rad-kbench names its reference cache by the build-ids of a kernel
 # library and what it links, and caches nothing for a library that has none. GCC and most distros'
 # clang pass --build-id by default; a clang configured without ENABLE_LINKER_BUILD_ID does not.
@@ -184,6 +233,14 @@ check_linker_flag(CXX "-Wl,--build-id=sha1" RAD_LINKER_BUILD_ID)
 if(RAD_LINKER_BUILD_ID)
   add_link_options(-Wl,--build-id=sha1)
 endif()
+# Use LINKER: prefix so CMake translates cleanly to -Wl,-z,... for C/CXX/HIP and -Xlinker=-z,... for CUDA.
+foreach(_lopt IN ITEMS -z,relro -z,now -z,noexecstack)
+  string(MAKE_C_IDENTIFIER "RAD_LFLAG_${_lopt}" _lvar)
+  check_linker_flag(CXX "LINKER:${_lopt}" "${_lvar}")
+  if(${_lvar})
+    add_link_options("LINKER:${_lopt}")
+  endif()
+endforeach()
 
 # Before the ABI: its INSTALL_INTERFACE path uses CMAKE_INSTALL_INCLUDEDIR, which would otherwise
 # expand to nothing and silently export the wrong include directory.

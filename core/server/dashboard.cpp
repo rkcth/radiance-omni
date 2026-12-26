@@ -597,9 +597,11 @@ HttpResponse Server::handle_sessions(const HttpRequest& req) {
     int64_t snaps = 0;
     const bool show_labels = has_admin_access(req);
     json a = json::array();
+    size_t idx = 0;
     for (const SessionStat& s : v) {
         json e;
-        e["id"]        = s.id;
+        if (show_labels) e["id"] = s.id;
+        else             e["id"] = "session-" + std::to_string(++idx);
         e["model"]     = s.model;
         if (show_labels && !s.label.empty()) e["label"] = s.label;
         if (!s.lora.empty()) e["lora"] = s.lora;
@@ -778,9 +780,18 @@ HttpResponse Server::handle_stats(const HttpRequest& req) {
     if (deps_.control_vector.json) {
         try {
             json cv = json::parse(deps_.control_vector.json());
-            /* Strip filesystem paths for non-admin read-only remote callers. */
+            /* Strip filesystem paths and sources for non-admin read-only remote callers. */
             if (!has_admin_access(req) && cv.is_object()) {
                 cv.erase("file");
+                cv.erase("source");
+                if (cv.contains("slots") && cv["slots"].is_array()) {
+                    for (json& sl : cv["slots"]) {
+                        if (sl.is_object()) {
+                            sl.erase("file");
+                            sl.erase("source");
+                        }
+                    }
+                }
                 if (cv.contains("cognitive_softshield") && cv["cognitive_softshield"].is_object())
                     cv["cognitive_softshield"].erase("path");
             }

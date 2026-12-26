@@ -719,8 +719,41 @@ int Engine::run_server() {
             return gen_lora_validate(uses, err);
         };
         o.gen_loras = [this] { return gen_loras(); };
-        o.lora_load = [this](const std::string& n, const std::string& d, std::string* e) {
-            return lora_load(n, d, e);
+        auto verify_lora_in_dir = [this](const std::string& d, std::string* resolved,
+                                         std::string* e) -> bool {
+            if (cfg_.lora.dir.empty()) { *resolved = d; return true; }
+            std::error_code ec_root, ec_target;
+            const auto root = std::filesystem::canonical(cfg_.lora.dir, ec_root);
+            const auto target = std::filesystem::canonical(d, ec_target);
+            auto inside = [&](const std::filesystem::path& p) {
+                const auto rel = p.lexically_relative(root);
+                return !rel.empty() && !rel.is_absolute() && *rel.begin() != "..";
+            };
+            if (ec_root || ec_target || root.empty() || target.empty() || !inside(target)) {
+                if (e) *e = "lora_path must stay inside the configured lora directory";
+                return false;
+            }
+            /* Also ensure no direct entry inside an adapter directory (e.g. adapter_config.json or
+             * weight shard symlinks) resolves outside the configured lora directory. */
+            std::error_code ec_dir;
+            if (std::filesystem::is_directory(target, ec_dir) && !ec_dir) {
+                for (const auto& entry : std::filesystem::directory_iterator(target, ec_dir)) {
+                    std::error_code ec_ent;
+                    const auto canon = std::filesystem::canonical(entry.path(), ec_ent);
+                    if (ec_ent || !inside(canon)) {
+                        if (e) *e = "adapter directory contains a symlink escaping the configured lora directory";
+                        return false;
+                    }
+                }
+            }
+            *resolved = target.string();
+            return true;
+        };
+        o.lora_load = [this, verify_lora_in_dir](const std::string& n, const std::string& d,
+                                                 std::string* e) {
+            std::string target;
+            if (!verify_lora_in_dir(d, &target, e)) return (int)RAD_E_INVAL;
+            return lora_load(n, target, e);
         };
         o.lora_unload = [this](const std::string& n, std::string* e, int* in_flight) {
             return lora_unload(n, e, in_flight);
@@ -740,6 +773,31 @@ int Engine::run_server() {
         };
         o.lora_names = [this] { return lora_names(); };
         o.lora_load = [this](const std::string& n, const std::string& d, std::string* e) {
+            if (!cfg_.lora.dir.empty()) {
+                std::error_code ec_root, ec_target;
+                const auto root = std::filesystem::canonical(cfg_.lora.dir, ec_root);
+                const auto target = std::filesystem::canonical(d, ec_target);
+                auto inside = [&](const std::filesystem::path& p) {
+                    const auto rel = p.lexically_relative(root);
+                    return !rel.empty() && !rel.is_absolute() && *rel.begin() != "..";
+                };
+                if (ec_root || ec_target || root.empty() || target.empty() || !inside(target)) {
+                    if (e) *e = "lora_path must stay inside the configured lora directory";
+                    return (int)RAD_E_INVAL;
+                }
+                std::error_code ec_dir;
+                if (std::filesystem::is_directory(target, ec_dir) && !ec_dir) {
+                    for (const auto& entry : std::filesystem::directory_iterator(target, ec_dir)) {
+                        std::error_code ec_ent;
+                        const auto canon = std::filesystem::canonical(entry.path(), ec_ent);
+                        if (ec_ent || !inside(canon)) {
+                            if (e) *e = "adapter directory contains a symlink escaping the configured lora directory";
+                            return (int)RAD_E_INVAL;
+                        }
+                    }
+                }
+                return lora_load(n, target.string(), e);
+            }
             return lora_load(n, d, e);
         };
         o.lora_unload = [this](const std::string& n, std::string* e, int* in_flight) {

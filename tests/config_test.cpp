@@ -2390,4 +2390,29 @@ TEST(lpm_sibling_window_and_msg_boundary_ckpt_flags_parse_and_default_off) {
     CHECK_EQ(parse({ "--msg-boundary-ckpt", "maybe" }, &bad), RAD_E_INVAL);
 }
 
+TEST(dry_run_skips_host_side_effects_and_refuses_at_file) {
+    auto parse_dry = [](std::initializer_list<const char*> v, Config* c) {
+        std::vector<std::string> own = { "radiance", "--model", "m.rad" };
+        for (const char* s : v) own.emplace_back(s);
+        std::vector<char*> argv;
+        for (std::string& s : own) argv.push_back(s.data());
+        argv.push_back(nullptr);
+        return config_parse((int)own.size(), argv.data(), c, /*dry_run=*/true);
+    };
+
+    /* Unset --api-key-env and nonexistent --lora-dir succeed in dry_run (no host getenv/stat). */
+    unsetenv("RAD_TEST_DRYRUN_UNSET_KEY");
+    Config c;
+    CHECK_EQ(parse_dry({ "--api-key-env", "RAD_TEST_DRYRUN_UNSET_KEY",
+                         "--max-loras", "1",
+                         "--lora-dir", "/nonexistent/rad_dry_run_lora_dir" }, &c),
+             RAD_OK);
+    CHECK_EQ(c.api_key_env, std::string("RAD_TEST_DRYRUN_UNSET_KEY"));
+    CHECK(c.api_key.empty());
+
+    /* --chat-template-kwargs @FILE is refused in dry_run so HTTP check never reads host files. */
+    Config c2;
+    CHECK_EQ(parse_dry({ "--chat-template-kwargs", "@/etc/hostname" }, &c2), RAD_E_INVAL);
+}
+
 RAD_TEST_MAIN()

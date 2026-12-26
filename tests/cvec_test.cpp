@@ -778,6 +778,13 @@ TEST(a_path_upload_takes_only_a_small_regular_file) {
     CHECK(rad::control_vector_load_upload(blocked, "qwen4exp", 8, 4, &cv, &why) < 0);
     std::filesystem::remove(side);
     CHECK_OK(rad::control_vector_load_upload(blocked, "qwen4exp", 8, 4, &cv, &why));
+    /* Symlink must be refused via O_NOFOLLOW. */
+    const std::string sym = radtest::tmp_path("blocked_sym.gguf");
+    std::filesystem::remove(sym);
+    if (::symlink(blocked.c_str(), sym.c_str()) == 0) {
+        CHECK(rad::control_vector_load_upload(sym, "qwen4exp", 8, 4, &cv, &why) < 0);
+        std::filesystem::remove(sym);
+    }
 }
 
 /* A folded row is the unit direction at length sqrt(|d| * strength), so a kernel at scale 1
