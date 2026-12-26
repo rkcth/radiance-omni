@@ -3277,6 +3277,34 @@ TEST(a_preempted_prefill_reclaims_cache_blocks_with_no_running_request) {
 
 /* A leaked state slot (held by nobody, missing from the free list) would make can_grow false
  * forever once nothing was running. The overdue pass puts the slot back and admits. */
+TEST(overdue_recompute_does_not_charge_a_new_waiter_for_an_old_admission) {
+    Fixture f;
+    f.build(/*blocks=*/26, /*states=*/64);
+    f.cfg.preempt_wait_ms = 0;
+    f.cfg.max_seqs = 3;
+    CHECK_OK(f.start());
+
+    const uint64_t b = f.submit(287, 64, /*priority=*/0);
+    const uint64_t a = f.submit(128, 64, /*priority=*/5);
+    REQUIRE(f.sch.step() != nullptr); f.commit_plain();
+    REQUIRE(f.sch.step() != nullptr); f.commit_plain();  /* preempts B and skips the admission walk */
+    REQUIRE_EQ((int)f.sch.find(b)->state, (int)ReqState::Preempted);
+    CHECK_OK(f.sch.cancel(a));
+    CHECK_OK(f.sch.reap(a));
+
+    /* Positions 0 and 1 were admitted together. Both indices are in range
+     * again, but now name B and a picture still waiting for its encoder.
+     * B fits alone. Charging the picture too would needlessly evict cache. */
+    std::shared_ptr<mm::Item> image;
+    REQUIRE(f.submit_unencoded(160, 8, &image) != 0);
+    const auto before = f.pc.evict_calls;
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Running);
+    CHECK_EQ(f.pc.evict_calls, before);
+    CHECK(f.sch.encodes_pending());
+    f.commit_plain();
+}
+
 TEST(an_idle_overdue_prefill_reclaims_a_leaked_state_slot) {
     Fixture f;
     f.build(/*blocks=*/26, /*states=*/4);
@@ -15852,4 +15880,110 @@ TEST(adaptive_block_stochastic_invariance_mixed_batch_and_fixed_mode) {
         CHECK_EQ(f.sch.plan().e[0].n_spec, 7);
         f.commit_plain(6);
     }
+}
+
+/* Non-final prefill chunks do not wait on the device in collect_step(). Crediting them at
+ * enqueue time piled K chunks onto the 0.5 s window floor (K * chunk / 0.5) and froze that
+ * inflated rate while the final chunk waited on the GPU. With async completion events, chunks
+ * enter prefill_tps only as their device events complete (polled live by observed_metrics())
+ * or when a subsequent synced step drains the stream. */
+TEST(async_prefill_chunks_credit_prefill_tps_only_when_events_complete) {
+    struct FakeEv { bool done = false; };
+    struct QueryGuard {
+        QueryGuard() {
+            g_fake_event_query_fn = [](RadEvent e) -> int {
+                return e && static_cast<const FakeEv*>(e)->done ? 1 : 0;
+            };
+        }
+        ~QueryGuard() { g_fake_event_query_fn = nullptr; }
+    } guard;
+
+    Fixture f;
+    f.build(4096, 64, /*max_tok=*/512, /*max_ctx=*/4096);
+    CHECK_OK(f.start());
+    REQUIRE(f.submit(1024, 4) != 0);   /* four 256-token chunks */
+
+    FakeEv evs[3];
+    for (int i = 0; i < 3; ++i) {
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain();
+        f.sch.step_finished(&evs[i], /*synced=*/false);
+    }
+    f.sch.publish(/*idle=*/false);
+
+    /* All three non-final chunks are still queued on the GPU: prefill_tps must not spike. */
+    CHECK_EQ(f.sch.metrics().prefill_tps, 0.0f);
+    CHECK_EQ(f.sch.observed_metrics().prefill_tps, 0.0f);
+    RadEvent retired[8] = {};
+    CHECK_EQ(f.sch.take_retired_tps_events(retired, 8), 0);
+
+    /* Open the final chunk (simulates collect_step blocking on step_end_). While no event has
+     * completed, observed_metrics() still reads 0. */
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ(f.sch.observed_metrics().prefill_tps, 0.0f);
+
+    /* Chunk 1 completes on the GPU while the final chunk is still open: observed_metrics()
+     * polls it live, credits only chunk 1's 256 tokens, and retires evs[0] for reclamation. */
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    evs[0].done = true;
+    const float after_c1 = f.sch.observed_metrics().prefill_tps;
+    CHECK(after_c1 > 0.0f);
+    CHECK(after_c1 <= 256.0f / 0.5f + 1.0f);
+    CHECK_EQ(f.sch.take_retired_tps_events(retired, 8), 1);
+    CHECK(retired[0] == static_cast<RadEvent>(&evs[0]));
+
+    /* Final chunk commits and syncs: remaining pending chunks (evs[1], evs[2]) fold in with
+     * chunk 4 and retire together. */
+    f.commit_plain();
+    f.sch.step_finished();
+    CHECK_EQ(f.sch.take_retired_tps_events(retired, 8), 2);
+    CHECK(retired[0] == static_cast<RadEvent>(&evs[1]));
+    CHECK(retired[1] == static_cast<RadEvent>(&evs[2]));
+    CHECK(f.sch.observed_metrics().prefill_tps > 0.0f);
+}
+
+TEST(async_prefill_flush_clear_and_zero_step_allocs) {
+    struct FakeEv { bool done = false; int queries = 0; };
+    struct QueryGuard {
+        QueryGuard() {
+            g_fake_event_query_fn = [](RadEvent e) -> int {
+                auto* fe = static_cast<FakeEv*>(e);
+                if (!fe) return 0;
+                ++fe->queries;
+                return fe->done ? 1 : 0;
+            };
+        }
+        ~QueryGuard() { g_fake_event_query_fn = nullptr; }
+    } guard;
+
+    Fixture f;
+    f.build(4096, 64, /*max_tok=*/512, /*max_ctx=*/4096);
+    CHECK_OK(f.start());
+    REQUIRE(f.submit(1024, 4) != 0);
+
+    FakeEv ev0, ev1;
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    g_allocs = 0;
+    g_counting = true;
+    f.sch.step_finished(&ev0, /*synced=*/false);
+    (void)f.sch.observed_metrics();
+    f.sch.flush_tps_pending();
+    RadEvent retired[4] = {};
+    const int n_ret = f.sch.take_retired_tps_events(retired, 4);
+    g_counting = false;
+    CHECK_EQ(g_allocs, 0l);
+    CHECK_EQ(n_ret, 1);
+    CHECK(retired[0] == static_cast<RadEvent>(&ev0));
+    CHECK(f.sch.observed_metrics().prefill_tps > 0.0f);
+
+    /* clear_tps_pending() drops handles without querying them (used before event teardown). */
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    f.sch.step_finished(&ev1, /*synced=*/false);
+    const int queries_before = ev1.queries;
+    f.sch.clear_tps_pending();
+    (void)f.sch.observed_metrics();
+    CHECK_EQ(ev1.queries, queries_before);
+    CHECK_EQ(f.sch.take_retired_tps_events(retired, 4), 0);
 }

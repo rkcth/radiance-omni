@@ -5565,6 +5565,57 @@ TEST(an_entry_only_host_memory_holds_expires_and_its_slot_goes_back) {
     CHECK_EQ(x.f.pc.stats().evictions, 0ll);
 }
 
+/* --prefix-cache-ttl-stop (`keep_last = true`): older expired conversations leave as usual, but
+ * the last surviving conversation stays intact and sets `*stopped = true` so the fleet unloads
+ * and saves it instead of discarding it. */
+TEST(expire_keep_last_preserves_the_final_conversation_and_sets_stopped) {
+    TierFixture x;
+    CHECK_OK(x.build());
+    const auto a = tok_run(7600, 336), b = tok_run(9600, 336);
+    publish(x.f, 1, a, 320);
+    x.f.kv.free_sequence(1);
+    const uint64_t mid = rad_mono_ns();
+    publish(x.f, 2, b, 320);
+    x.f.kv.free_sequence(2);
+    CHECK_EQ(copy_now(x.t).size(), 40u);
+    CHECK_EQ(x.t.session_count(), 2ll);
+    const uint64_t later = rad_mono_ns();
+    const uint64_t ttl = 60 * SEC;
+    bool stopped = false;
+    /* Only `a` is expired at mid+ttl; `b` is newer, so `a` expires without stopping. */
+    CHECK_EQ(x.f.pc.expire(mid + ttl, ttl, /*keep_last=*/true, &stopped), 20ll);
+    CHECK(!stopped);
+    CHECK_EQ(x.t.session_count(), 1ll);
+    /* Now `b` is also past cutoff: keep_last preserves `b` and sets stopped = true. */
+    CHECK_EQ(x.f.pc.expire(later + ttl, ttl, /*keep_last=*/true, &stopped), 0ll);
+    CHECK(stopped);
+    CHECK_EQ(x.t.session_count(), 1ll);
+    CHECK_EQ(x.f.pc.lookup(b, {}).n_attn_tokens, 320);
+
+    /* Shared system-prompt root: two expired conversations sharing a 160-token prefix must expire
+     * only the older conversation's unique tail while keeping the entire newer conversation intact. */
+    TierFixture y;
+    CHECK_OK(y.build());
+    const auto p1 = tok_run(8800, 336);
+    auto p2 = p1;
+    for (int i = 160; i < 336; ++i) p2[(size_t)i] = 30000 + i;
+    publish(y.f, 1, p1, 320);
+    y.f.kv.free_sequence(1);
+    const uint64_t t_mid = rad_mono_ns();
+    publish(y.f, 2, p2, 320);
+    y.f.kv.free_sequence(2);
+    const uint64_t t_end = rad_mono_ns();
+    CHECK_EQ(copy_now(y.t).size(), 30u);
+    stopped = false;
+    /* Both conversations past cutoff: older p1's 10 unique blocks expire, newer p2's full 20
+     * blocks (10 shared + 10 unique) stay completely intact and stopped == true. */
+    CHECK_EQ(y.f.pc.expire(t_end + ttl, ttl, /*keep_last=*/true, &stopped), 10ll);
+    CHECK(stopped);
+    CHECK_EQ(y.f.pc.lookup(p2, {}).n_attn_tokens, 320);
+    CHECK_EQ(y.f.pc.lookup(p1, {}).n_attn_tokens, 160);
+    (void)t_mid;
+}
+
 /* A snapshot expires with its prefix, but one handed out by a lookup this step is kept until the
  * step's admission has restored from it. */
 TEST(a_snapshot_expires_with_its_prefix_and_its_slot_goes_back) {

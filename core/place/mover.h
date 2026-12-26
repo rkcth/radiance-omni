@@ -192,6 +192,14 @@ public:
             for (int64_t s = std::max(g.lo, from); s < g.live; ++s) k += held_[(size_t)s];
         return k;
     }
+    int64_t seg_free(int k) const {
+        if (k < 0 || (size_t)k >= segs_.size()) return 0;
+        const Seg& g = segs_[(size_t)k];
+        const int64_t end = std::min(g.target, g.live);
+        int64_t n = 0;
+        for (int64_t s = g.lo; s < end; ++s) n += !held_[(size_t)s];
+        return n;
+    }
 
 private:
     struct Seg { int64_t lo, hi, target, live; };
