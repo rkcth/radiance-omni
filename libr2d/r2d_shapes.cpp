@@ -186,9 +186,11 @@ int r2d_shape_attn_paged_i8(const RadParam* p, int n_p, int operand, RadOpdDesc*
     const int64_t max_blocks = (ctx + bs - 1) / bs;
 
     const uint32_t QT = (uint32_t)RAD_BF16;
+    RadOpdDesc kv = opd((uint32_t)RAD_I8, max_blocks, kvh, bs, 2 * hd + 4);
+    kv.fill = RAD_FILL_KV_SCALES;
     const RadOpdDesc list[] = {
         opd(QT, M, nh, hd),                            /* q */
-        opd((uint32_t)RAD_I8, max_blocks, kvh, bs, 2 * hd + 4),  /* kv_cache: codes then scales */
+        kv,                                            /* kv_cache: codes then scales */
         opd_idx(1, max_blocks, -1, 0, max_blocks),     /* block_table */
         opd_idx(1, 0, ctx),                            /* seqused */
         opd_none(),                                    /* k_descale */

@@ -403,13 +403,16 @@ int bw_shape_attn_paged(const RadParam* p, int n_p, int operand, RadOpdDesc* out
     const uint32_t qdt = act_dt(p, n_p, "q_dtype");
     const uint32_t kdt_raw = rad_param_getdt(p, n_p, "kv_dtype");
     const uint32_t kdt = (kdt_raw != RAD_DT_INVALID) ? kdt_raw : qdt;
-    /* Match ref_shapes.cpp:1904-1914: int8 / rotated-int4/6 caches carry inline scales that
-     * cannot be drawn at random, and descales are skipped in cold shape probes. */
-    if (kdt == static_cast<uint32_t>(RAD_I8) || bw_is_rot_kv_dt(kdt))
+    /* Match ref_shapes.cpp: rotated-int4/6 caches carry packed rotated rows, while int8 caches
+     * use RAD_FILL_KV_SCALES for their trailing f16 K/V scales. */
+    if (bw_is_rot_kv_dt(kdt))
         return RAD_E_UNSUPPORTED;
     OpdList o;
     o.t(qdt, { ns * ql, nh, hd });
-    o.t(kdt, { nb, nkv, bs, 2 * hd });
+    if (kdt == static_cast<uint32_t>(RAD_I8))
+        o.t(kdt, { nb, nkv, bs, 2 * hd + 4 }, RAD_FILL_KV_SCALES);
+    else
+        o.t(kdt, { nb, nkv, bs, 2 * hd });
     o.t(RAD_I32, { ns, bts }, RAD_FILL_INDEX, nb, -1);
     o.t(RAD_I32, { ns }, RAD_FILL_INDEX, 0, ctx);
     o.skip();  /* k_descale */
@@ -562,6 +565,7 @@ int bw_shape_qk_norm_rope_gate(const RadParam* p, int n_p, int operand, RadOpdDe
     const int64_t M   = gi(p, n_p, "M", 0), hd = gi(p, n_p, "head_dim", 0);
     const int64_t nq  = gi(p, n_p, "n_head", 0), nkv = gi(p, n_p, "n_head_kv", 0);
     const int64_t rot = gi(p, n_p, "rot", 0);
+    const bool no_norm = gi(p, n_p, "no_norm", 0) != 0;
     if (M <= 0 || hd <= 0 || nq < 0 || nkv <= 0 || rot < 2 || (rot & 1) || rot > hd)
         return RAD_E_UNSUPPORTED;
     OpdList o;
@@ -569,8 +573,8 @@ int bw_shape_qk_norm_rope_gate(const RadParam* p, int n_p, int operand, RadOpdDe
     o.t(Q, { M, nkv * hd });
     o.t(CS, { M, rot });
     o.t(PT, { M }, RAD_FILL_INDEX, M, -1);
-    if (nq > 0) o.t(RAD_F32, { hd }); else o.skip();
-    o.t(RAD_F32, { hd });
+    if (!no_norm && nq > 0) o.t(RAD_F32, { hd }); else o.skip();
+    if (!no_norm) o.t(RAD_F32, { hd }); else o.skip();
     if (nq > 0) o.t(Q, { M, nq * hd }); else o.skip();
     o.t(Q, { M, nkv * hd });
     o.skip(); /* gate_out optional */
@@ -662,6 +666,7 @@ int bw_shape_row_topk(const RadParam* p, int n_p, int operand, RadOpdDesc* out) 
     o.t(RAD_I32, { M, R });
     o.t(RAD_F32, { M, R });
     o.t(RAD_F32, { M, R, 2 });
+    o.skip(); /* optional ids shortlist table */
     return o.finish(operand, out);
 }
 

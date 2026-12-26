@@ -358,7 +358,8 @@ extern "C" int RAD_FUSE_FN(fuse_router_sigmoid_topk_scatter)(const RadParam* p, 
     case 0: {
         Step s(out, "router_sigmoid_topk");
         s.mirror(p, n_p, "M").mirror(p, n_p, "n_expert").mirror(p, n_p, "top_k")
-         .mirror(p, n_p, "norm").mirror(p, n_p, "route_scale").mirror(p, n_p, "dtype");
+         .mirror(p, n_p, "norm").mirror(p, n_p, "route_scale").mirror(p, n_p, "dtype")
+         .mirror_opt(p, n_p, "logit_bias");
         return s.wire({ 0, 1, 2, 3 });              /* logits, bias, ids, weights */
     }
     case 1: {
@@ -781,8 +782,8 @@ extern "C" int RAD_FUSE_FN(fuse_qk_norm_rope_gate_kv_store)(const RadParam* p, i
         s.mirror(p, n_p, "M").mirror(p, n_p, "head_dim").mirror(p, n_p, "n_head")
          .mirror(p, n_p, "n_head_kv").mirror(p, n_p, "rot").mirror(p, n_p, "q_dtype")
          .mirror_opt(p, n_p, "eps").mirror_opt(p, n_p, "wadd").mirror_opt(p, n_p, "cs_f32")
-         .mirror_opt(p, n_p, "pos_i64");
-        return s.wire({ opt(0), 1, 2, 3, opt(4), 5, opt(6), 7, opt(8) });
+         .mirror_opt(p, n_p, "pos_i64").mirror_opt(p, n_p, "no_norm");
+        return s.wire({ opt(0), 1, 2, 3, opt(4), opt(5), opt(6), 7, opt(8) });
     }
     case 1: {
         Step s(out, "kv_store");
@@ -818,8 +819,8 @@ extern "C" int RAD_FUSE_FN(fuse_qk_norm_rope_gate_kv_store_streamed)(const RadPa
         s.mirror(p, n_p, "M").mirror(p, n_p, "head_dim").mirror(p, n_p, "n_head")
          .mirror(p, n_p, "n_head_kv").mirror(p, n_p, "rot").mirror(p, n_p, "q_dtype")
          .mirror_opt(p, n_p, "eps").mirror_opt(p, n_p, "wadd").mirror_opt(p, n_p, "cs_f32")
-         .mirror_opt(p, n_p, "pos_i64");
-        return s.wire({ opt(0), 1, 2, 3, opt(4), 5, opt(6), 7, opt(8) });
+         .mirror_opt(p, n_p, "pos_i64").mirror_opt(p, n_p, "no_norm");
+        return s.wire({ opt(0), 1, 2, 3, opt(4), opt(5), opt(6), 7, opt(8) });
     }
     case 1: {
         Step s(out, "kv_store_streamed");
@@ -845,17 +846,19 @@ extern "C" int RAD_FUSE_FN(fuse_qk_norm_rope_gate_kv_store_streamed)(const RadPa
  * prologue left them, which is what the kernel stores. */
 extern "C" int RAD_FUSE_FN(fuse_qkv_norm_rope_kv_store)(const RadParam* p, int n_p, uint64_t present,
                                                int step, RadFuseStep* out) {
-    (void)present;
     if (!out) return RAD_E_INVAL;
+    auto opt = [present](int i) { return opt_opd(present, i); };
     switch (step) {
     case 0: {
         Step s(out, "qkv_norm_rope");
         s.mirror(p, n_p, "M").mirror(p, n_p, "head_dim").mirror(p, n_p, "n_head")
          .mirror(p, n_p, "n_head_kv").mirror(p, n_p, "theta").mirror(p, n_p, "eps")
          .mirror_opt(p, n_p, "scale").mirror_opt(p, n_p, "mode").mirror_opt(p, n_p, "rotary_dim")
-         .mirror_opt(p, n_p, "ladder").mirror_opt(p, n_p, "wadd").mirror_opt(p, n_p, "v_from_k")
-         .mirror(p, n_p, "dtype").mirror_opt(p, n_p, "v_norm");
-        return s.wire({ 0, 1, 2, 3, 4, 5 });
+         .mirror_opt(p, n_p, "ladder").mirror_opt(p, n_p, "wadd").mirror_opt(p, n_p, "q_mult")
+         .mirror_opt(p, n_p, "v_from_k").mirror(p, n_p, "dtype").mirror_opt(p, n_p, "v_norm")
+         .mirror_opt(p, n_p, "yarn_factor").mirror_opt(p, n_p, "yarn_low")
+         .mirror_opt(p, n_p, "yarn_high").mirror_opt(p, n_p, "yarn_magnitude");
+        return s.wire({ 0, 1, 2, opt(3), opt(4), opt(5) });
     }
     case 1: {
         Step s(out, "kv_store");
@@ -1108,8 +1111,9 @@ extern "C" int RAD_FUSE_FN(fuse_ar_rmsnorm_post_had_quant_i8g)(const RadParam* p
     const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n");
     const int64_t world = pi(p, n_p, "world_size");
     const int64_t wire = pi(p, n_p, "wire", 0);
+    const int64_t sp = pi(p, n_p, "sp", 0);
     const int64_t g = pi(p, n_p, "group", RAD_FUSE_SYM(I8_GROUP));
-    if (M <= 0 || n <= 0 || world != 2 || (wire != 0 && wire != 6) ||
+    if (M <= 0 || n <= 0 || world != 2 || (wire != 0 && wire != 6) || sp != 0 ||
         (g != RAD_FUSE_SYM(I8_GROUP) && g != RAD_FUSE_SYM(I8_GROUP_WIDE)) || (n % g) != 0)
         return RAD_E_UNSUPPORTED;
 
@@ -1123,7 +1127,8 @@ extern "C" int RAD_FUSE_FN(fuse_ar_rmsnorm_post_had_quant_i8g)(const RadParam* p
     }
     case 1: {
         Step s(out, "rmsnorm");
-        s.mirror(p, n_p, "M").mirror(p, n_p, "n").mirror(p, n_p, "eps")
+        s.mirror(p, n_p, "M").mirror(p, n_p, "n")
+         .pf64("eps", rad_param_getf(p, n_p, "post_eps", rad_param_getf(p, n_p, "eps", 1e-6)))
          .mirror(p, n_p, "dtype").mirror_opt(p, n_p, "wadd");
         return s.wire({ 0, 6, RAD_FUSE_TMP(0) });
     }

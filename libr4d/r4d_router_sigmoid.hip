@@ -1920,6 +1920,7 @@ std::map<int, RsgCtrBlock*> g_rsg_blocks;
 
 extern "C" int r4d_rad_router_sigmoid_topk(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 4) return R4D_NO(RAD_E_INVAL);
+    if (r4d_geti_or(a, "logit_bias", 0) != 0) return R4D_NO(RAD_E_UNSUPPORTED);
     const auto &lg = a->t[0], &bias = a->t[1], &ids = a->t[2], &w = a->t[3];
     const long ne = r4d_geti_or(a, "n_expert", 0), k = r4d_geti_or(a, "top_k", 0);
     const float factor = (float)r4d_getf(a, "route_scale", 0);
@@ -1955,6 +1956,7 @@ extern "C" int r4d_rad_router_sigmoid_topk(const RadArgs* a, RadStream stream) {
 
 extern "C" int r4d_rad_router_sigmoid_topk_scatter(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 7) return R4D_NO(RAD_E_INVAL);
+    if (r4d_geti_or(a, "logit_bias", 0) != 0) return R4D_NO(RAD_E_UNSUPPORTED);
     const auto &lg = a->t[0], &bias = a->t[1], &ids = a->t[2], &w = a->t[3];
     const RadTensor *sorted = &a->t[4], *off = &a->t[5], *cnt = &a->t[6];
     const RadTensor* gate = a->n_t > 7 ? r4d_opt(a, 7) : nullptr;
@@ -2112,6 +2114,7 @@ extern "C" void r4d_rad_router_sigmoid_gemm_topk_scatter_fini(void* inst) {
 
 extern "C" int r4d_rad_router_sigmoid_gemm_topk_scatter(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 9) return R4D_NO(RAD_E_INVAL);
+    if (r4d_geti_or(a, "logit_bias", 0) != 0) return R4D_NO(RAD_E_UNSUPPORTED);
     const RadTensor* x      = r4d_opt(a, 0);
     const RadTensor* w      = r4d_opt(a, 1);
     const RadTensor* bias   = r4d_opt(a, 2);

@@ -271,6 +271,7 @@ TEST(tp2_wire6_and_perinorm_sandwich_t16_dispatch) {
             const RecOp& ro = b.ops[(size_t)(is.op - 1)];
             if (ro.op == "ar_rmsnorm_post_had_quant_i8g") {
                 CHECK_EQ(pint(&ro, "wire"), 6);
+                CHECK_NEAR(pflt(&ro, "post_eps"), pflt(&ro, "eps"), 1e-12);
                 ++n_sand_w6;
             } else if (ro.op == "ar_rmsnorm") {
                 CHECK_EQ(pint(&ro, "wire"), 6);

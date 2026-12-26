@@ -2050,7 +2050,10 @@ static int rad_ar_rmsnorm_quant(const RadArgs* a, RadStream s, bool hi8) {
     if (ob && ob->data == x->data && yp != K) return RAD_E_STRIDE;
 
     const float eps  = (float)RAD_AR_FN(getf)(a, "eps", 1e-6);
+    const float post_eps = (hi8 && wpo) ? (float)RAD_AR_FN(getf)(a, "post_eps", (double)eps) : eps;
+    if (!(post_eps >= 0.0f) || !std::isfinite(post_eps)) return RAD_E_INVAL;
     const float wadd = (float)RAD_AR_FN(getf)(a, "wadd", 0.0);
+    if (hi8 && wpo && RAD_AR_FN(geti_or)(a, "sp", 0) != 0) return RAD_E_UNSUPPORTED;
     /* Gain dtype comes from the operand, as in rmsnorm_quant_fp8's shim. */
     const int w_f32 = w->dtype == RAD_F32;
 
@@ -2115,7 +2118,8 @@ static int rad_ar_rmsnorm_quant(const RadArgs* a, RadStream s, bool hi8) {
                   (long)(uintptr_t)s, nbw, nthreads, cfgv.drain, cfgv.acq, wire,
 #if RAD_AR_EXTENDED
                   in->locpack, in->slot_bytes / 2, in->my_stage, (int)grp,
-                  RAD_AR_FN(geti_or)(a, "chain", 0) != 0 ? 1 : 0, wpo ? RAD_AR_FN(addr)(wpo) : 0)
+                  RAD_AR_FN(geti_or)(a, "chain", 0) != 0 ? 1 : 0, wpo ? RAD_AR_FN(addr)(wpo) : 0,
+                  post_eps)
 #else
                   in->locpack, in->slot_bytes / 2, (int)grp)
 #endif

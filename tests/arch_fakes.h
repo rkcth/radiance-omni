@@ -91,6 +91,7 @@ struct RecJoin  { size_t at = 0; int from = 0, to = 0; };
 using namespace rad_fake;
 
 struct RadBuilder {
+    bool (*same_bf16)(const char*, const char*, int64_t, int64_t) = nullptr;
     rad_buf    score_hidden = 0;   /* rad_declare_scores */
     rad_weight score_table = 0;
     std::vector<RecWeight> weights;
@@ -182,6 +183,7 @@ struct StageRec {
 struct RadCtx {
     RadBuilder*     b     = nullptr;
     const RadBatch* batch = nullptr;
+    const RadVideoGenCont* vgen_cont = nullptr;   /* what rad_video_gen_cont answers */
     int             out_ids_identity = 0;
     int             rank  = 0;
     int             world = 1;
@@ -213,6 +215,16 @@ struct RadCtx {
 extern "C" rad_weight rad_decl_weight(RadBuilder* b, const char* name, const RadWeightDecl* d) {
     b->weights.push_back({name, *d});
     return (rad_weight)b->weights.size();
+}
+extern "C" int rad_same_bf16_matrix(RadBuilder* b, const char* lhs, const char* rhs,
+                                    int64_t rows, int64_t cols) {
+    return b && b->same_bf16 && b->same_bf16(lhs, rhs, rows, cols);
+}
+extern "C" int rad_audio_voices(RadBuilder*, const char* const*, int32_t, int32_t) {
+    return RAD_OK;
+}
+extern "C" int rad_video_long(RadBuilder*, int64_t, int32_t, int32_t) {
+    return RAD_OK;
 }
 
 extern "C" int rad_weight_encoding(RadBuilder* b, const char* source, RadEncoding* out, int64_t* shape,
@@ -684,6 +696,7 @@ extern "C" int rad_step_fail(RadCtx* c, const char* what) {
     return RAD_E_SHAPE;
 }
 extern "C" const RadBatch* rad_batch(RadCtx* c)      { return c->batch; }
+extern "C" const RadVideoGenCont* rad_video_gen_cont(RadCtx* c) { return c ? c->vgen_cont : nullptr; }
 extern "C" int rad_batch_out_ids_identity(RadCtx* c) {
     if (!c || !c->out_ids_identity || !c->batch) return 0;
     const RadBatch* b = c->batch;

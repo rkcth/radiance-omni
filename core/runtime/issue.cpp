@@ -1595,6 +1595,11 @@ int rad_step_fail(RadCtx* c, const char* what) {
 }
 
 const RadBatch* rad_batch(RadCtx* c)      { return c ? static_cast<rad::Ctx*>(c)->batch() : nullptr; }
+
+const RadVideoGenCont* rad_video_gen_cont(RadCtx* c) {
+    const RadBatch* b = rad_batch(c);
+    return b && b->vgen_b ? &rad::VideoGenPass::of(b->vgen_b)->cont : nullptr;
+}
 int rad_batch_out_ids_identity(RadCtx* c) {
     if (!c) return 0;
     const auto* ctx = static_cast<const rad::Ctx*>(c);

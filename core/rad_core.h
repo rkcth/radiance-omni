@@ -10,10 +10,12 @@
 #include "lora/config.h"
 #include "plugin/options.h"
 
+#include <cstddef>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -187,6 +189,9 @@ struct WeightInfo {
     /* rad_weight_row_order: declared row i is the entry's row row_order[i]; empty is stored
      * order. */
     std::vector<int32_t> row_order;
+    /* A whole single-plane view declared with fewer rows than its source's plane: a row selection
+     * to come (rad_weight_row_order), and the plane's rows it chooses among. 0: none. */
+    int64_t        select_of = 0;
     /* rad_weight_alias: logical zero-copy slice of `alias_of` at `alias_row_off` along dim 0.
      * finish_layouts() verifies layout compatibility and sets `alias_byte_off`. */
     rad_weight     alias_of = 0;
@@ -400,6 +405,17 @@ struct LoraAlias {
     int64_t     from_lo = 0, from_hi = 0, to_lo = 0;
 };
 
+/* Every RadVideoGenBatch the core hands a plugin (RadBatch::vgen_b) is the first member of one of
+ * these, so rad_video_gen_cont finds the pass's continuation state beside it. */
+struct VideoGenPass {
+    RadVideoGenBatch v{};
+    RadVideoGenCont  cont{};
+    static const VideoGenPass* of(const RadVideoGenBatch* b) {
+        return reinterpret_cast<const VideoGenPass*>(b);
+    }
+};
+static_assert(std::is_standard_layout_v<VideoGenPass> && offsetof(VideoGenPass, v) == 0);
+
 /* Everything declare produced. The core owns it; the plugin only ever sees handles into it. */
 class Program {
 public:
@@ -513,8 +529,11 @@ public:
         /* "" for an absent template; tmpl_ref and ref_item RadAudioGenDecl's references */
         std::string name, tmpl, tmpl_plain, neg_tmpl, tmpl_ref, ref_item;
         std::string tmpl_ref_instruct, neg_tmpl_ref;
+        std::vector<std::string> voices;    /* rad_audio_voices */
     } agen_str;
     bool is_audio_generator() const { return audio_gen.max_lanes != 0; }
+    /* rad_audio_voices: 1 when names beyond agen_str.voices are taken too. */
+    int32_t audio_voice_free = 0;
     /* The declared video generator (rad_declare_video_generator); `max_lanes` 0 when none. */
     RadVideoGenDecl video_gen{};
     struct VideoGenStrings {
@@ -527,6 +546,12 @@ public:
         std::vector<int64_t>     decoder_max_area;
     } vgen_str;
     bool is_video_generator() const { return video_gen.max_lanes != 0; }
+    /* rad_video_long: all zero when not stated. */
+    struct VideoLong {
+        int64_t max_long_chunks = 0;
+        int32_t long_overlap_chunks = 0;
+        int32_t keyframes_with_refs = 0;
+    } video_long;
     /* The declared shape generator (rad_declare_shape_generator); `max_lanes` 0 when none. Its
      * name points at `sgen_name`. */
     RadShapeGenDecl shape_gen{};

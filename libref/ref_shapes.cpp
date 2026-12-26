@@ -1568,12 +1568,16 @@ static int ref_attn_paged_shape_impl(const RadParam* p, int n_p, int operand, Ra
     const uint32_t Q  = act_dt(p, n_p);
     const uint32_t kv = dt_parse(gs(p, n_p, "kv_dtype"));
     const uint32_t KV = kv == (uint32_t)RAD_DT_INVALID ? Q : kv;
-    if (KV == (uint32_t)RAD_I8 || rad_kvr_is_rot_kv(KV))
+    if (rad_kvr_is_rot_kv(KV))
         return RAD_E_UNSUPPORTED;
 
     Opd o;
-    o.t(Q,  { S * M, nh, hd }).t(KV, { max_blocks, kvh, bs, 2 * hd })
-     .idx({ S, max_blocks }, max_blocks);
+    o.t(Q,  { S * M, nh, hd });
+    if (KV == (uint32_t)RAD_I8)
+        o.t_fill(KV, { max_blocks, kvh, bs, 2 * hd + 4 }, (uint32_t)RAD_FILL_KV_SCALES, 0);
+    else
+        o.t(KV, { max_blocks, kvh, bs, 2 * hd });
+    o.idx({ S, max_blocks }, max_blocks);
     /* A constant, not a draw (see the file header). */
     o.idx_c({ S }, ctx).skip(2);
     /* `cu_seqlens` absent: the rectangular reading, the only one at one sequence. Present, it
@@ -2388,7 +2392,8 @@ SHAPE_FN(row_topk) {
     o.t(D, { M, N }).i32({ M, R }).f32({ M, R });
     /* `pairs`, an output, is described to check the packing: an int32 id's bits in the first float
      * slot beside its value, id -1 for an unfilled slot. It must be f32 to hold the value. */
-    return o.f32({ M, R, 2 }).finish("row_topk", operand, out);
+    /* `ids` is described absent: the plain top-R, which every implementation serves. */
+    return o.f32({ M, R, 2 }).skip().finish("row_topk", operand, out);
 }
 
 SHAPE_FN(row_topk_merge) {
@@ -3061,10 +3066,12 @@ SHAPE_FN(randn_lanes) {
     const int64_t S = lane_entries(p, n_p, M, st);
     if (M > S * st) return RAD_E_UNSUPPORTED;
     Opd o;
-    /* Flags drawn over all three bits, so only some entries are first steps. */
-    o.idx({ S }, 8).idx({ 2 * S }, (int64_t)1 << 30);
+    /* Flags drawn over six bits, so only some entries are first steps, some from a
+     * picture. */
+    o.idx({ S }, 64).idx({ 2 * S }, (int64_t)1 << 30);
     /* Distinct: two first steps in one lane would be a race between their seeds. */
     o.idx_u({ S }, REF_LANES).cu(S).bf16({ REF_LANES * st, n });
+    o.f32({ S }).bf16({ REF_LANES * st, n });
     return o.finish("randn_lanes", operand, out);
 }
 
@@ -3085,6 +3092,24 @@ SHAPE_FN(flow_euler) {
         .idx_u({ S }, REF_LANES).idx({ S }, 8).idx({ 2 * S }, (int64_t)1 << 30).cu(S)
         .bf16({ REF_LANES * st, n }).f32({ REF_LANES * st }).bf16({ REF_LANES * st, n })
         .bf16({ REF_LANES * st, n }).finish("flow_euler", operand, out);
+}
+
+/* flow_sampler over flow_euler's entries, plus what er_sde adds: the two sigmas back it reads
+ * (sigma_prev, sigma_prev2), the per-entry sampler id and step, and the f32 history -- the lane's
+ * last clean estimate and its first derivative, twice the state's rows. state and preview take the
+ * activation dtype (bf16 or f32); hist is f32. */
+SHAPE_FN(flow_sampler) {
+    int64_t M, n, st, S;
+    if (!lane_pair_geom(p, n_p, &M, &n, &st, &S)) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { M, n })
+        .f32({ S }).f32({ S }).f32({ S }).f32({ S }).f32({ S })
+        .idx({ S }, S).idx_u({ S }, REF_LANES).idx({ S }, 8)
+        .idx({ 2 * S }, (int64_t)1 << 30).idx({ S }, 4).idx({ S }, 64)
+        .cu(S)
+        .t(D, { REF_LANES * st, n }).f32({ 2 * REF_LANES * st, n })
+        .t(D, { REF_LANES * st, n })
+        .finish("flow_sampler", operand, out);
 }
 
 /* The k-diffusion sampler's two ops over flow_euler's entries: two equal-length entries where M

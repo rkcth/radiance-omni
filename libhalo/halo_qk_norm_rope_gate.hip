@@ -221,6 +221,7 @@ enum { QK_QGATE = 0, QK_K, QK_COSSIN, QK_POS, QK_WQ, QK_WK, QK_QOUT, QK_KOUT, QK
 /* The body of both forms; KVF is the kv_store fold and `kvs` its cache, already checked. */
 template <int KVF>
 static int qk_body(const RadArgs* args, RadStream stream, const QkKvStore& kvs) {
+  if (halo_geti_or(args, "no_norm", 0) != 0) return HALO_NO(RAD_E_UNSUPPORTED);
   const RadTensor* qg = halo_opt(args, QK_QGATE);
   const RadTensor* k  = halo_opt(args, QK_K);
   const RadTensor* cs = halo_opt(args, QK_COSSIN);

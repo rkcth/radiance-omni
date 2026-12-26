@@ -261,7 +261,7 @@ int VideoDriver::init(const Program& prog, PositionsFn positions,
                 (long long)frames_bytes_, (long long)audio_bytes_);
         return RAD_E_NOMEM;
     }
-    vout_.assign(ranks_.size(), RadVideoGenBatch{});
+    vout_.assign(ranks_.size(), VideoGenPass{});
     init_lanes(decl_.max_lanes);
     return RAD_OK;
 }
@@ -795,7 +795,8 @@ void VideoDriver::stage_geom(const Job& j, const RadVideoGeom& g0, int64_t rows,
 void VideoDriver::base_batches(const Job& j, const RadVideoGeom& g, int64_t n_tok, int step) {
     for (size_t r = 0; r < ranks_.size(); ++r) {
         RadBatch& B = out_[r];
-        RadVideoGenBatch& V = vout_[r];
+        vout_[r].cont = RadVideoGenCont{};
+        RadVideoGenBatch& V = vout_[r].v;
         const int ri = (int)r;
         B = RadBatch{};
         B.step = step;
@@ -971,8 +972,8 @@ const RadBatch* VideoDriver::build_cond(Job& j, int step) {
         B.gen = RAD_GEN_PASS_VCOND;
         B.n_seq = N > 0 ? 2 : 1;
         B.max_q_len = B.max_q_len_prefill = (int32_t)std::max(T, N);
-        vout_[r].n_neg = (int32_t)N;
-        if (!img.empty()) vout_[r].image = dptr<uint16_t>((int)r, R_IMG);
+        vout_[r].v.n_neg = (int32_t)N;
+        if (!img.empty()) vout_[r].v.image = dptr<uint16_t>((int)r, R_IMG);
     }
     if (j.auto_len) rb_.assign(1, Readback{ decl_.duration_out, 4, duration_host_ });
     pass_.kind = RAD_GEN_PASS_VCOND;
@@ -1115,7 +1116,7 @@ const RadBatch* VideoDriver::build_chunk(Job& j, int step) {
     const int32_t n = (int32_t)(decl_.frames_per_chunk + (boundary ? decl_.frames_tail : 0));
     for (size_t r = 0; r < out_.size(); ++r) {
         out_[r].gen = RAD_GEN_PASS_VDECODE;
-        vout_[r].n_frames_out = n;
+        vout_[r].v.n_frames_out = n;
     }
     const int64_t bytes = (int64_t)n * j.req->height * j.req->width * 3;
     rb_.assign(1, Readback{ decl_.frames_out, bytes, frames_host_ });
@@ -1174,7 +1175,7 @@ const RadBatch* VideoDriver::build_encode(Job& j, int step) {
     base_batches(j, j.geom, 0, step);
     for (size_t r = 0; r < ranks_.size(); ++r) {
         const int ri = (int)r;
-        RadVideoGenBatch& V = vout_[(size_t)r];
+        RadVideoGenBatch& V = vout_[(size_t)r].v;
         /* The encoder mixes device kernels with host-only k=1 convolutions and snake
          * activations. Those host ops dereference their raw geometry operand directly;
          * a rank's VRAM copy segfaults on discrete GPUs. The pinned staging table is

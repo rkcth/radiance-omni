@@ -299,7 +299,7 @@ __global__ void bw_router_topk_kernel(const void* lg, bw::TensorView lgv,
     }
 }
 
-/* 1b. router_sigmoid_topk / router_scored_topk: score_mode 0=sigmoid, 1=sqrtsoftplus, 2=softmax. */
+/* 1b. router_sigmoid_topk / router_scored_topk: score_mode 0=sigmoid, 1=sqrtsoftplus, 2=softmax, 3=sigmoid_logit. */
 __global__ void bw_router_scored_topk_kernel(const void* lg, bw::TensorView lgv,
                                              const void* bias, bw::TensorView bv,
                                              void* ids, bw::TensorView idv,
@@ -339,11 +339,12 @@ __global__ void bw_router_scored_topk_kernel(const void* lg, bw::TensorView lgv,
         if (e < ne) {
             const float l = bw::ld_dt(lgv.dtype, lg, lb + e * ls);
             float sc = 0.0f;
-            if (score_mode == 0)      sc = bw_sigmoid(l);
-            else if (score_mode == 1) sc = sqrtf(bw_softplus(l));
-            else                      sc = expf(l - mx) * inv_den;
+            if (score_mode == 0 || score_mode == 3) sc = bw_sigmoid(l);
+            else if (score_mode == 1)               sc = sqrtf(bw_softplus(l));
+            else                                    sc = expf(l - mx) * inv_den;
             sc_reg[t]  = sc;
-            sel_reg[t] = sc + bw::ld_dt(bv.dtype, bias, e * bs);
+            const float rank_base = (score_mode == 3) ? l : sc;
+            sel_reg[t] = rank_base + bw::ld_dt(bv.dtype, bias, e * bs);
         } else {
             sc_reg[t]  = 0.0f;
             sel_reg[t] = -INFINITY;
@@ -3235,15 +3236,17 @@ extern "C" int bw_rad_router_topk(const RadArgs* a, RadStream s) {
 }
 
 extern "C" int bw_rad_router_sigmoid_topk(const RadArgs* a, RadStream s) {
-    return bw_router_scored_impl(a, 0, s);
+    const int logit_bias = rad_args_geti_or(a, "logit_bias", 0) != 0 ? 1 : 0;
+    return bw_router_scored_impl(a, logit_bias ? 3 : 0, s);
 }
 
 extern "C" int bw_rad_router_scored_topk(const RadArgs* a, RadStream s) {
     const char* sc = rad_args_gets_or(a, "score", "");
     int mode = -1;
-    if (std::strcmp(sc, "sigmoid") == 0)           mode = 0;
-    else if (std::strcmp(sc, "sqrtsoftplus") == 0) mode = 1;
-    else if (std::strcmp(sc, "softmax") == 0)      mode = 2;
+    if (std::strcmp(sc, "sigmoid") == 0)            mode = 0;
+    else if (std::strcmp(sc, "sqrtsoftplus") == 0)  mode = 1;
+    else if (std::strcmp(sc, "softmax") == 0)       mode = 2;
+    else if (std::strcmp(sc, "sigmoid_logit") == 0) mode = 3;
     else return RAD_E_UNSUPPORTED;
     return bw_router_scored_impl(a, mode, s);
 }

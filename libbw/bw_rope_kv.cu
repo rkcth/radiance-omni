@@ -1213,6 +1213,8 @@ struct QkvNormRopeCfg {
     float   rscale;
     float   eps;
     float   wadd;
+    float   q_mult;
+    float   yarn_mag;
     float   k_inv_scale;
     float   v_inv_scale;
     int     v_from_k;
@@ -1221,7 +1223,7 @@ struct QkvNormRopeCfg {
     float   rope_inv[256];
 };
 static_assert(sizeof(QkvNormRopeCfg) == 22 * sizeof(int64_t) + 4 * sizeof(bw::TensorView) +
-              (12 + 256) * sizeof(int),
+              (14 + 256) * sizeof(int),
               "QkvNormRopeCfg must have no implicit padding");
 
 template <int HD_ITERS, bool DO_STORE>
@@ -1261,12 +1263,18 @@ __global__ __launch_bounds__(128) void bw_qkv_norm_rope_kernel(
         __syncwarp();
         for (int p = lane; p < half_rot; p += 32) {
             const double ang = static_cast<double>(pos_val) * static_cast<double>(cfg.rope_inv[p]);
-            const float cs = static_cast<float>(cos(ang));
-            const float sn = static_cast<float>(sin(ang));
+            const float cs = static_cast<float>(cos(ang)) * cfg.yarn_mag;
+            const float sn = static_cast<float>(sin(ang)) * cfg.yarn_mag;
             const float xlo = sh[p];
             const float xhi = sh[p + pair_stride];
             sh[p]               = xlo * cs - xhi * sn;
             sh[p + pair_stride] = xlo * sn + xhi * cs;
+        }
+        if (cfg.den == cfg.head_dim && cfg.rotary_dim < cfg.head_dim && cfg.yarn_mag != 1.0f) {
+            for (int p = half_rot + lane; p < pair_stride; p += 32) {
+                sh[p]               *= cfg.yarn_mag;
+                sh[p + pair_stride] *= cfg.yarn_mag;
+            }
         }
         __syncwarp();
     };
@@ -1289,11 +1297,11 @@ __global__ __launch_bounds__(128) void bw_qkv_norm_rope_kernel(
         for (int i = 0; i < HD_ITERS; ++i) {
             const int d = i * 32 + lane;
             if (d < cfg.head_dim) {
-                const float g = bw::ld_dt(cfg.qw_v.dtype, q_w, d * qws) + cfg.wadd;
-                sh[d] = bw::round_dt(cfg.q_dt, x_reg[i] * inv * g);
+                const float g = q_w ? (bw::ld_dt(cfg.qw_v.dtype, q_w, d * qws) + cfg.wadd) : 1.0f;
+                sh[d] = bw::round_dt(cfg.q_dt, x_reg[i] * inv * g * cfg.q_mult);
             }
         }
-        if (half_rot > 0) apply_neox_smem(load_pos());
+        if (half_rot > 0 && positions) apply_neox_smem(load_pos());
 #pragma unroll
         for (int i = 0; i < HD_ITERS; ++i) {
             const int d = i * 32 + lane;
@@ -1325,11 +1333,11 @@ __global__ __launch_bounds__(128) void bw_qkv_norm_rope_kernel(
     for (int i = 0; i < HD_ITERS; ++i) {
         const int d = i * 32 + lane;
         if (d < cfg.head_dim) {
-            const float g = bw::ld_dt(cfg.kw_v.dtype, k_w, d * kws) + cfg.wadd;
+            const float g = k_w ? (bw::ld_dt(cfg.kw_v.dtype, k_w, d * kws) + cfg.wadd) : 1.0f;
             sh[d] = bw::round_dt(cfg.k_dt, k_reg[i] * kinv * g);
         }
     }
-    if (half_rot > 0) apply_neox_smem(load_pos());
+    if (half_rot > 0 && positions) apply_neox_smem(load_pos());
 #pragma unroll
     for (int i = 0; i < HD_ITERS; ++i) {
         const int d = i * 32 + lane;
@@ -1465,7 +1473,7 @@ struct QkNormRopeGateCfg {
     int     has_gate_out;
     int     rot_mask;
     float   wht_norm;
-    int     pad_tail;
+    int     no_norm;
 };
 static_assert(sizeof(QkNormRopeGateCfg) == 33 * sizeof(int64_t) + 4 * sizeof(bw::TensorView) +
               16 * sizeof(int),
@@ -1513,24 +1521,33 @@ __global__ __launch_bounds__(128, 2) void bw_qk_norm_rope_gate_kernel(
 
     if (h < cfg.n_head) {
         const int64_t in_base = r * cfg.qg_rs + h * cfg.qg_hs;
-        const int64_t qws = bw::laststride(cfg.qw_v);
-        float x_reg[HD_ITERS];
-        float ss = 0.0f;
+        if (cfg.no_norm) {
 #pragma unroll
-        for (int i = 0; i < HD_ITERS; ++i) {
-            const int d = i * 32 + lane;
-            const float xv = (d < cfg.head_dim) ? bw::ld_dt(cfg.qg_dt, q_gate, in_base + d * cfg.qg_ds) : 0.0f;
-            x_reg[i] = xv;
-            ss = fmaf(xv, xv, ss);
-        }
-        ss = bw::warp_sum_f32(ss);
-        const float inv = rsqrtf(ss / static_cast<float>(cfg.head_dim) + cfg.eps);
+            for (int i = 0; i < HD_ITERS; ++i) {
+                const int d = i * 32 + lane;
+                if (d < cfg.head_dim)
+                    sh[d] = bw::round_dt(cfg.qo_dt, bw::ld_dt(cfg.qg_dt, q_gate, in_base + d * cfg.qg_ds));
+            }
+        } else {
+            const int64_t qws = bw::laststride(cfg.qw_v);
+            float x_reg[HD_ITERS];
+            float ss = 0.0f;
 #pragma unroll
-        for (int i = 0; i < HD_ITERS; ++i) {
-            const int d = i * 32 + lane;
-            if (d < cfg.head_dim) {
-                const float g = bw::ld_dt(cfg.qw_v.dtype, q_w, d * qws) + cfg.wadd;
-                sh[d] = bw::round_dt(cfg.qo_dt, x_reg[i] * inv * g);
+            for (int i = 0; i < HD_ITERS; ++i) {
+                const int d = i * 32 + lane;
+                const float xv = (d < cfg.head_dim) ? bw::ld_dt(cfg.qg_dt, q_gate, in_base + d * cfg.qg_ds) : 0.0f;
+                x_reg[i] = xv;
+                ss = fmaf(xv, xv, ss);
+            }
+            ss = bw::warp_sum_f32(ss);
+            const float inv = rsqrtf(ss / static_cast<float>(cfg.head_dim) + cfg.eps);
+#pragma unroll
+            for (int i = 0; i < HD_ITERS; ++i) {
+                const int d = i * 32 + lane;
+                if (d < cfg.head_dim) {
+                    const float g = bw::ld_dt(cfg.qw_v.dtype, q_w, d * qws) + cfg.wadd;
+                    sh[d] = bw::round_dt(cfg.qo_dt, x_reg[i] * inv * g);
+                }
             }
         }
         if (half_rot > 0) apply_table_neox();
@@ -1558,25 +1575,34 @@ __global__ __launch_bounds__(128, 2) void bw_qk_norm_rope_gate_kernel(
     const int64_t kh = h - cfg.n_head;
     const int64_t k_in_base  = r * cfg.k_rs + kh * cfg.k_hs;
     const int64_t k_out_base = r * cfg.ko_rs + kh * cfg.ko_hs;
-    const int64_t kws = bw::laststride(cfg.kw_v);
 
-    float k_reg[HD_ITERS];
-    float kss = 0.0f;
+    if (cfg.no_norm) {
 #pragma unroll
-    for (int i = 0; i < HD_ITERS; ++i) {
-        const int d = i * 32 + lane;
-        const float kv = (d < cfg.head_dim) ? bw::ld_dt(cfg.k_dt, k, k_in_base + d * cfg.k_ds) : 0.0f;
-        k_reg[i] = kv;
-        kss = fmaf(kv, kv, kss);
-    }
-    kss = bw::warp_sum_f32(kss);
-    const float kinv = rsqrtf(kss / static_cast<float>(cfg.head_dim) + cfg.eps);
+        for (int i = 0; i < HD_ITERS; ++i) {
+            const int d = i * 32 + lane;
+            if (d < cfg.head_dim)
+                sh[d] = bw::round_dt(cfg.ko_dt, bw::ld_dt(cfg.k_dt, k, k_in_base + d * cfg.k_ds));
+        }
+    } else {
+        const int64_t kws = bw::laststride(cfg.kw_v);
+        float k_reg[HD_ITERS];
+        float kss = 0.0f;
 #pragma unroll
-    for (int i = 0; i < HD_ITERS; ++i) {
-        const int d = i * 32 + lane;
-        if (d < cfg.head_dim) {
-            const float g = bw::ld_dt(cfg.kw_v.dtype, k_w, d * kws) + cfg.wadd;
-            sh[d] = bw::round_dt(cfg.ko_dt, k_reg[i] * kinv * g);
+        for (int i = 0; i < HD_ITERS; ++i) {
+            const int d = i * 32 + lane;
+            const float kv = (d < cfg.head_dim) ? bw::ld_dt(cfg.k_dt, k, k_in_base + d * cfg.k_ds) : 0.0f;
+            k_reg[i] = kv;
+            kss = fmaf(kv, kv, kss);
+        }
+        kss = bw::warp_sum_f32(kss);
+        const float kinv = rsqrtf(kss / static_cast<float>(cfg.head_dim) + cfg.eps);
+#pragma unroll
+        for (int i = 0; i < HD_ITERS; ++i) {
+            const int d = i * 32 + lane;
+            if (d < cfg.head_dim) {
+                const float g = bw::ld_dt(cfg.kw_v.dtype, k_w, d * kws) + cfg.wadd;
+                sh[d] = bw::round_dt(cfg.ko_dt, k_reg[i] * kinv * g);
+            }
         }
     }
     if (half_rot > 0) apply_table_neox();
@@ -1726,7 +1752,7 @@ int bw_qkv_norm_rope_impl(const RadArgs* a, RadStream s, bool do_store) {
     const RadTensor* kw   = rad_arg_in(a, 5);
     const RadTensor* smap = do_store ? rad_arg_in(a, 6) : nullptr;
     const RadTensor* kv   = do_store ? rad_arg_in(a, 7) : nullptr;
-    if (!k || !v || !pos || !kw) return RAD_E_INVAL;
+    if (!k || !v) return RAD_E_INVAL;
     if (do_store && (!smap || !kv)) return RAD_E_INVAL;
 
     const int64_t hd  = rad_args_geti_or(a, "head_dim", 0);
@@ -1741,16 +1767,23 @@ int bw_qkv_norm_rope_impl(const RadArgs* a, RadStream s, bool do_store) {
     const float eps    = static_cast<float>(rad_args_getf_or(a, "eps", 1e-6));
     const float rscale = static_cast<float>(rad_args_getf_or(a, "scale", 1.0));
     const float wadd   = static_cast<float>(rad_args_getf_or(a, "wadd", 0.0));
+    const float q_mult = static_cast<float>(rad_args_getf_or(a, "q_mult", 1.0));
+    if (!std::isfinite(q_mult)) return RAD_E_INVAL;
     const RadYarn yarn = rad_yarn_args(a);
     const RadLlama3 l3 = rad_llama3_args(a);
     if (!rad_yarn_valid(yarn) || !rad_llama3_valid(l3)) return RAD_E_INVAL;
-    if (yarn.factor != 0.0f || l3.factor != 0.0f) return RAD_E_UNSUPPORTED;
+    if (yarn.factor != 0.0f && rscale != 1.0f) return RAD_E_INVAL;
+    if (l3.factor != 0.0f) return RAD_E_UNSUPPORTED;
     const char* mode_s = rad_args_gets_or(a, "mode", "neox");
     const char* lad    = rad_args_gets_or(a, "ladder", "rotary");
     if (hd < 2 || hd > 512 || (hd & 1) || nh < 0 || nk <= 0 || bs <= 0) return RAD_E_SHAPE;
-    if (!bw::is_float_dt(k->dtype) || !bw::is_float_dt(v->dtype) || !bw::is_float_dt(kw->dtype))
+    if (rot < 0 || rot > hd || (rot & 1)) return RAD_E_SHAPE;
+    if (rot > 0 && !pos) return RAD_E_INVAL;
+    if (nh > 0 && (qw != nullptr) != (kw != nullptr)) return RAD_E_INVAL;
+    if (!bw::is_float_dt(k->dtype) || !bw::is_float_dt(v->dtype))
         return RAD_E_DTYPE;
-    if (!bw::is_int_dt(pos->dtype) && !bw::is_float_dt(pos->dtype)) return RAD_E_DTYPE;
+    if (kw && !bw::is_float_dt(kw->dtype)) return RAD_E_DTYPE;
+    if (pos && !bw::is_int_dt(pos->dtype) && !bw::is_float_dt(pos->dtype)) return RAD_E_DTYPE;
     const int k_bits = do_store ? rad_kvr_k_bits(kv->dtype) : 0;
     const int v_bits = do_store ? rad_kvr_v_bits(kv->dtype) : 0;
     const bool is_rot = (k_bits != 0);
@@ -1768,22 +1801,26 @@ int bw_qkv_norm_rope_impl(const RadArgs* a, RadStream s, bool do_store) {
         }
     }
     if (is_rot && !rad_kv_i4r_hd_ok(hd)) return RAD_E_SHAPE;
-    if (nh > 0 && (!q || !qw)) return RAD_E_INVAL;
-    if (nh > 0 && (!bw::is_float_dt(q->dtype) || !bw::is_float_dt(qw->dtype)))
-        return RAD_E_DTYPE;
-    if (rot < 0 || rot > hd || (rot & 1)) return RAD_E_SHAPE;
-    if (pos->rank > 1) return RAD_E_SHAPE;
+    if (nh > 0 && !q) return RAD_E_INVAL;
+    if (nh > 0 && !bw::is_float_dt(q->dtype)) return RAD_E_DTYPE;
+    if (nh > 0 && qw && !bw::is_float_dt(qw->dtype)) return RAD_E_DTYPE;
+    if (pos && (pos->rank != 1 || pos->stride[0] <= 0 || !bw_dt_aligned(pos))) return RAD_E_SHAPE;
     if (std::strcmp(mode_s, "neox") != 0) return RAD_E_UNSUPPORTED;
     int64_t den = rot;
     if (std::strcmp(lad, "head") == 0) den = hd;
     else if (std::strcmp(lad, "rotary") != 0) return RAD_E_UNSUPPORTED;
     if (rot == 0) den = hd;
 
-    const int64_t rows = rad_tensor_numel(pos);
+    const int64_t rows = pos ? rad_tensor_numel(pos) : bw::tensor_rows_for(k, nk * hd);
     const int64_t smap_len = do_store ? rad_tensor_numel(smap) : 0;
-    if (rows <= 0 || rad_tensor_numel(kw) < hd) return RAD_E_SHAPE;
+    if (rows <= 0) return RAD_E_SHAPE;
+    if (kw && (kw->rank != 1 || kw->shape[0] < hd || kw->stride[0] <= 0 || !bw_dt_aligned(kw)))
+        return RAD_E_SHAPE;
+    if (nh > 0 && qw &&
+        (qw->rank != 1 || qw->shape[0] < hd || qw->stride[0] <= 0 || !bw_dt_aligned(qw)))
+        return RAD_E_SHAPE;
     if (do_store && smap_len <= 0) return RAD_E_SHAPE;
-    if (nh > 0 && (rad_tensor_numel(q) < rows * nh * hd || rad_tensor_numel(qw) < hd))
+    if (nh > 0 && rad_tensor_numel(q) < rows * nh * hd)
         return RAD_E_SHAPE;
     if (rad_tensor_numel(k) < rows * nk * hd || rad_tensor_numel(v) < rows * nk * hd)
         return RAD_E_SHAPE;
@@ -1813,9 +1850,11 @@ int bw_qkv_norm_rope_impl(const RadArgs* a, RadStream s, bool do_store) {
     cfg.q_dt  = q ? q->dtype : static_cast<uint32_t>(RAD_BF16);
     cfg.k_dt  = k->dtype;
     cfg.v_dt  = v->dtype;
-    cfg.rscale = rscale;
-    cfg.eps    = eps;
-    cfg.wadd   = wadd;
+    cfg.rscale   = rscale;
+    cfg.eps      = eps;
+    cfg.wadd     = wadd;
+    cfg.q_mult   = q_mult;
+    cfg.yarn_mag = (yarn.factor != 0.0f) ? yarn.magnitude : 1.0f;
     cfg.v_from_k = v_from_k;
     cfg.v_norm   = v_norm;
     cfg.k_inv_scale = 1.0f;
@@ -1850,9 +1889,10 @@ int bw_qkv_norm_rope_impl(const RadArgs* a, RadStream s, bool do_store) {
     }
 
     for (int p = 0; p < (rot >> 1); ++p) {
-        cfg.rope_inv[p] = 1.0f / static_cast<float>(
+        const float base_inv = 1.0f / static_cast<float>(
             std::pow(static_cast<double>(theta),
                      static_cast<double>(static_cast<float>(2 * p) / static_cast<float>(den))));
+        cfg.rope_inv[p] = (yarn.factor != 0.0f) ? yarn.frequency(base_inv, p) : base_inv;
     }
 
     bw::drain_stale_error(do_store ? "bw_qkv_norm_rope_kv_store" : "bw_qkv_norm_rope");
@@ -1862,7 +1902,9 @@ int bw_qkv_norm_rope_impl(const RadArgs* a, RadStream s, bool do_store) {
     const unsigned grid    = static_cast<unsigned>(grid_i64);
     cudaStream_t cs = bw::to_cuda_stream(s);
     void* qp = q ? q->data : nullptr;
+    const void* posp = pos ? pos->data : nullptr;
     const void* qwp = qw ? qw->data : nullptr;
+    const void* kwp = kw ? kw->data : nullptr;
     const void* smp = smap ? smap->data : nullptr;
     void* kvp = kv ? kv->data : nullptr;
 
@@ -1871,10 +1913,10 @@ int bw_qkv_norm_rope_impl(const RadArgs* a, RadStream s, bool do_store) {
          * (post-norm + RoPE) and v->data (post v_norm / Gemma-4 v_from_k derived from raw K)
          * in place per the qkv_norm_rope_kv_store ABI contract; bw_launch_kv_store_rot then
          * quantizes and packs those updated buffers (K at k_bits, V at v_bits) with 0 spills. */
-        if (hd <= 64)       bw_qkv_norm_rope_kernel<2, false><<<grid, 128, 0, cs>>>(qp, k->data, v->data, pos->data, qwp, kw->data, nullptr, nullptr, cfg);
-        else if (hd <= 128) bw_qkv_norm_rope_kernel<4, false><<<grid, 128, 0, cs>>>(qp, k->data, v->data, pos->data, qwp, kw->data, nullptr, nullptr, cfg);
-        else if (hd <= 256) bw_qkv_norm_rope_kernel<8, false><<<grid, 128, 0, cs>>>(qp, k->data, v->data, pos->data, qwp, kw->data, nullptr, nullptr, cfg);
-        else                bw_qkv_norm_rope_kernel<16, false><<<grid, 128, 0, cs>>>(qp, k->data, v->data, pos->data, qwp, kw->data, nullptr, nullptr, cfg);
+        if (hd <= 64)       bw_qkv_norm_rope_kernel<2, false><<<grid, 128, 0, cs>>>(qp, k->data, v->data, posp, qwp, kwp, nullptr, nullptr, cfg);
+        else if (hd <= 128) bw_qkv_norm_rope_kernel<4, false><<<grid, 128, 0, cs>>>(qp, k->data, v->data, posp, qwp, kwp, nullptr, nullptr, cfg);
+        else if (hd <= 256) bw_qkv_norm_rope_kernel<8, false><<<grid, 128, 0, cs>>>(qp, k->data, v->data, posp, qwp, kwp, nullptr, nullptr, cfg);
+        else                bw_qkv_norm_rope_kernel<16, false><<<grid, 128, 0, cs>>>(qp, k->data, v->data, posp, qwp, kwp, nullptr, nullptr, cfg);
         const int rc1 = bw::check_cuda(cudaGetLastError());
         if (rc1 != RAD_OK) return rc1;
         const int64_t store_rows = (rows < smap_len) ? rows : smap_len;
@@ -1884,15 +1926,15 @@ int bw_qkv_norm_rope_impl(const RadArgs* a, RadStream s, bool do_store) {
             smap, static_cast<uint8_t*>(kv->data),
             store_rows, nk, hd, bs, cfg.n_blocks, cfg.sb, cfg.sh, cfg.so, k_bits, v_bits, cs);
     } else if (do_store) {
-        if (hd <= 64)       bw_qkv_norm_rope_kernel<2, true><<<grid, 128, 0, cs>>>(qp, k->data, v->data, pos->data, qwp, kw->data, smp, kvp, cfg);
-        else if (hd <= 128) bw_qkv_norm_rope_kernel<4, true><<<grid, 128, 0, cs>>>(qp, k->data, v->data, pos->data, qwp, kw->data, smp, kvp, cfg);
-        else if (hd <= 256) bw_qkv_norm_rope_kernel<8, true><<<grid, 128, 0, cs>>>(qp, k->data, v->data, pos->data, qwp, kw->data, smp, kvp, cfg);
-        else                bw_qkv_norm_rope_kernel<16, true><<<grid, 128, 0, cs>>>(qp, k->data, v->data, pos->data, qwp, kw->data, smp, kvp, cfg);
+        if (hd <= 64)       bw_qkv_norm_rope_kernel<2, true><<<grid, 128, 0, cs>>>(qp, k->data, v->data, posp, qwp, kwp, smp, kvp, cfg);
+        else if (hd <= 128) bw_qkv_norm_rope_kernel<4, true><<<grid, 128, 0, cs>>>(qp, k->data, v->data, posp, qwp, kwp, smp, kvp, cfg);
+        else if (hd <= 256) bw_qkv_norm_rope_kernel<8, true><<<grid, 128, 0, cs>>>(qp, k->data, v->data, posp, qwp, kwp, smp, kvp, cfg);
+        else                bw_qkv_norm_rope_kernel<16, true><<<grid, 128, 0, cs>>>(qp, k->data, v->data, posp, qwp, kwp, smp, kvp, cfg);
     } else {
-        if (hd <= 64)       bw_qkv_norm_rope_kernel<2, false><<<grid, 128, 0, cs>>>(qp, k->data, v->data, pos->data, qwp, kw->data, smp, kvp, cfg);
-        else if (hd <= 128) bw_qkv_norm_rope_kernel<4, false><<<grid, 128, 0, cs>>>(qp, k->data, v->data, pos->data, qwp, kw->data, smp, kvp, cfg);
-        else if (hd <= 256) bw_qkv_norm_rope_kernel<8, false><<<grid, 128, 0, cs>>>(qp, k->data, v->data, pos->data, qwp, kw->data, smp, kvp, cfg);
-        else                bw_qkv_norm_rope_kernel<16, false><<<grid, 128, 0, cs>>>(qp, k->data, v->data, pos->data, qwp, kw->data, smp, kvp, cfg);
+        if (hd <= 64)       bw_qkv_norm_rope_kernel<2, false><<<grid, 128, 0, cs>>>(qp, k->data, v->data, posp, qwp, kwp, smp, kvp, cfg);
+        else if (hd <= 128) bw_qkv_norm_rope_kernel<4, false><<<grid, 128, 0, cs>>>(qp, k->data, v->data, posp, qwp, kwp, smp, kvp, cfg);
+        else if (hd <= 256) bw_qkv_norm_rope_kernel<8, false><<<grid, 128, 0, cs>>>(qp, k->data, v->data, posp, qwp, kwp, smp, kvp, cfg);
+        else                bw_qkv_norm_rope_kernel<16, false><<<grid, 128, 0, cs>>>(qp, k->data, v->data, posp, qwp, kwp, smp, kvp, cfg);
     }
     return bw::check_cuda(cudaGetLastError());
 }
@@ -1915,7 +1957,10 @@ int bw_qk_norm_rope_gate_impl(const RadArgs* a, RadStream s, bool do_store, bool
     const RadTensor* res  = streamed ? rad_arg_in(a, 12) : nullptr;
     const RadTensor* host = streamed ? rad_arg_in(a, 13) : nullptr;
     const RadTensor* sblk = (streamed && a->n_t > 14) ? rad_arg_in(a, 14) : nullptr;
-    if (!k || !cs_t || !pos || !kw || !ko) return RAD_E_INVAL;
+    const bool no_norm = rad_args_geti_or(a, "no_norm", 0) != 0;
+    if (!k || !cs_t || !pos || !ko) return RAD_E_INVAL;
+    if (no_norm && (qw || kw)) return RAD_E_INVAL;
+    if (!no_norm && !kw) return RAD_E_INVAL;
     if (do_store && (!v || !smap || !kv)) return RAD_E_INVAL;
     if (streamed && (!res || !host)) return RAD_E_INVAL;
 
@@ -1925,12 +1970,12 @@ int bw_qk_norm_rope_gate_impl(const RadArgs* a, RadStream s, bool do_store, bool
     const int64_t rot = rad_args_geti_or(a, "rot", 0);
     if (hd < 2 || hd > 512 || (hd & 1) || nh < 0 || nk <= 0) return RAD_E_SHAPE;
     if (rot < 2 || (rot & 1) || rot > hd) return RAD_E_SHAPE;
-    if (nh > 0 && (!qg || !qw || !qo)) return RAD_E_INVAL;
+    if (nh > 0 && (!qg || !qo || (!no_norm && !qw))) return RAD_E_INVAL;
     if (!bw::is_float_dt(k->dtype) || !bw::is_float_dt(cs_t->dtype) ||
-        !bw::is_float_dt(kw->dtype) || !bw::is_float_dt(ko->dtype))
+        (!no_norm && !bw::is_float_dt(kw->dtype)) || !bw::is_float_dt(ko->dtype))
         return RAD_E_DTYPE;
     if (!bw::is_int_dt(pos->dtype)) return RAD_E_DTYPE;
-    if (nh > 0 && (!bw::is_float_dt(qg->dtype) || !bw::is_float_dt(qw->dtype) || !bw::is_float_dt(qo->dtype)))
+    if (nh > 0 && (!bw::is_float_dt(qg->dtype) || (!no_norm && !bw::is_float_dt(qw->dtype)) || !bw::is_float_dt(qo->dtype)))
         return RAD_E_DTYPE;
     if (go && !bw::is_float_dt(go->dtype)) return RAD_E_DTYPE;
     const int k_bits = do_store ? rad_kvr_k_bits(kv->dtype) : 0;
@@ -1965,11 +2010,13 @@ int bw_qk_norm_rope_gate_impl(const RadArgs* a, RadStream s, bool do_store, bool
     const int64_t cs_rows = cs_nel / rot;
     if (pos->rank != 1) return RAD_E_SHAPE;
     if (!bw_dt_aligned(pos) || !bw_check_positive_strides(pos) ||
-        !bw_dt_aligned(cs_t) || !bw_dt_aligned(kw) || !bw_check_positive_strides(kw) ||
-        (nh > 0 && (!bw_dt_aligned(qw) || !bw_check_positive_strides(qw))))
+        !bw_dt_aligned(cs_t) ||
+        (!no_norm && (!bw_dt_aligned(kw) || !bw_check_positive_strides(kw))) ||
+        (!no_norm && nh > 0 && (!bw_dt_aligned(qw) || !bw_check_positive_strides(qw))))
         return RAD_E_STRIDE;
     const int64_t rows = rad_tensor_numel(pos);
-    if (rows <= 0 || rad_tensor_numel(kw) < hd || (nh > 0 && rad_tensor_numel(qw) < hd))
+    if (rows <= 0 || (!no_norm && rad_tensor_numel(kw) < hd) ||
+        (!no_norm && nh > 0 && rad_tensor_numel(qw) < hd))
         return RAD_E_SHAPE;
     if (do_store) {
         if (!bw_dt_aligned(smap) || !bw_check_positive_strides(smap)) return RAD_E_STRIDE;
@@ -2021,6 +2068,7 @@ int bw_qk_norm_rope_gate_impl(const RadArgs* a, RadStream s, bool do_store, bool
     cfg.k_inv_scale  = 1.0f;
     cfg.v_inv_scale  = 1.0f;
     cfg.has_gate_out = (go && nh > 0) ? 1 : 0;
+    cfg.no_norm      = no_norm ? 1 : 0;
 
     if (do_store) {
         const int rc_v = bw_check_mat_heads_strides(v, rows, nk, hd, &cfg.v_rs, &cfg.v_hs, &cfg.v_ds);
@@ -2119,6 +2167,7 @@ int bw_qk_norm_rope_gate_impl(const RadArgs* a, RadStream s, bool do_store, bool
 
     const void* qgp  = qg ? qg->data : nullptr;
     const void* qwp  = qw ? qw->data : nullptr;
+    const void* kwp  = kw ? kw->data : nullptr;
     void*       qop  = qo ? qo->data : nullptr;
     void*       gop  = go ? go->data : nullptr;
     const void* vp   = v  ? v->data  : nullptr;
@@ -2132,7 +2181,7 @@ int bw_qk_norm_rope_gate_impl(const RadArgs* a, RadStream s, bool do_store, bool
         if (hd == 512) {
             /* Two CUDA-Graph-safe kernels at HD=512 to maintain 0 B spills / <= 160 regs. */
             bw_qk_norm_rope_gate_kernel<16, false, 0, 0, false><<<grid, 128, 0, cs>>>(
-                qgp, k->data, cs_t->data, pos->data, qwp, kw->data, qop, ko->data, gop,
+                qgp, k->data, cs_t->data, pos->data, qwp, kwp, qop, ko->data, gop,
                 nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, cfg);
             const int rc1 = bw::check_cuda(cudaGetLastError());
             if (rc1 != RAD_OK) return rc1;
@@ -2154,14 +2203,14 @@ int bw_qk_norm_rope_gate_impl(const RadArgs* a, RadStream s, bool do_store, bool
         }
 #ifdef RAD_OMNI_ONLY
 #define BW_DISP_QKG_ROT_OMNI(IT, ST) \
-        else if (k_bits == 6 && v_bits == 4) bw_qk_norm_rope_gate_kernel<IT, true, 6, 4, ST><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kw->data, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
+        else if (k_bits == 6 && v_bits == 4) bw_qk_norm_rope_gate_kernel<IT, true, 6, 4, ST><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kwp, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
 #else
 #define BW_DISP_QKG_ROT_OMNI(IT, ST)
 #endif
 #define BW_DISP_QKG_ROT(IT, ST) \
-        if (k_bits == 6 && v_bits == 6) bw_qk_norm_rope_gate_kernel<IT, true, 6, 6, ST><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kw->data, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg); \
+        if (k_bits == 6 && v_bits == 6) bw_qk_norm_rope_gate_kernel<IT, true, 6, 6, ST><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kwp, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg); \
         BW_DISP_QKG_ROT_OMNI(IT, ST) \
-        else bw_qk_norm_rope_gate_kernel<IT, true, 4, 4, ST><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kw->data, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
+        else bw_qk_norm_rope_gate_kernel<IT, true, 4, 4, ST><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kwp, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
         if (streamed) {
             switch (hd) {
                 case 32:  BW_DISP_QKG_ROT(1, true); break;
@@ -2182,20 +2231,20 @@ int bw_qk_norm_rope_gate_impl(const RadArgs* a, RadStream s, bool do_store, bool
 #undef BW_DISP_QKG_ROT
 #undef BW_DISP_QKG_ROT_OMNI
     } else if (do_store && streamed) {
-        if (hd <= 64)       bw_qk_norm_rope_gate_kernel<2,  true, 0, 0, true><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kw->data, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
-        else if (hd <= 128) bw_qk_norm_rope_gate_kernel<4,  true, 0, 0, true><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kw->data, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
-        else if (hd <= 256) bw_qk_norm_rope_gate_kernel<8,  true, 0, 0, true><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kw->data, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
-        else                bw_qk_norm_rope_gate_kernel<16, true, 0, 0, true><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kw->data, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
+        if (hd <= 64)       bw_qk_norm_rope_gate_kernel<2,  true, 0, 0, true><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kwp, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
+        else if (hd <= 128) bw_qk_norm_rope_gate_kernel<4,  true, 0, 0, true><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kwp, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
+        else if (hd <= 256) bw_qk_norm_rope_gate_kernel<8,  true, 0, 0, true><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kwp, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
+        else                bw_qk_norm_rope_gate_kernel<16, true, 0, 0, true><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kwp, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
     } else if (do_store) {
-        if (hd <= 64)       bw_qk_norm_rope_gate_kernel<2,  true, 0, 0, false><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kw->data, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
-        else if (hd <= 128) bw_qk_norm_rope_gate_kernel<4,  true, 0, 0, false><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kw->data, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
-        else if (hd <= 256) bw_qk_norm_rope_gate_kernel<8,  true, 0, 0, false><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kw->data, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
-        else                bw_qk_norm_rope_gate_kernel<16, true, 0, 0, false><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kw->data, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
+        if (hd <= 64)       bw_qk_norm_rope_gate_kernel<2,  true, 0, 0, false><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kwp, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
+        else if (hd <= 128) bw_qk_norm_rope_gate_kernel<4,  true, 0, 0, false><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kwp, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
+        else if (hd <= 256) bw_qk_norm_rope_gate_kernel<8,  true, 0, 0, false><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kwp, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
+        else                bw_qk_norm_rope_gate_kernel<16, true, 0, 0, false><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kwp, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
     } else {
-        if (hd <= 64)       bw_qk_norm_rope_gate_kernel<2,  false, 0, 0, false><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kw->data, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
-        else if (hd <= 128) bw_qk_norm_rope_gate_kernel<4,  false, 0, 0, false><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kw->data, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
-        else if (hd <= 256) bw_qk_norm_rope_gate_kernel<8,  false, 0, 0, false><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kw->data, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
-        else                bw_qk_norm_rope_gate_kernel<16, false, 0, 0, false><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kw->data, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
+        if (hd <= 64)       bw_qk_norm_rope_gate_kernel<2,  false, 0, 0, false><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kwp, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
+        else if (hd <= 128) bw_qk_norm_rope_gate_kernel<4,  false, 0, 0, false><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kwp, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
+        else if (hd <= 256) bw_qk_norm_rope_gate_kernel<8,  false, 0, 0, false><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kwp, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
+        else                bw_qk_norm_rope_gate_kernel<16, false, 0, 0, false><<<grid, 128, 0, cs>>>(qgp, k->data, cs_t->data, pos->data, qwp, kwp, qop, ko->data, gop, vp, smp, kvp, resp, hop, sbp, cfg);
     }
     return bw::check_cuda(cudaGetLastError());
 }

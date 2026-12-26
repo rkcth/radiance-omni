@@ -176,7 +176,8 @@ int RestorationDriver::submit(ClipRestorationRequest request, std::string* why) 
     // Progress is counted in the windows' passes: encode, step and decode.
     request.ticket->steps = int32_t(3 * clip_starts_.size());
     request.ticket->fps = request.fps;
-    video_ = {};
+    video_pass_ = {};
+    RadVideoGenBatch& video_ = video_pass_.v;
     video_.enc_kind = RAD_ENC_VIDEO;
     video_.enc_height = height;
     video_.enc_width = width;
@@ -197,6 +198,7 @@ int RestorationDriver::submit(ClipRestorationRequest request, std::string* why) 
 }
 
 const RadBatch* RestorationDriver::next_clip(int step) {
+    RadVideoGenBatch& video_ = video_pass_.v;
     const int w = video_.enc_width, h = video_.enc_height;
     const int64_t plane = int64_t(w) * h * channels;
     if (pass_ == RAD_GEN_PASS_VENCODE) {
@@ -258,6 +260,7 @@ int RestorationDriver::done_clip() {
         pass_ = RAD_GEN_PASS_VDECODE;
     } else {
         // Each window cross-fades from the one before over the frames they share.
+        const RadVideoGenBatch& video_ = video_pass_.v;
         const int64_t plane = channels * video_.enc_width * video_.enc_height;
         const int start = clip_starts_[clip_window_];
         const int shared = clip_window_ ? clip_starts_[clip_window_ - 1] + video_.n_frames_out - start : 0;

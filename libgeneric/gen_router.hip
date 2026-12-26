@@ -590,6 +590,7 @@ constexpr uint32_t scatter_waves(uint32_t M) { return M <= 8 ? 8u : M <= 16 ? 16
 
 extern "C" int gen_rad_router_sigmoid_topk(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 4) return RAD_E_INVAL;
+    if (gen_geti_or(a, "logit_bias", 0) != 0) return RAD_E_UNSUPPORTED;
     const auto &lg = a->t[0], &bias = a->t[1], &ids = a->t[2], &w = a->t[3];
     const long ne = gen_geti_or(a, "n_expert", 0), k = gen_geti_or(a, "top_k", 0);
     const float factor = (float)gen_getf(a, "route_scale", 0);
@@ -772,6 +773,7 @@ extern "C" int gen_rad_router_ernie_topk_scatter(const RadArgs* a, RadStream str
 
 extern "C" int gen_rad_router_sigmoid_topk_scatter(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 7) return RAD_E_INVAL;
+    if (gen_geti_or(a, "logit_bias", 0) != 0) return RAD_E_UNSUPPORTED;
     const auto &lg = a->t[0], &bias = a->t[1], &ids = a->t[2], &w = a->t[3];
     const RadTensor *sorted = &a->t[4], *off = &a->t[5], *cnt = &a->t[6];
     const RadTensor* gate = a->n_t > 7 ? gen_opt(a, 7) : nullptr;

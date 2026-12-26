@@ -298,6 +298,7 @@ enum { QK_QGATE = 0, QK_K, QK_COSSIN, QK_POS, QK_WQ, QK_WK, QK_QOUT, QK_KOUT, QK
 }  // namespace
 
 static int qk_kv_i4r_launch(const RadArgs* args, RadStream stream, bool streamed) {
+    if (r3dh_geti_or(args, "no_norm", 0) != 0) return R3DH_NO(RAD_E_UNSUPPORTED);
     const RadTensor* qg = r3dh_opt(args, QK_QGATE);
     const RadTensor* k  = r3dh_opt(args, QK_K);
     const RadTensor* cs = r3dh_opt(args, QK_COSSIN);

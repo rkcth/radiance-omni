@@ -366,13 +366,14 @@ int r3d_shape_qk_norm_rope_gate(const RadParam* p, int n_p, int operand, RadOpdD
     if (M <= 0 || hd <= 0 || nq < 0 || nkv <= 0 || rot < 2) return RAD_E_UNSUPPORTED;
     const uint32_t Q  = (uint32_t)RAD_BF16;
     const uint32_t CS = gi(p, n_p, "cs_f32", 0) ? (uint32_t)RAD_F32 : (uint32_t)RAD_BF16;
+    const bool no_norm = gi(p, n_p, "no_norm", 0) != 0;
     const RadOpdDesc list[] = {
         nq ? opd(Q, M, nq * 2 * hd) : opd_none(),                /* q_gate */
         opd(Q, M, nkv * hd),                                     /* k */
         opd(CS, M, rot),                                         /* cos_sin */
         opd_idx(M, M),                                           /* positions */
-        nq ? opd((uint32_t)RAD_F32, hd) : opd_none(),            /* q_w */
-        opd((uint32_t)RAD_F32, hd),                              /* k_w */
+        (!no_norm && nq) ? opd((uint32_t)RAD_F32, hd) : opd_none(), /* q_w */
+        no_norm ? opd_none() : opd((uint32_t)RAD_F32, hd),       /* k_w */
         nq ? opd(Q, M, nq * hd) : opd_none(),                    /* q_out */
         opd(Q, M, nkv * hd),                                     /* k_out */
         opd_none()                                               /* gate_out */
@@ -913,9 +914,11 @@ int r3d_shape_attn_paged_i8(const RadParam* p, int n_p, int operand, RadOpdDesc*
     const int64_t max_blocks = (ctx + bs - 1) / bs;
     const uint32_t Q = act_dt(p, n_p);
 
+    RadOpdDesc kv = opd((uint32_t)RAD_I8, max_blocks, kvh, bs, 2 * hd + 4);
+    kv.fill = RAD_FILL_KV_SCALES;
     const RadOpdDesc list[] = {
         opd(Q,  S * M, nh, hd),                                 /* q */
-        opd((uint32_t)RAD_I8, max_blocks, kvh, bs, 2 * hd + 4), /* kv_cache */
+        kv,                                                     /* kv_cache */
         opd_idx(S, max_blocks, -1, 0, max_blocks),              /* block_table */
         opd_idx(S, 0, ctx),                                     /* seqused */
         opd_none(),                                             /* k_descale */
@@ -975,9 +978,11 @@ int r3d_shape_attn_paged_i8_tree(const RadParam* p, int n_p, int operand, RadOpd
     const int64_t max_blocks = (ctx + bs - 1) / bs;
     const uint32_t Q = act_dt(p, n_p);
 
+    RadOpdDesc kv = opd((uint32_t)RAD_I8, max_blocks, kvh, bs, 2 * hd + 4);
+    kv.fill = RAD_FILL_KV_SCALES;
     const RadOpdDesc list[] = {
         opd(Q,  S * M, nh, hd),                                 /* q */
-        opd((uint32_t)RAD_I8, max_blocks, kvh, bs, 2 * hd + 4), /* kv_cache */
+        kv,                                                     /* kv_cache */
         opd_idx(S, max_blocks, -1, 0, max_blocks),              /* block_table */
         opd_idx(S, 0, ctx),                                     /* seqused */
         opd_none(),                                             /* k_descale */
@@ -1006,9 +1011,11 @@ int r3d_shape_attn_paged_ghq_i8(const RadParam* p, int n_p, int operand, RadOpdD
     const int64_t ng = scale_groups(hd, gi(p, n_p, "group", 128));
     const uint32_t Q = act_dt(p, n_p);
 
+    RadOpdDesc kv = opd((uint32_t)RAD_I8, max_blocks, kvh, bs, 2 * hd + 4);
+    kv.fill = RAD_FILL_KV_SCALES;
     const RadOpdDesc list[] = {
         opd(Q,  S * M, nh, hd),                                 /* q */
-        opd((uint32_t)RAD_I8, max_blocks, kvh, bs, 2 * hd + 4), /* kv_cache */
+        kv,                                                     /* kv_cache */
         opd_idx(S, max_blocks, -1, 0, max_blocks),              /* block_table */
         opd_idx(S, 0, ctx),                                     /* seqused */
         opd_none(),                                             /* k_descale */
@@ -1098,8 +1105,8 @@ int r3d_shape_row_topk(const RadParam* p, int n_p, int operand, RadOpdDesc* out)
     const uint32_t D = act_dt(p, n_p);
     const RadOpdDesc list[] = {
         opd(D, M, N), opd((uint32_t)RAD_I32, M, R), opd((uint32_t)RAD_F32, M, R),
-        opd((uint32_t)RAD_F32, M, R, 2)
-    };                                                          /* x, idx, val, pairs */
+        opd((uint32_t)RAD_F32, M, R, 2), opd_none()
+    };                                                          /* x, idx, val, pairs, ids? */
     R3D_PICK(list);
 }
 /* Group-limited sigmoid routing: the group form of router_sigmoid_topk. The geometry's bounds are

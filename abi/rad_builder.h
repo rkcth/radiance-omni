@@ -344,7 +344,7 @@ typedef struct RadBuildCtx {
     int      draft_head_off;
     /* --expert-split: the routed experts a layer each rank holds, comma-separated counts in rank
      * order ("104,88,104,88"), for a plugin that gives each rank whole experts
-     * (arch/common/rad_expert_split.h). Null or empty: the even split. A plugin without expert
+     * (rad_expert_split.h). Null or empty: the even split. A plugin without expert
      * parallelism ignores it. */
     const char* expert_split;
     /* --dspark-walk: nonzero asks a DSpark drafter to walk its Markov tables over the whole
@@ -517,6 +517,10 @@ typedef struct RadWeightDecl {
 } RadWeightDecl;
 
 rad_weight rad_decl_weight(RadBuilder* b, const char* name, const RadWeightDecl* d);
+
+/* True only for two byte-identical, plain BF16 matrices of this shape in mapped containers.
+ * Compares the full payload at declare. Unknown sources and runtime adapters return false. */
+int rad_same_bf16_matrix(RadBuilder* b, const char* lhs, const char* rhs, int64_t rows, int64_t cols);
 
 /* A stored weight's encoding, its logical extents in `shape` (RAD_MAX_RANK entries, may be null)
  * and its rank in `rank` (may be null). RAD_OK, or RAD_E_NOTFOUND when the model has no such
@@ -1354,6 +1358,12 @@ typedef struct RadGeneratorDecl {
     int64_t     ref_short_min, ref_short_max;
     int64_t     vit_short_min, vit_short_max;
     int32_t     ref_crop_top_left;
+
+    /* ---- appended with MOSS-Image's reference pictures */
+    /* JOINT_STEP: the most rows of prompt after `drop_prefix` a conditioning keeps when
+     * `cond_rows` also holds room for pictures a request may not carry; a longer prompt is
+     * refused. 0: the prompt may take what its pictures leave of `cond_rows`. */
+    int64_t     text_rows;
 } RadGeneratorDecl;
 
 /* RadGeneratorDecl::rope_scheme. */
@@ -1367,18 +1377,24 @@ enum {
     RAD_GEN_SAMPLER_EULER           = 0,   /* "euler" */
     RAD_GEN_SAMPLER_EULER_ANCESTRAL = 1,   /* "euler_ancestral", eta 1 */
     RAD_GEN_SAMPLER_DPMPP_2M        = 2,   /* "dpmpp_2m" */
-    RAD_GEN_SAMPLER_COUNT           = 3
+    RAD_GEN_SAMPLER_ER_SDE          = 3,   /* "er_sde": ComfyUI has no per-model default, but the
+                                            * Anima model card recommends it (arch/anima) */
+    RAD_GEN_SAMPLER_COUNT           = 4
 };
 /* ... and its schedulers, ComfyUI's: "normal" (timesteps evenly spaced, the last at the smallest
- * sigma), "karras" (rho 7), "exponential", "sgm_uniform" (normal without its last point) and
- * "simple" (the table read at even strides). */
+ * sigma), "karras" (rho 7), "exponential", "sgm_uniform" (normal without its last point),
+ * "simple" (the table read at even strides) and "beta" (ComfyUI's beta_scheduler: rint of the
+ * beta(0.6, 0.6) quantile times the table's length, so its steps are indices into the model's
+ * sigma_grid table, generally not among "simple"'s points; a flow-matching model serves "simple"
+ * and "beta" alone). Additive: the ids and names only grow. */
 enum {
     RAD_GEN_SCHED_NORMAL      = 0,
     RAD_GEN_SCHED_KARRAS      = 1,
     RAD_GEN_SCHED_EXPONENTIAL = 2,
     RAD_GEN_SCHED_SGM_UNIFORM = 3,
     RAD_GEN_SCHED_SIMPLE      = 4,
-    RAD_GEN_SCHED_COUNT       = 5
+    RAD_GEN_SCHED_BETA        = 5,
+    RAD_GEN_SCHED_COUNT       = 6
 };
 
 int rad_declare_generator(RadBuilder* b, const RadGeneratorDecl* d);
@@ -1623,6 +1639,14 @@ int rad_declare_audio_generator(RadBuilder* b, const RadAudioGenDecl* d);
 enum { RAD_AUDIO_SPEECH = 1, RAD_AUDIO_MUSIC = 2 };
 int rad_audio_kind(RadBuilder* b, int32_t kind);
 
+/* The audio generator's own voices a request's `voice` may name, which its card and GET
+ * /v1/audio/voices list: `n_voices` distinct non-empty names (copied), NULL for none. `voice_free`
+ * 1: other names are taken too (a model that voices any name it is given). Either needs `{voice}`
+ * in a template. Optional, after the generator's declaration. Additive export; RAD_ABI_VERSION does
+ * not move. */
+int rad_audio_voices(RadBuilder* b, const char* const* voices, int32_t n_voices,
+                     int32_t voice_free);
+
 /* ================================================================== the video generator */
 /* A program that makes a video and its soundtrack from text: a text encoder reads the prompt, one
  * denoiser steps a packed sequence holding the prompt's rows, the soundtrack's latents and the
@@ -1846,6 +1870,17 @@ typedef struct RadVideoGenDecl {
 } RadVideoGenDecl;
 
 int rad_declare_video_generator(RadBuilder* b, const RadVideoGenDecl* d);
+
+/* Rolling-window long video and keyframes with references for the video generator this program
+ * declares. `max_long_chunks` > max_chunks: a request longer than max_chunks is split into
+ * overlapping windows of at most max_chunks chunks, each continuing the last from its tail latents
+ * (rad_video_gen_cont); 0 for single-window only. `long_overlap_chunks`: the overlap between
+ * adjacent windows (0: 2, or max_chunks - 1 when fewer), less than max_chunks; long windows need
+ * `frames_tail` >= 0. `keyframes_with_refs` 1: first_frame / last_frame may come with ref_* media
+ * (task ref2va). Optional, after the generator's declaration. Additive export; RAD_ABI_VERSION does
+ * not move. */
+int rad_video_long(RadBuilder* b, int64_t max_long_chunks, int32_t long_overlap_chunks,
+                   int32_t keyframes_with_refs);
 
 int rad_gen_recommend(RadBuilder* b, int64_t min_steps, int64_t max_steps, double min_cfg,
                       double max_cfg);
@@ -2213,6 +2248,15 @@ typedef struct RadArchProbe {
 
     /* ---- appended in ABI 51 */
     int64_t step_rows;
+
+    /* ---- appended after ABI 52 (GLP fold-site control vectors) */
+    /* The name GLP vector files give this architecture ("dsv41"), set by a plugin that applies a
+     * control vector at GLP's `hc_fold_pre_engram` site: the mean over the residual copies
+     * projected where a layer's write folds in, and the attention output projected with the same
+     * direction stack. Such a plugin takes only GLP files for that site, and the loader holds them
+     * to the format's reader rules (core/cvec.h). Null: the llama.cpp `controlvector` format,
+     * projected after each layer's write. */
+    const char* control_vector_glp;
 } RadArchProbe;
 
 int rad_arch_probe(const RadModelMeta* meta, RadArchProbe* out);
@@ -2379,6 +2423,18 @@ typedef struct RadChatFormat {
      * reasoning_anywhere set; anything else is refused. NULL or "": the answer has no close of its
      * own. */
     const char* content_close;
+
+    /* A format whose calls are messages of their own (Muse Glimmer's channels): a call section
+     * follows a header call_channel_open NAME call_channel_close ("to=", "<|message|>"), and a
+     * message after the first opens behind the boundary reasoning_close holds before content_open
+     * ("<|eom|><|start|>assistant "). Read by the grammar of a reply that must call (tool_choice
+     * "required" or a named function): reasoning, if any, runs to the boundary, then a declared
+     * tool's header and its section; parallel calls repeat boundary, header and section. So the
+     * reply can neither answer nor write commentary. Both set, with section_open, content_open
+     * and a reasoning_close that ends in content_open. NULL or "": calls share the reply's
+     * message. */
+    const char* call_channel_open;
+    const char* call_channel_close;
 } RadChatFormat;
 
 /* Return the format, or NULL for "derive it from the chat template". Called once at startup. */
