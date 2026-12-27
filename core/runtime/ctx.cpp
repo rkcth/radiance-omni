@@ -382,6 +382,9 @@ int Ctx::bind_ops() {
         p.row_gather = row_gather_op(oi.op);
         p.collective = p.billed;
         p.lora_site  = oi.lora_site;
+#ifdef RAD_OMNI_ONLY
+        p.head_screen_site = oi.head_screen_site;
+#endif
         p.order      = oi.anchor > 0 && (size_t)oi.anchor < P.ops.size() ? P.ops[(size_t)oi.anchor].index
                                                                           : oi.index;
 
@@ -1129,8 +1132,16 @@ uint64_t Ctx::pass_key(const RadBatch* b) const {
     mix(dense_epoch_);
     mix(domain_epoch_.load(std::memory_order_relaxed));
     ptr(arena_.base());
+#ifdef RAD_OMNI_ONLY
+    const bool hs_trunk = (b && b->draft_pass == 0 && b->enc == 0 && b->gen == 0);
+#endif
     mix((lane1_ ? 1u : 0u) | (host_touch_pending_[0] ? 2u : 0u) | (host_touch_pending_[1] ? 4u : 0u) |
-        (scratch_open_[0] ? 8u : 0u) | (scratch_open_[1] ? 16u : 0u));
+        (scratch_open_[0] ? 8u : 0u) | (scratch_open_[1] ? 16u : 0u)
+#ifdef RAD_OMNI_ONLY
+        | ((hs_trunk && head_screen_active_) ? 32u : 0u)
+        | ((hs_trunk && head_screen_has_extra_) ? 64u : 0u)
+#endif
+    );
     return h | 1;
 }
 

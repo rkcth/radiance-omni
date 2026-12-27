@@ -243,6 +243,8 @@ set(R4D_UNITS
 if(RAD_OMNI_ONLY)
   # OMNI-ONLY: Gemma-4 global-layer lossless <bos> sink + PRO-KV (arXiv:2612.19709).
   list(APPEND R4D_UNITS "r4d_prokv|")
+  # OMNI-ONLY: Track A1 3-bit Lloyd-Max g=128 lm_head screening + exact indexed rescoring.
+  list(APPEND R4D_UNITS "r4d_head_screen|")
 endif()
 
 set(R4D_SRC "")

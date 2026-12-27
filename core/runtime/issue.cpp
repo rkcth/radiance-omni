@@ -23,6 +23,9 @@
 #include "kvstream/bind.h"
 #include "util/simd.h"
 #include "wtab.h"
+#ifdef RAD_OMNI_ONLY
+#include "omni_head_screen.h"
+#endif
 
 #include <cstring>
 
@@ -772,6 +775,56 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
                           "range does not cover the value the run phase issued at");
 
     const int dom = (int)op_domain_[h].load(std::memory_order_relaxed);
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY — DO NOT UPSTREAM: Track A1 3-bit Lloyd-Max screening -> exact Top-K rescoring.
+     * Transparently replaces the full trunk logits_gemm with Stage 1 (head_screen_top256_3bit_g128)
+     * + Stage 2 (logits_gemm_indexed) only when Engine::prepare_release armed head_screen_active_
+     * (all exactness fallbacks passed) and M <= site.max_m. */
+    if (p.head_screen_site >= 0 && head_screen_active_ && program_ &&
+        (!batch_ || (batch_->draft_pass == 0 && batch_->enc == 0 && batch_->gen == 0)) &&
+        (size_t)p.head_screen_site < program_->head_screen_sites.size()) {
+        const HeadScreenSite& hs = program_->head_screen_sites[(size_t)p.head_screen_site];
+        if (hs.packed_ready && n > 0 && n <= hs.max_m && n_opd >= 3 &&
+            opd[0].offset == 0 && opd[2].offset == 0 &&
+            opd[1].kind == RAD_OPK_WEIGHT && opd[1].handle == hs.w_lm_head && opd[1].offset == 0 &&
+            hs.screen_op < plans_.size() && hs.rescore_op < plans_.size() &&
+            (int)op_domain_[hs.screen_op].load(std::memory_order_relaxed) == dom &&
+            (int)op_domain_[hs.rescore_op].load(std::memory_order_relaxed) == dom) {
+            RadOperand x_opd = opd[0];
+            if (x_opd.kind == RAD_OPK_BUF && x_opd.rows == 0) x_opd.rows = n;
+
+            RadOperand packed_opd{};
+            packed_opd.kind = RAD_OPK_BUF;
+            packed_opd.handle = hs.packed_buf;
+
+            RadOperand cand_opd{};
+            cand_opd.kind = RAD_OPK_BUF;
+            cand_opd.handle = hs.cand_idx;
+            cand_opd.rows = n;
+
+            RadOperand extra_opd{};
+            if (head_screen_has_extra_) {
+                extra_opd.kind = RAD_OPK_BUF;
+                extra_opd.handle = hs.extra_idx;
+                extra_opd.rows = n;
+            } else {
+                extra_opd.kind = RAD_OPK_NONE;
+            }
+
+            RadOperand none_opd{};
+            none_opd.kind = RAD_OPK_NONE;
+
+            const RadOperand s_opd[4] = { x_opd, packed_opd, cand_opd, none_opd };
+            const int rc1 = issue_body((rad_op)hs.screen_op, s_opd, 4, n);
+            if (rc1 < 0) return rc1;
+            const RadOperand r_opd[5] = { x_opd, opd[1], cand_opd, opd[2], extra_opd };
+            const int rc2 = issue_body((rad_op)hs.rescore_op, r_opd, 5, n);
+            if (rc2 < 0) return rc2;
+            p.issued = true;
+            return RAD_OK;
+        }
+    }
+#endif
     IssuePlan& ip = issue_table_[(size_t)p.plan_off + (size_t)b * RAD_N_DOMAINS + (size_t)dom];
     if (!ip.launch)
         fatal_issue(h, n, dom == RAD_DOMAIN_HOST
@@ -1605,6 +1658,72 @@ void* Ctx::buf_ptr(rad_buf b) {
     }
     return buf_tmpl_[b].data;
 }
+
+#ifdef RAD_OMNI_ONLY
+int Ctx::pack_head_screen_sites() {
+    if (!program_ || program_->head_screen_sites.empty()) return RAD_OK;
+    for (size_t i = 0; i < program_->head_screen_sites.size(); ++i) {
+        HeadScreenSite& hs = program_->head_screen_sites[i];
+        hs.packed_ready = false;
+        if (hs.pack_op >= plans_.size() || hs.screen_op >= plans_.size() ||
+            hs.rescore_op >= plans_.size() || hs.logits_op >= plans_.size()) {
+            RAD_WARN("rank %d: head_screen site %zu has unresolved op handle; disabling", rank_, i);
+            continue;
+        }
+        const int dom = (int)op_domain_[hs.logits_op].load(std::memory_order_relaxed);
+        if ((int)op_domain_[hs.pack_op].load(std::memory_order_relaxed) != dom ||
+            (int)op_domain_[hs.screen_op].load(std::memory_order_relaxed) != dom ||
+            (int)op_domain_[hs.rescore_op].load(std::memory_order_relaxed) != dom) {
+            RAD_WARN("rank %d: head_screen site %zu domain mismatch; disabling", rank_, i);
+            continue;
+        }
+        /* Skip packing cleanly if w_lm_head is not resident on the execution site. */
+        bool w_resident = (hs.w_lm_head < w_tmpl_.size() && w_tmpl_[hs.w_lm_head].data != nullptr);
+        if (residency_) {
+            const WeightSlot* ws = residency_->lookup(hs.w_lm_head);
+            w_resident = (ws != nullptr && ws->ptr != nullptr);
+        }
+        if (!w_resident) {
+            RAD_WARN("rank %d: head_screen site %zu lm_head weight is not resident; disabling", rank_, i);
+            continue;
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        RadOperand w_opd{};
+        w_opd.kind = RAD_OPK_WEIGHT;
+        w_opd.handle = hs.w_lm_head;
+        RadOperand p_opd{};
+        p_opd.kind = RAD_OPK_BUF;
+        p_opd.handle = hs.packed_buf;
+        const RadOperand opds[2] = { w_opd, p_opd };
+        step_status_ = RAD_OK;
+        const int rc = issue_body((rad_op)hs.pack_op, opds, 2, 1);
+        if (rc < 0) {
+            RAD_WARN("rank %d: head_screen pack failed (%s); falling back to full logits_gemm",
+                     rank_, rad_strerror(rc));
+            step_status_ = RAD_OK;
+            continue;
+        }
+        const int ss = rad_stream_sync(stream_);
+        if (ss < 0) {
+            RAD_WARN("rank %d: head_screen pack stream sync failed (%s); falling back to full logits_gemm",
+                     rank_, rad_strerror(ss));
+            continue;
+        }
+        hs.packed_ready = true;
+        const double ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0).count();
+        const double packed_mib = (double)(hs.n_vocab * rad_hs::row_bytes(hs.n_embd)) / (1024.0 * 1024.0);
+        const double orig_mib = (double)program_->weights[hs.w_lm_head].logical_bytes / (1024.0 * 1024.0);
+        const double ratio = packed_mib > 0.0 ? (orig_mib / packed_mib) : 0.0;
+        RAD_INFO("rank %d: head_screen 3bit_g128 packed [%lld x %lld] -> %.1f MiB (%.2fx vs %.1f MiB head) "
+                 "in %.1f ms (K=%d, max_m=%d, voff=%lld)",
+                 rank_, (long long)hs.n_vocab, (long long)hs.n_embd,
+                 packed_mib, ratio, orig_mib, ms,
+                 hs.k, hs.max_m, (long long)hs.vocab_off);
+    }
+    return RAD_OK;
+}
+#endif
 
 }  /* namespace rad */
 

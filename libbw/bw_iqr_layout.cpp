@@ -1102,6 +1102,25 @@ int bw_rad_unrelayout_i8_logits(const RadParam* p, int n_p, int operand, const R
     return RAD_OK;
 }
 
+#ifdef RAD_OMNI_ONLY
+int bw_rad_layout_i8_logits_op0(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+                                const int* sel, const RadTensor* pl, int n, RadLayout* out) {
+    return bw_rad_layout_i8_logits(p, n_p, operand == 0 ? 1 : -1, enc, sel, pl, n, out);
+}
+
+int bw_rad_relayout_i8_logits_op0(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+                                  const int* sel, const RadTensor* pl, int n, void* dst,
+                                  int64_t dst_bytes) {
+    return bw_rad_relayout_i8_logits(p, n_p, operand == 0 ? 1 : -1, enc, sel, pl, n, dst, dst_bytes);
+}
+
+int bw_rad_unrelayout_i8_logits_op0(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+                                    const int* sel, const void* src, int64_t src_bytes,
+                                    const RadTensor* pl, int n) {
+    return bw_rad_unrelayout_i8_logits(p, n_p, operand == 0 ? 1 : -1, enc, sel, src, src_bytes, pl, n);
+}
+#endif
+
 /* ================================================================== 5. MoE per-class layout adapters */
 
 namespace {

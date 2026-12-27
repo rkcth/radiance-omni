@@ -93,6 +93,14 @@ struct Engine::Rank {
      * rank's shard; avoids stack-buffer async DMA UAF and pageable stream drains). */
     float*    think_exit_h = nullptr;
     int64_t   think_exit_cap = 0;
+#ifdef RAD_OMNI_ONLY
+    /* Double-buffered pinned host staging + per-slot completion events for Track A1 extra_idx
+     * H2D upload (<= 4 KiB total; avoids pageable stream drains and multi-rank async DMA races). */
+    int32_t*  head_screen_extra_h       = nullptr;
+    int64_t   head_screen_extra_cap     = 0; /* elements per slot (2 slots allocated) */
+    RadEvent  head_screen_extra_ev[2]   = { nullptr, nullptr };
+    bool      head_screen_extra_armed[2] = { false, false };
+#endif
     /* Reusable per-rank scratch for unified think_exit + loop_breaker sparse logit-bias upload
      * (avoids per-step heap allocations on every rank thread). */
     struct ShardBias {

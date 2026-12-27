@@ -62,6 +62,7 @@ set(BW_CUDA_SRCS
   bw_gemm.cu
   bw_gemm_q.cu
   bw_gemm_fp4.cu
+  bw_head_screen.cu
   bw_iqr.cu
   bw_ktqi.cu
   bw_ktqi_moe.cu

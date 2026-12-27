@@ -319,6 +319,10 @@ struct OpInfo {
      * Program::lora_sites, -1 otherwise. */
     int32_t               anchor = -1;
     int32_t               lora_site = -1;
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY — DO NOT UPSTREAM: Track A1 3-bit Lloyd-Max head_screen site index, -1 otherwise. */
+    int32_t               head_screen_site = -1;
+#endif
     /* Declined at declare because runtime LoRA targets its weight (a fused GEMM no delta can
      * follow): recorded unresolved and never handed to the plugin, so it is never issued and the
      * reference-kernel gate does not count it. */
@@ -421,6 +425,29 @@ struct VideoGenPass {
 static_assert(std::is_standard_layout_v<VideoGenPass> && offsetof(VideoGenPass, v) == 0);
 
 /* Everything declare produced. The core owns it; the plugin only ever sees handles into it. */
+#ifdef RAD_OMNI_ONLY
+enum class HeadScreenMode : uint8_t { Off = 0, On = 1, Auto = 2 };
+
+struct HeadScreenSite {
+    uint32_t   logits_op    = 0;
+    rad_weight w_lm_head    = 0;
+    uint32_t   pack_op      = 0;
+    uint32_t   screen_op    = 0;
+    uint32_t   rescore_op   = 0;
+    rad_buf    packed_buf   = 0;
+    rad_buf    cand_idx     = 0;
+    rad_buf    extra_idx    = 0;
+    int64_t    n_vocab      = 0;
+    int64_t    n_embd       = 0;
+    int64_t    vocab_off    = 0;
+    int32_t    k            = 256;
+    int32_t    max_m        = 16;
+    int32_t    max_extra    = 8;
+    bool       has_softcap  = false;
+    bool       packed_ready = false;
+};
+#endif
+
 class Program {
 public:
     std::vector<WeightInfo>  weights;    /* index 0 is a sentinel: handles are 1-based */
@@ -458,6 +485,10 @@ public:
 
     /* Runtime LoRA (core/lora/), empty unless the engine was started with adapters enabled. */
     std::vector<LoraIssueSite> lora_sites;
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY — DO NOT UPSTREAM: Track A1 3-bit Lloyd-Max head_screen sites. */
+    std::vector<HeadScreenSite> head_screen_sites;
+#endif
     std::vector<LoraPool>      lora_pools;
     std::vector<LoraScratch>   lora_t;
     /* A generator's adapter key names: declared by the plugin whether or not adapters are on. A
@@ -1636,6 +1667,12 @@ struct Config {
     bool kv_sliding_bf16 = false;
     int  kv_sink_tokens  = 0;
     bool kv_prokv        = false;
+    /* OMNI-ONLY — DO NOT UPSTREAM: Track A1 3-bit Lloyd-Max g=128 lm_head screening -> exact
+     * Top-K rescoring (--head-screen off|on|auto, default off). */
+    HeadScreenMode head_screen       = HeadScreenMode::Off;
+    int            head_screen_k     = 256;
+    int            head_screen_max_m = 16;
+    bool           head_screen_eval  = false;
 #endif
     std::string state_cache_dtype = "f32";   /* --state-cache-dtype: f32 | f16 | f16sr */
     /* --kv-resident N: tokens of the sparse attention group's context its VRAM ring holds

@@ -46,6 +46,7 @@ set(AVX_KERNEL_SRC
   avx_quant.cpp
   avx_gemm.cpp
   avx_gemm_tile.cpp
+  avx_head_screen.cpp
   avx_planes.cpp
   avx_lora.cpp
   avx_sparse_kv.cpp

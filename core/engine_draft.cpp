@@ -1233,6 +1233,9 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
          * lower acceptance. A head with its own proposal buffer samples nothing (a zero-row
          * chain). */
         for (auto& rk : ranks_) {
+#ifdef RAD_OMNI_ONLY
+            rk->ctx.set_head_screen_step(false, false);
+#endif
             int s = rk->sampler.build_greedy(drafter_.proposal ? 0 : drafted);
             if (s < 0) {
                 RAD_ERR("drafter '%s': build_greedy: %s", drafter_.name, rad_strerror(s));
@@ -1601,6 +1604,9 @@ int Engine::stage_couple_draws(const Row* rows, int n) {
  * query pass has its own selector), so the sampler chain is zero rows. */
 int Engine::block_pass(const RadBatch* db, const char* what, int step) {
     for (auto& rk : ranks_) {
+#ifdef RAD_OMNI_ONLY
+        rk->ctx.set_head_screen_step(false, false);
+#endif
         int s = rk->sampler.build_greedy(0);
         if (s < 0) {
             RAD_ERR("drafter '%s': build_greedy: %s", drafter_.name, rad_strerror(s));

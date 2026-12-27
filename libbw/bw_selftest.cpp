@@ -33,6 +33,9 @@
 #include "ktq_hpack.h"
 #include "ktqi_decode.h"
 #include "ktq_decode.h"
+#ifdef RAD_OMNI_ONLY
+#include "omni_head_screen.h"
+#endif
 
 #if defined(RAD_HAVE_CUDA) && RAD_HAVE_CUDA
 #include <cuda.h>
@@ -17757,6 +17760,205 @@ void test_v330_abi53_parity(const LoadedPlugin& bw, const LoadedPlugin& ref, cud
     }
 }
 
+#ifdef RAD_OMNI_ONLY
+void test_v340_head_screen(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStream_t s) {
+    /* OMNI-ONLY — Track A1: head_screen_pack_3bit_g128, head_screen_top256_3bit_g128,
+     * logits_gemm_indexed (BF16 + INT8 lm_row, 2-stage V=8192, M=4, K=256, extra_idx + dedup). */
+    const auto* k_pack_bf16 = bw.find_kernel("bw_head_screen_pack_bf16");
+    const auto* k_pack_i8   = bw.find_kernel("bw_head_screen_pack_i8");
+    const auto* k_top256    = bw.find_kernel("bw_head_screen_top256");
+    const auto* k_idx_bf16  = bw.find_kernel("bw_logits_gemm_indexed_bf16");
+    const auto* k_idx_i8    = bw.find_kernel("bw_logits_gemm_indexed_i8");
+    bool rows_ok = k_pack_bf16 && k_pack_i8 && k_top256 && k_idx_bf16 && k_idx_i8 &&
+                   k_pack_i8->layout && k_pack_i8->relayout && k_idx_i8->layout && k_idx_i8->relayout;
+
+    const int64_t NV = 8192, NE = 256, M = 4, TOPK = 256, NEX = 2;
+    const int64_t PRB = rad_hs::row_bytes(NE);
+    std::mt19937 rng(3401u);
+    std::normal_distribution<float> dist(0.0f, 0.35f);
+
+    std::vector<uint16_t> hw(NV * NE), hx(M * NE);
+    for (auto& v : hw) v = rad_f32_to_bf16(dist(rng));
+    for (auto& v : hx) v = rad_f32_to_bf16(dist(rng));
+    std::vector<int32_t> hex = { 5, 19, 42, 42, 1024, 8191, -1, 99999 };
+
+    std::vector<uint8_t> hp_ref(NV * PRB, 0u), hp_bw(NV * PRB, 0u);
+    std::vector<int32_t> hid_ref(M * TOPK, -1), hid_bw(M * TOPK, -1);
+    std::vector<float> hv_ref(M * TOPK, 0.0f), hv_bw(M * TOPK, 0.0f);
+    std::vector<float> hl_ref(M * NV, 0.0f), hl_bw(M * NV, 0.0f);
+    std::vector<float> hl_full(M * NV, 0.0f);
+
+    /* Full reference logits_gemm via libref. */
+    RadParam p_full[] = { P_I("M", M), P_I("n_vocab", NV), P_I("n_embd", NE), P_S("dtype", "bf16") };
+    RadTensor t_full[] = { make_2d(hx.data(), RAD_BF16, M, NE), make_2d(hw.data(), RAD_BF16, NV, NE),
+                           make_2d(hl_full.data(), RAD_F32, M, NV) };
+    RadArgs a_full { t_full, 3, p_full, 4, nullptr, 0, nullptr, 0, 1, -1, 0 };
+    bool ok = rows_ok && launch_ref_ok(ref, "logits_gemm", a_full);
+
+    /* Pack BF16 via libref. */
+    RadParam p_pack[] = { P_I("n_vocab", NV), P_I("n_embd", NE) };
+    RadTensor t_pack[] = { make_2d(hw.data(), RAD_BF16, NV, NE), make_2d(hp_ref.data(), RAD_U8, NV, PRB) };
+    RadArgs a_pack { t_pack, 2, p_pack, 2, nullptr, 0, nullptr, 0, 1, -1, 0 };
+    ok = ok && launch_ref_ok(ref, "head_screen_pack_3bit_g128", a_pack);
+
+    /* Screen Top-256 via libref. */
+    RadParam p_scr[] = { P_I("M", M), P_I("n_vocab", NV), P_I("n_embd", NE), P_I("k", TOPK), P_S("dtype", "bf16") };
+    RadTensor t_scr[] = { make_2d(hx.data(), RAD_BF16, M, NE), make_2d(hp_ref.data(), RAD_U8, NV, PRB),
+                          make_2d(hid_ref.data(), RAD_I32, M, TOPK), make_2d(hv_ref.data(), RAD_F32, M, TOPK) };
+    RadArgs a_scr { t_scr, 4, p_scr, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
+    ok = ok && launch_ref_ok(ref, "head_screen_top256_3bit_g128", a_scr);
+
+    /* Indexed rescore via libref. */
+    RadParam p_res[] = { P_I("M", M), P_I("n_vocab", NV), P_I("n_embd", NE), P_I("k", TOPK),
+                         P_S("dtype", "bf16"), P_I("vocab_off", 0), P_I("n_extra", NEX) };
+    RadTensor t_res[] = { make_2d(hx.data(), RAD_BF16, M, NE), make_2d(hw.data(), RAD_BF16, NV, NE),
+                          make_2d(hid_ref.data(), RAD_I32, M, TOPK), make_2d(hl_ref.data(), RAD_F32, M, NV),
+                          make_2d(hex.data(), RAD_I32, M, NEX) };
+    RadArgs a_res { t_res, 5, p_res, 7, nullptr, 0, nullptr, 0, 1, -1, 0 };
+    ok = ok && launch_ref_ok(ref, "logits_gemm_indexed", a_res);
+
+    /* Verify Top-1 recall and exact parity on rescored candidates + extra_idx. */
+    double ref_max_diff = 0.0;
+    for (int64_t m = 0; m < M; ++m) {
+        int64_t best_full = 0, best_hs = 0;
+        for (int64_t v = 1; v < NV; ++v) {
+            if (hl_full[m * NV + v] > hl_full[m * NV + best_full]) best_full = v;
+            if (hl_ref[m * NV + v] > hl_ref[m * NV + best_hs]) best_hs = v;
+        }
+        if (best_full != best_hs) ok = false;
+        for (int64_t j = 0; j < TOPK; ++j) {
+            const int32_t id = hid_ref[m * TOPK + j];
+            if (id >= 0 && id < NV)
+                ref_max_diff = std::max(ref_max_diff, (double)std::fabs(hl_ref[m * NV + id] - hl_full[m * NV + id]));
+        }
+        for (int64_t e = 0; e < NEX; ++e) {
+            const int32_t gid = hex[m * NEX + e];
+            if (gid >= 0 && gid < NV)
+                ref_max_diff = std::max(ref_max_diff, (double)std::fabs(hl_ref[m * NV + gid] - hl_full[m * NV + gid]));
+        }
+    }
+    ok = ok && (ref_max_diff < 1e-4);
+
+    /* Also check INT8 lm_row layout hook on op0 (pack_i8) and op1 (indexed_i8) in dry-run & live. */
+    std::vector<int8_t> hi8_codes(NV * NE, 1);
+    std::vector<uint16_t> hi8_scales(NV * (NE / 128), rad_f32_to_bf16(0.05f));
+    RadEncoding enc{};
+    std::strcpy(enc.scheme, "affine");
+    enc.n_planes = 2;
+    std::strcpy(enc.plane[0].role, "codes");
+    enc.plane[0].kind = RAD_PLANE_TILED; enc.plane[0].dtype = RAD_I8;
+    enc.plane[0].block[0] = 1; enc.plane[0].block[1] = 1;
+    std::strcpy(enc.plane[1].role, "scale");
+    enc.plane[1].kind = RAD_PLANE_TILED; enc.plane[1].dtype = RAD_BF16;
+    enc.plane[1].block[0] = 1; enc.plane[1].block[1] = 128;
+    const int sel2[2] = { 0, 1 };
+    RadTensor pl2[2] = { make_2d(hi8_codes.data(), RAD_I8, NV, NE),
+                         make_2d(hi8_scales.data(), RAD_BF16, NV, NE / 128) };
+    RadLayout L0{}, L1{};
+    bool i8_layout_ok = k_pack_i8 && k_idx_i8 &&
+        k_pack_i8->layout(p_pack, 2, 0, &enc, sel2, pl2, 2, &L0) == RAD_OK &&
+        k_idx_i8->layout(p_res, 7, 1, &enc, sel2, pl2, 2, &L1) == RAD_OK &&
+        L0.bytes == L1.bytes && L0.dtype == bw_iqr::BW_DT_I8_LM &&
+        std::strcmp(L0.tag, L1.tag) == 0;
+    std::vector<uint8_t> hi8_lm((size_t)(i8_layout_ok ? L0.bytes : 16), 0u);
+    if (i8_layout_ok) {
+        i8_layout_ok = k_pack_i8->relayout(p_pack, 2, 0, &enc, sel2, pl2, 2,
+                                           hi8_lm.data(), (int64_t)hi8_lm.size()) == RAD_OK;
+    }
+
+    if (g_dry_run) {
+        report("v340_head_screen_pack_bf16[dry]", "head_screen_pack_3bit_g128", ok && i8_layout_ok, ref_max_diff, 1e-4);
+        report("v340_head_screen_top256[dry]", "head_screen_top256_3bit_g128", ok, ref_max_diff, 1e-4);
+        report("v340_logits_gemm_indexed[dry]", "logits_gemm_indexed", ok && i8_layout_ok, ref_max_diff, 1e-4);
+    } else {
+        DevBuf dw(hw.size() * 2), dp(NV * PRB), dx(hx.size() * 2);
+        DevBuf dcid(M * TOPK * 4), dcv(M * TOPK * 4), dlog(M * NV * 4), dex(hex.size() * 4);
+        bool gok = ok && i8_layout_ok && dw.upload(hw.data()) && dx.upload(hx.data()) && dex.upload(hex.data());
+        RadTensor bt_pack[] = { make_2d(dw.ptr, RAD_BF16, NV, NE), make_2d(dp.ptr, RAD_U8, NV, PRB) };
+        RadArgs ba_pack { bt_pack, 2, p_pack, 2, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        gok = gok && launch_bw_ok(bw, "bw_head_screen_pack_bf16", ba_pack, s) && dp.download(hp_bw.data());
+        size_t byte_same = 0;
+        for (size_t i = 0; i < hp_bw.size(); ++i) byte_same += (hp_bw[i] == hp_ref[i]);
+        const double byte_frac = (double)byte_same / (double)hp_bw.size();
+        report("v340_head_screen_pack_bf16", "head_screen_pack_3bit_g128",
+               gok && byte_frac >= 0.995, 1.0 - byte_frac, 0.005);
+
+        const int64_t sb = (k_top256 && k_top256->scratch) ? k_top256->scratch(&a_scr) : 0;
+        DevBuf dscr(sb > 0 ? static_cast<size_t>(sb) : 256);
+        RadTensor bt_scr[] = { make_2d(dx.ptr, RAD_BF16, M, NE), make_2d(dp.ptr, RAD_U8, NV, PRB),
+                               make_2d(dcid.ptr, RAD_I32, M, TOPK), make_2d(dcv.ptr, RAD_F32, M, TOPK) };
+        RadArgs ba_scr { bt_scr, 4, p_scr, 5, (sb > 0) ? dscr.ptr : nullptr, sb, nullptr, 0, 1, -1, 0 };
+        gok = gok && launch_bw_ok(bw, "bw_head_screen_top256", ba_scr, s) &&
+              dcid.download(hid_bw.data()) && dcv.download(hv_bw.data());
+        bool top16_recall_ok = gok;
+        for (int64_t m = 0; m < M && top16_recall_ok; ++m) {
+            for (int64_t j = 0; j < 16; ++j) {
+                const int32_t want = hid_ref[m * TOPK + j];
+                bool found = false;
+                for (int64_t k = 0; k < TOPK; ++k)
+                    if (hid_bw[m * TOPK + k] == want) { found = true; break; }
+                if (!found) { top16_recall_ok = false; break; }
+            }
+        }
+        report("v340_head_screen_top256", "head_screen_top256_3bit_g128",
+               top16_recall_ok, top16_recall_ok ? 0.0 : 1.0, 0.0);
+
+        RadTensor bt_res[] = { make_2d(dx.ptr, RAD_BF16, M, NE), make_2d(dw.ptr, RAD_BF16, NV, NE),
+                               make_2d(dcid.ptr, RAD_I32, M, TOPK), make_2d(dlog.ptr, RAD_F32, M, NV),
+                               make_2d(dex.ptr, RAD_I32, M, NEX) };
+        RadArgs ba_res { bt_res, 5, p_res, 7, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        gok = gok && launch_bw_ok(bw, "bw_logits_gemm_indexed_bf16", ba_res, s) && dlog.download(hl_bw.data());
+        double max_err = 0.0;
+        for (int64_t m = 0; m < M; ++m)
+            for (int64_t j = 0; j < TOPK; ++j) {
+                const int32_t id = hid_bw[m * TOPK + j];
+                if (id >= 0 && id < NV)
+                    max_err = std::max(max_err, (double)std::fabs(hl_bw[m * NV + id] - hl_ref[m * NV + id]));
+            }
+        report("v340_logits_gemm_indexed_bf16", "logits_gemm_indexed",
+               gok && max_err < 1e-4, max_err, 1e-4);
+
+        /* INT8 lm_row pack + indexed rescore live GPU check with numeric parity vs host ref. */
+        DevBuf dwi8(hi8_lm.size());
+        bool i8ok = i8_layout_ok && dwi8.upload(hi8_lm.data());
+        RadTensor bt_pi8[] = { make_2d(dwi8.ptr, bw_iqr::BW_DT_I8_LM, NV, bw_iqr::lm_row_bytes(NE)),
+                               make_2d(dp.ptr, RAD_U8, NV, PRB) };
+        RadArgs ba_pi8 { bt_pi8, 2, p_pack, 2, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        i8ok = i8ok && launch_bw_ok(bw, "bw_head_screen_pack_i8", ba_pi8, s);
+        i8ok = i8ok && launch_bw_ok(bw, "bw_head_screen_top256", ba_scr, s) &&
+               dcid.download(hid_bw.data());
+        RadTensor bt_ri8[] = { make_2d(dx.ptr, RAD_BF16, M, NE),
+                               make_2d(dwi8.ptr, bw_iqr::BW_DT_I8_LM, NV, bw_iqr::lm_row_bytes(NE)),
+                               make_2d(dcid.ptr, RAD_I32, M, TOPK), make_2d(dlog.ptr, RAD_F32, M, NV),
+                               make_2d(dex.ptr, RAD_I32, M, NEX) };
+        RadArgs ba_ri8 { bt_ri8, 5, p_res, 7, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        std::vector<float> hl_i8_bw((size_t)(M * NV), 0.0f);
+        i8ok = i8ok && launch_bw_ok(bw, "bw_logits_gemm_indexed_i8", ba_ri8, s) &&
+               dlog.download(hl_i8_bw.data());
+        double i8_max_err = 0.0;
+        const int64_t i8_rb = bw_iqr::lm_row_bytes(NE);
+        for (int64_t m = 0; m < M && i8ok; ++m) {
+            for (int64_t j = 0; j < TOPK; ++j) {
+                const int32_t id = hid_bw[m * TOPK + j];
+                if (id < 0 || id >= NV) continue;
+                const uint8_t* rp = hi8_lm.data() + (size_t)id * (size_t)i8_rb;
+                const int8_t* codes = reinterpret_cast<const int8_t*>(rp);
+                double acc = 0.0;
+                for (int64_t g = 0; g < NE / 128; ++g) {
+                    const double sc = (double)rad_bf16_to_f32(rad_hs::load_u16(rp + NE + g * 2));
+                    double gs = 0.0;
+                    for (int i = 0; i < 128; ++i)
+                        gs += (double)rad_bf16_to_f32(hx[m * NE + g * 128 + i]) * (double)codes[g * 128 + i];
+                    acc += gs * sc;
+                }
+                i8_max_err = std::max(i8_max_err, std::fabs((double)hl_i8_bw[m * NV + id] - acc));
+            }
+        }
+        report("v340_head_screen_i8_lm", "logits_gemm_indexed", i8ok && i8_max_err < 1e-4, i8_max_err, 1e-4);
+    }
+}
+#endif
+
 }  /* namespace */
 
 int main(int argc, char** argv) {
@@ -17880,6 +18082,9 @@ int main(int argc, char** argv) {
     test_v320_kv_rot_and_parity(bw, ref, s);
     test_v320_kv_streaming(bw, ref, s);
     test_v330_abi53_parity(bw, ref, s);
+#ifdef RAD_OMNI_ONLY
+    test_v340_head_screen(bw, ref, s);
+#endif
     test_cuda_event_error_hygiene(bw, s);
     test_cuda_vmm_live(s);
     test_cuda_graph_capture_live(bw, s);

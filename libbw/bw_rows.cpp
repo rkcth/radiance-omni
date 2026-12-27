@@ -140,6 +140,26 @@ static const RadOperandSpec oGemmQ[] = {
 static const RadParamSpec   pLogits[] = { P_INT("M"), P_INT("n_vocab"), P_INT("n_embd"), P_STR("dtype") };
 static const RadOperandSpec oLogits[] = { OPD("x"), WGT("lm_head"), OUT("logits") };
 
+#ifdef RAD_OMNI_ONLY
+static const RadParamSpec   pHeadScreenPack[] = { P_INT("n_vocab"), P_INT("n_embd") };
+static const RadOperandSpec oHeadScreenPack[] = { WGT("w"), OUT("packed") };
+
+static const RadParamSpec   pHeadScreenTop256[] = {
+    P_INT("M"), P_INT("n_vocab"), P_INT("n_embd"), P_INTO("k"), P_STRO("dtype")
+};
+static const RadOperandSpec oHeadScreenTop256[] = {
+    OPD("x"), OPD("packed"), OUT("cand_idx"), OUT_O("cand_val")
+};
+
+static const RadParamSpec   pLogitsIdx[] = {
+    P_INT("M"), P_INT("n_vocab"), P_INT("n_embd"), P_INT("k"),
+    P_STRO("dtype"), P_INTO("vocab_off"), P_INTO("n_extra")
+};
+static const RadOperandSpec oLogitsIdx[] = {
+    OPD("x"), WGT("lm_head"), OPD("cand_idx"), OUT("logits"), OPD_O("extra_idx")
+};
+#endif
+
 static const RadParamSpec   pDequantW4[] = { P_INT("N"), P_INT("K"), P_INT("group"), P_STR("dtype"), P_INT("twos") };
 static const RadOperandSpec oDequantW4[] = { WGT("wq"), WGT("ws"), OUT("y") };
 
@@ -807,6 +827,11 @@ static const RadOpSchema kBwSchemas[] = {
     { "gemm_nt",                ARR(pGemm),            ARR(oGemm),            "cuBLASLt BF16/FP16/F32 dense GEMM (Y = A @ B^T) on Blackwell sm_120." },
     { "gemm_nt_q",              ARR(pGemmQ),           ARR(oGemmQ),           "Quantized GEMM (IQR-V4 TrellisMad, i8a8/i8a8h/IQ8R, w2a8, w8a8) on Blackwell sm_120." },
     { "logits_gemm",            ARR(pLogits),          ARR(oLogits),          "LM head logits projection (BF16/F16/F32 and INT8) on Blackwell sm_120." },
+#ifdef RAD_OMNI_ONLY
+    { "head_screen_pack_3bit_g128",   ARR(pHeadScreenPack),   ARR(oHeadScreenPack),   "OMNI-ONLY: pack lm_head into 3-bit Lloyd-Max g=128 screening rows on sm_89/sm_120." },
+    { "head_screen_top256_3bit_g128", ARR(pHeadScreenTop256), ARR(oHeadScreenTop256), "OMNI-ONLY: 3-bit Lloyd-Max g=128 lm_head screen -> exact top-K (K <= 256) on sm_89/sm_120." },
+    { "logits_gemm_indexed",          ARR(pLogitsIdx),        ARR(oLogitsIdx),        "OMNI-ONLY: exact full-precision lm_head rescoring over candidate + extra ids on sm_89/sm_120." },
+#endif
     { "dequant_w4",             ARR(pDequantW4),       ARR(oDequantW4),       "4-bit fragment-order dequantization on Blackwell sm_120." },
     { "had_quant_act_i8g",      ARR(pQuant),           ARR(oQuantGroup),      "FWHT-128 + per-group symmetric INT8 quantizer on Blackwell sm_120." },
     { "rmsnorm_had_quant_i8g",  ARR(pRmsQuantFp8),     ARR(oRmsQuantFp8),     "Fused RMSNorm + FWHT-128 + per-group INT8 quantizer on Blackwell sm_120." },
@@ -1013,6 +1038,15 @@ static const RadConstraint cLogitsI8[] = {
     { "dtype",  RAD_C_IN,  0,   "bf16,f16,f32" },
     { "n_embd", RAD_C_DIV, 128, nullptr },
 };
+#ifdef RAD_OMNI_ONLY
+static const RadConstraint cHeadScreenPack[] = {
+    { "n_embd", RAD_C_DIV, 128, nullptr },
+};
+static const RadConstraint cHeadScreenTop256[] = {
+    { "dtype",  RAD_C_IN,  0,   "bf16,f16,f32" },
+    { "n_embd", RAD_C_DIV, 128, nullptr },
+};
+#endif
 static const RadConstraint cGemmIqr[] = {
     { "dtype", RAD_C_IN,  0,   "i8a8,i8a8h" },
     { "group", RAD_C_EQ,  128, nullptr },
@@ -1903,6 +1937,13 @@ static const RadKernelInfo kBwKernels[] = {
     BW_ROW_EX("bw_gemm_nt",             "gemm_nt",                "gemm",   "sm_120 cuBLASLt dense GEMM",         BW_PRIO_GEMM_DENSE, cGemmDense,      bw_rad_gemm_init, bw_rad_gemm_nt,     bw_rad_gemm_scratch, bw_shape_gemm_nt,     0),
     BW_ROW_EX("bw_logits_gemm",         "logits_gemm",            "gemm",   "sm_120 cuBLASLt logits GEMM",        BW_PRIO_LOGITS,     cGemmDense,      bw_rad_gemm_init, bw_rad_logits_gemm, bw_rad_gemm_scratch, bw_shape_logits_gemm, 0),
     BW_ROW_FULL("bw_logits_gemm_i8",    "logits_gemm",            "gemm",   "sm_120 INT8 lm_row logits GEMM",     BW_PRIO_LOGITS_I8,  cLogitsI8,       nullptr, bw_rad_logits_gemm_i8, nullptr, bw_rad_layout_i8_logits, bw_rad_relayout_i8_logits, nullptr, bw_rad_unrelayout_i8_logits, 0),
+#ifdef RAD_OMNI_ONLY
+    BW_ROW_EX("bw_head_screen_pack_bf16",      "head_screen_pack_3bit_g128",   "gemm", "OMNI-ONLY: sm_89/sm_120 pack bf16/f16/f32 lm_head 3-bit g=128", BW_PRIO_ONLY,      cHeadScreenPack,   nullptr, bw_rad_head_screen_pack_bf16,    nullptr, nullptr, 0),
+    BW_ROW_FULL("bw_head_screen_pack_i8",      "head_screen_pack_3bit_g128",   "gemm", "OMNI-ONLY: sm_89/sm_120 pack INT8 lm_row lm_head 3-bit g=128",  BW_PRIO_LOGITS_I8, cHeadScreenPack,   nullptr, bw_rad_head_screen_pack_i8,      nullptr, bw_rad_layout_i8_logits_op0, bw_rad_relayout_i8_logits_op0, nullptr, bw_rad_unrelayout_i8_logits_op0, 0),
+    BW_ROW_EX("bw_head_screen_top256",         "head_screen_top256_3bit_g128", "gemm", "OMNI-ONLY: sm_89/sm_120 3-bit Lloyd-Max g=128 screen top-256",  BW_PRIO_ONLY,      cHeadScreenTop256, nullptr, bw_rad_head_screen_top256,       bw_rad_head_screen_top256_scratch, nullptr, 0),
+    BW_ROW_EX("bw_logits_gemm_indexed_bf16",   "logits_gemm_indexed",          "gemm", "OMNI-ONLY: sm_89/sm_120 exact indexed bf16/f16/f32 lm_head",    BW_PRIO_LOGITS,    cHeadScreenTop256, nullptr, bw_rad_logits_gemm_indexed_bf16, nullptr, nullptr, 0),
+    BW_ROW_FULL("bw_logits_gemm_indexed_i8",   "logits_gemm_indexed",          "gemm", "OMNI-ONLY: sm_89/sm_120 exact indexed INT8 lm_row lm_head",     BW_PRIO_LOGITS_I8, cHeadScreenTop256, nullptr, bw_rad_logits_gemm_indexed_i8,   nullptr, bw_rad_layout_i8_logits, bw_rad_relayout_i8_logits, nullptr, bw_rad_unrelayout_i8_logits, 0),
+#endif
     BW_ROW_FULL("bw_gemm_iqr",          "gemm_nt_q",              "gemm",   "sm_120 IQR-V4 TrellisMad GEMM",      BW_PRIO_GEMM_IQR,   cGemmIqr,        nullptr, bw_rad_gemm_iqr,       bw_rad_gemm_iqr_scratch, bw_rad_layout_iqr,       bw_rad_relayout_iqr,       nullptr, bw_rad_unrelayout_iqr,       0),
     BW_ROW_FULL("bw_gemm_i8a8",         "gemm_nt_q",              "gemm",   "sm_120 INT8 group-128 block GEMM",   BW_PRIO_GEMM_I8,    cGemmI8A8,       nullptr, bw_rad_gemm_i8a8,      nullptr, bw_rad_layout_i8_block,  bw_rad_relayout_i8_block,  nullptr, bw_rad_unrelayout_i8_block,  0),
     BW_ROW_FULL("bw_gemm_iq8r",         "gemm_nt_q",              "gemm",   "sm_120 IQ8R group-256 block GEMM",   BW_PRIO_GEMM_I8,    cGemmIq8r,       nullptr, bw_rad_gemm_i8a8,      nullptr, bw_rad_layout_i8_block,  bw_rad_relayout_i8_block,  nullptr, bw_rad_unrelayout_i8_block,  0),

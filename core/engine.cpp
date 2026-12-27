@@ -3,6 +3,9 @@
  * their own files (engine_priv.h).
  */
 #include "engine_priv.h"
+#ifdef RAD_OMNI_ONLY
+#include "head_screen.h"
+#endif
 #include "place/expert_memory.h"
 #include "place/expert_residency.h"
 #include "format/omni.h"
@@ -1509,6 +1512,24 @@ Engine::~Engine() {
         r->think_exit_h = nullptr;
         r->think_exit_cap = 0;
     }
+#ifdef RAD_OMNI_ONLY
+    for (auto& r : ranks_) {
+        if (ranks_.size() > 1) (void)rad_dev_set(r->device);
+        for (int s = 0; s < 2; ++s) {
+            if (r->head_screen_extra_ev[s]) {
+                rad_event_destroy(r->head_screen_extra_ev[s]);
+                r->head_screen_extra_ev[s] = nullptr;
+            }
+            r->head_screen_extra_armed[s] = false;
+        }
+        if (r->head_screen_extra_h) {
+            rad_dev_free(r->head_screen_extra_h, RAD_MEM_HOST_PINNED);
+            r->head_screen_extra_h = nullptr;
+            r->head_screen_extra_cap = 0;
+        }
+    }
+    if (!ranks_.empty() && ranks_[0]) (void)rad_dev_set(ranks_[0]->device);
+#endif
     /* The tiering summary, here for the same reason, and only for a dynamic plan. Its per-layer
      * residency histogram shows whether the global ranking starved a layer, which a hit rate
      * cannot. */
@@ -1995,14 +2016,22 @@ void Engine::rank_loop(int index) {
 }
 
 /* ------------------------------------------------------------------ the scheduler thread */
-int Engine::prepare_release(const RadBatch* b, bool rank0_only) {
+int Engine::prepare_release(const RadBatch* b, bool rank0_only, bool ahead) {
+#ifndef RAD_OMNI_ONLY
+    (void)ahead;
+#endif
     /* The arena level, recalling lent arena memory if this step needs it. Every rank thread is
      * parked, so the level can change and a recall can drain both streams. */
     if (const int as = arena_step(b, rank0_only); as < 0) return as;
     /* A rank-0-only encoder pass touches no KV cache and no peer cards (and only holds rank 0's
      * TpStepLock), so follower KV sync and kvstream range binding are skipped until the next
      * token step. */
-    if (rank0_only && b && b->enc != 0) return RAD_OK;
+    if (rank0_only && b && b->enc != 0) {
+#ifdef RAD_OMNI_ONLY
+        for (auto& rk : ranks_) rk->ctx.set_head_screen_step(false, false);
+#endif
+        return RAD_OK;
+    }
     /* Grow the followers' pools to match rank 0's before the step's block table is used:
      * admission grew rank 0's cache and the new ids are already in the table. Done here, not on
      * the 100 ms arbiter tick, because the step is about to run; safe because every rank thread is
@@ -2056,8 +2085,167 @@ int Engine::prepare_release(const RadBatch* b, bool rank0_only) {
     /* A checkpoint inside the step: every rank's Ctx copies into its stage (Ctx::set_ckpt_snap). */
     RAD_TRY(issue_cast_out_route_seeds());
     RAD_TRY(issue_think_loop_route_writes());
+#ifdef RAD_OMNI_ONLY
+    RAD_TRY(prepare_head_screen_step(b, ahead));
+#endif
     return ckpt_stage_arm(b);
 }
+
+#ifdef RAD_OMNI_ONLY
+int Engine::prepare_head_screen_step(const RadBatch* b, bool ahead) {
+    if (cfg_.head_screen == HeadScreenMode::Off || ranks_.empty() ||
+        ranks_[0]->program.head_screen_sites.empty()) {
+        for (auto& rk : ranks_) rk->ctx.set_head_screen_step(false, false);
+        return RAD_OK;
+    }
+    const HeadScreenSite& site0 = ranks_[0]->program.head_screen_sites[0];
+    bool all_ready = true;
+    for (const auto& rk : ranks_) {
+        if (rk->program.head_screen_sites.empty() || !rk->program.head_screen_sites[0].packed_ready) {
+            all_ready = false;
+            break;
+        }
+    }
+
+    HeadScreenStepQuery q{};
+    q.mode                   = cfg_.head_screen;
+    q.site_ready             = all_ready;
+    q.k                      = site0.k;
+    q.max_m                  = site0.max_m;
+    q.max_extra              = site0.max_extra;
+    q.n_out                  = b ? b->n_out : 0;
+    q.draft_pass             = b ? b->draft_pass : 0;
+    q.enc                    = b ? b->enc : 0;
+    q.gen                    = b ? b->gen : 0;
+    q.score_only             = score_only_;
+    q.has_score_rows         = !ahead && !score_rows_.empty();
+    q.embedding              = embedding_;
+    q.kld_record             = !cfg_.kld_record.empty();
+    q.kld_ref                = !cfg_.kld_ref.empty();
+    q.head_screen_eval       = cfg_.head_screen_eval;
+    q.draft_coupling         = cfg_.draft_coupling;
+    q.ahead_step             = ahead;
+    q.has_think_or_loop_bias = !ahead && (!think_exit_rows_.empty() || !loop_breaker_rows_.empty());
+    q.has_think_exit_forced  = !ahead && !think_exit_forced_.empty();
+    q.has_mguard             = mguard_.loaded();
+    if (ahead) {
+        if ((!cast_route_pending_.empty() && cast_cfg_.route_sampling) ||
+            loop_breaker_mode_ != LoopBreakerMode::Off) {
+            q.has_ahead_pending_guard = true;
+        }
+    }
+
+    std::vector<HeadScreenRowReq> reqs;
+    if (!gen_ && b && b->draft_pass == 0 && b->enc == 0) {
+        /* When issuing ahead, Scheduler::step_next() populated plan_next_ while sched_.plan()
+         * still describes the in-flight step. */
+        const StepPlan& plan = ahead ? sched_.plan_next() : sched_.plan();
+        int32_t row = 0;
+        for (const StepEntry& e : plan.e) {
+            if (!e.produces_token) continue;
+            HeadScreenRowReq rr{};
+            rr.first_row = row;
+            rr.n_spec    = std::max<int32_t>(0, e.n_spec);
+            if (!e.req) {
+                rr.has_unknown_req = true;
+            } else {
+                const SamplingParams& sp = e.req->sp;
+                if (ahead && e.req->token_scores != nullptr) {
+                    q.has_score_rows = true;
+                }
+                if (ahead && think_loop_guard_cfg_.any_enabled()) {
+                    const auto it = think_loop_guard_states_.find(e.seq);
+                    if (it == think_loop_guard_states_.end() ||
+                        (it->second.phase() != ThinkGuardPhase::Disabled &&
+                         it->second.phase() != ThinkGuardPhase::ExitedThink)) {
+                        q.has_ahead_pending_guard = true;
+                    }
+                }
+                rr.n_probs            = sp.n_probs;
+                rr.top_k              = sp.top_k;
+                rr.is_greedy          = sp.greedy();
+                rr.has_logit_modifier = (sp.thinking_budget >= 0) ||
+                                        (sp.thinking_min_tokens > 0) ||
+                                        (sp.min_tokens > 0) ||
+                                        !sp.suppress_tokens.empty() ||
+                                        (sp.ngram_ban_n > 0) ||
+                                        (sp.rep_penalty != 1.0f) ||
+                                        (sp.freq_penalty != 0.0f) ||
+                                        (sp.pres_penalty != 0.0f) ||
+                                        (sp.dry_multiplier > 0.0f) ||
+                                        (sp.xtc_probability > 0.0f);
+                rr.has_grammar          = !sp.grammar.empty() || sp.grammar_program != nullptr;
+                rr.grammar_lazy         = sp.grammar_lazy;
+                rr.grammar_constraining = rr.has_grammar &&
+                    (!ranks_[0]->sampler.has_request(e.req->id) ||
+                     ranks_[0]->sampler.request_grammar_constraining(e.req->id));
+                rr.has_tree_verify      = plan.spec_is_tree ||
+                                          (e.draft_parent != nullptr) ||
+                                          (e.req->draft_parent != nullptr);
+                rr.device_only_drafts   = e.dev;
+                rr.host_draft_tokens    = (!e.dev && e.n_spec > 0)
+                                              ? (e.draft ? e.draft : e.req->draft)
+                                              : nullptr;
+            }
+            reqs.push_back(rr);
+            row += 1 + std::max<int32_t>(0, e.n_spec);
+        }
+    }
+
+    const HeadScreenStepDecision dec = evaluate_head_screen_step(q, reqs.data(), reqs.size());
+    const size_t slot_buf = (b ? (size_t)(b->step & 1) : 0u);
+    int ret = RAD_OK;
+    for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+        auto& rk = ranks_[ri];
+        rk->ctx.set_head_screen_step(dec.active, dec.has_extra);
+        if (dec.active && dec.has_extra && !dec.extra_ids.empty()) {
+            if (ranks_.size() > 1) (void)rad_dev_set(rk->device);
+            const HeadScreenSite& site = rk->program.head_screen_sites[0];
+            void* dst = rk->ctx.buf_ptr(site.extra_idx);
+            if (dst) {
+                const int64_t need = (int64_t)dec.extra_ids.size();
+                if (need > rk->head_screen_extra_cap) {
+                    const int64_t ncap = std::max<int64_t>(
+                        need, (int64_t)site.max_m * (int64_t)site.max_extra);
+                    int32_t* buf = static_cast<int32_t*>(
+                        rad_dev_alloc(2 * ncap * (int64_t)sizeof(int32_t), RAD_MEM_HOST_PINNED));
+                    if (!buf) { ret = RAD_E_NOMEM; break; }
+                    if (rk->head_screen_extra_h) {
+                        for (int s = 0; s < 2; ++s) {
+                            if (rk->head_screen_extra_armed[s] && rk->head_screen_extra_ev[s]) {
+                                (void)rad_event_sync(rk->head_screen_extra_ev[s]);
+                                rk->head_screen_extra_armed[s] = false;
+                            }
+                        }
+                        rad_dev_free(rk->head_screen_extra_h, RAD_MEM_HOST_PINNED);
+                    }
+                    rk->head_screen_extra_h = buf;
+                    rk->head_screen_extra_cap = ncap;
+                }
+                if (!rk->head_screen_extra_ev[slot_buf]) {
+                    ret = rad_event_create(&rk->head_screen_extra_ev[slot_buf]);
+                    if (ret < 0) break;
+                }
+                if (rk->head_screen_extra_armed[slot_buf]) {
+                    ret = rad_event_sync(rk->head_screen_extra_ev[slot_buf]);
+                    if (ret < 0) break;
+                    rk->head_screen_extra_armed[slot_buf] = false;
+                }
+                int32_t* stage = rk->head_screen_extra_h + (int64_t)slot_buf * rk->head_screen_extra_cap;
+                const int64_t bytes = need * (int64_t)sizeof(int32_t);
+                std::memcpy(stage, dec.extra_ids.data(), (size_t)bytes);
+                ret = rad_memcpy_async(dst, stage, bytes, rk->ctx.stream());
+                if (ret < 0) break;
+                ret = rad_event_record(rk->head_screen_extra_ev[slot_buf], rk->ctx.stream());
+                if (ret < 0) break;
+                rk->head_screen_extra_armed[slot_buf] = true;
+            }
+        }
+    }
+    if (ranks_.size() > 1 && dec.active && dec.has_extra) (void)rad_dev_set(ranks_[0]->device);
+    return ret;
+}
+#endif
 
 int Engine::issue_ahead(const RadBatch** out) {
     *out = nullptr;
@@ -2116,7 +2304,7 @@ int Engine::issue_ahead(const RadBatch** out) {
     /* Its rows' tokens, positions and slots, advanced on the card behind this step's acceptance
      * and drafts. */
     RAD_TRY(advance_all(ADV_TRUNK, 0, false));
-    RAD_TRY(prepare_release(nb));
+    RAD_TRY(prepare_release(nb, false, true));
     issue_what_.store(kIssueModel, std::memory_order_release);
     step_batch_.store(nb, std::memory_order_release);
     barrier_->arrive_and_wait();

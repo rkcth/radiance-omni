@@ -1,6 +1,9 @@
 #include "rad_unipc_math.h"
 #include "rad_wan_dit.h"
 #include "rad_wan_vae.h"
+#ifdef RAD_OMNI_ONLY
+#include "omni_head_screen.h"
+#endif
 /* ref_shapes.cpp -- how big is operand i of this op at this geometry, and what may legally be in
  * it. libref's implementation of `RadKernelInfo::opd_shape` (rad_abi.h), for every op this
  * plugin registers.
@@ -2874,6 +2877,43 @@ SHAPE_FN(logits_gemm) {
     /* f32 logits, as every sampler stage reads them. */
     return o.f32({ M, nv }).finish("logits_gemm", operand, out);
 }
+
+#ifdef RAD_OMNI_ONLY
+SHAPE_FN(head_screen_pack_3bit_g128) {
+    const int64_t nv = G("n_vocab"), ne = G("n_embd");
+    if (nv <= 0 || ne <= 0 || (ne % rad_hs::kGroupSize) != 0) return RAD_E_UNSUPPORTED;
+    const int64_t rb = rad_hs::row_bytes(ne);
+    return Opd().t(RAD_BF16, { nv, ne }).u8({ nv, rb })
+        .finish("head_screen_pack_3bit_g128", operand, out);
+}
+
+SHAPE_FN(head_screen_top256_3bit_g128) {
+    const int64_t M = G("M"), nv = G("n_vocab"), ne = G("n_embd");
+    const int64_t k = gi(p, n_p, "k", rad_hs::kDefaultTopK);
+    if (M <= 0 || nv <= 0 || ne <= 0 || (ne % rad_hs::kGroupSize) != 0 ||
+        k <= 0 || k > rad_hs::kMaxTopK)
+        return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t rb = rad_hs::row_bytes(ne);
+    return Opd().t(D, { M, ne }).u8({ nv, rb }).i32({ M, k }).f32({ M, k })
+        .finish("head_screen_top256_3bit_g128", operand, out);
+}
+
+SHAPE_FN(logits_gemm_indexed) {
+    const int64_t M = G("M"), nv = G("n_vocab"), ne = G("n_embd"), k = G("k");
+    const int64_t voff = gi(p, n_p, "vocab_off", 0);
+    const int64_t nex = gi(p, n_p, "n_extra", 0);
+    if (M <= 0 || nv <= 0 || ne <= 0 || k <= 0 || k > rad_hs::kMaxTopK ||
+        nex < 0 || nex > 1024 || voff < 0)
+        return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    Opd o;
+    o.t(D, { M, ne }).t(D, { nv, ne }).idx({ M, k }, nv).f32({ M, nv });
+    if (nex > 0) o.idx({ M, nex }, nv + voff);
+    else o.skip();
+    return o.finish("logits_gemm_indexed", operand, out);
+}
+#endif
 
 /* ================================================================== sampling
  *

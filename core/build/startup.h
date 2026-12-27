@@ -147,6 +147,7 @@ struct KvProkvDeclareOpts {
     int  sink_tokens  = 0;
     bool prokv        = false;
 };
+struct HeadScreenDeclareOpts;
 #endif
 
 int rad_tools_declare(const LoadedPlugins& plugins, const RadModelMeta& meta,
@@ -157,6 +158,7 @@ int rad_tools_declare(const LoadedPlugins& plugins, const RadModelMeta& meta,
                       const std::vector<RadFileProfile>* expert_profile = nullptr
 #ifdef RAD_OMNI_ONLY
                       , const KvProkvDeclareOpts* kv_prokv = nullptr
+                      , const HeadScreenDeclareOpts* head_screen = nullptr
 #endif
                       );
 

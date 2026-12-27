@@ -868,6 +868,10 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--kv-sliding-bf16", { "on" } },
         { "--kv-sink-tokens", { "4" } },
         { "--kv-prokv", { "on" } },
+        { "--head-screen", { "on" } },
+        { "--head-screen-k", { "128" } },
+        { "--head-screen-max-m", { "8" } },
+        { "--head-screen-eval", {} },
 #endif
         { "--lpm-sibling-window", { "16" } },
         { "--msg-boundary-ckpt", { "on" } },

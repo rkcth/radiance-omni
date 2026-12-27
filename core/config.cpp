@@ -180,6 +180,14 @@ static const Flag g_flags[] = {
     { "--kv-prokv",           "[MODE]", "off (default) | on -- enable PRO-KV (arXiv:2612.19709)\n"
                                         "pre-RoPE K centering (mu_K = mu_V * w_kn) + V-centering on\n"
                                         "Gemma-4 global layers (bare flag = on)" },
+    { "--head-screen",        "[MODE]", "off (default) | on | auto -- OMNI-ONLY Track A1 3-bit Lloyd-Max\n"
+                                        "g=128 lm_head screening -> exact Top-K full-precision rescoring\n"
+                                        "(restricts active support to Top-K; auto enables on global\n"
+                                        "n_vocab >= 32768; bare flag = on)" },
+    { "--head-screen-k",      "N",      "256 (default) | 16..256 -- exact Top-K candidate count for --head-screen" },
+    { "--head-screen-max-m",  "N",      "16 (default) | 1..64 -- max batch rows M using --head-screen (larger M falls back)" },
+    { "--head-screen-eval",   "",       "opt-in: allow --head-screen during --kld-ref evaluation (never --kld-record;\n"
+                                        "non-candidates are -inf so full-vocab KLD is +inf when tail mass > 0)" },
 #endif
     { "--state-cache-dtype",  "T",      "f32 (default) | f16 | f16sr -- the recurrent state cache (delta net):\n"
                                         "f16 halves the state pool, its checkpoints and its traffic;\n"
@@ -1366,6 +1374,36 @@ int config_parse(int argc, char** argv, Config* c, bool dry_run) {
             } else {
                 c->kv_prokv = true;
             }
+        }
+        else if (S("--head-screen")) {
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                v = argv[++i];
+                if (!std::strcmp(v, "off") || !std::strcmp(v, "false"))
+                    c->head_screen = HeadScreenMode::Off;
+                else if (!std::strcmp(v, "on") || !std::strcmp(v, "true"))
+                    c->head_screen = HeadScreenMode::On;
+                else if (!std::strcmp(v, "auto"))
+                    c->head_screen = HeadScreenMode::Auto;
+                else {
+                    RAD_ERR("--head-screen takes off, on or auto, not '%s'", v);
+                    return RAD_E_INVAL;
+                }
+            } else {
+                c->head_screen = HeadScreenMode::On;
+            }
+        }
+        else if (S("--head-screen-k")) {
+            int64_t n = 0;
+            if (!num(16, 256, &n)) return RAD_E_INVAL;
+            c->head_screen_k = (int)n;
+        }
+        else if (S("--head-screen-max-m")) {
+            int64_t n = 0;
+            if (!num(1, 64, &n)) return RAD_E_INVAL;
+            c->head_screen_max_m = (int)n;
+        }
+        else if (S("--head-screen-eval")) {
+            c->head_screen_eval = true;
         }
 #endif
         else if (S("--state-cache-dtype")) {
@@ -3155,6 +3193,13 @@ const ShowRow kShow[] = {
     { "--kv-sliding-bf16",    [](const Config& c) { return c.kv_sliding_bf16 ? std::string("on") : std::string("off"); } },
     { "--kv-sink-tokens",     [](const Config& c) { return num(c.kv_sink_tokens); } },
     { "--kv-prokv",           [](const Config& c) { return c.kv_prokv ? std::string("on") : std::string("off"); } },
+    { "--head-screen",        [](const Config& c) {
+          return c.head_screen == HeadScreenMode::On   ? std::string("on")
+               : c.head_screen == HeadScreenMode::Auto ? std::string("auto")
+                                                       : std::string("off"); } },
+    { "--head-screen-k",      [](const Config& c) { return num(c.head_screen_k); } },
+    { "--head-screen-max-m",  [](const Config& c) { return num(c.head_screen_max_m); } },
+    { "--head-screen-eval",   [](const Config& c) { return c.head_screen_eval ? std::string("on") : std::string("off"); } },
 #endif
     { "--state-cache-dtype",  [](const Config& c) { return c.state_cache_dtype; } },
     { "--kv-resident",        [](const Config& c) {

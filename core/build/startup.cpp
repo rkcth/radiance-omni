@@ -4,6 +4,9 @@
  */
 #include "build/startup.h"
 #include "build/rad_build.h"
+#ifdef RAD_OMNI_ONLY
+#include "head_screen.h"
+#endif
 #include "lora/declare.h"
 #include "format/tunecache.h"
 #include "plugin/registry.h"
@@ -518,6 +521,7 @@ int rad_tools_declare(const LoadedPlugins& lp, const RadModelMeta& meta, const R
                       const LoraDeclare* lora, const std::vector<RadFileProfile>* profile
 #ifdef RAD_OMNI_ONLY
                       , const KvProkvDeclareOpts* kv_prokv
+                      , const HeadScreenDeclareOpts* head_screen
 #endif
                       ) {
     if (!out) return RAD_E_INVAL;
@@ -582,6 +586,15 @@ int rad_tools_declare(const LoadedPlugins& lp, const RadModelMeta& meta, const R
             return s;
         }
     }
+#ifdef RAD_OMNI_ONLY
+    if (head_screen && head_screen->mode != HeadScreenMode::Off) {
+        s = head_screen_declare(b, *head_screen);
+        if (s < 0) {
+            for (const auto& e : b.errors()) RAD_ERR("    %s", e.c_str());
+            return s;
+        }
+    }
+#endif
 
     /* The sampler declares into the same builder before finish(). An unresolved sampler op is not
      * a declare failure (a deployment that never sends `typical_p` needs no typical kernel), so a

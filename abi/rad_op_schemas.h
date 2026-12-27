@@ -86,6 +86,16 @@ static const RadParamSpec kRadSp_gemma4_prokv_qnr_store[] = {
     RAD_SP_IO("v_from_k"), RAD_SP_S("dtype"), RAD_SP_IO("v_norm"), RAD_SP_I("block_size"),
     RAD_SP_S("kv_dtype"), RAD_SP_IO("n_sink"), RAD_SP_IO("prokv")
 };
+static const RadParamSpec kRadSp_head_screen_pack[] = {
+    RAD_SP_I("n_vocab"), RAD_SP_I("n_embd")
+};
+static const RadParamSpec kRadSp_head_screen_top256[] = {
+    RAD_SP_I("M"), RAD_SP_I("n_vocab"), RAD_SP_I("n_embd"), RAD_SP_IO("k"), RAD_SP_SO("dtype")
+};
+static const RadParamSpec kRadSp_logits_gemm_indexed[] = {
+    RAD_SP_I("M"), RAD_SP_I("n_vocab"), RAD_SP_I("n_embd"), RAD_SP_I("k"),
+    RAD_SP_SO("dtype"), RAD_SP_IO("vocab_off"), RAD_SP_IO("n_extra")
+};
 #endif
 static const RadParamSpec kRadSp_28[] = { RAD_SP_I("q_len"), RAD_SP_I("head_dim"), RAD_SP_I("gqa"), RAD_SP_I("block_size"), RAD_SP_I("causal"), RAD_SP_I("window"), RAD_SP_S("q_dtype"), RAD_SP_S("kv_dtype"), RAD_SP_FO("scale"), RAD_SP_IO("max_ctx"), RAD_SP_IO("n_head"), { "max_seqs", RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_CAPACITY }, RAD_SP_I("group"), RAD_SP_S("act") };
 static const RadParamSpec kRadSp_29[] = { RAD_SP_I("q_len"), RAD_SP_I("head_dim"), RAD_SP_I("gqa"), RAD_SP_ID("block_size"), RAD_SP_I("causal"), RAD_SP_I("window"), RAD_SP_S("q_dtype"), RAD_SP_S("kv_dtype"), RAD_SP_FO("scale"), RAD_SP_IO("max_ctx"), RAD_SP_IO("n_head"), RAD_SP_IO("max_seqs"), RAD_SP_IO("prefill_fp8"), RAD_SP_I("d_rel"), RAD_SP_I("extent") };
@@ -481,6 +491,16 @@ static const RadOperandSpec kRadSo_gemma4_prokv_qnr_store[] = {
     RAD_SO_IO("q"), RAD_SO_IO("k"), RAD_SO_IO("v"), RAD_SO_IN("positions"),
     RAD_SO_WGT("q_w"), RAD_SO_WGT("k_w"), RAD_SO_IN("slot_mapping"), RAD_SO_IO("kv_cache"),
     RAD_SO_IN("cu_seqlens"), RAD_SO_IN("seqused"), RAD_SO_IN("state_index"), RAD_SO_IO("prokv_state")
+};
+static const RadOperandSpec kRadSo_head_screen_pack[] = {
+    RAD_SO_WGT("w"), RAD_SO_OUT("packed")
+};
+static const RadOperandSpec kRadSo_head_screen_top256[] = {
+    RAD_SO_IN("x"), RAD_SO_IN("packed"), RAD_SO_OUT("cand_idx"), RAD_SO_OUTO("cand_val")
+};
+static const RadOperandSpec kRadSo_logits_gemm_indexed[] = {
+    RAD_SO_IN("x"), RAD_SO_WGT("lm_head"), RAD_SO_IN("cand_idx"), RAD_SO_OUT("logits"),
+    RAD_SO_INO("extra_idx")
 };
 #endif
 static const RadOperandSpec kRadSo_32[] = { RAD_SO_IN("q"), RAD_SO_IN("kv_cache"), RAD_SO_IN("block_table"), RAD_SO_IN("seqused"), RAD_SO_INO("k_descale"), RAD_SO_INO("v_descale"), RAD_SO_INO("cu_seqlens"), RAD_SO_OUT("out"), RAD_SO_OUT("q8"), RAD_SO_OUT("q8_scale") };
@@ -1078,6 +1098,10 @@ static const RadOpSchema kRadOpSchemas[] = {
     { "hca_attn", RAD_SCH_ARR(kRadSp_148), RAD_SCH_ARR(kRadSo_157), "ERNIE-5.5 HCA causal latent MQA over compressed block pages union raw sliding window with a per-head softmax denominator sink. Without `raw_used`, raw token t of sequence s is at raw_bt[s][t / block_size]; with it (the window group's seqused, i32 [S]) the table starts at first = positions[cu[s]] + (cu[s+1] - cu[s]) - raw_used[s], token t is at raw_bt[s][(t - first) / block_size], and the window is clamped to [first, first + cols * block_size). `ratio` 0 has no compressed entries (comp_kv and comp_bt may then be absent). With `anchor` 1 every row of a sequence sees its first row's window and the keys up to its last row: compressed blocks j < (a + 1) / ratio and raw tokens a - window < t <= e, a and e the positions of its first and last rows (a block drafter's non-causal block)." },
     { "hca_compress", RAD_SCH_ARR(kRadSp_149), RAD_SCH_ARR(kRadSo_158), "ERNIE-5.5 HCA KV block compressor: per-block channel softmax pooling over `ratio` keys with position bias `ape`, bf16 RMSNorm with gain `w`, and GPT-J YaRN RoPE on [rotary_offset, rotary_offset + rotary_dim) at block position `pos`." },
     { "head_gate", RAD_SCH_ARR(kRadSp_150), RAD_SCH_ARR(kRadSo_159), "x = rd(x rd(2 rd(sigmoid(g)))) per head: LTX-2's gated attention output." },
+#ifdef RAD_OMNI_ONLY
+    { "head_screen_pack_3bit_g128", RAD_SCH_ARR(kRadSp_head_screen_pack), RAD_SCH_ARR(kRadSo_head_screen_pack), "OMNI-ONLY: pack lm_head [n_vocab, n_embd] (bf16/f16/f32/i8_lm/planes) into 3-bit Lloyd-Max g=128 bit-planar screening rows [n_vocab, row_bytes] u8." },
+    { "head_screen_top256_3bit_g128", RAD_SCH_ARR(kRadSp_head_screen_top256), RAD_SCH_ARR(kRadSo_head_screen_top256), "OMNI-ONLY: screen all n_vocab 3-bit Lloyd-Max g=128 lm_head rows and emit exact top-k (k <= 256) local candidate ids [M, k] i32 (and optional approximate scores [M, k] f32), ties broken to lower id." },
+#endif
     { "idx_pool_gated", RAD_SCH_ARR(kRadSp_151), RAD_SCH_ARR(kRadSo_160), "The compressed indexer's group key (Hy4-flash). Per group of `ratio` token keys, in f32: " "val_s = wv x_s; gat_s = wg x_s + ape[s]; softmax over the slots per channel; y = sum_s val_s p_s; " "z = round(gain * (y * rsqrt(mean y^2 + eps))); then the last `rotary_dim` channels rotated as " "adjacent pairs at the group's first position (mode gptj, or imrope_gptj with `sections`, pos " "[3, W]) and rounded again. Written to cache[page[w]] and/or out[w]." },
     { "idx_pool_gated_fp8", RAD_SCH_ARR(kRadSp_151), RAD_SCH_ARR(kRadSo_161), "idx_pool_gated's group key kept in f32 (no rounding after the norm or the rotation), then " "quantised as vLLM's IndexPool does: ascending-stride Walsh-Hadamard transform times n^-0.5, " "E4M3 codes at scale 2^ceil(log2(max(amax, 1e-4) / 448)), nearest even, nothing rounded to " "bf16 in between. Written to the packed u8 cache page (dsa_pool's [pages, 1, 4, 34]: 128 codes, " "f32 scale at byte 128; n 128) and/or q [W, n] E4M3 with scale [W, 1] f32." },
     { "idx_pool_gated_i8", RAD_SCH_ARR(kRadSp_151), RAD_SCH_ARR(kRadSo_161), "idx_pool_gated_fp8's key (f32, no bf16 rounding, the 128-wide Hadamard times n^-0.5) as symmetric " "INT8 codes at an f32 scale max(amax, 1e-4) / 127, nearest even, clamped to +-127 (the " "RADIANCE_HY4_INDEXER=int8 form). Written to the packed u8 cache page ([pages, 1, 4, 34]: 128 int8 " "codes, f32 scale at byte 128; n 128) and/or q [W, n] i8 with scale [W, 1] f32." },
@@ -1122,6 +1146,9 @@ static const RadOpSchema kRadOpSchemas[] = {
     { "logit_softcap", RAD_SCH_ARR(kRadSp_181), RAD_SCH_ARR(kRadSo_2), "y = cap * tanh(x / cap); the final-logit softcap." },
     { "logits_gemm", RAD_SCH_ARR(kRadSp_182), RAD_SCH_ARR(kRadSo_193), "logits[M, n_vocab] = x[M, n_embd] @ lm_head[n_vocab, n_embd]^T. Separate from gemm_nt because lm_head is its own access class and the sampler wants to fuse against it." },
     { "logits_gemm_ggml", RAD_SCH_ARR(kRadSp_183), RAD_SCH_ARR(kRadSo_193), "logits_gemm with lm_head in llama.cpp's blocks of GGUF type `type`, read as gemm_nt_ggml reads its weight: logits[M, n_vocab] (f32) = x[M, n_embd] . lm_head^T." },
+#ifdef RAD_OMNI_ONLY
+    { "logits_gemm_indexed", RAD_SCH_ARR(kRadSp_logits_gemm_indexed), RAD_SCH_ARR(kRadSo_logits_gemm_indexed), "OMNI-ONLY: fill logits[M, n_vocab] f32 with -inf and compute exact full-precision lm_head dot products for local candidate ids cand_idx[M, k] (and optional global extra_idx[M, n_extra] shifted by vocab_off)." },
+#endif
     { "logits_gemm_vocab", RAD_SCH_ARR(kRadSp_184), RAD_SCH_ARR(kRadSo_194), "logits[M, n_vocab] = x[M, n_embd] @ lm_head^T over a head stored as width classes of the vocabulary's rows: class i is a weight of rows<i> rows on this rank (w<i> its codes, s<i> its scales) and ids<i> the global vocabulary id of each, whose logit it writes; ids outside [vocab_offset, vocab_offset + n_vocab) are dropped. The classes cover the rank's share of the vocabulary once; ascending ids within a class keep the stores together. vrow[n_vocab] is the inverse, each of the rank's ids' class width in the top four bits and its row in the class's whole tensor below, which must fall in this rank's rows (vocab_offset / n_vocab is the rank)." },
     { "loop_ctl", RAD_SCH_ARR(kRadSp_185), RAD_SCH_ARR(kRadSo_195), "Inkling 2 core controller fused: weightless rmsnorm of x and msg, down projection, gain/forget projections, tanh and gated blend (1 - tanh(fp)) * x + tanh(gp) * msg." },
     { "loop_ctl_blend", RAD_SCH_ARR(kRadSp_43), RAD_SCH_ARR(kRadSo_196), "Inkling 2 core controller tail: (1 - tanh(fp)) * x + tanh(gp) * msg." },

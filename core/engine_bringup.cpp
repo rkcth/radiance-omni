@@ -6,6 +6,9 @@
  */
 #include "engine_priv.h"
 #ifdef RAD_OMNI_ONLY
+#include "head_screen.h"
+#endif
+#ifdef RAD_OMNI_ONLY
 #include "server/omni_tools.h"
 #endif
 #include <dlfcn.h>
@@ -4411,6 +4414,8 @@ int Engine::declare() {
 #ifdef RAD_OMNI_ONLY
                 KvProkvDeclareOpts kv_prokv_opts{ cfg_.kv_sliding_bf16, cfg_.kv_sink_tokens,
                                                   cfg_.kv_prokv };
+                HeadScreenDeclareOpts hs_opts{ cfg_.head_screen, cfg_.head_screen_k,
+                                               cfg_.head_screen_max_m };
 #endif
                 st[(size_t)ri] = rad_tools_declare(plugins_, meta_, bc, &r->program,
                                                    [this, ri](RadBuilder* bb, int64_t lw) {
@@ -4421,6 +4426,7 @@ int Engine::declare() {
                                                    &expert_profile_
 #ifdef RAD_OMNI_ONLY
                                                    , &kv_prokv_opts
+                                                   , &hs_opts
 #endif
                                                    );
             });
@@ -5034,6 +5040,8 @@ void Engine::probe_arena_levels() {
 #ifdef RAD_OMNI_ONLY
                     KvProkvDeclareOpts kv_prokv_opts{ cfg_.kv_sliding_bf16, cfg_.kv_sink_tokens,
                                                       cfg_.kv_prokv };
+                    HeadScreenDeclareOpts hs_opts{ cfg_.head_screen, cfg_.head_screen_k,
+                                                   cfg_.head_screen_max_m };
 #endif
                     const int st = rad_tools_declare(plugins_, meta_, bc, &probe,
                                                      [this, &r](RadBuilder* bb, int64_t lw) {
@@ -5045,6 +5053,7 @@ void Engine::probe_arena_levels() {
                                                      &expert_profile_
 #ifdef RAD_OMNI_ONLY
                                                      , &kv_prokv_opts
+                                                     , &hs_opts
 #endif
                                                      );
                     if (st < 0) why[k] = fmt("the sizing declare failed: %s", rad_strerror(st));
@@ -6666,6 +6675,13 @@ int Engine::start() {
          * static plan, which may still stage file-tier weights on demand. */
         RAD_TRY(r->mover.bind_compute_stream(r->ctx.stream(), r->ctx.device()));
         r->mover.bind_lane1(r->ctx.lane1_slot());
+
+#ifdef RAD_OMNI_ONLY
+        if (!r->program.head_screen_sites.empty()) {
+            TpCardPause pause({ r->device });
+            RAD_TRY(r->ctx.pack_head_screen_sites());
+        }
+#endif
 
         /* Seed every resident movable unit's host copy from its slab, so its first demotion is a
          * copyless drop rather than a D2H (all movable experts have a pool slot). */

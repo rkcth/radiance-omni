@@ -92,6 +92,10 @@ struct OpPlan {
     bool          billed = false;
     /* Runtime LoRA: this gemm's row in Program::lora_sites, -1 for every op that is not one. */
     int32_t       lora_site = -1;
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY — DO NOT UPSTREAM: Track A1 3-bit Lloyd-Max head_screen site index, -1 otherwise. */
+    int32_t       head_screen_site = -1;
+#endif
     /* Its position in the declared order, or its anchor's for a core-appended op: what the second
      * lane's window (Program::lane1_w0..lane1_w1) is checked against. */
     int32_t       order = 0;
@@ -264,6 +268,14 @@ public:
     void set_gen_lora_slot(int32_t s) { gen_lora_slot_ = s; }
     /* Exact host-side identity flag for the upcoming step's out_ids (rad_batch_out_ids_identity). */
     void set_out_ids_identity(int32_t v) { out_ids_identity_ = v ? 1 : 0; }
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY — DO NOT UPSTREAM: Track A1 per-step screening gate + load-time packer. */
+    void set_head_screen_step(bool active, bool has_extra) {
+        head_screen_active_    = active;
+        head_screen_has_extra_ = has_extra;
+    }
+    int pack_head_screen_sites();
+#endif
     int32_t batch_out_ids_identity(const RadBatch* b) const {
         if (!out_ids_identity_ || !b) return 0;
         if (b->draft_pass != 0 || b->enc != 0 || b->gen != 0 || b->score_only != 0) return 0;
@@ -962,6 +974,10 @@ private:
 
     const RadBatch* batch_ = nullptr;
     int32_t         out_ids_identity_ = 0;
+#ifdef RAD_OMNI_ONLY
+    bool            head_screen_active_    = false;
+    bool            head_screen_has_extra_ = false;
+#endif
 
     /* Per-issue tensor storage, bound into every IssuePlan::args.t at prepare. One array, because
      * issues do not nest. */

@@ -1071,7 +1071,10 @@ private:
      * wants this step committed first. See Scheduler::step_next. */
     int  issue_ahead(const RadBatch** out);
     /* The arena level and the followers' pools, before any release that runs a forward pass. */
-    int  prepare_release(const RadBatch* b, bool rank0_only = false);
+    int  prepare_release(const RadBatch* b, bool rank0_only = false, bool ahead = false);
+#ifdef RAD_OMNI_ONLY
+    int  prepare_head_screen_step(const RadBatch* b, bool ahead);
+#endif
     /* Whether a step may be issued ahead: requires that the drafter, if any, runs on the card (the
      * prompt-lookup drafter reads the committed sequence). */
     bool pipelining_ = false;

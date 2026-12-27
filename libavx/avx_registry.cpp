@@ -31,6 +31,16 @@
 static const RadConstraint cPagedBlock[] = { RAD_CGE("block_size", 1) };
 static const RadConstraint cWorld1[]     = { RAD_CLE("world_size", 1) };
 
+#ifdef RAD_OMNI_ONLY
+namespace avxp {
+static int avx_host_layout_head_op0(const RadParam*, int, int operand, const RadEncoding* enc,
+                                    const int* sel, const RadTensor* planes, int n,
+                                    RadLayout* out) {
+    return rad_host_planes::layout_scaled(operand, 0, -1, enc, sel, planes, n, out);
+}
+}
+#endif
+
 /* ================================================================== the kernel table
  *
  * Every row is domain HOST at priority 0 and unconstrained, except `block_size` on attn_paged and
@@ -848,6 +858,20 @@ SIMPLE("avx_embed_lookup_planes", "embed_lookup_planes", "vocab",
 ROWL("avx_logits_gemm", "logits_gemm", "vocab", "the lm_head projection",
      DT_FLOAT ", or a head of E4M3 / int8 codes with a scale plane, joined", L(logits_gemm),
      host_layout_head),
+#ifdef RAD_OMNI_ONLY
+ROWL("avx_head_screen_pack_3bit_g128", "head_screen_pack_3bit_g128", "vocab",
+     "OMNI-ONLY: pack lm_head into 3-bit Lloyd-Max g=128 screening rows",
+     DT_FLOAT ", i8 lm_row, or E4M3 / int8 codes with a scale plane, joined",
+     L(head_screen_pack_3bit_g128), avx_host_layout_head_op0),
+SIMPLE("avx_head_screen_top256_3bit_g128", "head_screen_top256_3bit_g128", "vocab",
+       "OMNI-ONLY: 3-bit Lloyd-Max g=128 lm_head screening -> exact top-K (K <= 256)",
+       DT_FLOAT " x, u8 packed, i32 cand_idx, optional f32 cand_val",
+       L(head_screen_top256_3bit_g128)),
+ROWL("avx_logits_gemm_indexed", "logits_gemm_indexed", "vocab",
+     "OMNI-ONLY: exact full-precision lm_head rescoring over candidate + extra ids",
+     DT_FLOAT ", i8 lm_row, or E4M3 / int8 codes with a scale plane, joined",
+     L(logits_gemm_indexed), host_layout_head),
+#endif
 
 SIMPLE("avx_sample_penalties", "sample_penalties", "sample",
        "repetition, frequency and presence penalties", DT_FLOAT, L(sample_penalties)),

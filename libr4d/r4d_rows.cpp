@@ -2783,6 +2783,32 @@ static const RadConstraint cLogitsGemmCols[] = { C_IN("n_embd", "256 4096 5120")
  * 2560 the row would win selection and then fail at layout with no fallback. r4d_lm_row.h pads the
  * stored row to 16 bytes instead (under 0.3% at K = 2560), so every multiple of 128 is served. */
 static const RadConstraint cLogitsGemmFp8[] = { C_DIV("n_embd", 128), C_IN("dtype", "bf16") };
+#ifdef RAD_OMNI_ONLY
+static const RadConstraint cHeadScreenPack[] = { C_DIV("n_embd", 128) };
+static const RadConstraint cHeadScreenTop256[] = {
+    C_DIV("n_embd", 128), C_IN("dtype", "bf16")
+};
+static const RadConstraint cLogitsGemmIdx[] = {
+    C_DIV("n_embd", 128), C_IN("dtype", "bf16")
+};
+static int r4d_rad_layout_i8_logits_op0(const RadParam* p, int n_p, int operand,
+                                        const RadEncoding* enc, const int* sel,
+                                        const RadTensor* pl, int n, RadLayout* out) {
+    return r4d_rad_layout_i8_logits(p, n_p, operand == 0 ? 1 : -1, enc, sel, pl, n, out);
+}
+static int r4d_rad_relayout_i8_logits_op0(const RadParam* p, int n_p, int operand,
+                                          const RadEncoding* enc, const int* sel,
+                                          const RadTensor* pl, int n, void* dst,
+                                          int64_t dst_bytes) {
+    return r4d_rad_relayout_i8_logits(p, n_p, operand == 0 ? 1 : -1, enc, sel, pl, n, dst, dst_bytes);
+}
+static int r4d_rad_unrelayout_i8_logits_op0(const RadParam* p, int n_p, int operand,
+                                            const RadEncoding* enc, const int* sel,
+                                            const void* src, int64_t src_bytes,
+                                            const RadTensor* pl, int n) {
+    return r4d_rad_unrelayout_i8_logits(p, n_p, operand == 0 ? 1 : -1, enc, sel, src, src_bytes, pl, n);
+}
+#endif
 static const RadConstraint cLogitsVocab[] = { C_DIV("n_embd", 256), C_IN("dtype", "bf16") };
 
 /* The prefetch's workgroups. It runs beside a collective or a latency-bound kernel and should fill
@@ -3562,6 +3588,44 @@ ROW_DEV_NOTUNE("logits_gemm_iqr", "logits_gemm", "vocab",
     "logits_gemm_fp8's: any M, n_embd a multiple of 128",
     "bf16 x, an IQR head (r4d_iqr.h's lm form: 2- to 6-bit codes indexing an int8 table, a bf16 scale per ROW per 128 columns in the row's tail), F32 LOGITS OUT, fp32 accumulate",
     R4D_PRIO_LOGITS_8BIT, cLogitsGemmFp8, r4d_rad_logits_gemm_iqr, nullptr, r4d_rad_layout_iqr_logits, r4d_rad_relayout_iqr_logits, nullptr, r4d_rad_unrelayout_iqr_logits),
+
+#ifdef RAD_OMNI_ONLY
+ROW_DEV_NOTUNE("head_screen_pack_bf16", "head_screen_pack_3bit_g128", "vocab",
+    "OMNI-ONLY: pack plain bf16 lm_head into 3-bit Lloyd-Max g=128 screening rows",
+    "n_embd a multiple of 128; plain bf16 lm_head",
+    "bf16 w -> u8 packed [n_vocab, row_bytes]",
+    R4D_PRIO_ONLY, cHeadScreenPack, r4d_rad_head_screen_pack_bf16, nullptr, nullptr, nullptr, nullptr),
+
+ROW_DEV_NOTUNE("head_screen_pack_i8", "head_screen_pack_3bit_g128", "vocab",
+    "OMNI-ONLY: pack INT8 lm_row lm_head into 3-bit Lloyd-Max g=128 screening rows",
+    "n_embd a multiple of 128; i8 lm_row lm_head",
+    "i8 lm_row w -> u8 packed [n_vocab, row_bytes]",
+    R4D_PRIO_LOGITS_8BIT, cHeadScreenPack, r4d_rad_head_screen_pack_i8, nullptr,
+    r4d_rad_layout_i8_logits_op0, r4d_rad_relayout_i8_logits_op0, nullptr,
+    r4d_rad_unrelayout_i8_logits_op0),
+
+ROW_DEV_NOTUNE("head_screen_top256_3bit_g128", "head_screen_top256_3bit_g128", "vocab",
+    "OMNI-ONLY: screen all n_vocab 3-bit Lloyd-Max g=128 lm_head rows -> exact top-K (K <= 256)",
+    "n_embd a multiple of 128, bf16 x, K in 1..256",
+    "bf16 x, u8 packed -> i32 cand_idx, optional f32 cand_val",
+    R4D_PRIO_ONLY, cHeadScreenTop256, r4d_rad_head_screen_top256,
+    r4d_rad_head_screen_top256_scratch, nullptr, nullptr, nullptr),
+
+ROW_DEV_NOTUNE("logits_gemm_indexed_bf16", "logits_gemm_indexed", "vocab",
+    "OMNI-ONLY: exact bf16 lm_head rescoring over candidate + extra ids with -inf fill",
+    "n_embd a multiple of 128, bf16 x and lm_head, K in 1..256",
+    "bf16 x and lm_head, i32 cand_idx (+ optional extra_idx) -> f32 logits",
+    R4D_PRIO_ONLY, cLogitsGemmIdx, r4d_rad_logits_gemm_indexed_bf16, nullptr,
+    nullptr, nullptr, nullptr),
+
+ROW_DEV_NOTUNE("logits_gemm_indexed_i8", "logits_gemm_indexed", "vocab",
+    "OMNI-ONLY: exact INT8 lm_row lm_head rescoring over candidate + extra ids with -inf fill",
+    "n_embd a multiple of 128, bf16 x, i8 lm_row lm_head, K in 1..256",
+    "bf16 x, i8 lm_row lm_head, i32 cand_idx (+ optional extra_idx) -> f32 logits",
+    R4D_PRIO_LOGITS_8BIT, cLogitsGemmIdx, r4d_rad_logits_gemm_indexed_i8, nullptr,
+    r4d_rad_layout_i8_logits, r4d_rad_relayout_i8_logits, nullptr,
+    r4d_rad_unrelayout_i8_logits),
+#endif
 
 /* ---------------------------- the decomposed sampler chain (r4d_sample_stages_f32.hip) ------
  *

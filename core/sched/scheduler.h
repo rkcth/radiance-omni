@@ -688,6 +688,7 @@ public:
     void block_end();
 
     const StepPlan&      plan() const { return plan_; }
+    const StepPlan&      plan_next() const { return plan_next_; }
     const ChunkGeometry& geometry() const { return geo_; }
     bool                 msg_boundary_ckpt_active() const {
         return cfg_.msg_boundary_ckpt && cfg_.prefix_cache && geo_.checkpoints() &&

@@ -202,6 +202,11 @@ REF_OP_DECL(ref_lora_expand_mm);
 REF_OP_DECL(ref_embed_lookup);
 REF_OP_DECL(ref_embed_lookup_q);
 REF_OP_DECL(ref_logits_gemm);
+#ifdef RAD_OMNI_ONLY
+REF_OP_DECL(ref_head_screen_pack_3bit_g128);
+REF_OP_DECL(ref_head_screen_top256_3bit_g128);
+REF_OP_DECL(ref_logits_gemm_indexed);
+#endif
 
 /* ---- attention */
 REF_OP_DECL(ref_attn_paged);

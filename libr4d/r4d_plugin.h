@@ -825,6 +825,14 @@ int r4d_rad_gemm_i8a8_multi(const RadArgs*, RadStream);
 int64_t r4d_rad_gemm_i8a8_m16_scratch(const RadArgs*);
 int r4d_rad_logits_gemm_i8(const RadArgs*, RadStream);
 int r4d_rad_logits_gemm_iqr(const RadArgs*, RadStream);
+#ifdef RAD_OMNI_ONLY
+int     r4d_rad_head_screen_pack_bf16      (const RadArgs*, RadStream);
+int     r4d_rad_head_screen_pack_i8        (const RadArgs*, RadStream);
+int     r4d_rad_head_screen_top256         (const RadArgs*, RadStream);
+int64_t r4d_rad_head_screen_top256_scratch (const RadArgs*);
+int     r4d_rad_logits_gemm_indexed_bf16   (const RadArgs*, RadStream);
+int     r4d_rad_logits_gemm_indexed_i8     (const RadArgs*, RadStream);
+#endif
 /* `logits_gemm_vocab`: the head as width classes of the vocabulary's rows (r4d_logits_vocab.hip). */
 int r4d_rad_logits_gemm_vocab(const RadArgs*, RadStream);
 int64_t r4d_rad_logits_gemm_vocab_scratch(const RadArgs*);

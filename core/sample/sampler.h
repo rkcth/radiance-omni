@@ -340,6 +340,9 @@ public:
         return row >= 0 && (size_t)row < row_grammar_active_.size() &&
                row_grammar_active_[(size_t)row] != 0u;
     }
+#ifdef RAD_OMNI_ONLY
+    bool request_grammar_constraining(uint64_t req_id) const;
+#endif
     int upload_mguard_tables(RadCtx* c, const MultilingualGuard& guard,
                              const MultilingualGuardConfig& cfg);
     int run_mguard_gpu(RadCtx* c, rad_buf hidden, rad_buf logits, int64_t n_rows,

@@ -28,6 +28,15 @@
 #include "mguard_schemas.h"
 #include "ref_ops.h"
 #include "rad_host_planes.h"
+
+#ifdef RAD_OMNI_ONLY
+static int ref_check_none(const char*, const RadArgs*) { return RAD_OK; }
+static int ref_host_layout_head_op0(const RadParam*, int, int operand, const RadEncoding* enc,
+                                    const int* sel, const RadTensor* planes, int n,
+                                    RadLayout* out) {
+    return rad_host_planes::layout_scaled(operand, 0, -1, enc, sel, planes, n, out);
+}
+#endif
 #include "rad_abi_layout.h"
 #ifdef REF_HAVE_KTQI
 #include "ktqi_abi.h"
@@ -855,6 +864,20 @@ ROW_OWN("ref_embed_lookup_planes", "embed_lookup_planes", "vocab",
 ROWL("ref_logits_gemm", "logits_gemm", "vocab", "the lm_head projection",
      DT_FLOAT ", or a head of E4M3 / int8 codes with a scale plane, joined",
      ref_check_dtypes, ref_logits_gemm, rad_host_planes::host_layout_head),
+#ifdef RAD_OMNI_ONLY
+ROWL("ref_head_screen_pack_3bit_g128", "head_screen_pack_3bit_g128", "vocab",
+     "OMNI-ONLY: pack lm_head into 3-bit Lloyd-Max g=128 screening rows",
+     DT_FLOAT ", i8 lm_row, or E4M3 / int8 codes with a scale plane, joined",
+     ref_check_none, ref_head_screen_pack_3bit_g128, ref_host_layout_head_op0),
+ROW("ref_head_screen_top256_3bit_g128", "head_screen_top256_3bit_g128", "vocab",
+    "OMNI-ONLY: 3-bit Lloyd-Max g=128 lm_head screening -> exact top-K (K <= 256)",
+    DT_FLOAT " x, u8 packed, i32 cand_idx, optional f32 cand_val",
+    nullptr, 0, nullptr, nullptr, ref_head_screen_top256_3bit_g128, nullptr),
+ROWL("ref_logits_gemm_indexed", "logits_gemm_indexed", "vocab",
+     "OMNI-ONLY: exact full-precision lm_head rescoring over candidate + extra ids",
+     DT_FLOAT ", i8 lm_row, or E4M3 / int8 codes with a scale plane, joined",
+     ref_check_none, ref_logits_gemm_indexed, rad_host_planes::host_layout_head),
+#endif
 
 SIMPLE("ref_sample_penalties", "sample_penalties", "sample",
        "repetition, frequency and presence penalties", DT_FLOAT, ref_sample_penalties),

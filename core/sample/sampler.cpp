@@ -972,6 +972,13 @@ int Sampler::begin_request(uint64_t req_id, const SamplingParams& sp, std::strin
 
 void Sampler::end_request(uint64_t req_id) { seqs_.erase(req_id); }
 bool Sampler::has_request(uint64_t req_id) const { return seqs_.find(req_id) != seqs_.end(); }
+#ifdef RAD_OMNI_ONLY
+bool Sampler::request_grammar_constraining(uint64_t req_id) const {
+    auto it = seqs_.find(req_id);
+    return it != seqs_.end() && it->second.grammar &&
+           it->second.grammar->constrains();
+}
+#endif
 
 std::vector<uint64_t> Sampler::take_failed() {
     std::vector<uint64_t> v;
