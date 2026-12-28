@@ -289,6 +289,119 @@ static void run_all(const Plugin& pl) {
     }
     ok("head_screen INT8 lm_row 100% Top-1 recall & <1e-4 rescore parity",
        top1_i8_ok && max_diff_i8 < 1e-4f);
+
+    /* Exercise BM=1 (M=1), BM=8 (M=8 dflash & M=9 partial trailing tile with g_blk=128 +
+     * n_sb=16 non-multiple-of-32), and hostile NaN fallback verifying finite row preservation! */
+    const int64_t M9 = 9;
+    std::vector<uint16_t> h_x8((size_t)(M9 * NE));
+    std::vector<float> h_x8f((size_t)(M9 * NE));
+    for (int64_t i = 0; i < M9 * NE; ++i) {
+        h_x8[(size_t)i]  = rad_f32_to_bf16(nd(rng));
+        h_x8f[(size_t)i] = rad_bf16_to_f32(h_x8[(size_t)i]);
+    }
+    HsBuf dx8(M9 * NE * 2), dcid8(M9 * TOPK * 4), dlog8(M9 * NV * 4);
+    dx8.up(h_x8.data(), h_x8.size() * 2);
+
+    auto ref_top1_i8 = [&](int64_t row_idx) -> int64_t {
+        int64_t best_ref = 0;
+        float best_rv = -INFINITY;
+        for (int64_t v = 0; v < NV; ++v) {
+            const uint8_t* rp = &h_wi8[(size_t)(v * I8RB)];
+            const int8_t* codes = reinterpret_cast<const int8_t*>(rp);
+            const uint16_t* sc = reinterpret_cast<const uint16_t*>(rp + NE);
+            double acc = 0.0;
+            for (int64_t g = 0; g < NE / 128; ++g) {
+                double gs = 0.0;
+                for (int i = 0; i < 128; ++i)
+                    gs += (double)h_x8f[(size_t)(row_idx * NE + g * 128 + i)] * (double)codes[g * 128 + i];
+                acc += gs * (double)rad_bf16_to_f32(sc[g]);
+            }
+            if ((float)acc > best_rv) { best_rv = (float)acc; best_ref = v; }
+        }
+        return best_ref;
+    };
+
+    auto check_batch = [&](int64_t mb, const char* label) {
+        RadParam ps[5] = {
+            hs_pi("M", mb), hs_pi("n_vocab", NV), hs_pi("n_embd", NE),
+            hs_pi("k", TOPK), hs_ps("dtype", "bf16")
+        };
+        RadArgs as{}; as.p = ps; as.n_p = 5;
+        const int64_t need = k_screen->scratch ? k_screen->scratch(&as) : 0;
+        HsBuf dsc(std::max<int64_t>(need, 256));
+        RadTensor ts[4] = {
+            hs_t2(dx8.p, RAD_BF16, mb, NE), hs_t2(dp.p, RAD_U8, NV, PRB),
+            hs_t2(dcid8.p, RAD_I32, mb, TOPK), RadTensor{}
+        };
+        as.t = ts; as.n_t = 4; as.scratch = dsc.p; as.scratch_bytes = need;
+        int r1 = k_screen->launch(&as, nullptr);
+        RadParam pr[7] = {
+            hs_pi("M", mb), hs_pi("n_vocab", NV), hs_pi("n_embd", NE),
+            hs_pi("k", TOPK), hs_ps("dtype", "bf16"),
+            hs_pi("vocab_off", 0), hs_pi("n_extra", 0)
+        };
+        RadTensor tr[5] = {
+            hs_t2(dx8.p, RAD_BF16, mb, NE), hs_t2(dwi8.p, RAD_I8, NV, NE),
+            hs_t2(dcid8.p, RAD_I32, mb, TOPK), hs_t2(dlog8.p, RAD_F32, mb, NV), RadTensor{}
+        };
+        RadArgs ar{}; ar.p = pr; ar.n_p = 7; ar.t = tr; ar.n_t = 5;
+        int r2 = k_res_i8->launch(&ar, nullptr);
+        bool sync_ok = (r1 == RAD_OK && r2 == RAD_OK && hipDeviceSynchronize() == hipSuccess);
+        std::vector<float> got((size_t)(mb * NV));
+        dlog8.down(got.data(), got.size() * 4);
+        bool all_top1 = sync_ok;
+        for (int64_t m = 0; m < mb && all_top1; ++m) {
+            const int64_t best_ref = ref_top1_i8(m);
+            int64_t best_gpu = 0;
+            for (int64_t v = 1; v < NV; ++v) {
+                if (got[(size_t)(m * NV + v)] > got[(size_t)(m * NV + best_gpu)]) best_gpu = v;
+            }
+            if (best_ref != best_gpu) all_top1 = false;
+        }
+        ok(label, all_top1);
+    };
+    check_batch(1, "head_screen BM=1 (M=1) INT8 100% Top-1 recall");
+    check_batch(8, "head_screen BM=8 (M=8) INT8 100% Top-1 recall");
+    check_batch(9, "head_screen BM=8 partial trailing tile (M=9) INT8 100% Top-1 recall");
+
+    /* Hostile NaN input in row 0 exercises exact FP32 fallback and MUST preserve exact Top-1 on
+     * finite neighboring row 1. */
+    std::vector<uint16_t> h_xnan = h_x8;
+    h_xnan[0] = 0x7fc0u;  /* BF16 quiet NaN in row 0 */
+    dx8.up(h_xnan.data(), h_xnan.size() * 2);
+    RadParam ps_nan[5] = {
+        hs_pi("M", 2), hs_pi("n_vocab", NV), hs_pi("n_embd", NE),
+        hs_pi("k", TOPK), hs_ps("dtype", "bf16")
+    };
+    RadArgs as_nan{}; as_nan.p = ps_nan; as_nan.n_p = 5;
+    const int64_t need_nan = k_screen->scratch ? k_screen->scratch(&as_nan) : 0;
+    HsBuf dsc_nan(std::max<int64_t>(need_nan, 256));
+    RadTensor ts_nan[4] = {
+        hs_t2(dx8.p, RAD_BF16, 2, NE), hs_t2(dp.p, RAD_U8, NV, PRB),
+        hs_t2(dcid8.p, RAD_I32, 2, TOPK), RadTensor{}
+    };
+    as_nan.t = ts_nan; as_nan.n_t = 4; as_nan.scratch = dsc_nan.p; as_nan.scratch_bytes = need_nan;
+    rc = k_screen->launch(&as_nan, nullptr);
+    RadParam pr_nan[7] = {
+        hs_pi("M", 2), hs_pi("n_vocab", NV), hs_pi("n_embd", NE),
+        hs_pi("k", TOPK), hs_ps("dtype", "bf16"),
+        hs_pi("vocab_off", 0), hs_pi("n_extra", 0)
+    };
+    RadTensor tr_nan[5] = {
+        hs_t2(dx8.p, RAD_BF16, 2, NE), hs_t2(dwi8.p, RAD_I8, NV, NE),
+        hs_t2(dcid8.p, RAD_I32, 2, TOPK), hs_t2(dlog8.p, RAD_F32, 2, NV), RadTensor{}
+    };
+    RadArgs ar_nan{}; ar_nan.p = pr_nan; ar_nan.n_p = 7; ar_nan.t = tr_nan; ar_nan.n_t = 5;
+    int rc_res_nan = k_res_i8->launch(&ar_nan, nullptr);
+    bool nan_sync_ok = (rc == RAD_OK && rc_res_nan == RAD_OK && hipDeviceSynchronize() == hipSuccess);
+    std::vector<float> got_nan((size_t)(2 * NV));
+    dlog8.down(got_nan.data(), got_nan.size() * 4);
+    int64_t best_gpu_r1 = 0;
+    for (int64_t v = 1; v < NV; ++v) {
+        if (got_nan[(size_t)(1 * NV + v)] > got_nan[(size_t)(1 * NV + best_gpu_r1)]) best_gpu_r1 = v;
+    }
+    ok("head_screen hostile NaN fallback preserves finite row 1 Top-1 recall",
+       nan_sync_ok && best_gpu_r1 == ref_top1_i8(1));
 }
 
 }  /* namespace hs_st */

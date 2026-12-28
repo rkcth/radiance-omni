@@ -128,7 +128,7 @@ int head_screen_declare(Builder& b, const HeadScreenDeclareOpts& opts) {
     }
 
     const int32_t topk = std::clamp<int32_t>(opts.k, 16, rad_hs::kMaxTopK);
-    const int32_t max_m = std::clamp<int32_t>(opts.max_m, 1, 64);
+    const int32_t max_m = std::clamp<int32_t>(opts.max_m, 1, 128);
     const int32_t max_extra = rad_hs::kMaxExtraPerRow;
 
     /* Attach only to the first eligible trunk logits_gemm writing Program::logits_buf (matches
@@ -319,7 +319,15 @@ HeadScreenStepDecision evaluate_head_screen_step(const HeadScreenStepQuery& q,
         d.bypass_reason = "ahead_pending_guard";
         return d;
     }
-    if (!rows || n_reqs == 0) { d.bypass_reason = "no_rows_inspected"; return d; }
+    /* Explicit --kld-ref --head-screen-eval evaluation mode: KLD prefill scoring emits logits for
+     * every prompt token position (b->n_out up to max_m) while plan.e has 0 or 1 produces_token
+     * sampler rows. Allow activation without requiring sampler-row coverage, while STILL running
+     * every per-row safety check whenever sampler rows are present. */
+    const bool kld_eval = q.kld_ref && q.head_screen_eval && !q.kld_record &&
+                          q.n_out > 0 && q.n_out <= q.max_m;
+    if (kld_eval && q.ahead_step) { d.bypass_reason = "kld_ref_ahead"; return d; }
+    if (!kld_eval && (!rows || n_reqs == 0)) { d.bypass_reason = "no_rows_inspected"; return d; }
+    if (n_reqs > 0 && !rows) { d.bypass_reason = "no_rows_inspected"; return d; }
 
     bool need_extra = false;
     int64_t covered_rows = 0;
@@ -349,7 +357,7 @@ HeadScreenStepDecision evaluate_head_screen_step(const HeadScreenStepQuery& q,
             need_extra = true;
         }
     }
-    if (covered_rows != q.n_out) { d.bypass_reason = "row_coverage_mismatch"; return d; }
+    if (!kld_eval && covered_rows != q.n_out) { d.bypass_reason = "row_coverage_mismatch"; return d; }
 
     d.active = true;
     if (need_extra && q.max_extra > 0) {

@@ -10,6 +10,7 @@
 
 #ifdef RAD_OMNI_ONLY
 #include "build/rad_build.h"
+#include "fleet/config.h"
 #include "head_screen.h"
 #include "omni_head_screen.h"
 #include "plugin/registry.h"
@@ -131,6 +132,43 @@ TEST(head_screen_default_config_is_off) {
     const char* argv_bad[] = { "radiance", "--model", "/m/x.rad", "--head-screen", "bogus" };
     Config c4{};
     CHECK(config_parse(5, const_cast<char**>(argv_bad), &c4) < 0);
+
+    /* --head-screen-max-m upper bound: 128 accepted, 129 rejected. */
+    const char* argv_m128[] = { "radiance", "--model", "/m/x.rad", "--head-screen-max-m", "128" };
+    Config c5{};
+    CHECK_EQ(config_parse(5, const_cast<char**>(argv_m128), &c5), RAD_OK);
+    CHECK_EQ(c5.head_screen_max_m, 128);
+    const char* argv_m129[] = { "radiance", "--model", "/m/x.rad", "--head-screen-max-m", "129" };
+    Config c6{};
+    CHECK(config_parse(5, const_cast<char**>(argv_m129), &c6) < 0);
+
+    /* YAML fleet config boolean flag parsing for head-screen-eval: true (regression for "" vs nullptr). */
+    const std::string yaml_eval =
+        "models:\n"
+        "  test-hs:\n"
+        "    model: /m/x.rad\n"
+        "    head-screen: on\n"
+        "    head-screen-k: 256\n"
+        "    head-screen-max-m: 64\n"
+        "    head-screen-eval: true\n";
+    fleet::FleetConfig fc{};
+    CHECK_EQ(fleet::parse(yaml_eval, "hs.yaml", &fc, /*dry_run=*/true), RAD_OK);
+    CHECK_EQ(fc.models.size(), (size_t)1);
+    CHECK(fc.models[0].cfg.head_screen == HeadScreenMode::On);
+    CHECK_EQ(fc.models[0].cfg.head_screen_k, 256);
+    CHECK_EQ(fc.models[0].cfg.head_screen_max_m, 64);
+    CHECK(fc.models[0].cfg.head_screen_eval);
+
+    const std::string yaml_eval_false =
+        "models:\n"
+        "  test-hs:\n"
+        "    model: /m/x.rad\n"
+        "    head-screen: on\n"
+        "    head-screen-eval: false\n";
+    fleet::FleetConfig fc_off{};
+    CHECK_EQ(fleet::parse(yaml_eval_false, "hs_off.yaml", &fc_off, /*dry_run=*/true), RAD_OK);
+    CHECK_EQ(fc_off.models.size(), (size_t)1);
+    CHECK(!fc_off.models[0].cfg.head_screen_eval);
 }
 
 TEST(head_screen_lloyd_max_3bit_pack_sqnr_and_edge_cases) {
@@ -471,14 +509,38 @@ TEST(head_screen_fallback_safety_matrix) {
         r = req; r.has_logit_modifier = true;
         CHECK(!evaluate_head_screen_step(base, &r, 1).active);
     }
-    /* 6. KLD safety: --kld-record ALWAYS bypasses; --kld-ref bypasses unless --head-screen-eval. */
+    /* 6. KLD safety: --kld-record ALWAYS bypasses; --kld-ref bypasses unless --head-screen-eval.
+     *    When --kld-ref --head-screen-eval is active, prefill scoring steps have n_out <= max_m
+     *    with 0 or 1 produces_token sampler rows and MUST activate cleanly! */
     {
         auto q = base; q.kld_record = true; q.head_screen_eval = true;
         CHECK(!evaluate_head_screen_step(q, &req, 1).active);
+        CHECK(!evaluate_head_screen_step(q, nullptr, 0).active);
+        /* Combined kld_record + kld_ref + head_screen_eval MUST still fail closed! */
+        q.kld_ref = true;
+        CHECK(!evaluate_head_screen_step(q, &req, 1).active);
+        CHECK(!evaluate_head_screen_step(q, nullptr, 0).active);
         q = base; q.kld_ref = true; q.head_screen_eval = false;
         CHECK(!evaluate_head_screen_step(q, &req, 1).active);
+        CHECK(!evaluate_head_screen_step(q, nullptr, 0).active);
         q.head_screen_eval = true;
         CHECK(evaluate_head_screen_step(q, &req, 1).active);
+        /* KLD prefill chunk (n_out=64, 0 sampler rows) -> active! */
+        q.max_m = 64; q.n_out = 64;
+        CHECK(evaluate_head_screen_step(q, nullptr, 0).active);
+        /* KLD doc-ending chunk (n_out=64, 1 produces_token row != 64) -> active! */
+        CHECK(evaluate_head_screen_step(q, &req, 1).active);
+        /* KLD chunk with a sampler row that has a logit modifier MUST still fail closed! */
+        {
+            auto rm = req; rm.has_logit_modifier = true;
+            CHECK(!evaluate_head_screen_step(q, &rm, 1).active);
+        }
+        /* KLD prefill chunk exceeding max_m -> still bypasses! */
+        q.n_out = 65;
+        CHECK(!evaluate_head_screen_step(q, nullptr, 0).active);
+        /* KLD ahead_step -> bypasses defensively. */
+        q.n_out = 64; q.ahead_step = true;
+        CHECK(!evaluate_head_screen_step(q, nullptr, 0).active);
     }
     /* 7. Speculative verify: greedy linear host drafts inject into extra_ids;
      *    non-greedy, ahead_step, tree, coupled, and device-only drafts ALL fail closed! */

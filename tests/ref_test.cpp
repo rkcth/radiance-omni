@@ -14699,6 +14699,14 @@ std::vector<Geo> geometries() {
         G("embed_tq", "M", 2, a.i("M", R).i("n_embd", 128).i("n_vocab", 16).i("bits", 4)),
         G("embed_lookup_packed", "M", 2, a.i("M", R).i("n_embd", 64).i("n_vocab", 16)
                                           .i("group", 32).s("dtype", "bf16")),
+#ifdef RAD_OMNI_ONLY
+        G("head_screen_pack_3bit_g128", "n_vocab", 32, a.i("n_vocab", R).i("n_embd", 128)),
+        G("head_screen_top256_3bit_g128", "M", 2,
+          a.i("M", R).i("n_vocab", 64).i("n_embd", 128).i("k", 16).s("dtype", "bf16")),
+        G("logits_gemm_indexed", "M", 2,
+          a.i("M", R).i("n_vocab", 64).i("n_embd", 128).i("k", 16).s("dtype", "bf16")
+           .i("vocab_off", 0).i("n_extra", 2)),
+#endif
     };
 }
 #undef G

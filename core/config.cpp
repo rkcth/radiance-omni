@@ -185,8 +185,8 @@ static const Flag g_flags[] = {
                                         "(restricts active support to Top-K; auto enables on global\n"
                                         "n_vocab >= 32768; bare flag = on)" },
     { "--head-screen-k",      "N",      "256 (default) | 16..256 -- exact Top-K candidate count for --head-screen" },
-    { "--head-screen-max-m",  "N",      "16 (default) | 1..64 -- max batch rows M using --head-screen (larger M falls back)" },
-    { "--head-screen-eval",   "",       "opt-in: allow --head-screen during --kld-ref evaluation (never --kld-record;\n"
+    { "--head-screen-max-m",  "N",      "16 (default) | 1..128 -- max batch rows M using --head-screen (larger M falls back)" },
+    { "--head-screen-eval",   nullptr,  "opt-in: allow --head-screen during --kld-ref evaluation (never --kld-record;\n"
                                         "non-candidates are -inf so full-vocab KLD is +inf when tail mass > 0)" },
 #endif
     { "--state-cache-dtype",  "T",      "f32 (default) | f16 | f16sr -- the recurrent state cache (delta net):\n"
@@ -1408,7 +1408,7 @@ int config_parse(int argc, char** argv, Config* c, bool dry_run) {
         }
         else if (S("--head-screen-max-m")) {
             int64_t n = 0;
-            if (!num(1, 64, &n)) return RAD_E_INVAL;
+            if (!num(1, 128, &n)) return RAD_E_INVAL;
             c->head_screen_max_m = (int)n;
         }
         else if (S("--head-screen-eval")) {
