@@ -40,7 +40,8 @@ if(NOT RAD_OMNI_ONLY)
                                 ${CMAKE_CURRENT_SOURCE_DIR}/server/omni_tools.cpp
                                 ${CMAKE_CURRENT_SOURCE_DIR}/server/omni_loop.cpp
                                 ${CMAKE_CURRENT_SOURCE_DIR}/think_loop_guard.cpp
-                                ${CMAKE_CURRENT_SOURCE_DIR}/head_screen.cpp)
+                                ${CMAKE_CURRENT_SOURCE_DIR}/head_screen.cpp
+                                ${CMAKE_CURRENT_SOURCE_DIR}/state_edit.cpp)
 endif()
 add_library(rad_core STATIC ${RAD_CORE_SRC})
 target_link_libraries(rad_core PUBLIC rad_abi ${CMAKE_DL_LIBS} Threads::Threads)

@@ -96,6 +96,10 @@ static const RadParamSpec kRadSp_logits_gemm_indexed[] = {
     RAD_SP_I("M"), RAD_SP_I("n_vocab"), RAD_SP_I("n_embd"), RAD_SP_I("k"),
     RAD_SP_SO("dtype"), RAD_SP_IO("vocab_off"), RAD_SP_IO("n_extra")
 };
+static const RadParamSpec kRadSp_recurrent_state_edit[] = {
+    RAD_SP_I("n_layers"), RAD_SP_I("n_head"), RAD_SP_I("head_v"), RAD_SP_I("head_k"),
+    RAD_SP_F("scale"), RAD_SP_FO("eps")
+};
 #endif
 static const RadParamSpec kRadSp_28[] = { RAD_SP_I("q_len"), RAD_SP_I("head_dim"), RAD_SP_I("gqa"), RAD_SP_I("block_size"), RAD_SP_I("causal"), RAD_SP_I("window"), RAD_SP_S("q_dtype"), RAD_SP_S("kv_dtype"), RAD_SP_FO("scale"), RAD_SP_IO("max_ctx"), RAD_SP_IO("n_head"), { "max_seqs", RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_CAPACITY }, RAD_SP_I("group"), RAD_SP_S("act") };
 static const RadParamSpec kRadSp_29[] = { RAD_SP_I("q_len"), RAD_SP_I("head_dim"), RAD_SP_I("gqa"), RAD_SP_ID("block_size"), RAD_SP_I("causal"), RAD_SP_I("window"), RAD_SP_S("q_dtype"), RAD_SP_S("kv_dtype"), RAD_SP_FO("scale"), RAD_SP_IO("max_ctx"), RAD_SP_IO("n_head"), RAD_SP_IO("max_seqs"), RAD_SP_IO("prefill_fp8"), RAD_SP_I("d_rel"), RAD_SP_I("extent") };
@@ -501,6 +505,9 @@ static const RadOperandSpec kRadSo_head_screen_top256[] = {
 static const RadOperandSpec kRadSo_logits_gemm_indexed[] = {
     RAD_SO_IN("x"), RAD_SO_WGT("lm_head"), RAD_SO_IN("cand_idx"), RAD_SO_OUT("logits"),
     RAD_SO_INO("extra_idx")
+};
+static const RadOperandSpec kRadSo_recurrent_state_edit[] = {
+    RAD_SO_IO("state"), RAD_SO_IN("bias"), RAD_SO_IN("gain")
 };
 #endif
 static const RadOperandSpec kRadSo_32[] = { RAD_SO_IN("q"), RAD_SO_IN("kv_cache"), RAD_SO_IN("block_table"), RAD_SO_IN("seqused"), RAD_SO_INO("k_descale"), RAD_SO_INO("v_descale"), RAD_SO_INO("cu_seqlens"), RAD_SO_OUT("out"), RAD_SO_OUT("q8"), RAD_SO_OUT("q8_scale") };
@@ -1254,6 +1261,9 @@ static const RadOpSchema kRadOpSchemas[] = {
     { "raon_mhc_route", RAD_SCH_ARR(kRadSp_255), RAD_SCH_ARR(kRadSo_272), "Raon_mHC coefficients over one packed row of streams hidden copies: one rsqrt over the whole row scales the selector GEMM (model dtype, rounded before the scale, training parity); the fused fn rows are phi_pre|phi_post|phi_z, scale carries (a_pre, a_post, a_z, eta) and base b_pre|b_post|b_z. h_pre/h_post are sigmoid gates on the first 2*streams columns, and the remaining (streams-1)^2 columns reshape to a matrix whose Helmert chart point E = Q t Q^T drives h_res = (1-gamma) I + gamma Phi with Phi = (B + E)/(1 + rho), rho clamping Phi to the chart. All coefficients are f32." },
     { "ras_pick", RAD_SCH_ARR(kRadSp_256), RAD_SCH_ARR(kRadSo_273), "repetition-aware sampling: ids[rep i] = alt[rep i] where first[rep i] is in [lo, hi) and in the lane's window of its last `win` picks (hist [lanes, win], -1 empty, cleared first with `clear` 1), else first[rep i]; the pick then enters the window." },
     { "rda_v_scale", RAD_SCH_ARR(kRadSp_257), RAD_SCH_ARR(kRadSo_274), "RDA erase/write fold: o = v * exp(logsigmoid(beta + delta) - logsigmoid(beta)). One row per token: v is [M, heads * head_v], beta the raw b_proj row and delta the raw rda_w_proj row, one value per (token, head). Everything fp32 and the rounding to the activation dtype on the store only. No weights." },
+#ifdef RAD_OMNI_ONLY
+    { "recurrent_state_edit", RAD_SCH_ARR(kRadSp_recurrent_state_edit), RAD_SCH_ARR(kRadSo_recurrent_state_edit), "OMNI-ONLY: one-shot post-prefill LPTune-style recurrent-state edit S_new = S + scale * (bias + gain * (S / rms_v(S))) in exact f32 over [n_layers, n_head, head_v, head_k] state (f32/bf16/f16), where rms_v reduces along head_v with epsilon eps (default 1e-12); scale == 0 is a bit-exact no-op." },
+#endif
     { "rel_sinusoid", RAD_SCH_ARR(kRadSp_258), RAD_SCH_ARR(kRadSo_99), "Row d: sin(d * inv[i]) then cos(d * inv[i]) over n/2 timescales, inv[i] = exp(i * -log(max_timescale) / max(n/2 - 1, 1)), each step in f32, rounded once." },
     { "relu", RAD_SCH_ARR(kRadSp_43), RAD_SCH_ARR(kRadSo_2), "y = max(x, 0), each operand at its own row pitch." },
     { "relu2_clamped", RAD_SCH_ARR(kRadSp_259), RAD_SCH_ARR(kRadSo_2), "Tanh-clamped squared ReLU (Mistral's clamped_relu2, the activation of NemoChonk's routed, shared and dense feed-forwards): t = limit * tanh(x / limit) in f32, y = max(t, 0)^2 rounded once to y's dtype. With `round` 1, t is first rounded to y's dtype and squared from there (the routed-expert reference, which rounds the clamp before squaring). `limit` > 0 and finite; each operand at its own row pitch." },

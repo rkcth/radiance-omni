@@ -845,6 +845,11 @@ SIMPLE("ref_gdn_conv_recurrent_update_tree", "gdn_conv_recurrent_update_tree", "
        DT_FLOAT, ref_gdn_conv_recurrent_update_tree),
 SIMPLE("ref_gdn_gated_rmsnorm", "gdn_gated_rmsnorm", "gdn", "gated RMS norm over a head", DT_FLOAT,
        ref_gdn_gated_rmsnorm),
+#ifdef RAD_OMNI_ONLY
+SIMPLE("ref_recurrent_state_edit", "recurrent_state_edit", "gdn",
+       "OMNI-ONLY: one-shot post-prefill recurrent-state edit (LPTune)", DT_FLOAT,
+       ref_recurrent_state_edit),
+#endif
 SIMPLE("ref_rda_v_scale", "rda_v_scale", "rda",
        "RDA erase/write fold: v * exp(logsigmoid(beta + delta) - logsigmoid(beta))",
        DT_FLOAT, ref_rda_v_scale),

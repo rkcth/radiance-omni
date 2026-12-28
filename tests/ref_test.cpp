@@ -2822,6 +2822,10 @@ TEST(op_vocabulary) {
         "hc_cast_route", "hc_cast_add", "hc_token_gate_eval",
         /* Q4DFly2DraftModel (DFly2-KV) drafter ops. */
         "attn_paged_lse", "dfly2_init_block", "dfly2_intra_merge", "dfly2_block_gated_attn",
+#ifdef RAD_OMNI_ONLY
+        /* OMNI-ONLY Gemma-4 lossless <bos> sink + PRO-KV pre-RoPE K/V centering ops. */
+        "attn_paged_prokv", "attn_paged_prokv_tree", "gemma4_prokv_update", "gemma4_prokv_qnr_store",
+#endif
         /* Hy4Flash ops. */
         "attn_kv_sink", "dfly_sel", "dsa_query_i8", "engram_gate", "engram_gate_ihc_attn", "engram_ids", "engram_ids_multi", "engram_norm", "gate_mul", "grid_embed_sf", "had_quant_act_fp8", "idx_pool_gated", "idx_pool_gated_fp8", "idx_pool_gated_i8", "idx_score", "ihc_post", "ihc_pre", "mla_attn_paged_sink", "mla_attn_sel_sink", "mla_expand_gate", "mla_expand_gate_had_quant_i8g", "mla_kv_split", "mla_project_kv", "rmsnorm_ihc_junction", "swiglu_clamped_had_quant_i8g",
         /* NemoChonk (mistrallarge5) ops. */
@@ -2853,12 +2857,25 @@ TEST(op_vocabulary) {
     CHECK(std::strcmp(kern("attn_paged_sink")->constraints[0].key, "block_size") == 0);
     CHECK_EQ(kern("attn_paged_lse")->n_constraints, 1);
     CHECK(std::strcmp(kern("attn_paged_lse")->constraints[0].key, "block_size") == 0);
+#ifdef RAD_OMNI_ONLY
+    CHECK_EQ(kern("attn_paged_prokv")->n_constraints, 1);
+    CHECK(std::strcmp(kern("attn_paged_prokv")->constraints[0].key, "block_size") == 0);
+    CHECK_EQ(kern("attn_paged_prokv_tree")->n_constraints, 1);
+    CHECK(std::strcmp(kern("attn_paged_prokv_tree")->constraints[0].key, "block_size") == 0);
+    CHECK_EQ(kern("gemma4_prokv_qnr_store")->n_constraints, 1);
+    CHECK(std::strcmp(kern("gemma4_prokv_qnr_store")->constraints[0].key, "block_size") == 0);
+    CHECK_EQ(kern("gemma4_prokv_update")->n_constraints, 0);
+#endif
     CHECK_EQ(kern("kv_store")->n_constraints, 1);
     CHECK_EQ(kern("gemm_nt")->n_constraints, 0);
     CHECK_EQ(kern("gdn_chunk_scan")->n_constraints, 0);
     int constrained = 0;
     for (int i = 0; i < api().kernel_count(); ++i) constrained += api().kernel_at(i)->n_constraints > 0;
+#ifdef RAD_OMNI_ONLY
+    CHECK_EQ(constrained, 11);  /* 10 paged-block rows (incl. 3 OMNI-ONLY prokv) + gemm_nt_q_gated (fp8a8) */
+#else
     CHECK_EQ(constrained, 8);   /* the 7 paged-block rows + gemm_nt_q_gated (fp8a8) */
+#endif
 }
 
 TEST(rope_offset_and_inverse_rotate_subband_and_recover_input) {
@@ -14192,6 +14209,25 @@ std::vector<Geo> geometries() {
                                          .i("block_size", 4).i("causal", 0).i("window", 0)
                                          .s("q_dtype", "f32").s("kv_dtype", "f32").i("n_head", 4)
                                          .i("ctx", 9)),
+#ifdef RAD_OMNI_ONLY
+        G("attn_paged_prokv", "q_len", 3, a.i("q_len", R).i("head_dim", 8).i("gqa", 2)
+                                           .i("block_size", 4).i("causal", 1).i("window", 0)
+                                           .s("q_dtype", "bf16").s("kv_dtype", "bf16")
+                                           .i("n_head", 4).i("ctx", 9).i("n_sink", 1).i("prokv", 1)),
+        G("attn_paged_prokv_tree", "q_len", 3, a.i("q_len", R).i("head_dim", 8).i("gqa", 2)
+                                                .i("block_size", 4).i("causal", 1).i("window", 0)
+                                                .s("q_dtype", "bf16").s("kv_dtype", "bf16")
+                                                .i("n_head", 4).i("ctx", 9).i("n_sink", 1)
+                                                .i("prokv", 1)),
+        G("gemma4_prokv_update", "M", 3, a.i("M", R).i("head_dim", 8).i("n_head_kv", 2)
+                                          .d("eps", 1e-6).i("n_sink", 1).i("prokv", 1)
+                                          .s("dtype", "bf16")),
+        G("gemma4_prokv_qnr_store", "M", 3, a.i("M", R).i("head_dim", 8).i("n_head", 4)
+                                             .i("n_head_kv", 2).i("block_size", 4)
+                                             .d("theta", 1e6).d("eps", 1e-6).i("v_from_k", 1)
+                                             .i("n_sink", 1).i("prokv", 1)
+                                             .s("dtype", "bf16").s("kv_dtype", "bf16")),
+#endif
         G("dfly2_init_block", "M", 2, a.i("M", R).i("block", 4).i("n", 8).s("dtype", "f32")),
         G("dfly2_intra_merge", "M", 4, a.i("M", R).i("block", 4).i("n_head", 4).i("n_head_kv", 2)
                                         .i("head_dim", 8).i("causal", 0).s("dtype", "f32")),

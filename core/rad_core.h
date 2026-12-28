@@ -2408,6 +2408,13 @@ struct Config {
      *       client tool-history requests without an explicit named `control_vector` while
      *       strictly preserving `auto_refusal` safety gating. */
     std::string hats_tools_neutral  = "off";
+    /* OMNI-ONLY — DO NOT UPSTREAM: Arm C One-Shot Post-Prefill Recurrent-State Editing
+     * (LPTune-style GDN & GDP State Edit, optionally Route-Gated via CAST). Default OFF. */
+    std::string state_edit_path;
+    float       state_edit_scale        = 1.0f;
+    bool        state_edit_route_gate   = false;
+    std::string state_edit_routes       = "reason,agentic,coding_math_reason";
+    bool        state_edit_skip_nothink = false;
 
     /* OMNI-ONLY — DO NOT UPSTREAM (Omni-Only: true (do not upstream)):
      * Native C++ in-runtime `omni_5` tool loop settings (core/server/omni_tools.h).

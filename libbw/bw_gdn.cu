@@ -2403,3 +2403,157 @@ extern "C" int bw_rad_conv1d_dw(const RadArgs* a, RadStream s) {
         y->data, bw::make_view(y), S, Mx, My, C, K, cdiv);
     return bw::check_cuda(cudaGetLastError());
 }
+
+#ifdef RAD_OMNI_ONLY
+/* ================================================================== recurrent_state_edit (OMNI-ONLY) */
+/* OMNI-ONLY — DO NOT UPSTREAM: One-shot post-prefill LPTune-style recurrent-state edit:
+ *   S_new[l, h, v, k] = S[l, h, v, k] + scale * (B[l, h, v, k] + G[l, h, k] * (S[l, h, v, k] / rms_v))
+ * Coalesced along K (128 threads/block), zero shared memory, 0 B register spills on sm_89 & sm_120. */
+namespace bw_state_edit {
+
+enum StateFmt : int { kFmtF32 = 0, kFmtBF16 = 1, kFmtF16 = 2 };
+
+template <int Fmt>
+__device__ __forceinline__ float load_elem(const void* base, int64_t idx) {
+    if constexpr (Fmt == kFmtF32) {
+        return static_cast<const float*>(base)[idx];
+    } else if constexpr (Fmt == kFmtBF16) {
+        return bw::bf16_to_f32(static_cast<const uint16_t*>(base)[idx]);
+    } else {
+        return bw::f16_to_f32(static_cast<const uint16_t*>(base)[idx]);
+    }
+}
+
+template <int Fmt>
+__device__ __forceinline__ void store_elem(void* base, int64_t idx, float val) {
+    if constexpr (Fmt == kFmtF32) {
+        static_cast<float*>(base)[idx] = val;
+    } else if constexpr (Fmt == kFmtBF16) {
+        static_cast<uint16_t*>(base)[idx] = bw::f32_to_bf16(val);
+    } else {
+        static_cast<uint16_t*>(base)[idx] = bw::f32_to_f16(val);
+    }
+}
+
+template <int Fmt>
+__global__ void __launch_bounds__(128)
+bw_recurrent_state_edit_kernel(void* __restrict__ state,
+                               const float* __restrict__ bias,
+                               const float* __restrict__ gain,
+                               int64_t s_layer_stride,
+                               int64_t H,
+                               int64_t V,
+                               int64_t K,
+                               float scale,
+                               float eps_eff) {
+    const int64_t h = static_cast<int64_t>(blockIdx.x);
+    const int64_t l = static_cast<int64_t>(blockIdx.y);
+    const int64_t k = static_cast<int64_t>(blockIdx.z) * 128 + static_cast<int64_t>(threadIdx.x);
+    if (k >= K) return;
+
+    const int64_t head_elems = V * K;
+    const int64_t s_base     = l * s_layer_stride + h * head_elems + k;
+    const float*  b_col      = bias + (l * H + h) * head_elems + k;
+    const float   gval       = gain[(l * H + h) * K + k];
+
+    float sum = 0.0f;
+#pragma unroll 8
+    for (int64_t v = 0; v < V; ++v) {
+        const float x = load_elem<Fmt>(state, s_base + v * K);
+        sum += x * x;
+    }
+    const float inv_rms = 1.0f / sqrtf(sum * (1.0f / static_cast<float>(V)) + eps_eff);
+#pragma unroll 8
+    for (int64_t v = 0; v < V; ++v) {
+        const int64_t idx   = s_base + v * K;
+        const float   s_old = load_elem<Fmt>(state, idx);
+        const float   s_new = s_old + scale * (b_col[v * K] + gval * (s_old * inv_rms));
+        store_elem<Fmt>(state, idx, s_new);
+    }
+}
+
+}  /* namespace bw_state_edit */
+
+extern "C" int bw_rad_recurrent_state_edit(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 3) return RAD_E_INVAL;
+    const RadTensor* state = &a->t[0];
+    const RadTensor* bias  = &a->t[1];
+    const RadTensor* gain  = &a->t[2];
+    if (!state->data || !bias->data || !gain->data) return RAD_E_INVAL;
+    if (state->data == bias->data || state->data == gain->data) return RAD_E_INVAL;
+
+    const int64_t L = rad_args_geti_or(a, "n_layers", 0);
+    const int64_t H = rad_args_geti_or(a, "n_head", 0);
+    const int64_t V = rad_args_geti_or(a, "head_v", 0);
+    const int64_t K = rad_args_geti_or(a, "head_k", 0);
+    const float scale = static_cast<float>(rad_args_getf_or(a, "scale", 0.0));
+    const float eps   = static_cast<float>(rad_args_getf_or(a, "eps", 1e-12));
+    if (L <= 0 || H <= 0 || V <= 0 || K <= 0) return RAD_E_SHAPE;
+    if (!std::isfinite(scale) || !std::isfinite(eps) || eps < 0.0f) return RAD_E_INVAL;
+
+    if (state->dtype != RAD_F32 && state->dtype != RAD_BF16 && state->dtype != RAD_F16)
+        return RAD_E_UNSUPPORTED;
+    if (bias->dtype != RAD_F32 || gain->dtype != RAD_F32) return RAD_E_UNSUPPORTED;
+
+    if (state->rank != 4 || state->shape[0] != L || state->shape[1] != H ||
+        state->shape[2] != V || state->shape[3] != K)
+        return RAD_E_SHAPE;
+    if (bias->rank != 4 || bias->shape[0] != L || bias->shape[1] != H ||
+        bias->shape[2] != V || bias->shape[3] != K)
+        return RAD_E_SHAPE;
+    if (gain->rank != 3 || gain->shape[0] != L || gain->shape[1] != H ||
+        gain->shape[2] != K)
+        return RAD_E_SHAPE;
+
+    int64_t head_elems = 0, layer_elems = 0, hk_elems = 0, total_b = 0;
+    if (__builtin_mul_overflow(V, K, &head_elems) ||
+        __builtin_mul_overflow(H, head_elems, &layer_elems) ||
+        __builtin_mul_overflow(H, K, &hk_elems) ||
+        __builtin_mul_overflow(L, layer_elems, &total_b))
+        return RAD_E_SHAPE;
+    if (state->stride[3] != 1 || state->stride[2] != K || state->stride[1] != head_elems ||
+        (L > 1 && state->stride[0] < layer_elems))
+        return RAD_E_STRIDE;
+    if (L > 1) {
+        int64_t span = 0, end_off = 0;
+        if (__builtin_mul_overflow(L - 1, state->stride[0], &span) ||
+            __builtin_add_overflow(span, layer_elems, &end_off))
+            return RAD_E_STRIDE;
+    }
+    if (bias->stride[3] != 1 || bias->stride[2] != K || bias->stride[1] != head_elems ||
+        (L > 1 && bias->stride[0] != layer_elems))
+        return RAD_E_STRIDE;
+    if (gain->stride[2] != 1 || gain->stride[1] != K || (L > 1 && gain->stride[0] != hk_elems))
+        return RAD_E_STRIDE;
+
+    if (scale == 0.0f) return RAD_OK;
+
+    if (H > 65535 || L > 65535 || K > 65535LL * 128LL) return RAD_E_UNSUPPORTED;
+    const int64_t k_blocks = (K - 1) / 128 + 1;
+
+    const float eps_eff = eps >= 1e-30f ? eps : 1e-30f;
+    const dim3 grid(static_cast<unsigned>(H), static_cast<unsigned>(L),
+                    static_cast<unsigned>(k_blocks));
+    const dim3 block(128u);
+    const cudaStream_t cs = bw::to_cuda_stream(s);
+
+    bw::drain_stale_error("bw_recurrent_state_edit");
+    if (state->dtype == RAD_F32) {
+        bw_state_edit::bw_recurrent_state_edit_kernel<bw_state_edit::kFmtF32>
+            <<<grid, block, 0, cs>>>(state->data, static_cast<const float*>(bias->data),
+                                     static_cast<const float*>(gain->data), state->stride[0],
+                                     H, V, K, scale, eps_eff);
+    } else if (state->dtype == RAD_BF16) {
+        bw_state_edit::bw_recurrent_state_edit_kernel<bw_state_edit::kFmtBF16>
+            <<<grid, block, 0, cs>>>(state->data, static_cast<const float*>(bias->data),
+                                     static_cast<const float*>(gain->data), state->stride[0],
+                                     H, V, K, scale, eps_eff);
+    } else {
+        bw_state_edit::bw_recurrent_state_edit_kernel<bw_state_edit::kFmtF16>
+            <<<grid, block, 0, cs>>>(state->data, static_cast<const float*>(bias->data),
+                                     static_cast<const float*>(gain->data), state->stride[0],
+                                     H, V, K, scale, eps_eff);
+    }
+    return bw::check_cuda(cudaGetLastError());
+}
+#endif /* RAD_OMNI_ONLY */

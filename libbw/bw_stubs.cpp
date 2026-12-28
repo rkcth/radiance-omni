@@ -146,6 +146,9 @@ BW_WEAK_STUB(bw_rad_gdn_recurrent_update_tree)
 BW_WEAK_STUB(bw_rad_gdn_conv_recurrent_update)
 BW_WEAK_STUB(bw_rad_gdn_conv_recurrent_update_tree)
 BW_WEAK_STUB(bw_rad_gdn_gated_rmsnorm)
+#ifdef RAD_OMNI_ONLY
+BW_WEAK_STUB(bw_rad_recurrent_state_edit)
+#endif
 BW_WEAK_STUB(bw_rad_conv1d_dw)
 BW_WEAK_STUB(bw_rad_router_topk)
 BW_WEAK_STUB(bw_rad_router_sigmoid_topk)

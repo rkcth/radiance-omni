@@ -498,7 +498,11 @@ static int d_cast_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int6
                     }
                 }
                 if ((trace || cfg.report_route_to_sink || cache_out || cfg.route_sampling ||
-                     cfg.track_loop_base_route) &&
+                     cfg.track_loop_base_route
+#ifdef RAD_OMNI_ONLY
+                     || cfg.track_state_edit_route
+#endif
+                     ) &&
                     in.cast_route_events) {
                     in.cast_route_events->push_back(CastRouteEvent{
                         e.card, r->id, r->sink != nullptr, cache_out,

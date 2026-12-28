@@ -245,6 +245,8 @@ if(RAD_OMNI_ONLY)
   list(APPEND R4D_UNITS "r4d_prokv|")
   # OMNI-ONLY: Track A1 3-bit Lloyd-Max g=128 lm_head screening + exact indexed rescoring.
   list(APPEND R4D_UNITS "r4d_head_screen|")
+  # OMNI-ONLY: one-shot post-prefill LPTune-style recurrent-state edit (GDN/GDP).
+  list(APPEND R4D_UNITS "r4d_state_edit|")
 endif()
 
 set(R4D_SRC "")

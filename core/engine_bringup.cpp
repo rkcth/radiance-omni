@@ -4819,6 +4819,9 @@ int Engine::declare() {
             softshield_.clear();
         }
     }
+#ifdef RAD_OMNI_ONLY
+    RAD_TRY(state_edit_bringup());
+#endif
     /* TP loop-breaker logit-bias availability check (mirrors Engine::step_state_init): run here
      * right after declare so startup logs and /server_info["resolved_defaults"] agree with live
      * runtime state if any TP rank lacks sample_logit_bias. */

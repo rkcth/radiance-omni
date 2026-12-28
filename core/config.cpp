@@ -862,6 +862,15 @@ static const Flag g_flags[] = {
     { "--omni-lua-timeout-ms", "MS",   "hard per-call OS timeout for omni_lua sandbox workers (default 10000, 100..30000)" },
     { "--omni-lua-workers",    "WORKERS", "isolated cos_exec_cli --sandbox-worker pool size (auto or 1..16)" },
     { "--omni-cos-cli",        "PATH", "override cos_exec_cli executable path for omni_lua worker pool (OMNI-ONLY)" },
+    { "--state-edit",          "PATH", "opt-in LPTune-style one-shot post-prefill recurrent-state edit adapter\n"
+    "                                    directory or .safetensors file (OMNI-ONLY; default off)" },
+    { "--state-edit-scale",    "FLOAT","strength multiplier for --state-edit (OMNI-ONLY; default 1.0, 0 = bit-exact bypass)" },
+    { "--state-edit-route-gate","MODE","off (default: LPTune As-Is) | on (CAST route-gated) -- gate --state-edit\n"
+    "                                    by latched CAST prefill route (OMNI-ONLY)" },
+    { "--state-edit-routes",   "LIST", "comma-separated CAST route names for --state-edit-route-gate on\n"
+    "                                    (OMNI-ONLY; default reason,agentic,coding_math_reason)" },
+    { "--state-edit-skip-nothink","BOOL","off (default) | on -- skip --state-edit when reasoning_effort=off /\n"
+    "                                    enable_thinking=false (OMNI-ONLY)" },
 #endif
     { "-v",                   nullptr,  "verbose" },
     { "-vv",                  nullptr,  "very verbose" },
@@ -2524,6 +2533,55 @@ int config_parse(int argc, char** argv, Config* c, bool dry_run) {
                 return RAD_E_INVAL;
             }
         }
+        else if (S("--state-edit")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            c->state_edit_path = v;
+        }
+        else if (S("--state-edit-scale")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            double d = 0.0;
+            if (!parse_num("--state-edit-scale", v, &d) || !std::isfinite(d) || d < 0.0 ||
+                !std::isfinite(static_cast<float>(d))) {
+                RAD_ERR("--state-edit-scale requires a finite non-negative float -- got '%s'", v);
+                return RAD_E_INVAL;
+            }
+            c->state_edit_scale = static_cast<float>(d);
+        }
+        else if (S("--state-edit-route-gate")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            std::string lo = v;
+            for (char& ch : lo) ch = (char)std::tolower((unsigned char)ch);
+            if      (lo == "on" || lo == "true" || lo == "1" || lo == "yes") c->state_edit_route_gate = true;
+            else if (lo == "off" || lo == "false" || lo == "0" || lo == "no") c->state_edit_route_gate = false;
+            else {
+                RAD_ERR("--state-edit-route-gate takes on or off -- got '%s'", v);
+                return RAD_E_INVAL;
+            }
+        }
+        else if (S("--state-edit-routes")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            bool has_route_tok = false;
+            for (const char* p = v; *p; ++p) {
+                const unsigned char ch = static_cast<unsigned char>(*p);
+                if (ch != ',' && !std::isspace(ch)) { has_route_tok = true; break; }
+            }
+            if (!has_route_tok) {
+                RAD_ERR("--state-edit-routes requires at least one non-empty route name -- got '%s'", v);
+                return RAD_E_INVAL;
+            }
+            c->state_edit_routes = v;
+        }
+        else if (S("--state-edit-skip-nothink")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            std::string lo = v;
+            for (char& ch : lo) ch = (char)std::tolower((unsigned char)ch);
+            if      (lo == "on" || lo == "true" || lo == "1" || lo == "yes") c->state_edit_skip_nothink = true;
+            else if (lo == "off" || lo == "false" || lo == "0" || lo == "no") c->state_edit_skip_nothink = false;
+            else {
+                RAD_ERR("--state-edit-skip-nothink takes on or off -- got '%s'", v);
+                return RAD_E_INVAL;
+            }
+        }
         else if (S("--omni-tools")) {
             if (!(v = need(i))) return RAD_E_INVAL;
             std::string lo = v;
@@ -3537,6 +3595,11 @@ const ShowRow kShow[] = {
     { "--omni-lua-timeout-ms", [](const Config& c) { return std::to_string(c.omni_lua_timeout_ms); } },
     { "--omni-lua-workers",    [](const Config& c) { return c.omni_lua_workers > 0 ? std::to_string(c.omni_lua_workers) : "auto"; } },
     { "--omni-cos-cli",        [](const Config& c) { return or_none(c.omni_cos_cli, "auto"); } },
+    { "--state-edit",          [](const Config& c) { return or_none(c.state_edit_path, "off"); } },
+    { "--state-edit-scale",    [](const Config& c) { return fmt("%.4g", (double)c.state_edit_scale); } },
+    { "--state-edit-route-gate",[](const Config& c) { return onoff(c.state_edit_route_gate); } },
+    { "--state-edit-routes",   [](const Config& c) { return c.state_edit_routes; } },
+    { "--state-edit-skip-nothink",[](const Config& c) { return onoff(c.state_edit_skip_nothink); } },
 #endif
     { "-v",                   [](const Config& c) { return onoff(c.given.count("-v") > 0); } },
     { "-vv",                  [](const Config& c) { return onoff(c.given.count("-vv") > 0); } },

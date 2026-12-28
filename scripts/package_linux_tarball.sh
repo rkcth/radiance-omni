@@ -358,6 +358,12 @@ done < "$VERIFY_LIST"
 
 # 7. Normalize permissions & emit TARBALL_META.json.
 chmod -R u+rwX,go+rX,go-w "$PREFIX"
+# Strip execute bits from all bundled non-linker shared libraries (e.g. FFmpeg installs *.so.* as
+# 0755, which triggers Debian lintian E: shared-library-is-executable). Preserves symlinks via
+# -type f and skips dynamic linkers (ld-linux*, ld-*.so*, ld.so*).
+find -H "$PREFIX" -type f \( -name '*.so' -o -name '*.so.*' \) \
+  ! -name 'ld-linux*' ! -name 'ld-*.so*' ! -name 'ld.so*' \
+  -exec chmod 0644 -- {} +
 python3 - "$PREFIX" "$VERSION" "$BACKEND" "$GLIBC_MAX" "$ARCH_TARGETS" <<'PYEOF'
 import hashlib, json, os, sys
 prefix, ver, backend, glibc_max, arches = sys.argv[1:6]

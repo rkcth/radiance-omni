@@ -1270,6 +1270,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         sd.state_dim[0] = m.gcfg.head_v;
         sd.state_dim[1] = m.gcfg.head_k;
         m.kv_state = rad_decl_kv_group(b, nm.f("kv_gdn_state"), &sd);
+        if (m.kv_state) {
+            const int64_t v_off = m.gcfg.v_first >= 0 ? m.gcfg.v_first : (g.rank * m.gcfg.n_head_v);
+            RAD_ARCH_TRY(rad_kv_group_head_span(b, m.kv_state, v_off, m.gcfg.n_head_v_all));
+        }
 
         RadKVGroupDecl cd{};
         cd.kind       = RAD_KV_CONV;

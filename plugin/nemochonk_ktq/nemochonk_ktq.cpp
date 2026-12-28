@@ -526,6 +526,9 @@ static int declare_gdp_groups(RadBuilder* b, Model& m) {
     st.state_dim[0] = m.gdp_cfg.head_v;
     st.state_dim[1] = m.gdp_cfg.head_k;
     m.gdp_state = rad_decl_kv_group(b, m.nm.f("kv_gdp_state"), &st);
+    if (m.gdp_state)
+        RAD_ARCH_TRY(rad_kv_group_head_span(b, m.gdp_state, m.g.rank * m.gdp_cfg.n_head,
+                                            m.s.gdp.n_head_all));
     RadKVGroupDecl cv{};
     cv.kind = RAD_KV_CONV;
     cv.dtype = RAD_BF16;

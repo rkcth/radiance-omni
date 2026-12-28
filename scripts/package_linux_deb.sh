@@ -138,6 +138,12 @@ chmod 0644 "${OVR_DIR}/${PKG_NAME}"
 
 # Normalize permissions before generating control & building .deb.
 chmod -R u+rwX,go+rX,go-w "${DEB_ROOT}/opt/radiance-omni" "${DOC_DIR}" "${OVR_DIR}"
+# Strip execute bits from all bundled non-linker shared libraries (prevents lintian
+# E: shared-library-is-executable on FFmpeg/ROCm/plugin *.so* files; preserves symlinks and
+# dynamic linkers ld-linux*, ld-*.so*, ld.so*).
+find -H "${DEB_ROOT}/opt/radiance-omni" -type f \( -name '*.so' -o -name '*.so.*' \) \
+  ! -name 'ld-linux*' ! -name 'ld-*.so*' ! -name 'ld.so*' \
+  -exec chmod 0644 -- {} +
 INSTALLED_KB="$(du -sk "${DEB_ROOT}/opt/radiance-omni" "${DEB_ROOT}/usr" | awk '{s+=$1} END{print s}')"
 
 cat > "${DEB_ROOT}/DEBIAN/control" <<EOF

@@ -1538,3 +1538,123 @@ AVX_KERNEL(gdn_gated_rmsnorm) {
     }
     return RAD_OK;
 }
+
+#ifdef RAD_OMNI_ONLY
+/* ------------------------------------------------------------------ recurrent_state_edit */
+/* OMNI-ONLY — DO NOT UPSTREAM: Vectorised one-shot post-prefill recurrent-state edit (LPTune).
+ * Vectorises across the contiguous key axis K (VF_N lanes) while reducing sum(S^2) over V. */
+AVX_KERNEL(recurrent_state_edit) {
+    if (!a || a->n_t < 3) return RAD_E_INVAL;
+    const RadTensor* state = &a->t[0];
+    const RadTensor* bias  = &a->t[1];
+    const RadTensor* gain  = &a->t[2];
+    if (!state->data || !bias->data || !gain->data) return RAD_E_INVAL;
+    if (state->data == bias->data || state->data == gain->data) return RAD_E_INVAL;
+
+    const int64_t L = p_int(a, "n_layers", 0);
+    const int64_t H = p_int(a, "n_head", 0);
+    const int64_t V = p_int(a, "head_v", 0);
+    const int64_t K = p_int(a, "head_k", 0);
+    const float scale = p_f32(a, "scale", 0.0f);
+    const float eps   = p_f32(a, "eps", 1e-12f);
+    if (L <= 0 || H <= 0 || V <= 0 || K <= 0) return RAD_E_SHAPE;
+    if (!std::isfinite(scale) || !std::isfinite(eps) || eps < 0.0f) return RAD_E_INVAL;
+
+    if (state->dtype != RAD_F32 && state->dtype != RAD_BF16 && state->dtype != RAD_F16)
+        return RAD_E_UNSUPPORTED;
+    if (bias->dtype != RAD_F32 || gain->dtype != RAD_F32) return RAD_E_UNSUPPORTED;
+
+    if (state->rank != 4 || state->shape[0] != L || state->shape[1] != H ||
+        state->shape[2] != V || state->shape[3] != K)
+        return RAD_E_SHAPE;
+    if (bias->rank != 4 || bias->shape[0] != L || bias->shape[1] != H ||
+        bias->shape[2] != V || bias->shape[3] != K)
+        return RAD_E_SHAPE;
+    if (gain->rank != 3 || gain->shape[0] != L || gain->shape[1] != H ||
+        gain->shape[2] != K)
+        return RAD_E_SHAPE;
+
+    int64_t head_elems = 0, layer_elems = 0, hk_elems = 0, lh_count = 0, total_b = 0;
+    if (__builtin_mul_overflow(V, K, &head_elems) ||
+        __builtin_mul_overflow(H, head_elems, &layer_elems) ||
+        __builtin_mul_overflow(H, K, &hk_elems) ||
+        __builtin_mul_overflow(L, H, &lh_count) ||
+        __builtin_mul_overflow(L, layer_elems, &total_b))
+        return RAD_E_SHAPE;
+    if (state->stride[3] != 1 || state->stride[2] != K || state->stride[1] != head_elems ||
+        (L > 1 && state->stride[0] < layer_elems))
+        return RAD_E_STRIDE;
+    if (L > 1) {
+        int64_t span = 0, end_off = 0;
+        if (__builtin_mul_overflow(L - 1, state->stride[0], &span) ||
+            __builtin_add_overflow(span, layer_elems, &end_off))
+            return RAD_E_STRIDE;
+    }
+    if (bias->stride[3] != 1 || bias->stride[2] != K || bias->stride[1] != head_elems ||
+        (L > 1 && bias->stride[0] != layer_elems))
+        return RAD_E_STRIDE;
+    if (gain->stride[2] != 1 || gain->stride[1] != K || (L > 1 && gain->stride[0] != hk_elems))
+        return RAD_E_STRIDE;
+
+    if (scale == 0.0f) return RAD_OK;
+
+    const float eps_eff = eps >= 1e-30f ? eps : 1e-30f;
+    const float inv_v   = 1.0f / (float)V;
+    const int64_t s_lstr = state->stride[0];
+    const float* bptr = (const float*)bias->data;
+    const float* gptr = (const float*)gain->data;
+    const vf vscale = vf_set1(scale);
+
+    AVX_PARALLEL_FOR_IF(total_b >= AVX_PAR_MIN)
+    for (int64_t lh = 0; lh < lh_count; ++lh) {
+        const int64_t l = lh / H;
+        const int64_t h = lh % H;
+        const int64_t sb = l * s_lstr + h * head_elems;
+        const float* bh  = bptr + (l * H + h) * head_elems;
+        const float* gh  = gptr + (l * H + h) * K;
+
+        float* sumsq  = scratch_f32((size_t)K);
+        float* invrms = scratch_f32_b((size_t)K);
+        float* rowbuf = scratch_f32_c((size_t)K);
+        for (int64_t k = 0; k < K; ++k) sumsq[k] = 0.0f;
+
+        /* Pass 1: accumulate sum_{v=0..V-1} S[v, k]^2 along contiguous K using SIMD. */
+        for (int64_t v = 0; v < V; ++v) {
+            const float* sv = in_row(state, sb + v * K, K, rowbuf);
+            int64_t k = 0;
+            for (; k + VF_N <= K; k += VF_N) {
+                const vf x = vf_loadu(sv + k);
+                vf_storeu(sumsq + k, vf_add(vf_loadu(sumsq + k), vf_mul(x, x)));
+            }
+            for (; k < K; ++k) sumsq[k] += sv[k] * sv[k];
+        }
+
+        for (int64_t k = 0; k < K; ++k)
+            invrms[k] = 1.0f / std::sqrt(sumsq[k] * inv_v + eps_eff);
+
+        /* Pass 2: S_new[v, k] = S[v, k] + scale * (B[v, k] + G[k] * (S[v, k] * invrms[k])). */
+        for (int64_t v = 0; v < V; ++v) {
+            const int64_t row_off = sb + v * K;
+            const float* sv = in_row(state, row_off, K, rowbuf);
+            const float* bv = bh + v * K;
+            float* dst = (state->dtype == RAD_F32) ? ((float*)state->data + row_off) : rowbuf;
+            int64_t k = 0;
+            for (; k + VF_N <= K; k += VF_N) {
+                const vf s0 = vf_loadu(sv + k);
+                const vf ir = vf_loadu(invrms + k);
+                const vf gv = vf_loadu(gh + k);
+                const vf b0 = vf_loadu(bv + k);
+                const vf feat = vf_mul(s0, ir);
+                const vf upd  = vf_add(b0, vf_mul(gv, feat));
+                vf_storeu(dst + k, vf_add(s0, vf_mul(vscale, upd)));
+            }
+            for (; k < K; ++k) {
+                const float s0 = sv[k];
+                dst[k] = s0 + scale * (bv[k] + gh[k] * (s0 * invrms[k]));
+            }
+            if (state->dtype != RAD_F32) out_row(state, row_off, K, dst);
+        }
+    }
+    return RAD_OK;
+}
+#endif /* RAD_OMNI_ONLY */

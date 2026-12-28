@@ -680,6 +680,8 @@ public:
     void skip_ckpt_commit(uint64_t seq, int64_t pos);
     /* The same, from inside locked(). */
     void skip_ckpt_commit_locked(uint64_t seq, int64_t pos);
+    /* Resolve a live Request by (slot, seq) strictly from inside locked() (null if reaped/gone). */
+    const Request* live_req_locked(int32_t slot, uint64_t id) const { return live_req(slot, id); }
     void retire_ckpt_slot(int32_t slot);
     /* Consumes the mark for (seq, pos), if any. Every entry of a step's checkpoint consumes its
      * mark in commit (running or not), so none outlives the step that made it. */

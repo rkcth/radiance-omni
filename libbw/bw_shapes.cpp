@@ -1426,6 +1426,21 @@ int bw_shape_gdn_gated_rmsnorm(const RadParam* p, int n_p, int operand, RadOpdDe
     return o.finish(operand, out);
 }
 
+#ifdef RAD_OMNI_ONLY
+int bw_shape_recurrent_state_edit(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t L = gi(p, n_p, "n_layers", 0);
+    const int64_t H = gi(p, n_p, "n_head", 0);
+    const int64_t V = gi(p, n_p, "head_v", 0);
+    const int64_t K = gi(p, n_p, "head_k", 0);
+    if (L <= 0 || H <= 0 || V <= 0 || K <= 0) return RAD_E_UNSUPPORTED;
+    OpdList o;
+    o.t(RAD_F32, { L, H, V, K });
+    o.t(RAD_F32, { L, H, V, K });
+    o.t(RAD_F32, { L, H, K });
+    return o.finish(operand, out);
+}
+#endif
+
 int bw_shape_conv1d_dw(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const uint32_t D = act_dt(p, n_p);
     const int64_t M = gi(p, n_p, "M", 0), C = gi(p, n_p, "n", 0), K = gi(p, n_p, "k", 0);

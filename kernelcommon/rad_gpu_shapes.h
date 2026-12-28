@@ -2511,7 +2511,7 @@ extern "C" int RAD_SHAPES_FN(shape_gate_quant_fp8)(const RadParam* p, int n_p, i
     RAD_SHAPE_PICK(l);
 }
 
-#if RAD_SHAPES_IS_R4D
+#if RAD_SHAPES_IS_R4D || RAD_SHAPES_IS_HALO
 extern "C" int RAD_SHAPES_FN(shape_loop_ctl)(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), rank = pi(p, n_p, "rank");
     if (M <= 0 || n <= 0 || rank <= 0) return RAD_E_UNSUPPORTED;

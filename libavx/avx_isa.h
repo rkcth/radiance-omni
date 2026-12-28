@@ -35,6 +35,12 @@
 
 #include "rad_abi.h"
 
+#ifdef RAD_OMNI_ONLY
+#define AVX_OMNI_STATE_EDIT_X(X) X(recurrent_state_edit)
+#else
+#define AVX_OMNI_STATE_EDIT_X(X)
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -160,6 +166,8 @@ int         avx_par_force(int threads);
     X(gdn_recurrent_update) X(gdn_conv_recurrent_update)                X(gdn_gated_rmsnorm)  \
     X(gdn_conv_update_tree) X(gdn_recurrent_update_tree) X(gdn_conv_recurrent_update_tree)        \
     X(gdp_update)           X(gdp_chunk)                                                          \
+    /* ---- OMNI-ONLY recurrent state edit (LPTune) */                                            \
+    AVX_OMNI_STATE_EDIT_X(X)                                                                      \
     /* ---- Raon Delta Attention (RDA): its recurrence is kda_update's; this is the erase/write V fold */ \
     X(rda_v_scale)                                                                                       \
     /* ---- collectives */                                                                        \

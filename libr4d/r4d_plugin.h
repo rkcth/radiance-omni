@@ -808,6 +808,7 @@ int64_t r4d_rad_attn_prokv_h512_scratch(const RadArgs*);
     int r4d_rad_attn_prokv_tree_h512_gqa##G##_i64r(const RadArgs*, RadStream);
 R4D_PROKV_DECL(1) R4D_PROKV_DECL(2) R4D_PROKV_DECL(4) R4D_PROKV_DECL(8) R4D_PROKV_DECL(16)
 #undef R4D_PROKV_DECL
+int     r4d_rad_recurrent_state_edit   (const RadArgs*, RadStream);
 #endif
 int r4d_rad_rope_table            (const RadArgs*, RadStream);
 

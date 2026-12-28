@@ -6204,6 +6204,214 @@ void test_wave_b1_gdn(const LoadedPlugin& bw, const LoadedPlugin& ref, cudaStrea
         }
     }
 
+#ifdef RAD_OMNI_ONLY
+    /* 11g2. recurrent_state_edit (OMNI-ONLY: LPTune-style post-prefill state edit:
+     * F32 strided parity, scale=0 bit-exact identity, TP=2 head-slice parity, zero-state & BF16). */
+    {
+        const int64_t L = 4, H = 8, V = 128, K = 128;
+        const int64_t head_elems = V * K;
+        const int64_t layer_elems = H * head_elems;
+        const int64_t layer_stride = layer_elems + 4096;
+        const int64_t total_state = (L - 1) * layer_stride + layer_elems;
+
+        std::vector<float> s0((size_t)total_state, -777.0f);
+        std::vector<float> b((size_t)(L * layer_elems));
+        std::vector<float> g((size_t)(L * H * K));
+        for (int64_t l = 0; l < L; ++l) {
+            for (int64_t h = 0; h < H; ++h) {
+                for (int64_t k = 0; k < K; ++k) {
+                    const size_t gi = (size_t)((l * H + h) * K + k);
+                    g[gi] = ((float)((int)((gi * 31 + 7) % 2001) - 1000)) * 0.002f;
+                    for (int64_t v = 0; v < V; ++v) {
+                        const size_t bi = (size_t)((l * H + h) * head_elems + v * K + k);
+                        b[bi] = ((float)((int)((bi * 17 + l * 13 + 3) % 4001) - 2000)) * 0.0005f;
+                        const float sv = (k == 0)
+                            ? 0.0f
+                            : ((float)((int)((bi * 29 + h * 11) % 3001) - 1500)) * 0.001f;
+                        s0[(size_t)(l * layer_stride + h * head_elems + v * K + k)] = sv;
+                    }
+                }
+            }
+        }
+        auto mk4 = [](void* ptr, uint32_t dt, int64_t d0, int64_t d1, int64_t d2, int64_t d3, int64_t s0_) {
+            RadTensor t{};
+            t.data = ptr; t.dtype = dt; t.rank = 4;
+            t.shape[0] = d0; t.shape[1] = d1; t.shape[2] = d2; t.shape[3] = d3;
+            t.stride[3] = 1; t.stride[2] = d3; t.stride[1] = d2 * d3; t.stride[0] = s0_;
+            return t;
+        };
+
+        std::vector<float> s_ref = s0;
+        RadParam p[] = {
+            P_I("n_layers", L), P_I("n_head", H), P_I("head_v", V), P_I("head_k", K),
+            P_F("scale", 0.07), P_F("eps", 1e-12),
+        };
+        RadTensor rt[] = {
+            mk4(s_ref.data(), RAD_F32, L, H, V, K, layer_stride),
+            mk4(b.data(), RAD_F32, L, H, V, K, layer_elems),
+            make_3d(g.data(), RAD_F32, L, H, K),
+        };
+        RadArgs ra { rt, 3, p, 6, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        bool ok = launch_ref_ok(ref, "recurrent_state_edit", ra);
+        bool finite_ok = true, pad_ok = true, changed = false;
+        for (size_t i = 0; i < s_ref.size(); ++i) {
+            if (!std::isfinite(s_ref[i])) finite_ok = false;
+            if (s0[i] == -777.0f && s_ref[i] != -777.0f) pad_ok = false;
+            if (s_ref[i] != s0[i]) changed = true;
+        }
+        /* scale=0 bit-exact identity on libref (and real libbw when non-dry-run). */
+        std::vector<float> s_z = s0;
+        s_z[0] = -0.0f;
+        const std::vector<float> s_z_exp = s_z;
+        RadParam pz[] = {
+            P_I("n_layers", L), P_I("n_head", H), P_I("head_v", V), P_I("head_k", K),
+            P_F("scale", 0.0), P_F("eps", 1e-12),
+        };
+        RadTensor rtz[] = {
+            mk4(s_z.data(), RAD_F32, L, H, V, K, layer_stride),
+            mk4(b.data(), RAD_F32, L, H, V, K, layer_elems),
+            make_3d(g.data(), RAD_F32, L, H, K),
+        };
+        RadArgs raz { rtz, 3, pz, 6, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        const bool z_ok = launch_ref_ok(ref, "recurrent_state_edit", raz) &&
+                          std::memcmp(s_z.data(), s_z_exp.data(), s_z.size() * 4) == 0 &&
+                          std::signbit(s_z[0]);
+
+        /* TP=2 head-slice equivalence vs TP=1 on libref. */
+        const int64_t H2 = H / 2;
+        std::vector<float> s_tp2 = s0;
+        bool tp_ok = true;
+        for (int rank = 0; rank < 2; ++rank) {
+            std::vector<float> bs((size_t)(L * H2 * head_elems));
+            std::vector<float> gs((size_t)(L * H2 * K));
+            std::vector<float> ss((size_t)(L * H2 * head_elems));
+            for (int64_t l = 0; l < L; ++l) {
+                const int64_t h0 = rank * H2;
+                std::memcpy(bs.data() + (l * H2) * head_elems, b.data() + (l * H + h0) * head_elems,
+                            (size_t)(H2 * head_elems) * 4);
+                std::memcpy(gs.data() + (l * H2) * K, g.data() + (l * H + h0) * K,
+                            (size_t)(H2 * K) * 4);
+                std::memcpy(ss.data() + (l * H2) * head_elems, s0.data() + l * layer_stride + h0 * head_elems,
+                            (size_t)(H2 * head_elems) * 4);
+            }
+            RadParam p2[] = {
+                P_I("n_layers", L), P_I("n_head", H2), P_I("head_v", V), P_I("head_k", K),
+                P_F("scale", 0.07), P_F("eps", 1e-12),
+            };
+            RadTensor t2[] = {
+                mk4(ss.data(), RAD_F32, L, H2, V, K, H2 * head_elems),
+                mk4(bs.data(), RAD_F32, L, H2, V, K, H2 * head_elems),
+                make_3d(gs.data(), RAD_F32, L, H2, K),
+            };
+            RadArgs a2 { t2, 3, p2, 6, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            if (!launch_ref_ok(ref, "recurrent_state_edit", a2)) tp_ok = false;
+            for (int64_t l = 0; l < L; ++l) {
+                const int64_t h0 = rank * H2;
+                std::memcpy(s_tp2.data() + l * layer_stride + h0 * head_elems,
+                            ss.data() + (l * H2) * head_elems, (size_t)(H2 * head_elems) * 4);
+            }
+        }
+        double tp_err = 0.0;
+        for (size_t i = 0; i < s_ref.size(); ++i)
+            tp_err = std::max(tp_err, std::fabs((double)s_tp2[i] - (double)s_ref[i]));
+
+        /* BF16 + F16 ref sanity checks. */
+        std::vector<uint16_t> s_bf((size_t)total_state), s_f16((size_t)total_state);
+        for (size_t i = 0; i < s0.size(); ++i) {
+            s_bf[i]  = rad_f32_to_bf16(s0[i]);
+            s_f16[i] = rad_f32_to_f16(s0[i]);
+        }
+        std::vector<uint16_t> s_bf_ref = s_bf, s_f16_ref = s_f16;
+        RadTensor rtbf[] = {
+            mk4(s_bf_ref.data(), RAD_BF16, L, H, V, K, layer_stride),
+            mk4(b.data(), RAD_F32, L, H, V, K, layer_elems),
+            make_3d(g.data(), RAD_F32, L, H, K),
+        };
+        RadArgs rabf { rtbf, 3, p, 6, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        const bool bf_ref_ok = launch_ref_ok(ref, "recurrent_state_edit", rabf);
+        RadTensor rtf16[] = {
+            mk4(s_f16_ref.data(), RAD_F16, L, H, V, K, layer_stride),
+            mk4(b.data(), RAD_F32, L, H, V, K, layer_elems),
+            make_3d(g.data(), RAD_F32, L, H, K),
+        };
+        RadArgs raf16 { rtf16, 3, p, 6, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        const bool f16_ref_ok = launch_ref_ok(ref, "recurrent_state_edit", raf16);
+
+        if (g_dry_run) {
+            /* Also exercise libbw pre-launch validation (real libbw.so returns RAD_E_INVAL on NaN
+             * scale; CPU-only bw_schema_probe.so weak stub returns RAD_E_UNSUPPORTED). */
+            bool bw_val_ok = false;
+            if (const RadKernelInfo* kb = bw.find_kernel("bw_recurrent_state_edit")) {
+                RadParam pnan[] = {
+                    P_I("n_layers", L), P_I("n_head", H), P_I("head_v", V), P_I("head_k", K),
+                    P_F("scale", std::numeric_limits<double>::quiet_NaN()), P_F("eps", 1e-12),
+                };
+                RadArgs anan { rt, 3, pnan, 6, nullptr, 0, nullptr, 0, 1, -1, 0 };
+                const int rc = kb->launch(&anan, nullptr);
+                bw_val_ok = (rc == RAD_E_INVAL || rc == RAD_E_UNSUPPORTED);
+            }
+            const bool dry_ok = ok && finite_ok && pad_ok && changed && z_ok && tp_ok &&
+                                tp_err < 1e-6 && bf_ref_ok && f16_ref_ok && bw_val_ok;
+            report("bw_recurrent_state_edit[dry]", "recurrent_state_edit", dry_ok, tp_err, 1e-5);
+        } else {
+            DevBuf ds(s0.size() * 4), db(b.size() * 4), dg(g.size() * 4);
+            std::vector<float> s_bw(s0.size());
+            bool gok = ok && finite_ok && pad_ok && changed && z_ok && tp_ok && bf_ref_ok && f16_ref_ok &&
+                       ds.upload(s0.data()) && db.upload(b.data()) && dg.upload(g.data());
+            RadTensor bt[] = {
+                mk4(ds.ptr, RAD_F32, L, H, V, K, layer_stride),
+                mk4(db.ptr, RAD_F32, L, H, V, K, layer_elems),
+                make_3d(dg.ptr, RAD_F32, L, H, K),
+            };
+            RadArgs ba { bt, 3, p, 6, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            gok = gok && launch_bw_ok(bw, "bw_recurrent_state_edit", ba, s) && ds.download(s_bw.data());
+            double max_err = 0.0;
+            for (size_t i = 0; i < s_ref.size(); ++i)
+                max_err = std::max(max_err, std::fabs((double)s_bw[i] - (double)s_ref[i]));
+
+            /* scale=0 bit-exact on GPU. */
+            std::vector<float> s0_neg = s0;
+            s0_neg[0] = -0.0f;
+            std::vector<float> s_bw_z(s0.size());
+            RadArgs baz { bt, 3, pz, 6, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            gok = gok && ds.upload(s0_neg.data()) &&
+                  launch_bw_ok(bw, "bw_recurrent_state_edit", baz, s) &&
+                  ds.download(s_bw_z.data()) &&
+                  std::memcmp(s_bw_z.data(), s0_neg.data(), s0_neg.size() * 4) == 0;
+
+            /* BF16 + F16 parity on GPU. */
+            DevBuf dbf(s_bf.size() * 2);
+            std::vector<uint16_t> s_bf_bw(s_bf.size()), s_f16_bw(s_f16.size());
+            RadTensor btbf[] = {
+                mk4(dbf.ptr, RAD_BF16, L, H, V, K, layer_stride),
+                mk4(db.ptr, RAD_F32, L, H, V, K, layer_elems),
+                make_3d(dg.ptr, RAD_F32, L, H, K),
+            };
+            RadArgs babf { btbf, 3, p, 6, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            gok = gok && dbf.upload(s_bf.data()) &&
+                  launch_bw_ok(bw, "bw_recurrent_state_edit", babf, s) &&
+                  dbf.download(s_bf_bw.data());
+            const double bferr = bf16_ulp_check(s_bf_ref, s_bf_bw, 2.0, 1e-3);
+
+            RadTensor btf16[] = {
+                mk4(dbf.ptr, RAD_F16, L, H, V, K, layer_stride),
+                mk4(db.ptr, RAD_F32, L, H, V, K, layer_elems),
+                make_3d(dg.ptr, RAD_F32, L, H, K),
+            };
+            RadArgs baf16 { btf16, 3, p, 6, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            gok = gok && dbf.upload(s_f16.data()) &&
+                  launch_bw_ok(bw, "bw_recurrent_state_edit", baf16, s) &&
+                  dbf.download(s_f16_bw.data());
+            double f16_err = 0.0;
+            for (size_t i = 0; i < s_f16_ref.size(); ++i)
+                f16_err = std::max(f16_err, std::fabs((double)rad_f16_to_f32(s_f16_bw[i]) -
+                                                      (double)rad_f16_to_f32(s_f16_ref[i])));
+            report("bw_recurrent_state_edit", "recurrent_state_edit",
+                   gok && max_err < 1e-5 && bferr <= 1.0 && f16_err < 2e-3, max_err, 1e-5);
+        }
+    }
+#endif /* RAD_OMNI_ONLY */
+
     /* 11h. conv1d_dw */
     {
         const int64_t MC = 16, C = 32, KW = 4;

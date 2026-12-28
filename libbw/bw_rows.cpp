@@ -470,6 +470,15 @@ static const RadOperandSpec oConvRecTree[]   = { OPD("x"), WGT("conv_w"), WGT_O(
                                                  OPD("spec_parent") };
 static const RadParamSpec   pGatedNorm[]     = { P_INT("M"), P_INT("channels"), P_F64("eps"), P_STR("act") };
 static const RadOperandSpec oGatedNorm[]     = { OPD("x"), OPD("z"), WGT("w"), OUT("o") };
+#ifdef RAD_OMNI_ONLY
+static const RadParamSpec   pRecurrentStateEdit[] = {
+    P_INT("n_layers"), P_INT("n_head"), P_INT("head_v"), P_INT("head_k"),
+    P_F64("scale"), P_F64O("eps")
+};
+static const RadOperandSpec oRecurrentStateEdit[] = {
+    INOUT("state"), OPD("bias"), OPD("gain")
+};
+#endif
 static const RadParamSpec   pConv1dDw[]      = { P_INT("M"), P_INT("n"), P_INT("k"), P_INTO("cu_div"),
                                                  P_INTO("dil"), P_STR("dtype"), P_INTO("causal"),
                                                  P_INTO("pad") };
@@ -910,6 +919,9 @@ static const RadOpSchema kBwSchemas[] = {
     { "gdn_conv_recurrent_update",      ARR(pConvRecurrent), ARR(oConvRecurrent), "GDN fused inline conv + recurrent update on Blackwell sm_120." },
     { "gdn_conv_recurrent_update_tree", ARR(pConvRecurrent), ARR(oConvRecTree),   "GDN fused inline conv + tree-verify recurrent update on Blackwell sm_120." },
     { "gdn_gated_rmsnorm",              ARR(pGatedNorm),     ARR(oGatedNorm),     "GDN gated RMSNorm on Blackwell sm_120." },
+#ifdef RAD_OMNI_ONLY
+    { "recurrent_state_edit",           ARR(pRecurrentStateEdit), ARR(oRecurrentStateEdit), "OMNI-ONLY: one-shot post-prefill LPTune-style recurrent-state edit on sm_89/sm_120." },
+#endif
     { "conv1d_dw",                      ARR(pConv1dDw),      ARR(oConv1dDw),      "Segment-wise causal depthwise 1D conv on Blackwell sm_120." },
     /* Wave B1: MoE */
     { "router_topk",                    ARR(pRouter),             ARR(oRouter),             "Softmax + exact top-k MoE router on Blackwell sm_120." },
@@ -2044,6 +2056,9 @@ static const RadKernelInfo kBwKernels[] = {
     BW_ROW("bw_gdn_conv_recurrent_update",      "gdn_conv_recurrent_update",      "gdn",  "sm_120 GDN fused conv+recurrence",   BW_PRIO_ONLY, cGdnConvRec,     bw_rad_gdn_conv_recurrent_update,      bw_shape_gdn_conv_rec,         0),
     BW_ROW("bw_gdn_conv_recurrent_update_tree", "gdn_conv_recurrent_update_tree", "gdn",  "sm_120 GDN fused tree conv+rec",     BW_PRIO_ONLY, cGdnConvRecTree, bw_rad_gdn_conv_recurrent_update_tree, bw_shape_gdn_conv_rec_tree,    0),
     BW_ROW("bw_gdn_gated_rmsnorm",              "gdn_gated_rmsnorm",              "gdn",  "sm_120 GDN gated RMSNorm",           BW_PRIO_ONLY, cGdnGatedNorm,   bw_rad_gdn_gated_rmsnorm,              bw_shape_gdn_gated_rmsnorm,    0),
+#ifdef RAD_OMNI_ONLY
+    BW_ROW("bw_recurrent_state_edit",           "recurrent_state_edit",           "gdn",  "OMNI-ONLY sm_89/sm_120 recurrent state edit", BW_PRIO_ONLY, cNone, bw_rad_recurrent_state_edit, bw_shape_recurrent_state_edit, 0),
+#endif
     BW_ROW("bw_conv1d_dw",                      "conv1d_dw",                      "elem", "sm_120 causal depthwise 1D conv",    BW_PRIO_ONLY, cFloatDt,        bw_rad_conv1d_dw,                      bw_shape_conv1d_dw,            0),
 
     /* Wave B1: MoE */

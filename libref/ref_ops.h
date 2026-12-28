@@ -414,6 +414,9 @@ REF_OP_DECL(ref_gdn_conv_update_tree);
 REF_OP_DECL(ref_gdn_recurrent_update_tree);
 REF_OP_DECL(ref_gdn_conv_recurrent_update_tree);
 REF_OP_DECL(ref_gdn_gated_rmsnorm);
+#ifdef RAD_OMNI_ONLY
+REF_OP_DECL(ref_recurrent_state_edit);
+#endif
 
 /* ---- collectives */
 REF_OP_DECL(ref_all_reduce);

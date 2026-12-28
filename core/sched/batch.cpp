@@ -281,6 +281,32 @@ void BatchBuilder::forget_tables() {
 }
 
 void BatchBuilder::free_set(Set& s) {
+    /* Drain every in-flight staging upload, derivation copy, and downstream reader on each
+     * rank's stream before releasing device slabs, the pinned staging ring, or their events
+     * (matches free_media()). For ranks without an explicit stream, fall back to live flight
+     * events. */
+    if (ring_.live > 0 || ring_.host != nullptr || !s.dev.empty()) {
+        int status = RAD_OK;
+        for (size_t r = 0; r < ranks_.size(); ++r) {
+            if (ranks_[r].stream) {
+                int st = rad_dev_set(ranks_[r].device);
+                if (st == RAD_OK) st = rad_stream_sync(ranks_[r].stream);
+                if (st < 0 && status == RAD_OK) status = st;
+            } else {
+                for (int k = 0; k < ring_.live; ++k) {
+                    const Flight& f = ring_.fifo[(ring_.first + k) % kFlights];
+                    if (f.ev < 0 || (size_t)f.ev >= ev_.size() || r >= ev_[(size_t)f.ev].size())
+                        continue;
+                    RadEvent e = ev_[(size_t)f.ev][r];
+                    if (!e) continue;
+                    int st = rad_dev_set(ranks_[r].device);
+                    if (st == RAD_OK) st = rad_event_sync(e);
+                    if (st < 0 && status == RAD_OK) status = st;
+                }
+            }
+        }
+        if (status < 0) fatal("step staging upload did not drain; refusing to free staging");
+    }
     for (size_t f = 0; f < ev_.size(); ++f)
         for (size_t r = 0; r < ev_[f].size(); ++r) {
             if (r < ranks_.size()) rad_dev_set(ranks_[r].device);
@@ -295,6 +321,8 @@ void BatchBuilder::free_set(Set& s) {
     if (!ranks_.empty()) rad_dev_set(ranks_[0].device);
     s.dev.clear();
     if (ring_.host) { rad_dev_free(ring_.host, RAD_MEM_HOST_PINNED); ring_.host = nullptr; }
+    ring_.bytes = 0;
+    ring_.head = 0;
     ring_.first = 0;
     ring_.live = 0;
     s.groups.clear();
@@ -699,6 +727,7 @@ int64_t BatchBuilder::stage_mm_rows(const StepEntry& e, int64_t k, int64_t shift
 void BatchBuilder::fini() {
     free_media();
     free_set(set_);
+    ranks_.clear();
     derived_.clear();
     cast_route_events_.clear();
 }

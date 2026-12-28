@@ -2805,6 +2805,15 @@ SHAPE_FN(gdn_gated_rmsnorm) {
         .finish("gdn_gated_rmsnorm", operand, out);
 }
 
+#ifdef RAD_OMNI_ONLY
+SHAPE_FN(recurrent_state_edit) {
+    const int64_t L = G("n_layers"), H = G("n_head"), V = G("head_v"), K = G("head_k");
+    if (L <= 0 || H <= 0 || V <= 0 || K <= 0) return RAD_E_UNSUPPORTED;
+    return Opd().f32({ L, H, V, K }).f32({ L, H, V, K }).f32({ L, H, K })
+        .finish("recurrent_state_edit", operand, out);
+}
+#endif
+
 SHAPE_FN(rda_v_scale) {
     const int64_t M = G("M"), H = G("heads"), D = G("head_v");
     if (M <= 0 || H <= 0 || D <= 0) return RAD_E_UNSUPPORTED;

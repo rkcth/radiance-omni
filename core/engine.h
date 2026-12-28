@@ -25,6 +25,7 @@
 #include "think_loop_breaker.h"
 #ifdef RAD_OMNI_ONLY
 #include "think_loop_guard.h"
+#include "state_edit.h"
 #endif
 #include "cvec_softshield.h"
 #include "npack_runtime.h"
@@ -1546,6 +1547,26 @@ private:
     void think_loop_guard_pre_commit(const StepPlan& plan, const StepOut& so);
     void think_loop_guard_commit_step(const StepPlan& plan, const StepOut& so,
                                       const Scheduler::StepResult& res);
+
+    /* OMNI-ONLY — DO NOT UPSTREAM: Arm C One-Shot Post-Prefill Recurrent-State Editing
+     * (LPTune-style GDN & GDP State Edit, optionally Route-Gated via CAST). Default OFF. */
+    StateEditAdapter                 state_edit_adapter_{};
+    StateEditSeqTracker              state_edit_tracker_{};
+    std::vector<StateEditRankDev>    state_edit_ranks_;
+    int32_t                          state_edit_kv_group_         = -1;
+    std::vector<int32_t>             state_edit_pool_layers_;
+    bool                             state_edit_contiguous_layers_ = false;
+    int32_t                          state_edit_first_pool_layer_  = 0;
+    float                            state_edit_eff_scale_         = 0.0f;
+    float                            state_edit_eps_               = 1e-12f;
+    bool                             state_edit_active_            = false;
+    std::atomic<int64_t>             state_edit_applied_count_{0};
+    int  state_edit_bringup();
+    void state_edit_fini();
+    bool state_edit_pending_in_plan(const StepPlan& plan) const;
+    void state_edit_prepare_step(const StepPlan& plan);
+    int  state_edit_post_commit(const StepPlan& plan, bool have_tp_lock,
+                                const std::vector<int>& tp_cards, bool* out_launched = nullptr);
 #endif
 
     /* Opt-in HATS v3 Zero-KL Gated Rank-2 Margin Multilingual Vocab Guard

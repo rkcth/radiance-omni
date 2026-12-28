@@ -2247,6 +2247,9 @@ static const RadConstraint cGemma4ProkvQnr[] = {
     C_GE("block_size", 1), C_IN("kv_dtype", "bf16 i8 i4r i6r i6-4r"),
     C_LE("n_sink", 4), C_LE("rotary_dim", 128), C_IN("ladder", "head"),
 };
+static const RadConstraint cRecurrentStateEdit[] = {
+    C_GE("n_layers", 1), C_GE("n_head", 1), C_GE("head_v", 1), C_GE("head_k", 1),
+};
 #define R4D_PROKV_ATTN_C(NAME, G, KV)                                                             \
     static const RadConstraint NAME[] = {                                                         \
         C_EQ("head_dim", 512), C_EQ("gqa", G), C_EQ("block_size", 16),                            \
@@ -3547,6 +3550,12 @@ ROW_DEV_NOTUNE("gemma4_prokv_qnr_store_h512", "gemma4_prokv_qnr_store", "attn",
     "head_dim 512; v_from_k=1; bf16 q/k/v; bf16/i8/i4r/i6r/i6-4r paged KV cache",
     "bf16 in/out, paged KV cache, i32 prokv_state",
     R4D_PRIO_ONLY, cGemma4ProkvQnr, r4d_rad_gemma4_prokv_qnr_store, nullptr, nullptr, nullptr, nullptr),
+
+ROW_DEV_NOTUNE("recurrent_state_edit", "recurrent_state_edit", "gdn",
+    "OMNI-ONLY: one-shot post-prefill LPTune-style recurrent-state edit (GDN/GDP)",
+    "any n_layers/n_head/head_v/head_k; state f32/bf16/f16; bias & gain f32",
+    "f32/bf16/f16 state (inout), f32 bias and gain",
+    R4D_PRIO_ONLY, cRecurrentStateEdit, r4d_rad_recurrent_state_edit, nullptr, nullptr, nullptr, nullptr),
 #endif
 
 /* The same store into a bf16 cache: the mirror and the ring hold the values themselves, as

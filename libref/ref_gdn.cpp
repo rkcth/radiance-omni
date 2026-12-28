@@ -1159,3 +1159,97 @@ int ref_gdn_conv_recurrent_update_tree(const RadArgs* a, RadStream) {
     if (!par || !par->data) return RAD_E_INVAL;
     return conv_recurrent_impl(a, par);
 }
+
+#ifdef RAD_OMNI_ONLY
+/* ------------------------------------------------------------------ recurrent_state_edit */
+/* OMNI-ONLY — DO NOT UPSTREAM: One-shot post-prefill LPTune-style recurrent-state edit:
+ *   S_new[l, h, v, k] = S[l, h, v, k] + scale * (B[l, h, v, k] + G[l, h, k] * (S[l, h, v, k] / rms_v))
+ * where rms_v = sqrt(mean_v(S[l, h, :, k]^2) + eps) reduces over the value axis (dim 2, head_v).
+ * Exact FP32 arithmetic; supports F32, BF16, and F16 state buffers; scale == 0 is a bit-exact no-op. */
+int ref_recurrent_state_edit(const RadArgs* a, RadStream) {
+    if (!a || a->n_t < 3) return RAD_E_INVAL;
+    const RadTensor* state = &a->t[0];
+    const RadTensor* bias  = &a->t[1];
+    const RadTensor* gain  = &a->t[2];
+    if (!state->data || !bias->data || !gain->data) return RAD_E_INVAL;
+    if (state->data == bias->data || state->data == gain->data) return RAD_E_INVAL;
+
+    const int64_t L = p_int(a, "n_layers", 0);
+    const int64_t H = p_int(a, "n_head", 0);
+    const int64_t V = p_int(a, "head_v", 0);
+    const int64_t K = p_int(a, "head_k", 0);
+    const float scale = p_f32(a, "scale", 0.0f);
+    const float eps   = p_f32(a, "eps", 1e-12f);
+    if (L <= 0 || H <= 0 || V <= 0 || K <= 0) return RAD_E_SHAPE;
+    if (!std::isfinite(scale) || !std::isfinite(eps) || eps < 0.0f) return RAD_E_INVAL;
+
+    if (state->dtype != RAD_F32 && state->dtype != RAD_BF16 && state->dtype != RAD_F16)
+        return RAD_E_UNSUPPORTED;
+    if (bias->dtype != RAD_F32 || gain->dtype != RAD_F32) return RAD_E_UNSUPPORTED;
+
+    if (state->rank != 4 || state->shape[0] != L || state->shape[1] != H ||
+        state->shape[2] != V || state->shape[3] != K)
+        return RAD_E_SHAPE;
+    if (bias->rank != 4 || bias->shape[0] != L || bias->shape[1] != H ||
+        bias->shape[2] != V || bias->shape[3] != K)
+        return RAD_E_SHAPE;
+    if (gain->rank != 3 || gain->shape[0] != L || gain->shape[1] != H ||
+        gain->shape[2] != K)
+        return RAD_E_SHAPE;
+
+    int64_t head_elems = 0, layer_elems = 0, hk_elems = 0, lh_count = 0, total_b = 0;
+    if (__builtin_mul_overflow(V, K, &head_elems) ||
+        __builtin_mul_overflow(H, head_elems, &layer_elems) ||
+        __builtin_mul_overflow(H, K, &hk_elems) ||
+        __builtin_mul_overflow(L, H, &lh_count) ||
+        __builtin_mul_overflow(L, layer_elems, &total_b))
+        return RAD_E_SHAPE;
+    if (state->stride[3] != 1 || state->stride[2] != K || state->stride[1] != head_elems ||
+        (L > 1 && state->stride[0] < layer_elems))
+        return RAD_E_STRIDE;
+    if (L > 1) {
+        int64_t span = 0, end_off = 0;
+        if (__builtin_mul_overflow(L - 1, state->stride[0], &span) ||
+            __builtin_add_overflow(span, layer_elems, &end_off))
+            return RAD_E_STRIDE;
+    }
+    if (bias->stride[3] != 1 || bias->stride[2] != K || bias->stride[1] != head_elems ||
+        (L > 1 && bias->stride[0] != layer_elems))
+        return RAD_E_STRIDE;
+    if (gain->stride[2] != 1 || gain->stride[1] != K || (L > 1 && gain->stride[0] != hk_elems))
+        return RAD_E_STRIDE;
+
+    if (scale == 0.0f) return RAD_OK;
+
+    const float eps_eff = eps >= 1e-30f ? eps : 1e-30f;
+    const float inv_v   = 1.0f / (float)V;
+    const int64_t s_lstr = state->stride[0];
+    const float* bptr = (const float*)bias->data;
+    const float* gptr = (const float*)gain->data;
+
+    REF_PAR_FOR(total_b)
+    for (int64_t lh = 0; lh < lh_count; ++lh) {
+        const int64_t l = lh / H;
+        const int64_t h = lh % H;
+        const int64_t sb = l * s_lstr + h * head_elems;
+        const float* bh  = bptr + (l * H + h) * head_elems;
+        const float* gh  = gptr + (l * H + h) * K;
+        for (int64_t k = 0; k < K; ++k) {
+            float sum = 0.0f;
+            for (int64_t v = 0; v < V; ++v) {
+                const float x = ldt(state, sb + v * K + k);
+                sum += x * x;
+            }
+            const float inv_rms = 1.0f / std::sqrt(sum * inv_v + eps_eff);
+            const float gval    = gh[k];
+            for (int64_t v = 0; v < V; ++v) {
+                const int64_t idx = sb + v * K + k;
+                const float s_old = ldt(state, idx);
+                const float s_new = s_old + scale * (bh[v * K + k] + gval * (s_old * inv_rms));
+                stt(state, idx, s_new);
+            }
+        }
+    }
+    return RAD_OK;
+}
+#endif /* RAD_OMNI_ONLY */

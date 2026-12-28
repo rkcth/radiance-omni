@@ -1365,4 +1365,90 @@ TEST(omni_tool_history_preserves_turn1_to_turn2_kv_cache_salt) {
     CHECK(hats_is_qwen_profile("qwen38-flash-next"));
 }
 
+/* ------------------------------------------------------------------ 6. Async teardown UAF regression */
+
+TEST(scheduler_fini_drains_inflight_async_uploads) {
+    /* Regression test for BatchBuilder::free_set() UAF under the async host backend:
+     * calling Scheduler::fini() immediately after Scheduler::step() (without first calling
+     * rad_stream_sync) must drain all live staging/derivation uploads before freeing the
+     * device slab, pinned staging ring, and events. */
+    Program prog;
+    prog.meta.n_layers = 6;
+    prog.meta.n_vocab = 100;
+    prog.meta.n_ctx_train = 64;
+    prog.ops.emplace_back();
+    prog.buffers.emplace_back();
+    KVGroupInfo paged;
+    paged.name = "attn";
+    paged.decl.kind = RAD_KV_FULL;
+    paged.block_size = 4;
+    paged.layers = { 0 };
+    prog.kv_groups.push_back(paged);
+
+    constexpr int64_t kCastBufLen = 64;
+    BufferInfo cb;
+    cb.name = "cast_on";
+    cb.decl.dtype = RAD_I32;
+    cb.decl.rank = 1;
+    cb.decl.shape[0] = kCastBufLen;
+    cb.decl.kind = RAD_BUF_DERIVED;
+    cb.decl.derive = "cast_on_rows";
+    cb.bytes = kCastBufLen * (int64_t)sizeof(int32_t);
+    cb.ptr = nullptr;
+    prog.buffers.push_back(cb);
+
+    Config cfg;
+    cfg.max_tok = 4;
+    cfg.max_seqs = 4;
+    cfg.max_ctx = 64;
+    cfg.checkpoint_interval = 0;
+    cfg.prefix_cache = false;
+    cfg.prefill_room_gate = false;
+    cfg.n_spec = 0;
+
+    for (int iter = 0; iter < 16; ++iter) {
+        /* Per-iteration heap-allocated derived destination buffer freed strictly AFTER
+         * sched.fini() and BEFORE rad_stream_destroy(), proving sched.fini() drains
+         * derived-buffer copies as well as staging-ring and device-slab transfers. */
+        auto iter_cast_buf = std::make_unique<std::vector<int32_t>>(64, 0);
+        prog.buffers[1].ptr = iter_cast_buf->data();
+
+        sched_fake::FakeKV kv;
+        kv.setup(prog.kv_groups, cfg.max_ctx, /*blocks=*/16, /*states=*/4);
+        sched_fake::FakePC pc;
+        pc.kv = &kv;
+        pc.groups = { 0 };
+
+        RadStream stream = nullptr;
+        REQUIRE_EQ(rad_stream_create(&stream, 0), RAD_OK);
+        Scheduler sched;
+        struct Guard {
+            Scheduler*                       s;
+            std::unique_ptr<std::vector<int32_t>>* buf;
+            RadStream                        st;
+            ~Guard() {
+                s->fini();
+                s->fini(); /* verify idempotent double-fini after ranks_.clear() */
+                buf->reset(); /* must be safe before stream teardown */
+                if (st) rad_stream_destroy(st);
+            }
+        } guard{ &sched, &iter_cast_buf, stream };
+        std::vector<BatchBuilder::RankIO> rio;
+        rio.push_back({ 0, stream, &prog });
+        REQUIRE_EQ(sched.init(prog, cfg, &kv, &pc, rio), RAD_OK);
+
+        auto req = std::make_unique<Request>();
+        req->id = (uint64_t)(iter + 1);
+        req->prompt = { 10, 11, 12, 13 };
+        req->max_tokens = 2;
+        req->use_cast = true;
+        REQUIRE_EQ(sched.add(std::move(req)), RAD_OK);
+
+        /* Immediately tear down via Guard::~Guard() while the host stream worker is still
+         * processing the queued Task::Ranges and derivation Task::Copy. */
+        const RadBatch* b = sched.step();
+        REQUIRE(b != nullptr);
+    }
+}
+
 RAD_TEST_MAIN()

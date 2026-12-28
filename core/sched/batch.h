@@ -517,6 +517,9 @@ struct CastRuntimeConfig {
     int32_t post_tool_token        = -1;
     bool    report_route_to_sink   = false;  /* publish prefill route to Request::sink for route-coupled TTC */
     bool    route_sampling         = false;  /* OMNI-ONLY: readback prefill route to apply HATS per-route sampling */
+#ifdef RAD_OMNI_ONLY
+    bool    track_state_edit_route = false;  /* OMNI-ONLY: readback prefill route for --state-edit-route-gate on */
+#endif
     bool    track_loop_base_route  = false;  /* OMNI-ONLY: readback prefill route so Stage-1 loop steer can restore */
     bool    suppress_steer_on_tools = false; /* opt-in Guard 1: bypass CAST steer when Request::cast_suppress_steer */
     bool    suspend_in_code_fences  = false; /* opt-in Guard 2: suspend OUTPUT steering inside code fences / <tool_call> */

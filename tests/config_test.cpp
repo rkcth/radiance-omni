@@ -872,6 +872,11 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--head-screen-k", { "128" } },
         { "--head-screen-max-m", { "8" } },
         { "--head-screen-eval", {} },
+        { "--state-edit", { "/tmp/lptune" } },
+        { "--state-edit-scale", { "0.5" } },
+        { "--state-edit-route-gate", { "on" } },
+        { "--state-edit-routes", { "reason,agentic,coding_math_reason" } },
+        { "--state-edit-skip-nothink", { "on" } },
 #endif
         { "--lpm-sibling-window", { "16" } },
         { "--msg-boundary-ckpt", { "on" } },

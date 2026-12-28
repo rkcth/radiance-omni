@@ -1488,6 +1488,7 @@ Engine::~Engine() {
     sched_.clear_coproc_runtime();
     coproc_rt_.clear();
     coproc_tok_.reset();
+    state_edit_fini();
 #endif
     cvec_views_.clear();
     cast_devs_.clear();
@@ -2262,6 +2263,7 @@ int Engine::issue_ahead(const RadBatch** out) {
         think_loop_any_active_ || !think_loop_pending_.empty() || !think_loop_route_writes_.empty() ||
 #ifdef RAD_OMNI_ONLY
         think_loop_guard_any_active_ ||
+        state_edit_pending_in_plan(sched_.plan()) ||
 #endif
         (mguard_.loaded() && !mguard_gpu_active_) ||
         loop_breaker_any_active_) return RAD_OK;
@@ -2546,6 +2548,7 @@ int Engine::step_loop() {
         stage_think_exit_rows(plan, so);
 #ifdef RAD_OMNI_ONLY
         stage_think_loop_guard_rows(plan, so);
+        state_edit_prepare_step(plan);
 #endif
         /* Arm CPU-fallback TP rendezvous before releasing rank threads so any rank failing
          * run_step() can abort peers cleanly before build_cv_ opens. */
@@ -3029,6 +3032,14 @@ int Engine::step_loop() {
             lora_epoch_.fetch_add(1, std::memory_order_acq_rel);
             if (!ahead) gpu_work_pending = false;
         }
+#ifdef RAD_OMNI_ONLY
+        if (state_edit_active_) {
+            bool se_launched = false;
+            const int se_st = state_edit_post_commit(plan, (bool)tp_lock, tp_cards, &se_launched);
+            if (se_st < 0) return fail_loop(se_st);
+            if (tp_lock && se_launched) gpu_work_pending = true;
+        }
+#endif
         if (so.n_rows > 0 || embedding_) import_hold_.clear();
         /* Non-final chunked prefill (so.n_rows == 0) skipped collect_step() event sync, so fence
          * rank 0's compute stream before reading cast_pid_scores_h_ / mutating cast_pid_state_h_. */
@@ -4455,6 +4466,383 @@ void Engine::think_loop_guard_commit_step(const StepPlan& plan, const StepOut& s
     }
     think_loop_guard_any_active_ = any_sync;
 }
+
+/* ------------------------------------------------------------------ state_edit (OMNI-ONLY) */
+int Engine::state_edit_bringup() {
+    state_edit_fini();
+    if (cfg_.state_edit_path.empty() || score_only_ || embedding_) return RAD_OK;
+    if (ranks_.empty() || !ranks_[0] || !reg_) return RAD_E_STATE;
+
+    /* Discover the trunk RAD_KV_LINEAR recurrent state group (`kv_gdn_state` or `kv_gdp_state`). */
+    const Program& prog0 = ranks_[0]->program;
+    int32_t target_grp = -1;
+    for (size_t gi = 0; gi < prog0.kv_groups.size(); ++gi) {
+        const KVGroupInfo& kg = prog0.kv_groups[gi];
+        if (kg.drafter || kg.decl.kind != RAD_KV_LINEAR) continue;
+        if (kg.name == "kv_gdn_state" || kg.name == "kv_gdp_state") {
+            target_grp = static_cast<int32_t>(gi);
+            break;
+        }
+    }
+    if (target_grp < 0) {
+        RAD_ERR("state_edit: --state-edit '%s' requires a GDN/GDP recurrent state group "
+                "(kv_gdn_state or kv_gdp_state), which this model does not declare",
+                cfg_.state_edit_path.c_str());
+        return RAD_E_UNSUPPORTED;
+    }
+
+    std::string err;
+    const int lrc = state_edit_adapter_.load(cfg_.state_edit_path, &err);
+    if (lrc != RAD_OK) {
+        RAD_ERR("%s", err.empty() ? "state_edit: failed to load adapter" : err.c_str());
+        state_edit_fini();
+        return lrc;
+    }
+
+    const KVGroupInfo& kvg0 = prog0.kv_groups[static_cast<size_t>(target_grp)];
+    if (kvg0.decl.state_dim[0] != state_edit_adapter_.head_v ||
+        kvg0.decl.state_dim[1] != state_edit_adapter_.head_k) {
+        RAD_ERR("state_edit: state head dims mismatch: model has [%lld, %lld], adapter has [%lld, %lld]",
+                (long long)kvg0.decl.state_dim[0], (long long)kvg0.decl.state_dim[1],
+                (long long)state_edit_adapter_.head_v, (long long)state_edit_adapter_.head_k);
+        state_edit_fini();
+        return RAD_E_SHAPE;
+    }
+
+    /* Map adapter layers to pool layer indices [0..kvg0.layers.size()-1]. */
+    std::unordered_map<int32_t, int32_t> global_to_pool;
+    for (size_t pi = 0; pi < kvg0.layers.size(); ++pi) {
+        global_to_pool[kvg0.layers[pi]] = static_cast<int32_t>(pi);
+    }
+    state_edit_pool_layers_.clear();
+    if (!state_edit_adapter_.layers.empty()) {
+        state_edit_pool_layers_.reserve(state_edit_adapter_.layers.size());
+        for (int32_t gl : state_edit_adapter_.layers) {
+            auto it = global_to_pool.find(gl);
+            if (it == global_to_pool.end()) {
+                RAD_ERR("state_edit: adapter layer %d is not a recurrent layer in %s",
+                        (int)gl, kvg0.name.c_str());
+                state_edit_fini();
+                return RAD_E_SHAPE;
+            }
+            state_edit_pool_layers_.push_back(it->second);
+        }
+    } else {
+        if (static_cast<int64_t>(kvg0.layers.size()) != state_edit_adapter_.n_layers) {
+            RAD_ERR("state_edit: adapter layer count (%lld) does not match %s layer count (%zu)",
+                    (long long)state_edit_adapter_.n_layers, kvg0.name.c_str(), kvg0.layers.size());
+            state_edit_fini();
+            return RAD_E_SHAPE;
+        }
+        state_edit_pool_layers_.resize(kvg0.layers.size());
+        for (size_t pi = 0; pi < kvg0.layers.size(); ++pi)
+            state_edit_pool_layers_[pi] = static_cast<int32_t>(pi);
+    }
+
+    state_edit_first_pool_layer_  = state_edit_pool_layers_.empty() ? 0 : state_edit_pool_layers_[0];
+    state_edit_contiguous_layers_ = true;
+    for (size_t i = 0; i < state_edit_pool_layers_.size(); ++i) {
+        if (state_edit_pool_layers_[i] != state_edit_first_pool_layer_ + static_cast<int32_t>(i)) {
+            state_edit_contiguous_layers_ = false;
+            break;
+        }
+    }
+
+    /* Compute and verify per-rank TP head spans and total head count (no overlap or gaps). */
+    int64_t total_heads = 0;
+    int64_t running_off = 0;
+    std::vector<uint8_t> head_covered(static_cast<size_t>(state_edit_adapter_.n_head_all), 0);
+    const int pref_domain = (reg_ && reg_->no_device_code()) ? RAD_DOMAIN_HOST : RAD_DOMAIN_DEVICE;
+    state_edit_ranks_.assign(ranks_.size(), StateEditRankDev{});
+
+    for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+        auto& rk = ranks_[ri];
+        if (!rk || static_cast<size_t>(target_grp) >= rk->program.kv_groups.size()) {
+            state_edit_fini();
+            return RAD_E_STATE;
+        }
+        const KVGroupInfo& kg = rk->program.kv_groups[static_cast<size_t>(target_grp)];
+        const int64_t n_local = kg.decl.n_head_kv;
+        const int64_t h_off   = (kg.head_off >= 0) ? kg.head_off : running_off;
+        running_off += n_local;
+        total_heads += n_local;
+        if (n_local <= 0 || h_off < 0 || h_off > state_edit_adapter_.n_head_all ||
+            n_local > state_edit_adapter_.n_head_all - h_off) {
+            RAD_ERR("state_edit: rank %zu head span [%lld, +%lld) exceeds adapter heads %lld",
+                    ri, (long long)h_off, (long long)n_local,
+                    (long long)state_edit_adapter_.n_head_all);
+            state_edit_fini();
+            return RAD_E_SHAPE;
+        }
+        for (int64_t h = h_off; h < h_off + n_local; ++h) {
+            if (head_covered[static_cast<size_t>(h)]) {
+                RAD_ERR("state_edit: overlapping TP head %lld across ranks", (long long)h);
+                state_edit_fini();
+                return RAD_E_SHAPE;
+            }
+            head_covered[static_cast<size_t>(h)] = 1;
+        }
+
+        Geometry geom;
+        geom.set_i("n_layers", state_edit_contiguous_layers_ ? state_edit_adapter_.n_layers : 1);
+        geom.set_i("n_head",   n_local);
+        geom.set_i("head_v",   state_edit_adapter_.head_v);
+        geom.set_i("head_k",   state_edit_adapter_.head_k);
+        const KernelRow* krow = reg_->select("recurrent_state_edit", geom, pref_domain, nullptr, false);
+        if (!krow && pref_domain == RAD_DOMAIN_DEVICE) {
+            RAD_ERR("state_edit: no device kernel resolved for op 'recurrent_state_edit'");
+            state_edit_fini();
+            return RAD_E_UNSUPPORTED;
+        }
+        if (!krow || !krow->info) {
+            RAD_ERR("state_edit: no kernel resolved for op 'recurrent_state_edit'");
+            state_edit_fini();
+            return RAD_E_UNSUPPORTED;
+        }
+
+        std::vector<float> h_bias, h_gain;
+        const int src_rc = state_edit_adapter_.slice_for_rank(h_off, n_local, &h_bias, &h_gain);
+        if (src_rc != RAD_OK) {
+            state_edit_fini();
+            return src_rc;
+        }
+
+        const int64_t b_bytes = static_cast<int64_t>(h_bias.size() * sizeof(float));
+        const int64_t g_bytes = static_cast<int64_t>(h_gain.size() * sizeof(float));
+        if (rad_dev_set(rk->device) < 0) {
+            state_edit_fini();
+            return RAD_E_DEVICE;
+        }
+        void* d_b = rad_dev_alloc(b_bytes, RAD_MEM_DEVICE);
+        void* d_g = rad_dev_alloc(g_bytes, RAD_MEM_DEVICE);
+        if (!d_b || !d_g) {
+            if (d_b) rad_dev_free(d_b, RAD_MEM_DEVICE);
+            if (d_g) rad_dev_free(d_g, RAD_MEM_DEVICE);
+            state_edit_fini();
+            return RAD_E_NOMEM;
+        }
+
+        RadStream upload_s = nullptr;
+        int up_rc = rad_stream_create(&upload_s, 0);
+        if (up_rc >= 0) up_rc = rad_memcpy_async(d_b, h_bias.data(), b_bytes, upload_s);
+        if (up_rc >= 0) up_rc = rad_memcpy_async(d_g, h_gain.data(), g_bytes, upload_s);
+        if (up_rc >= 0) up_rc = rad_stream_sync(upload_s);
+        if (upload_s) rad_stream_destroy(upload_s);
+        if (up_rc < 0) {
+            rad_dev_free(d_b, RAD_MEM_DEVICE);
+            rad_dev_free(d_g, RAD_MEM_DEVICE);
+            RAD_ERR("state_edit: failed to upload adapter buffers to rank %zu: %s",
+                    ri, rad_strerror(up_rc));
+            state_edit_fini();
+            return up_rc;
+        }
+
+        state_edit_ranks_[ri] = StateEditRankDev{
+            rk->device, d_b, d_g, h_off, n_local, krow->info
+        };
+    }
+    if (!ranks_.empty() && ranks_[0]) (void)rad_dev_set(ranks_[0]->device);
+
+    if (total_heads != state_edit_adapter_.n_head_all) {
+        RAD_ERR("state_edit: total rank heads (%lld) != adapter heads (%lld)",
+                (long long)total_heads, (long long)state_edit_adapter_.n_head_all);
+        state_edit_fini();
+        return RAD_E_SHAPE;
+    }
+
+    const float eff_scale = state_edit_adapter_.base_scale * cfg_.state_edit_scale;
+    const float eps       = state_edit_adapter_.epsilon;
+    if (!std::isfinite(eff_scale) || eff_scale < 0.0f || !std::isfinite(eps) || eps < 0.0f) {
+        RAD_ERR("state_edit: non-finite or negative effective scale (%.6g) or epsilon (%.6g)",
+                (double)eff_scale, (double)eps);
+        state_edit_fini();
+        return RAD_E_INVAL;
+    }
+    state_edit_kv_group_  = target_grp;
+    state_edit_eff_scale_ = eff_scale;
+    state_edit_eps_       = eps;
+    state_edit_tracker_.clear();
+    state_edit_tracker_.configure(cfg_.state_edit_route_gate, cfg_.state_edit_skip_nothink,
+                                  cfg_.state_edit_routes);
+    state_edit_active_    = true;
+    state_edit_applied_count_.store(0, std::memory_order_relaxed);
+
+    if (cfg_.state_edit_route_gate) {
+        if (cvec_.has_cast()) {
+            cast_cfg_.track_state_edit_route = true;
+        } else {
+            RAD_WARN("state_edit: --state-edit-route-gate on requested without a loaded CAST "
+                     "router; route-gated edits will stay inactive (fail-closed)");
+        }
+    }
+
+    /* Release host float copies now that per-rank device copies are uploaded. */
+    state_edit_adapter_.bias_vk.clear();
+    state_edit_adapter_.bias_vk.shrink_to_fit();
+    state_edit_adapter_.gain.clear();
+    state_edit_adapter_.gain.shrink_to_fit();
+
+    RAD_INFO("state_edit: ACTIVE %s (%lld layers, %lld heads, %lldx%lld, eff_scale=%.4g, "
+             "eps=%.1e, route_gate=%s[%s], skip_nothink=%s, kv_group=%s, batched=%d, kernel=%s)",
+             state_edit_adapter_.adapter_name.c_str(),
+             (long long)state_edit_adapter_.n_layers,
+             (long long)state_edit_adapter_.n_head_all,
+             (long long)state_edit_adapter_.head_v,
+             (long long)state_edit_adapter_.head_k,
+             (double)state_edit_eff_scale_,
+             (double)state_edit_eps_,
+             cfg_.state_edit_route_gate ? "on" : "off",
+             cfg_.state_edit_routes.c_str(),
+             cfg_.state_edit_skip_nothink ? "on" : "off",
+             kvg0.name.c_str(),
+             state_edit_contiguous_layers_ ? 1 : 0,
+             state_edit_ranks_[0].kernel ? state_edit_ranks_[0].kernel->name : "none");
+    return RAD_OK;
+}
+
+void Engine::state_edit_fini() {
+    for (StateEditRankDev& rk : state_edit_ranks_) {
+        if ((rk.bias_dev || rk.gain_dev) && rad_dev_set(rk.device) >= 0) {
+            if (rk.bias_dev) { rad_dev_free(rk.bias_dev, RAD_MEM_DEVICE); rk.bias_dev = nullptr; }
+            if (rk.gain_dev) { rad_dev_free(rk.gain_dev, RAD_MEM_DEVICE); rk.gain_dev = nullptr; }
+        }
+    }
+    if (!ranks_.empty() && ranks_[0]) (void)rad_dev_set(ranks_[0]->device);
+    state_edit_ranks_.clear();
+    state_edit_adapter_.clear();
+    state_edit_tracker_.clear();
+    state_edit_pool_layers_.clear();
+    state_edit_kv_group_          = -1;
+    state_edit_contiguous_layers_ = false;
+    state_edit_first_pool_layer_  = 0;
+    state_edit_eff_scale_         = 0.0f;
+    state_edit_eps_               = 1e-12f;
+    state_edit_active_            = false;
+}
+
+bool Engine::state_edit_pending_in_plan(const StepPlan& plan) const {
+    if (!state_edit_active_ || state_edit_eff_scale_ == 0.0f) return false;
+    for (const StepEntry& e : plan.e) {
+        if (!e.is_prefill || !e.produces_token || !e.req) continue;
+        if (e.req->parcel_out || e.req->embed) continue;
+        if (!state_edit_tracker_.has_applied(e.seq)) return true;
+    }
+    return false;
+}
+
+void Engine::state_edit_prepare_step(const StepPlan& plan) {
+    if (!state_edit_active_) return;
+    for (const StepEntry& e : plan.e) {
+        if (e.is_prefill)
+            state_edit_tracker_.on_prefill_chunk(e.seq, e.ctx_len, e.ckpt_restore >= 0);
+    }
+}
+
+int Engine::state_edit_post_commit(const StepPlan& plan, bool have_tp_lock,
+                                   const std::vector<int>& tp_cards, bool* out_launched) {
+    if (out_launched) *out_launched = false;
+    if (!state_edit_active_ || state_edit_eff_scale_ == 0.0f || state_edit_kv_group_ < 0 ||
+        ranks_.empty() || !ranks_[0])
+        return RAD_OK;
+
+    struct PendingEdit {
+        uint64_t seq  = 0;
+        int32_t  slot = -1;
+    };
+    std::vector<PendingEdit> edits;
+    sched_.locked([&]() -> int {
+        for (const StepEntry& e : plan.e) {
+            if (!e.is_prefill || !e.produces_token) continue;
+            /* Resolve via Scheduler's live table (never dereference e.req after commit()). */
+            const Request* r = sched_.live_req_locked(e.slot, e.seq);
+            const bool is_running = (r != nullptr && r->state == ReqState::Running);
+            if (!is_running) {
+                state_edit_tracker_.on_finish(e.seq);
+                continue;
+            }
+            /* Skip disaggregated prefill parcels (exported async by export_pump_loop) & embeds. */
+            if (r->parcel_out || r->embed) continue;
+
+            ReasoningSpan rspan = r->sp.reasoning;
+            if (!rspan.has_close_seq()) {
+                if (cast_cfg_.explicit_reasoning.has_close_seq())
+                    rspan.copy_close_from(cast_cfg_.explicit_reasoning, /*update_single=*/true);
+                else if (cast_cfg_.default_reasoning.has_close_seq())
+                    rspan.copy_close_from(cast_cfg_.default_reasoning, /*update_single=*/true);
+                else if (loop_breaker_default_span_.has_close_seq())
+                    rspan.copy_close_from(loop_breaker_default_span_, /*update_single=*/true);
+            }
+            if (rspan.effective_open_len() == 0) {
+                if (cast_cfg_.explicit_reasoning.effective_open_len() > 0)
+                    rspan.copy_open_from(cast_cfg_.explicit_reasoning, /*update_single=*/true);
+                else if (cast_cfg_.default_reasoning.effective_open_len() > 0)
+                    rspan.copy_open_from(cast_cfg_.default_reasoning, /*update_single=*/true);
+                else if (loop_breaker_default_span_.effective_open_len() > 0)
+                    rspan.copy_open_from(loop_breaker_default_span_, /*update_single=*/true);
+            }
+            const bool think_off =
+                (r->reasoning_effort == "off" || r->reasoning_effort == "none" ||
+                 reasoning_prompt_closed_think(r->prompt, rspan));
+            if (!state_edit_tracker_.should_apply(e.seq, e.is_prefill, e.produces_token,
+                                                  is_running, think_off, cvec_.cast_route_names)) {
+                continue;
+            }
+            const int32_t slot = ranks_[0]->kv.state_slot(e.seq, state_edit_kv_group_);
+            if (slot >= 0) edits.push_back(PendingEdit{ e.seq, slot });
+        }
+        return RAD_OK;
+    });
+
+    if (edits.empty()) return RAD_OK;
+
+    /* Acquire TP card gate locally if step_loop already released it before commit.
+     * Invariant: if local_lock is held and ANY rank launched GPU work, drain all streams
+     * before releasing local_lock on EVERY exit path (including partial multi-rank failure). */
+    std::optional<TpStepLock> local_lock;
+    if (!have_tp_lock && !tp_cards.empty()) local_lock.emplace(tp_cards, true);
+
+    bool any_launched = false;
+    int  err_rc       = RAD_OK;
+    for (const PendingEdit& pe : edits) {
+        for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+            auto& rk = ranks_[ri];
+            const KVGroupPlan* gp = rk->kv.plan(state_edit_kv_group_);
+            if (!gp || !gp->base) { err_rc = RAD_E_STATE; break; }
+            void* st0 = rk->kv.state_ptr(state_edit_kv_group_, 0, pe.slot);
+            if (!st0) { err_rc = RAD_E_STATE; break; }
+            if (ranks_.size() > 1 && rad_dev_set(rk->device) < 0) { err_rc = RAD_E_DEVICE; break; }
+            bool rank_launched = false;
+            const int rc = state_edit_launch_rank(
+                state_edit_ranks_[ri], st0, gp->dtype, gp->layer_stride(),
+                state_edit_adapter_.head_v, state_edit_adapter_.head_k,
+                state_edit_pool_layers_, state_edit_contiguous_layers_,
+                state_edit_first_pool_layer_, state_edit_eff_scale_, state_edit_eps_,
+                rk->ctx.stream(), &rank_launched);
+            if (rank_launched) any_launched = true;
+            if (rc != RAD_OK) {
+                RAD_ERR("state_edit: rank %zu launch failed for seq=%llu slot=%d: %s",
+                        ri, (unsigned long long)pe.seq, (int)pe.slot, rad_strerror(rc));
+                err_rc = rc;
+                break;
+            }
+        }
+        if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+        if (err_rc != RAD_OK) break;
+        state_edit_tracker_.mark_applied(pe.seq);
+        state_edit_applied_count_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    /* Drain whenever we own local_lock OR on any error after launching GPU work (so fail_loop
+     * teardown and TP gate release can never race in-flight state-edit kernels). */
+    if (any_launched && (local_lock || err_rc != RAD_OK)) {
+        const int drc = drain_streams();
+        if (drc < 0)
+            fatal("state_edit: refusing to release TP gate after a failed device drain (%s)",
+                  rad_strerror(drc));
+    }
+    if (out_launched) *out_launched = (err_rc == RAD_OK) && any_launched && !local_lock;
+    return err_rc;
+}
 #endif /* RAD_OMNI_ONLY */
 
 static void publish_cast_route_events(const ControlVector& cvec,
@@ -4469,7 +4857,11 @@ static void publish_cast_route_events(const ControlVector& cvec,
                                       int32_t* base_route_by_card = nullptr,
                                       uint64_t* base_route_seq_by_card = nullptr,
                                       uint64_t* steer_seq_by_card = nullptr,
-                                      int32_t* steer_phase_by_card = nullptr) {
+                                      int32_t* steer_phase_by_card = nullptr
+#ifdef RAD_OMNI_ONLY
+                                      , StateEditSeqTracker* state_edit_tracker = nullptr
+#endif
+                                      ) {
     for (const CastRouteEvent& ev : route_events) {
         const int32_t card = ev.card;
         if (card < 0 || card >= kCastMaxSeqSlots) continue;
@@ -4490,6 +4882,11 @@ static void publish_cast_route_events(const ControlVector& cvec,
         }
         const int32_t rt1 = raw < 0 ? -1 : (raw & 0xF);
         if (ev.notify_sink) sched.publish_cast_route(ev.req_id, rt1);
+#ifdef RAD_OMNI_ONLY
+        /* Only latch final prefill-last routing events (`log_route == true`), never phase-7
+         * `cold_user_pos` events which only write seq_out_route and leave seq_route stale. */
+        if (state_edit_tracker && ev.log_route) state_edit_tracker->on_cast_route(ev.req_id, rt1);
+#endif
         if (ev.apply_route_sampling && route_sampling_enabled) {
             int32_t eff_rt = rt1;
             if (eff_rt < 0 && has_out && out_routes_h && out_routes_h[card] >= 0)
@@ -4795,7 +5192,11 @@ void Engine::issue_cast_route_readback() {
                                   think_loop_base_route_.data(),
                                   think_loop_base_route_seq_.data(),
                                   think_loop_steer_seq_.data(),
-                                  think_loop_steer_phase_.data());
+                                  think_loop_steer_phase_.data()
+#ifdef RAD_OMNI_ONLY
+                                  , state_edit_active_ ? &state_edit_tracker_ : nullptr
+#endif
+                                  );
     }
 }
 
@@ -4839,7 +5240,11 @@ void Engine::finish_cast_route_readback() {
                               think_loop_base_route_.data(),
                               think_loop_base_route_seq_.data(),
                               think_loop_steer_seq_.data(),
-                              think_loop_steer_phase_.data());
+                              think_loop_steer_phase_.data()
+#ifdef RAD_OMNI_ONLY
+                              , state_edit_active_ ? &state_edit_tracker_ : nullptr
+#endif
+                              );
 }
 
 /* Apply staged sparse logit biases (Stage-2 `</think>` boosts and opt-in CPU loop-breaker
@@ -7657,6 +8062,7 @@ void Engine::drain_completed() {
         if (!loop_breaker_states_.empty()) loop_breaker_states_.erase(id);
 #ifdef RAD_OMNI_ONLY
         if (!think_loop_guard_states_.empty()) think_loop_guard_states_.erase(id);
+        if (state_edit_active_) state_edit_tracker_.on_finish(id);
 #endif
         for (auto& rk : ranks_) rk->sampler.end_request(id);
     }

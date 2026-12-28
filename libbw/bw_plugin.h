@@ -229,6 +229,9 @@ int bw_rad_gdn_recurrent_update_tree      (const RadArgs*, RadStream);
 int bw_rad_gdn_conv_recurrent_update      (const RadArgs*, RadStream);
 int bw_rad_gdn_conv_recurrent_update_tree (const RadArgs*, RadStream);
 int bw_rad_gdn_gated_rmsnorm              (const RadArgs*, RadStream);
+#ifdef RAD_OMNI_ONLY
+int bw_rad_recurrent_state_edit           (const RadArgs*, RadStream);
+#endif
 int bw_rad_conv1d_dw                      (const RadArgs*, RadStream);
 
 /* MoE routers, scatter/gather, grouped GEMMs (bw_moe.cu) */
@@ -427,6 +430,9 @@ int bw_shape_gdn_recurrent_tree    (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_gdn_conv_rec          (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_gdn_conv_rec_tree     (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_gdn_gated_rmsnorm     (const RadParam*, int, int, RadOpdDesc*);
+#ifdef RAD_OMNI_ONLY
+int bw_shape_recurrent_state_edit  (const RadParam*, int, int, RadOpdDesc*);
+#endif
 int bw_shape_conv1d_dw             (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_router_topk           (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_router_sigmoid        (const RadParam*, int, int, RadOpdDesc*);
