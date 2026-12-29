@@ -15,6 +15,7 @@
  *   bw_selftest --catalogue-only <path/to/libbw_or_probe.so>
  */
 #include "rad_abi.h"
+#include "rad_builder.h"
 #include "rad_plugin.h"
 #include "rad_kv_i4r.h"
 #include "rad_yarn.h"
@@ -17985,6 +17986,8 @@ void test_v330_abi53_parity(const LoadedPlugin& bw, const LoadedPlugin& ref, cud
     }
 }
 
+#include "bw_selftest_prokv.h"
+
 }  /* namespace */
 
 int main(int argc, char** argv) {
@@ -18108,6 +18111,9 @@ int main(int argc, char** argv) {
     test_v320_kv_rot_and_parity(bw, ref, s);
     test_v320_kv_streaming(bw, ref, s);
     test_v330_abi53_parity(bw, ref, s);
+#ifdef RAD_OMNI_ONLY
+    test_v340_gemma4_prokv(bw, ref, s);
+#endif
     test_cuda_event_error_hygiene(bw, s);
     test_cuda_vmm_live(s);
     test_cuda_graph_capture_live(bw, s);

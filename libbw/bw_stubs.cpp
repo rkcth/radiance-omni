@@ -255,6 +255,13 @@ BW_WEAK_STUB(bw_rad_gram_accum)
 BW_WEAK_STUB(bw_rad_rel_sinusoid)
 BW_WEAK_STUB(bw_rad_conv2d)
 BW_WEAK_STUB(bw_rad_attn_local_rel)
+#ifdef RAD_OMNI_ONLY
+/* OMNI-ONLY — DO NOT UPSTREAM: Gemma-4 PRO-KV */
+BW_WEAK_STUB(bw_rad_gemma4_prokv_update)
+BW_WEAK_STUB(bw_rad_gemma4_prokv_qnr_store)
+BW_WEAK_STUB(bw_rad_attn_paged_prokv)
+BW_WEAK_STUB(bw_rad_attn_paged_prokv_tree)
+#endif
 
 extern "C" BW_WEAK int bw_rad_ar_init(const RadParam*, int, int, int, void** state) {
     if (state) *state = nullptr;
@@ -295,6 +302,9 @@ extern "C" BW_WEAK int64_t bw_rad_mtp_enter_scratch(const RadArgs*) { return 0; 
 extern "C" BW_WEAK int64_t bw_rad_row_topk_scratch(const RadArgs*) { return 0; }
 extern "C" BW_WEAK int64_t bw_rad_moe_gather_scratch(const RadArgs*) { return 0; }
 extern "C" BW_WEAK int64_t bw_rad_attn_paged_scratch(const RadArgs*) { return 0; }
+#ifdef RAD_OMNI_ONLY
+extern "C" BW_WEAK int64_t bw_rad_attn_paged_prokv_scratch(const RadArgs*) { return 0; }
+#endif
 extern "C" BW_WEAK int64_t bw_rad_mla_attn_scratch(const RadArgs*) { return 0; }
 extern "C" BW_WEAK int64_t bw_rad_mla_attn_sparse_scratch(const RadArgs*) { return 0; }
 extern "C" BW_WEAK int64_t bw_rad_kv_resolve_scratch(const RadArgs*) { return 0; }

@@ -556,6 +556,21 @@ int bw_shape_rel_sinusoid   (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_conv2d         (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_attn_local_rel (const RadParam*, int, int, RadOpdDesc*);
 
+#ifdef RAD_OMNI_ONLY
+/* OMNI-ONLY — DO NOT UPSTREAM (Omni-Only: true (do not upstream))
+ * Gemma-4 global-layer lossless <bos> sink + PRO-KV (bw_prokv.cu) */
+int     bw_rad_gemma4_prokv_update      (const RadArgs*, RadStream);
+int     bw_rad_gemma4_prokv_qnr_store   (const RadArgs*, RadStream);
+int     bw_rad_attn_paged_prokv         (const RadArgs*, RadStream);
+int     bw_rad_attn_paged_prokv_tree    (const RadArgs*, RadStream);
+int64_t bw_rad_attn_paged_prokv_scratch (const RadArgs*);
+
+int bw_shape_gemma4_prokv_update    (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_gemma4_prokv_qnr_store (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_attn_paged_prokv       (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_attn_paged_prokv_tree  (const RadParam*, int, int, RadOpdDesc*);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

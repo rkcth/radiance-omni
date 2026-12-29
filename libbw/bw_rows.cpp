@@ -458,6 +458,44 @@ static const RadParamSpec   pRecurrentStateEdit[] = {
 static const RadOperandSpec oRecurrentStateEdit[] = {
     INOUT("state"), OPD("bias"), OPD("gain")
 };
+/* OMNI-ONLY — DO NOT UPSTREAM (Omni-Only: true (do not upstream)): Gemma-4 PRO-KV */
+static const RadParamSpec pAttnPagedProkv[] = {
+    P_INT("q_len"), P_INT("head_dim"), P_INT("gqa"), P_INTD("block_size"),
+    P_INT("causal"), P_INT("window"), P_STR("q_dtype"), P_STR("kv_dtype"),
+    P_F64O("scale"), P_INTO("max_ctx"), P_INTO("n_head"), P_INTO("max_seqs"),
+    P_INTO("n_sink"), P_INTO("prokv"), P_F64O("theta"), P_F64O("rope_scale"),
+    P_INTO("rotary_dim"), P_STRO("ladder")
+};
+static const RadOperandSpec oAttnPagedProkv[] = {
+    OPD("q"), OPD("kv_cache"), OPD("block_table"), OPD("seqused"),
+    OPD_O("k_descale"), OPD_O("v_descale"), OPD_O("cu_seqlens"), OUT("out"),
+    OPD("state_index"), OPD("prokv_state")
+};
+static const RadOperandSpec oAttnPagedProkvTree[] = {
+    OPD("q"), OPD("kv_cache"), OPD("block_table"), OPD("seqused"),
+    OPD_O("k_descale"), OPD_O("v_descale"), OPD_O("cu_seqlens"), OUT("out"),
+    OPD("spec_parent"), OPD("state_index"), OPD("prokv_state")
+};
+static const RadParamSpec pGemma4ProkvUpdate[] = {
+    P_INT("M"), P_INT("head_dim"), P_INT("n_head_kv"), P_F64("eps"),
+    P_F64O("wadd"), P_INTO("n_sink"), P_INTO("prokv"), P_STR("dtype")
+};
+static const RadOperandSpec oGemma4ProkvUpdate[] = {
+    OPD("k"), WGT("k_w"), OPD("positions"), OPD("cu_seqlens"),
+    OPD("state_index"), INOUT("prokv_state")
+};
+static const RadParamSpec pGemma4ProkvQnrStore[] = {
+    P_INT("M"), P_INT("head_dim"), P_INT("n_head"), P_INT("n_head_kv"),
+    P_F64("theta"), P_F64("eps"), P_F64O("scale"), P_STRO("mode"),
+    P_INTO("rotary_dim"), P_STRO("ladder"), P_F64O("wadd"), P_F64O("q_mult"),
+    P_INTO("v_from_k"), P_STR("dtype"), P_INTO("v_norm"), P_INT("block_size"),
+    P_STR("kv_dtype"), P_INTO("n_sink"), P_INTO("prokv")
+};
+static const RadOperandSpec oGemma4ProkvQnrStore[] = {
+    INOUT("q"), INOUT("k"), INOUT("v"), OPD("positions"),
+    WGT("q_w"), WGT("k_w"), OPD("slot_mapping"), INOUT("kv_cache"),
+    OPD("cu_seqlens"), OPD("seqused"), OPD("state_index"), INOUT("prokv_state")
+};
 #endif
 static const RadParamSpec   pConv1dDw[]      = { P_INT("M"), P_INT("n"), P_INT("k"), P_INTO("cu_div"),
                                                  P_INTO("dil"), P_STR("dtype"), P_INTO("causal"),
@@ -896,6 +934,11 @@ static const RadOpSchema kBwSchemas[] = {
     { "gdn_gated_rmsnorm",              ARR(pGatedNorm),     ARR(oGatedNorm),     "GDN gated RMSNorm on Blackwell sm_120." },
 #ifdef RAD_OMNI_ONLY
     { "recurrent_state_edit",           ARR(pRecurrentStateEdit), ARR(oRecurrentStateEdit), "OMNI-ONLY: one-shot post-prefill LPTune-style recurrent-state edit on sm_89/sm_120." },
+    /* OMNI-ONLY — DO NOT UPSTREAM (Omni-Only: true (do not upstream)): Gemma-4 PRO-KV */
+    { "gemma4_prokv_update",            ARR(pGemma4ProkvUpdate),  ARR(oGemma4ProkvUpdate),  "OMNI-ONLY: freeze per-sequence Gemma-4 PRO-KV means mu_V and mu_K = mu_V * w_kn on sm_89/sm_120." },
+    { "gemma4_prokv_qnr_store",         ARR(pGemma4ProkvQnrStore),ARR(oGemma4ProkvQnrStore),"OMNI-ONLY: Gemma-4 global qkv_norm_rope + lossless <bos> sink capture + PRO-KV centering + paged KV store on sm_89/sm_120." },
+    { "attn_paged_prokv",               ARR(pAttnPagedProkv),     ARR(oAttnPagedProkv),     "OMNI-ONLY: Gemma-4 h512 paged attention with lossless <bos> sink + PRO-KV restoration on sm_89/sm_120." },
+    { "attn_paged_prokv_tree",          ARR(pAttnPagedProkv),     ARR(oAttnPagedProkvTree), "OMNI-ONLY: attn_paged_prokv with tree-verify spec_parent mask on sm_89/sm_120." },
 #endif
     { "conv1d_dw",                      ARR(pConv1dDw),      ARR(oConv1dDw),      "Segment-wise causal depthwise 1D conv on Blackwell sm_120." },
     /* Wave B1: MoE */
@@ -1836,6 +1879,46 @@ static const RadConstraint cEmbedAttn[] = {
     { "causal",   RAD_C_EQ, 0,    nullptr },
     { "dtype",    RAD_C_IN, 0,    "bf16,f32" },
 };
+#ifdef RAD_OMNI_ONLY
+/* OMNI-ONLY — DO NOT UPSTREAM (Omni-Only: true (do not upstream)): Gemma-4 PRO-KV constraints */
+static const RadConstraint cGemma4ProkvUpdate[] = {
+    { "head_dim", RAD_C_EQ, 512, nullptr },
+    { "dtype",    RAD_C_IN, 0,   "bf16" },
+    { "n_sink",   RAD_C_LE, 4,   nullptr },
+};
+static const RadConstraint cGemma4ProkvQnrStore[] = {
+    { "head_dim",   RAD_C_EQ, 512, nullptr },
+    { "dtype",      RAD_C_IN, 0,   "bf16" },
+    { "v_from_k",   RAD_C_EQ, 1,   nullptr },
+    { "block_size", RAD_C_GE, 1,   nullptr },
+    { "kv_dtype",   RAD_C_IN, 0,   "bf16,i8,i4r,i6r,i6-4r" },
+    { "n_sink",     RAD_C_LE, 4,   nullptr },
+    { "rotary_dim", RAD_C_LE, 128, nullptr },
+    { "ladder",     RAD_C_IN, 0,   "head" },
+};
+static const RadConstraint cAttnPagedProkv[] = {
+    { "head_dim",   RAD_C_EQ, 512, nullptr },
+    { "gqa",        RAD_C_IN, 0,   "1,2,4,8,16" },
+    { "block_size", RAD_C_EQ, 16,  nullptr },
+    { "q_dtype",    RAD_C_IN, 0,   "bf16" },
+    { "kv_dtype",   RAD_C_IN, 0,   "bf16,i8,i4r,i6r,i6-4r" },
+    { "n_sink",     RAD_C_LE, 4,   nullptr },
+    { "rotary_dim", RAD_C_LE, 128, nullptr },
+    { "ladder",     RAD_C_IN, 0,   "head" },
+};
+static const RadConstraint cAttnPagedProkvTree[] = {
+    { "head_dim",   RAD_C_EQ, 512, nullptr },
+    { "gqa",        RAD_C_IN, 0,   "1,2,4,8,16" },
+    { "block_size", RAD_C_EQ, 16,  nullptr },
+    { "causal",     RAD_C_EQ, 1,   nullptr },
+    { "q_len",      RAD_C_LE, 64,  nullptr },
+    { "q_dtype",    RAD_C_IN, 0,   "bf16" },
+    { "kv_dtype",   RAD_C_IN, 0,   "bf16,i8,i4r,i6r,i6-4r" },
+    { "n_sink",     RAD_C_LE, 4,   nullptr },
+    { "rotary_dim", RAD_C_LE, 128, nullptr },
+    { "ladder",     RAD_C_IN, 0,   "head" },
+};
+#endif
 
 #define BW_ROW_AR_DT(name_, op_, fam_, doc_, dts_, prio_, c_, init_, fini_, fn_, sh_, fuse_) { \
     name_, op_, fam_, doc_, "any", (dts_),                                                     \
@@ -2205,6 +2288,13 @@ static const RadKernelInfo kBwKernels[] = {
     BW_ROW("bw_rel_sinusoid",                   "rel_sinusoid",                   "elem", "sm_120 sinusoidal rel-pos table",       BW_PRIO_ONLY,       cFloatDt,        bw_rad_rel_sinusoid,                bw_shape_rel_sinusoid,                0),
     BW_ROW("bw_conv2d",                         "conv2d",                         "elem", "sm_120 segment-wise 2D convolution",    BW_PRIO_ONLY,       cConv2d,         bw_rad_conv2d,                      bw_shape_conv2d,                      0),
     BW_ROW("bw_attn_local_rel",                 "attn_local_rel",                 "attn", "sm_120 local attn + rel-pos + softcap", BW_PRIO_ONLY,       cAttnLocalRel,   bw_rad_attn_local_rel,              bw_shape_attn_local_rel,              0),
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY — DO NOT UPSTREAM (Omni-Only: true (do not upstream)): Gemma-4 PRO-KV (bw_prokv.cu) */
+    BW_ROW("bw_gemma4_prokv_update",            "gemma4_prokv_update",            "attn", "OMNI-ONLY sm_89/sm_120 Gemma-4 PRO-KV mean freeze",      BW_PRIO_ONLY,       cGemma4ProkvUpdate,   bw_rad_gemma4_prokv_update,    bw_shape_gemma4_prokv_update,    0),
+    BW_ROW("bw_gemma4_prokv_qnr_store",         "gemma4_prokv_qnr_store",         "attn", "OMNI-ONLY sm_89/sm_120 Gemma-4 PRO-KV norm+RoPE+store",  BW_PRIO_ONLY,       cGemma4ProkvQnrStore, bw_rad_gemma4_prokv_qnr_store, bw_shape_gemma4_prokv_qnr_store, 0),
+    BW_ROW_EX("bw_attn_paged_prokv",            "attn_paged_prokv",               "attn", "OMNI-ONLY sm_89/sm_120 Gemma-4 h512 PRO-KV paged attn",  BW_PRIO_ATTN_PAGED, cAttnPagedProkv,      nullptr, bw_rad_attn_paged_prokv,      bw_rad_attn_paged_prokv_scratch, bw_shape_attn_paged_prokv,      0),
+    BW_ROW_EX("bw_attn_paged_prokv_tree",       "attn_paged_prokv_tree",          "attn", "OMNI-ONLY sm_89/sm_120 Gemma-4 h512 PRO-KV tree verify", BW_PRIO_ATTN_PAGED, cAttnPagedProkvTree,  nullptr, bw_rad_attn_paged_prokv_tree, bw_rad_attn_paged_prokv_scratch, bw_shape_attn_paged_prokv_tree, 0),
+#endif
 };
 
 extern "C" {

@@ -3100,4 +3100,89 @@ int bw_shape_attn_local_rel(const RadParam* p, int n_p, int operand, RadOpdDesc*
     return o.finish(operand, out);
 }
 
+#ifdef RAD_OMNI_ONLY
+/* OMNI-ONLY — DO NOT UPSTREAM (Omni-Only: true (do not upstream))
+ * Gemma-4 global-layer lossless <bos> sink + PRO-KV operand shapes (synced with libref/ref_shapes.cpp). */
+int bw_shape_attn_paged_prokv(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    if (operand < 8) return bw_shape_attn_paged(p, n_p, operand, out);
+    RadOpdDesc probe{};
+    const int prc = bw_shape_attn_paged(p, n_p, 0, &probe);
+    if (prc != RAD_OK) return prc;
+    const int64_t hd  = gi(p, n_p, "head_dim", 0);
+    const int64_t gqa = gi(p, n_p, "gqa", 1);
+    const int64_t nh  = gi(p, n_p, "n_head", gqa);
+    const int64_t kvh = (gqa > 0) ? (nh / gqa) : 0;
+    if (hd <= 0 || kvh <= 0) return RAD_E_UNSUPPORTED;
+    OpdList o;
+    for (int i = 0; i < 8; ++i) o.skip();
+    o.t_idx({ 1, 1 }, 0, 0, 0);
+    o.t_idx({ 1, kvh, RAD_PROKV_STATE_ROWS, hd }, 0, 0, 0);
+    return o.finish(operand, out);
+}
+
+int bw_shape_attn_paged_prokv_tree(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    if (operand < 9) return bw_shape_attn_paged_tree(p, n_p, operand, out);
+    RadOpdDesc probe{};
+    const int prc = bw_shape_attn_paged_tree(p, n_p, 0, &probe);
+    if (prc != RAD_OK) return prc;
+    const int64_t hd  = gi(p, n_p, "head_dim", 0);
+    const int64_t gqa = gi(p, n_p, "gqa", 1);
+    const int64_t nh  = gi(p, n_p, "n_head", gqa);
+    const int64_t kvh = (gqa > 0) ? (nh / gqa) : 0;
+    if (hd <= 0 || kvh <= 0) return RAD_E_UNSUPPORTED;
+    OpdList o;
+    for (int i = 0; i < 9; ++i) o.skip();
+    o.t_idx({ 1, 1 }, 0, 0, 0);
+    o.t_idx({ 1, kvh, RAD_PROKV_STATE_ROWS, hd }, 0, 0, 0);
+    return o.finish(operand, out);
+}
+
+int bw_shape_gemma4_prokv_update(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M   = gi(p, n_p, "M", 0);
+    const int64_t hd  = gi(p, n_p, "head_dim", 0);
+    const int64_t nkv = gi(p, n_p, "n_head_kv", 0);
+    const uint32_t dt = act_dt(p, n_p);
+    if (M <= 0 || hd <= 0 || nkv <= 0) return RAD_E_UNSUPPORTED;
+    OpdList o;
+    o.t(dt, { M, nkv * hd });
+    o.t(dt, { hd });
+    o.t_idx({ M }, M);
+    o.t_idx({ 2 }, M, -1, RAD_OPD_F_IDX_CU);
+    o.t_idx({ 1, 1 }, 0, 0, 0);
+    o.t_idx({ 1, nkv, RAD_PROKV_STATE_ROWS, hd }, 0, 0, 0);
+    return o.finish(operand, out);
+}
+
+int bw_shape_gemma4_prokv_qnr_store(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M   = gi(p, n_p, "M", 0);
+    const int64_t hd  = gi(p, n_p, "head_dim", 0);
+    const int64_t nq  = gi(p, n_p, "n_head", 0);
+    const int64_t nkv = gi(p, n_p, "n_head_kv", 0);
+    const int64_t bs  = gi(p, n_p, "block_size", 16);
+    const uint32_t dt = act_dt(p, n_p);
+    const uint32_t kvd = rad_param_getdt(p, n_p, "kv_dtype");
+    const uint32_t kvdt = (kvd == static_cast<uint32_t>(RAD_DT_INVALID))
+                        ? static_cast<uint32_t>(RAD_BF16) : kvd;
+    if (M <= 0 || hd <= 0 || nq < 0 || nkv <= 0 || bs <= 0) return RAD_E_UNSUPPORTED;
+    const int64_t row_e = bw_kv_row_elems(kvdt, hd);
+    if (row_e <= 0) return RAD_E_UNSUPPORTED;
+    const int64_t nblk = (M + bs - 1) / bs + 1;
+    const int64_t nq_eff = (nq > 1) ? nq : 1;
+    OpdList o;
+    o.t(dt, { M, nq_eff * hd });
+    o.t(dt, { M, nkv * hd });
+    o.t(dt, { M, nkv * hd });
+    o.t_idx({ M }, M);
+    o.t(dt, { hd });
+    o.t(dt, { hd });
+    o.t_idx({ M }, nblk * bs, -1, RAD_OPD_F_IDX_UNIQUE);
+    o.t(kvdt, { nblk, nkv, bs, row_e });
+    o.t_idx({ 2 }, M, -1, RAD_OPD_F_IDX_CU);
+    o.t_idx({ 1 }, 0, M, 0);
+    o.t_idx({ 1, 1 }, 0, 0, 0);
+    o.t_idx({ 1, nkv, RAD_PROKV_STATE_ROWS, hd }, 0, 0, 0);
+    return o.finish(operand, out);
+}
+#endif
+
 }  /* extern "C" */
