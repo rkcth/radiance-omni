@@ -1,0 +1,10 @@
+Radiance Omni Desktop — Third-Party Notices
+
+This desktop application incorporates design patterns and state-machine semantics
+for revision-bound generation interruption, late-result fencing (L05),
+finish_and_hold pause/resume, sealed deepest-first child cancellation, and
+time-bounded 6-digit pairing handshakes inspired by NimbleNewt (MIT License).
+
+All runtime interruption, SSE streaming, storage, and supervision logic in
+Radiance Omni Desktop is implemented natively in Rust (`omni-desktop-core`) with
+zero Node.js runtime dependency on end-user machines.

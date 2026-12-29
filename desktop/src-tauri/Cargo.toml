@@ -1,0 +1,24 @@
+[package]
+name = "radiance-omni-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Radiance Omni Desktop — ChatGPT-first local AI app powered by Tauri v2 and Rust"
+
+[lib]
+name = "radiance_omni_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+omni-desktop-core = { path = "../crates/omni-desktop-core" }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+uuid = { version = "1", features = ["v4", "serde"] }

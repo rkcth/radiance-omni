@@ -1,0 +1,13 @@
+[workspace]
+members = [
+    "crates/omni-desktop-core",
+    "src-tauri",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["Radiance Omni Contributors"]
+repository = "https://github.com/rkcth/radiance-omni"
