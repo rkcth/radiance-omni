@@ -112,6 +112,7 @@ jobs:
             "-DRAD_WITH_CUDA=ON",
             "-DRAD_WITH_HIP=OFF",
             "-DRAD_WITH_FFMPEG=OFF",
+            "-DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON",
             "-DRAD_OMNI_ONLY=ON",
             "-DRAD_BUILD_TESTS=ON"
           )
@@ -145,9 +146,19 @@ jobs:
       - name: Verify staged CUDA redistributable DLLs and PE exports / delay-imports
         shell: pwsh
         run: |
-          # 1. Verify EULA Attachment A CUDA DLLs + libomp.dll are staged beside radiance.exe
-          #    and NEVER inside radiance_home\kernels\ (which loader.cpp scans as kernel plugins).
-          $requiredDlls = @("cudart64_12.dll", "cublasLt64_12.dll", "cublas64_12.dll", "libomp.dll")
+          # 1. Verify EULA Attachment A CUDA DLLs + libomp.dll + MSVC app-local CRT DLLs
+          #    are staged beside radiance.exe and NEVER inside radiance_home\kernels\.
+          $requiredDlls = @(
+            "cudart64_12.dll",
+            "cublasLt64_12.dll",
+            "cublas64_12.dll",
+            "libomp.dll",
+            "vcruntime140.dll",
+            "vcruntime140_1.dll",
+            "msvcp140.dll",
+            "msvcp140_1.dll",
+            "concrt140.dll"
+          )
           foreach ($dll in $requiredDlls) {
             $inBin = Join-Path "build\bin" $dll
             if (-not (Test-Path $inBin)) {
@@ -159,6 +170,16 @@ jobs:
             }
           }
           Write-Host "Staged runtime DLL placement verified!"
+
+          # 1b. Automated clean-Windows-11 PE direct-import dependency audit (rejects unstaged
+          #     non-System32 DLLs like libcrypto-3-x64.dll or missing vcruntime140.dll).
+          python scripts/check_win_pe_imports.py `
+            --bin-dir build/bin `
+            --plugin-dir build/radiance_home `
+            --require-dll $requiredDlls
+          if ($LASTEXITCODE -ne 0) {
+            throw "Clean-Windows-11 PE import audit failed for build/bin!"
+          }
 
           # 2. Inspect libbw.dll PE exports, imports, and delay-imports using dumpbin.
           $libbw = (Resolve-Path "build\radiance_home\kernels\libbw.dll").Path
@@ -302,6 +323,13 @@ jobs:
             (Join-Path $stage "share\radiance\quantizers")
           Copy-Item build\radiance_home\architectures\*.dll `
             (Join-Path $stage "share\radiance\architectures")
+          python scripts/check_win_pe_imports.py `
+            --bin-dir (Join-Path $stage "bin") `
+            --plugin-dir (Join-Path $stage "share\radiance") `
+            --require-dll cudart64_12.dll cublasLt64_12.dll cublas64_12.dll libomp.dll vcruntime140.dll vcruntime140_1.dll msvcp140.dll msvcp140_1.dll concrt140.dll
+          if ($LASTEXITCODE -ne 0) {
+            throw "Staged CUDA smoke-test bundle failed clean-Windows-11 PE import audit!"
+          }
 
       - name: Upload Windows CUDA smoke-test artifact
         uses: actions/upload-artifact@v4

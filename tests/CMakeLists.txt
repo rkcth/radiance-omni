@@ -1282,6 +1282,9 @@ if(RAD_PYTHON3)
   add_test(NAME chain_scalar_audit_unit_test
            COMMAND ${RAD_PYTHON3} ${CMAKE_CURRENT_SOURCE_DIR}/test_chain_scalar_audit.py)
   set_tests_properties(chain_scalar_audit_unit_test PROPERTIES LABELS "fast;unit" TIMEOUT ${RAD_TEST_TIMEOUT})
+  add_test(NAME win_pe_imports_unit_test
+           COMMAND ${RAD_PYTHON3} ${CMAKE_CURRENT_SOURCE_DIR}/test_check_win_pe_imports.py)
+  set_tests_properties(win_pe_imports_unit_test PROPERTIES LABELS "fast;unit" TIMEOUT ${RAD_TEST_TIMEOUT})
   add_test(NAME vhead_test COMMAND ${RAD_PYTHON3} ${CMAKE_CURRENT_SOURCE_DIR}/vhead_test.py)
   set_tests_properties(vhead_test PROPERTIES LABELS "unit;fast" SKIP_RETURN_CODE 77 TIMEOUT ${RAD_TEST_TIMEOUT})
   add_test(NAME rad_export_test COMMAND ${RAD_PYTHON3} ${CMAKE_CURRENT_SOURCE_DIR}/rad_export_test.py)

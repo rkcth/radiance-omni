@@ -60,6 +60,7 @@ jobs:
             -DRAD_WITH_HIP=OFF `
             -DRAD_WITH_CUDA=OFF `
             -DRAD_WITH_FFMPEG=OFF `
+            -DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON `
             -DRAD_OMNI_ONLY=ON `
             -DRAD_BUILD_TESTS=ON
 
@@ -94,6 +95,17 @@ jobs:
             kernel_table_selftest `
             rad_suite_core `
             rad_suite_format
+
+      - name: Verify staged MSVC CRT / libomp DLLs and clean-Win11 PE direct-import audit
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          python tests/test_check_win_pe_imports.py -v
+          python scripts/check_win_pe_imports.py `
+            --bin-dir build/bin `
+            --plugin-dir build/radiance_home `
+            --require-dll libomp.dll vcruntime140.dll vcruntime140_1.dll msvcp140.dll msvcp140_1.dll concrt140.dll
 
       - name: Smoke-test radiance.exe, tools, and plugin schema dumps
         shell: pwsh
@@ -184,6 +196,11 @@ jobs:
           if (Test-Path -LiteralPath $extractDir) { Remove-Item -LiteralPath $extractDir -Recurse -Force }
           Expand-Archive -LiteralPath $testZip -DestinationPath $extractDir -Force
           $pkgRoot = Join-Path $extractDir "radiance-omni-win64-cpu-test"
+          python scripts/check_win_pe_imports.py `
+            --bin-dir (Join-Path $pkgRoot "bin") `
+            --plugin-dir (Join-Path $pkgRoot "share\radiance") `
+            --require-dll libomp.dll vcruntime140.dll vcruntime140_1.dll msvcp140.dll msvcp140_1.dll concrt140.dll
+          if ($LASTEXITCODE -ne 0) { throw "Extracted CPU zip failed clean-Win11 PE import audit!" }
           & (Join-Path $pkgRoot "bin\radiance.exe") --help > $null
           if ($LASTEXITCODE -ne 0) { throw "Extracted zip bin\radiance.exe --help failed (exit $LASTEXITCODE)" }
           cmd.exe /c "`"$pkgRoot\bin\radiance-omni.cmd`" --help" > $null

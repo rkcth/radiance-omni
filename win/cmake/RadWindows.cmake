@@ -5,7 +5,8 @@
 #   - Static `rad_win_compat` library (`win/compat/src/*.cpp` + `win/os/sysinfo_win32.cpp`)
 #   - Zero-ABI-change `.def` export generation from `abi/*.h` + `kernelcommon/npack/npack_runtime_view.h`
 #   - Virtual import library `radiance_host.lib` (`radiance::host_imports`) for `/DELAYLOAD` plugins
-#   - `binmode.obj`, `/STACK:8388608`, UTF-8 / longPathAware manifest embedding, and `libomp.dll` staging
+#   - `binmode.obj`, `/STACK:8388608`, UTF-8 / longPathAware manifest embedding, `libomp.dll`,
+#     and app-local MSVC VC++ Redistributable CRT DLL staging (`Microsoft.VC14*.CRT\*.dll`)
 #
 # Adapted from Apache-2.0 patterns in `adamczhang/Brilliance` and `matthewhale/radiance-2.10.1-windows`.
 
@@ -15,6 +16,13 @@ endif()
 
 include_guard(GLOBAL)
 include(GNUInstallDirs)
+
+# Never discover or link runner-local OpenSSL (e.g., libcrypto-3-x64.dll) on Windows;
+# core/format/crypto_hash.h provides self-contained FIPS 180-4 SHA-256 with zero external DLLs.
+set(CMAKE_DISABLE_FIND_PACKAGE_OpenSSL ON CACHE BOOL
+    "Disable external OpenSSL discovery on Windows to avoid unstaged libcrypto DLL dependencies" FORCE)
+option(RAD_WIN_STAGE_MSVC_CRT
+    "Stage app-local MSVC VC++ Redistributable CRT DLLs beside Windows binaries" ON)
 
 set(RAD_WIN_DIR             "${CMAKE_CURRENT_LIST_DIR}/.." CACHE INTERNAL "")
 set(RAD_WIN_COMPAT_INC      "${RAD_WIN_DIR}/compat/include" CACHE INTERNAL "")
@@ -289,6 +297,34 @@ function(_rad_win_links_core tgt out_var)
   set(${out_var} "${_found}" PARENT_SCOPE)
 endfunction()
 
+# Sort MSVC CRT candidate directories by extracted Redist/MSVC/<version> (and VC14x tag)
+# in natural descending order, rather than full filesystem path (where VS 2022's "2022"
+# would otherwise outrank VS 18's "18", or "Professional" would outrank "Enterprise").
+function(_rad_win_sort_crt_by_version in_list out_var)
+  set(_keyed "")
+  foreach(_p IN LISTS ${in_list})
+    set(_ver "0.0.0")
+    set(_vctag "0")
+    if(_p MATCHES "[Rr]edist/MSVC/([^/]+)/")
+      set(_ver "${CMAKE_MATCH_1}")
+    endif()
+    if(_p MATCHES "Microsoft\\.VC([0-9]+)\\.CRT")
+      set(_vctag "${CMAKE_MATCH_1}")
+    endif()
+    list(APPEND _keyed "${_ver}|${_vctag}|${_p}")
+  endforeach()
+  if(_keyed)
+    list(REMOVE_DUPLICATES _keyed)
+    list(SORT _keyed COMPARE NATURAL ORDER DESCENDING)
+  endif()
+  set(_sorted "")
+  foreach(_entry IN LISTS _keyed)
+    string(REGEX REPLACE "^[^|]*\\|[^|]*\\|" "" _path "${_entry}")
+    list(APPEND _sorted "${_path}")
+  endforeach()
+  set(${out_var} "${_sorted}" PARENT_SCOPE)
+endfunction()
+
 # Finalize all Windows targets after all subdirectories are configured:
 #   - Executables: 8 MiB stack (`/STACK:8388608`), `binmode.obj`, UTF-8/long-path manifest,
 #     `rad_win_compat`, and `/DEF:radiance_host_exe.def` when `ENABLE_EXPORTS ON` + links `rad_core`.
@@ -324,11 +360,155 @@ function(rad_windows_finalize)
   endforeach()
 
   if(RAD_WIN_LIBOMP_DLL AND EXISTS "${RAD_WIN_LIBOMP_DLL}")
-    foreach(_stage_dir "${CMAKE_BINARY_DIR}/bin" "${CMAKE_BINARY_DIR}/tests")
+    set(_rad_omp_stage_dirs "${CMAKE_BINARY_DIR}/bin")
+    if(RAD_BUILD_TESTS)
+      list(APPEND _rad_omp_stage_dirs "${CMAKE_BINARY_DIR}/tests")
+    endif()
+    foreach(_stage_dir IN LISTS _rad_omp_stage_dirs)
       file(MAKE_DIRECTORY "${_stage_dir}")
       configure_file("${RAD_WIN_LIBOMP_DLL}" "${_stage_dir}/libomp.dll" COPYONLY)
     endforeach()
     install(FILES "${RAD_WIN_LIBOMP_DLL}" DESTINATION "${CMAKE_INSTALL_BINDIR}")
+  endif()
+
+  # Stage Microsoft App-Local VC++ Redistributable CRT DLLs (explicitly redistributable per
+  # Microsoft Visual Studio REDIST.txt) beside radiance.exe so fresh Windows 11 machines with
+  # zero VC++ Redistributable installed can run radiance.exe out of the box.
+  # Never stage into radiance_home/kernels/ (the plugin loader scans that directory).
+  if(RAD_WIN_STAGE_MSVC_CRT)
+    set(RAD_WIN_MSVC_CRT_DIR "" CACHE PATH
+        "Optional directory containing x64 MSVC app-local CRT redistributable DLLs (Microsoft.VC14*.CRT)")
+    set(_rad_msvc_crt_candidates "")
+    if(RAD_WIN_MSVC_CRT_DIR)
+      file(TO_CMAKE_PATH "${RAD_WIN_MSVC_CRT_DIR}" _rad_user_crt)
+      string(REGEX REPLACE "/+$" "" _rad_user_crt "${_rad_user_crt}")
+      list(APPEND _rad_msvc_crt_candidates "${_rad_user_crt}")
+    else()
+      # Tier 1: Active toolset's official VCToolsRedistDir (set by vcvarsall.bat / ilammy/msvc-dev-cmd).
+      if(DEFINED ENV{VCToolsRedistDir} AND NOT "$ENV{VCToolsRedistDir}" STREQUAL "")
+        file(TO_CMAKE_PATH "$ENV{VCToolsRedistDir}" _rad_vcr)
+        string(REGEX REPLACE "/+$" "" _rad_vcr "${_rad_vcr}")
+        file(GLOB _rad_vcr_hits
+          "${_rad_vcr}/x64/Microsoft.VC14*.CRT"
+          "${_rad_vcr}/Microsoft.VC14*.CRT")
+        if(_rad_vcr_hits)
+          _rad_win_sort_crt_by_version(_rad_vcr_hits _rad_vcr_sorted)
+          list(APPEND _rad_msvc_crt_candidates ${_rad_vcr_sorted})
+        endif()
+      endif()
+
+      # Tier 2: Active VS / VC installation (VCINSTALLDIR / VSINSTALLDIR) — kept strictly ahead
+      # of generic Program Files fallback roots so active VS 18 is never shadowed by VS 2022.
+      set(_rad_active_vs_hits "")
+      if(DEFINED ENV{VCINSTALLDIR} AND NOT "$ENV{VCINSTALLDIR}" STREQUAL "")
+        file(TO_CMAKE_PATH "$ENV{VCINSTALLDIR}" _rad_vci)
+        string(REGEX REPLACE "/+$" "" _rad_vci "${_rad_vci}")
+        file(GLOB _hits "${_rad_vci}/Redist/MSVC/*/x64/Microsoft.VC14*.CRT")
+        if(_hits)
+          list(APPEND _rad_active_vs_hits ${_hits})
+        endif()
+      endif()
+      if(DEFINED ENV{VSINSTALLDIR} AND NOT "$ENV{VSINSTALLDIR}" STREQUAL "")
+        file(TO_CMAKE_PATH "$ENV{VSINSTALLDIR}" _rad_vsi)
+        string(REGEX REPLACE "/+$" "" _rad_vsi "${_rad_vsi}")
+        file(GLOB _hits "${_rad_vsi}/VC/Redist/MSVC/*/x64/Microsoft.VC14*.CRT")
+        if(_hits)
+          list(APPEND _rad_active_vs_hits ${_hits})
+        endif()
+      endif()
+      if(_rad_active_vs_hits)
+        _rad_win_sort_crt_by_version(_rad_active_vs_hits _rad_active_vs_sorted)
+        list(APPEND _rad_msvc_crt_candidates ${_rad_active_vs_sorted})
+      endif()
+
+      # Tier 3: Standard Visual Studio installation roots (sorted by MSVC redist version, not VS year).
+      set(_rad_pf_roots "C:/Program Files" "C:/Program Files (x86)")
+      if(DEFINED ENV{ProgramFiles} AND NOT "$ENV{ProgramFiles}" STREQUAL "")
+        file(TO_CMAKE_PATH "$ENV{ProgramFiles}" _rad_pf)
+        string(REGEX REPLACE "/+$" "" _rad_pf "${_rad_pf}")
+        list(APPEND _rad_pf_roots "${_rad_pf}")
+      endif()
+      if(DEFINED "ENV{ProgramFiles(x86)}" AND NOT "$ENV{ProgramFiles(x86)}" STREQUAL "")
+        file(TO_CMAKE_PATH "$ENV{ProgramFiles(x86)}" _rad_pf86)
+        string(REGEX REPLACE "/+$" "" _rad_pf86 "${_rad_pf86}")
+        list(APPEND _rad_pf_roots "${_rad_pf86}")
+      endif()
+      list(REMOVE_DUPLICATES _rad_pf_roots)
+      set(_rad_fallback_hits "")
+      foreach(_pf IN LISTS _rad_pf_roots)
+        file(GLOB _hits "${_pf}/Microsoft Visual Studio/*/*/VC/Redist/MSVC/*/x64/Microsoft.VC14*.CRT")
+        if(_hits)
+          list(APPEND _rad_fallback_hits ${_hits})
+        endif()
+      endforeach()
+      if(_rad_fallback_hits)
+        _rad_win_sort_crt_by_version(_rad_fallback_hits _rad_fallback_sorted)
+        list(APPEND _rad_msvc_crt_candidates ${_rad_fallback_sorted})
+      endif()
+    endif()
+
+    set(_rad_msvc_crt_required
+      vcruntime140.dll
+      vcruntime140_1.dll
+      msvcp140.dll
+      msvcp140_1.dll
+      concrt140.dll)
+    set(_rad_msvc_crt_dir "")
+    foreach(_cand IN LISTS _rad_msvc_crt_candidates)
+      if(NOT IS_DIRECTORY "${_cand}")
+        continue()
+      endif()
+      string(TOLOWER "${_cand}" _cand_lower)
+      if(_cand_lower MATCHES "(^|/)(debug_nonredist|onecore|spectre|x86|arm|arm64)(/|$)")
+        continue()
+      endif()
+      set(_cand_ok TRUE)
+      foreach(_req_dll IN LISTS _rad_msvc_crt_required)
+        if(NOT EXISTS "${_cand}/${_req_dll}")
+          set(_cand_ok FALSE)
+          break()
+        endif()
+      endforeach()
+      if(_cand_ok)
+        set(_rad_msvc_crt_dir "${_cand}")
+        break()
+      endif()
+    endforeach()
+
+    if(NOT _rad_msvc_crt_dir)
+      message(FATAL_ERROR
+        "RadWindows: could not locate x64 MSVC app-local CRT redistributable directory "
+        "(Redist/MSVC/*/x64/Microsoft.VC14*.CRT containing vcruntime140.dll, "
+        "vcruntime140_1.dll, msvcp140.dll, msvcp140_1.dll, concrt140.dll). "
+        "Initialize the MSVC x64 developer environment (VCToolsRedistDir), pass "
+        "-DRAD_WIN_MSVC_CRT_DIR=<path>, or set -DRAD_WIN_STAGE_MSVC_CRT=OFF.")
+    endif()
+
+    file(GLOB _rad_msvc_crt_dlls "${_rad_msvc_crt_dir}/*.dll")
+    list(SORT _rad_msvc_crt_dlls)
+    set(_rad_crt_stage_dirs "${CMAKE_BINARY_DIR}/bin")
+    if(RAD_BUILD_TESTS)
+      list(APPEND _rad_crt_stage_dirs "${CMAKE_BINARY_DIR}/tests")
+    endif()
+    set(_rad_staged_crt_names "")
+    foreach(_src_dll IN LISTS _rad_msvc_crt_dlls)
+      get_filename_component(_dll "${_src_dll}" NAME)
+      string(TOLOWER "${_dll}" _dll_lower)
+      # Defense-in-depth: never stage non-redistributable debug CRT DLLs
+      # (vcruntime140d.dll, vcruntime140_1d.dll, msvcp140d_atomic_wait.dll, ucrtbased.dll, etc.).
+      if(_dll_lower MATCHES "^(vcruntime|msvcp|concrt|vcomp|vccorlib)[0-9]+(d(_[0-9a-z_]+)?|_[0-9a-z_]+d)\\.dll$"
+         OR _dll_lower STREQUAL "ucrtbased.dll")
+        continue()
+      endif()
+      foreach(_stage_dir IN LISTS _rad_crt_stage_dirs)
+        file(MAKE_DIRECTORY "${_stage_dir}")
+        file(COPY_FILE "${_src_dll}" "${_stage_dir}/${_dll}" ONLY_IF_DIFFERENT)
+      endforeach()
+      install(FILES "${_src_dll}" DESTINATION "${CMAKE_INSTALL_BINDIR}")
+      list(APPEND _rad_staged_crt_names "${_dll}")
+    endforeach()
+    string(JOIN ", " _rad_crt_list_str ${_rad_staged_crt_names})
+    message(STATUS "radiance(win): staging MSVC app-local CRT DLLs from ${_rad_msvc_crt_dir}: ${_rad_crt_list_str}")
   endif()
 
   # Stage AMD ROCm runtime DLLs beside radiance.exe so Windows loads the exact SDK runtime

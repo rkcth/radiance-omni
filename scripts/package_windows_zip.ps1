@@ -68,14 +68,34 @@ try {
         }
     }
 
-    # Copy staged runtime DLLs (libomp.dll, cudart64_12.dll / cublas*, amdhip64*.dll / amd_comgr*.dll, etc.)
+    # Copy staged runtime DLLs (MSVC app-local CRT, libomp.dll, cudart64_12.dll / cublas*, amdhip64*.dll / amd_comgr*.dll, etc.)
     Get-ChildItem -Path (Join-Path $buildRoot "bin") -Filter "*.dll" -File -ErrorAction SilentlyContinue | ForEach-Object {
         Copy-Item -LiteralPath $_.FullName -Destination $binDir
     }
 
     # Variant-specific runtime DLL assertions (fail closed).
-    if (-not (Test-Path -LiteralPath (Join-Path $binDir "libomp.dll"))) {
-        throw "Missing required staged runtime DLL: bin\libomp.dll"
+    $requiredBaseDlls = @(
+        "libomp.dll",
+        "vcruntime140.dll",
+        "vcruntime140_1.dll",
+        "msvcp140.dll",
+        "msvcp140_1.dll",
+        "concrt140.dll"
+    )
+    foreach ($dll in $requiredBaseDlls) {
+        if (-not (Test-Path -LiteralPath (Join-Path $binDir $dll))) {
+            throw "Missing required staged runtime DLL: bin\$dll"
+        }
+    }
+    foreach ($binDll in @(Get-ChildItem -Path $binDir -Filter "*.dll" -File -ErrorAction SilentlyContinue)) {
+        $low = $binDll.Name.ToLowerInvariant()
+        if ($low -match '^(libcrypto|libssl).*\.dll$' -or
+            $low -match '^(vcruntime|msvcp|concrt|vcomp|vccorlib)[0-9]+(d(_[0-9a-z_]+)?|_[0-9a-z_]+d)\.dll$' -or
+            $low -eq 'ucrtbased.dll' -or
+            $low -eq 'nvcuda.dll' -or
+            $low -eq 'radiance_host.dll') {
+            throw "Forbidden external/debug DLL must not be staged in bin\: $($binDll.Name)"
+        }
     }
     if ($Variant -eq "cuda12") {
         foreach ($dll in @("cudart64_12.dll", "cublasLt64_12.dll", "cublas64_12.dll")) {
@@ -121,7 +141,7 @@ try {
     }
 
     # Verify non-plugin runtime DLLs never leaked into kernels\ (wildcard patterns).
-    foreach ($pat in @("libomp*.dll", "cudart*.dll", "cublas*.dll", "amdhip64*.dll", "amd_comgr*.dll", "hipblaslt*.dll", "rocm_kpack*.dll")) {
+    foreach ($pat in @("libomp*.dll", "vcruntime*.dll", "msvcp*.dll", "concrt*.dll", "vcomp*.dll", "vccorlib*.dll", "ucrtbase*.dll", "libcrypto*.dll", "libssl*.dll", "cudart*.dll", "cublas*.dll", "amdhip64*.dll", "amd_comgr*.dll", "hipblaslt*.dll", "rocm_kpack*.dll")) {
         $leaked = @(Get-ChildItem -Path $kernelsDir -Filter $pat -File -ErrorAction SilentlyContinue)
         if ($leaked.Count -gt 0) {
             throw "Runtime DLL must not be inside share\radiance\kernels\: $($leaked[0].Name)"
@@ -175,6 +195,24 @@ try {
             throw "CUDA package requires NVIDIA CUDA Toolkit EULA.txt (set CUDA_PATH) for EULA compliance"
         }
         Copy-Item -LiteralPath $eulaFound -Destination (Join-Path $tpDir "NVIDIA_CUDA_EULA.txt")
+    }
+
+    # 5b. Automated clean-Windows-11 PE direct-import audit on the staged zip tree
+    $peAuditScript = Join-Path $srcRoot "scripts\check_win_pe_imports.py"
+    $pyCmd = Get-Command python -ErrorAction SilentlyContinue
+    if (-not $pyCmd) { $pyCmd = Get-Command python3 -ErrorAction SilentlyContinue }
+    if ((Test-Path -LiteralPath $peAuditScript -PathType Leaf) -and $pyCmd) {
+        $auditReq = @($requiredBaseDlls)
+        if ($Variant -eq "cuda12") {
+            $auditReq += @("cudart64_12.dll", "cublasLt64_12.dll", "cublas64_12.dll")
+        }
+        & $pyCmd.Source $peAuditScript `
+            --bin-dir $binDir `
+            --plugin-dir $shareDir `
+            --require-dll $auditReq
+        if ($LASTEXITCODE -ne 0) {
+            throw "Clean-Windows-11 PE import audit failed for staged $Variant zip bundle!"
+        }
     }
 
     # 6. Create .zip archive via .NET ZipFile (supports >2 GiB archives on PS 5.1 & pwsh 7) + .sha256

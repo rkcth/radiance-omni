@@ -102,6 +102,7 @@ jobs:
             "-DRAD_WITH_HIP=ON" `
             "-DRAD_WITH_CUDA=OFF" `
             "-DRAD_WITH_FFMPEG=OFF" `
+            "-DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON" `
             "-DRAD_OMNI_ONLY=ON" `
             "-DRAD_BUILD_TESTS=ON"
 
@@ -141,12 +142,22 @@ jobs:
             omni-cvec `
             cos_exec_cli
 
-      - name: Verify staged runtime DLLs beside radiance.exe
+      - name: Verify staged runtime DLLs beside radiance.exe and clean-Win11 PE direct-import audit
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
-          $requiredDlls = @("amdhip64_7.dll", "amd_comgr.dll", "rocm_kpack.dll", "libomp.dll")
+          $requiredDlls = @(
+            "amdhip64_7.dll",
+            "amd_comgr.dll",
+            "rocm_kpack.dll",
+            "libomp.dll",
+            "vcruntime140.dll",
+            "vcruntime140_1.dll",
+            "msvcp140.dll",
+            "msvcp140_1.dll",
+            "concrt140.dll"
+          )
           foreach ($dll in $requiredDlls) {
             $p = Join-Path "build\bin" $dll
             if (-not (Test-Path $p)) {
@@ -157,7 +168,11 @@ jobs:
               throw "Runtime DLL must NOT be staged in radiance_home\kernels: $dll"
             }
           }
-          Write-Host "All required ROCm + OpenMP runtime DLLs staged cleanly in build\bin!"
+          Write-Host "All required ROCm + OpenMP + MSVC CRT runtime DLLs staged cleanly in build\bin!"
+          python scripts/check_win_pe_imports.py `
+            --bin-dir build/bin `
+            --plugin-dir build/radiance_home `
+            --require-dll $requiredDlls
 
       - name: Verify PE exports, /DELAYLOAD import tables, and HIP runtime probe imports
         shell: pwsh
@@ -320,6 +335,13 @@ jobs:
           }
           if (Test-Path "$env:ROCM_PATH\share\doc\hipcc\LICENSE.txt") {
             Copy-Item "$env:ROCM_PATH\share\doc\hipcc\LICENSE.txt" "$stage\rocm_hipcc.LICENSE.txt"
+          }
+          python scripts/check_win_pe_imports.py `
+            --bin-dir "$stage\bin" `
+            --plugin-dir "$stage\radiance_home" `
+            --require-dll amdhip64_7.dll amd_comgr.dll rocm_kpack.dll libomp.dll vcruntime140.dll vcruntime140_1.dll msvcp140.dll msvcp140_1.dll concrt140.dll
+          if ($LASTEXITCODE -ne 0) {
+            throw "Staged ROCm bundle failed clean-Windows-11 PE import audit!"
           }
 
       - name: Upload Windows ROCm artifact

@@ -48,10 +48,15 @@ if(WIN32)
   target_link_libraries(rad_core PUBLIC radiance::win_compat)
 endif()
 # Hash request identities without retaining authorization headers or cookies.
-find_package(OpenSSL QUIET COMPONENTS Crypto)
-if(TARGET OpenSSL::Crypto)
-  target_link_libraries(rad_core PUBLIC OpenSSL::Crypto)
-  target_compile_definitions(rad_core PUBLIC RAD_HAVE_VISION_DIGEST=1)
+# On Windows, skip external OpenSSL discovery so binaries never acquire an unstaged
+# runtime dependency on runner-local libcrypto-3-x64.dll (OpenSSL is optional;
+# core/format/crypto_hash.h already provides self-contained FIPS 180-4 SHA-256).
+if(NOT WIN32)
+  find_package(OpenSSL QUIET COMPONENTS Crypto)
+  if(TARGET OpenSSL::Crypto)
+    target_link_libraries(rad_core PUBLIC OpenSSL::Crypto)
+    target_compile_definitions(rad_core PUBLIC RAD_HAVE_VISION_DIGEST=1)
+  endif()
 endif()
 
 add_library(rad_simd STATIC ${CMAKE_CURRENT_SOURCE_DIR}/util/simd.cpp)
