@@ -77,6 +77,10 @@ __device__ __forceinline__ const uint16_t* pk_sink_kc(const uint8_t* h, int64_t 
 __device__ __forceinline__ const uint16_t* pk_sink_vc(const uint8_t* h, int64_t hd, int j) { return reinterpret_cast<const uint16_t*>(h + (16 + 2 * j) * hd); }
 __device__ __forceinline__ const int32_t*  pk_flagsc(const uint8_t* h, int64_t hd)         { return reinterpret_cast<const int32_t*>(h + 24 * hd); }
 
+__device__ __forceinline__ float pk_neg_inf() {
+    return -__int_as_float(0x7f800000);
+}
+
 __device__ __forceinline__ float pk_nan_fmaxf(float a, float b) {
     return (isnan(a) || isnan(b)) ? NAN : fmaxf(a, b);
 }
@@ -228,26 +232,26 @@ static inline bool pk_head_view(const RadTensor* t, int64_t heads, int64_t hd,
         int64_t cols = 0;
         if (t->shape[0] < 0 || bw::bw_checked_mul_i64(heads, hd, &cols) || t->shape[1] != cols)
             return false;
-        int64_t hs = 0;
-        if (bw::bw_checked_mul_i64(hd, t->stride[1], &hs)) return false;
+        int64_t hs_v = 0;
+        if (bw::bw_checked_mul_i64(hd, t->stride[1], &hs_v)) return false;
         *rows = t->shape[0];
         *rs   = t->stride[0];
         *ds   = t->stride[1];
-        *hs   = hs;
+        *hs   = hs_v;
         return true;
     }
     if (t->rank == 1) {
-        int64_t cols = 0, hs = 0, rs = 0;
+        int64_t cols = 0, hs_v = 0, rs_v = 0;
         if (t->shape[0] < 0 || bw::bw_checked_mul_i64(heads, hd, &cols) || cols <= 0 ||
             (t->shape[0] % cols) != 0)
             return false;
-        if (bw::bw_checked_mul_i64(hd, t->stride[0], &hs) ||
-            bw::bw_checked_mul_i64(cols, t->stride[0], &rs))
+        if (bw::bw_checked_mul_i64(hd, t->stride[0], &hs_v) ||
+            bw::bw_checked_mul_i64(cols, t->stride[0], &rs_v))
             return false;
         *rows = t->shape[0] / cols;
         *ds   = t->stride[0];
-        *hs   = hs;
-        *rs   = rs;
+        *hs   = hs_v;
+        *rs   = rs_v;
         return true;
     }
     return false;
@@ -780,7 +784,7 @@ void bw_prokv_gqa_kernel(const uint16_t* __restrict__ q,
     if (!qb.valid) {
         if (cfg.n_splits > 1 && lane == 0) {
             float* dst = scratch + (head_idx * cfg.n_splits + sp) * kProkvSplitStride;
-            dst[HD]     = -INFINITY;
+            dst[HD]     = pk_neg_inf();
             dst[HD + 1] = 0.0f;
             dst[HD + 2] = 0.0f;
         }
@@ -797,7 +801,7 @@ void bw_prokv_gqa_kernel(const uint16_t* __restrict__ q,
         if (s_lo >= s_hi) {
             if (lane == 0) {
                 float* dst = scratch + (head_idx * cfg.n_splits + sp) * kProkvSplitStride;
-                dst[HD]     = -INFINITY;
+                dst[HD]     = pk_neg_inf();
                 dst[HD + 1] = 0.0f;
                 dst[HD + 2] = 0.0f;
             }
@@ -918,7 +922,7 @@ void bw_prokv_gqa_kernel(const uint16_t* __restrict__ q,
                    : 1.0f;
     const int32_t* bt_row = block_table + qb.seq * cfg.bt_rs;
 
-    float m_max  = -INFINITY;
+    float m_max  = pk_neg_inf();
     float l_sum  = 0.0f;
     float l_cent = 0.0f;
 
@@ -970,10 +974,10 @@ void bw_prokv_gqa_kernel(const uint16_t* __restrict__ q,
 #pragma unroll
             for (int j = 0; j < VPL; ++j) dot_p = fmaf(q_reg[j], u_sk.k[j * 32 + lane], dot_p);
             const float score = bw::warp_sum_f32(dot_p) * cfg.scale;
-            if (score != -INFINITY) {
+            if (score != pk_neg_inf()) {
                 const float m_new = pk_nan_fmaxf(m_max, score);
-                const float alpha = (m_max == -INFINITY) ? 0.0f : expf(m_max - m_new);
-                const float p_val = (m_new == -INFINITY) ? 0.0f : expf(score - m_new);
+                const float alpha = (m_max == pk_neg_inf()) ? 0.0f : expf(m_max - m_new);
+                const float p_val = (m_new == pk_neg_inf()) ? 0.0f : expf(score - m_new);
                 l_sum  = l_sum * alpha + p_val;
                 l_cent = l_cent * alpha;
                 m_max  = m_new;
@@ -1071,10 +1075,10 @@ void bw_prokv_gqa_kernel(const uint16_t* __restrict__ q,
         }
 
         const float score = dot * cfg.scale;
-        if (score != -INFINITY) {
+        if (score != pk_neg_inf()) {
             const float m_new = pk_nan_fmaxf(m_max, score);
-            const float alpha = (m_max == -INFINITY) ? 0.0f : expf(m_max - m_new);
-            const float p_val = (m_new == -INFINITY) ? 0.0f : expf(score - m_new);
+            const float alpha = (m_max == pk_neg_inf()) ? 0.0f : expf(m_max - m_new);
+            const float p_val = (m_new == pk_neg_inf()) ? 0.0f : expf(score - m_new);
             l_sum  = l_sum * alpha + p_val;
             l_cent = l_cent * alpha + p_val;
             m_max  = m_new;
@@ -1157,7 +1161,7 @@ __global__ void bw_prokv_combine_kernel(const float* __restrict__ scratch,
     const bool mu_act     = (hp != nullptr && cfg.prokv != 0 && (flags & RAD_PROKV_F_ACTIVE) != 0);
 
     const float* base_p = scratch + head_idx * cfg.n_splits * kProkvSplitStride;
-    float m_glob = -INFINITY;
+    float m_glob = pk_neg_inf();
     bool any_nan = false;
     for (int32_t sp = 0; sp < cfg.n_splits; ++sp) {
         const float ms = base_p[sp * kProkvSplitStride + HD];
@@ -1172,13 +1176,13 @@ __global__ void bw_prokv_combine_kernel(const float* __restrict__ scratch,
 
     float l_glob  = 0.0f;
     float lc_glob = 0.0f;
-    if (!any_nan && m_glob > -INFINITY) {
+    if (!any_nan && m_glob > pk_neg_inf()) {
         for (int32_t sp = 0; sp < cfg.n_splits; ++sp) {
             const float* src = base_p + sp * kProkvSplitStride;
             const float ms   = src[HD];
             const float ls   = src[HD + 1];
             const float lcs  = src[HD + 2];
-            if (!(ls > 0.0f) || ms == -INFINITY) continue;
+            if (!(ls > 0.0f) || ms == pk_neg_inf()) continue;
             const float w = expf(ms - m_glob);
             l_glob  += ls * w;
             lc_glob += lcs * w;
@@ -1394,8 +1398,8 @@ void bw_prokv_tc512_kernel(const uint16_t* __restrict__ q,
     const bool valid0 = (s_valid_q[r0] != 0);
     const bool valid1 = (s_valid_q[r1] != 0);
 
-    float m_max0 = -INFINITY, l_sum0 = 0.0f, l_cent0 = 0.0f;
-    float m_max1 = -INFINITY, l_sum1 = 0.0f, l_cent1 = 0.0f;
+    float m_max0 = pk_neg_inf(), l_sum0 = 0.0f, l_cent0 = 0.0f;
+    float m_max1 = pk_neg_inf(), l_sum1 = 0.0f, l_cent1 = 0.0f;
     float o_acc[D_BLKS_Q][4];
 #pragma unroll
     for (int db = 0; db < D_BLKS_Q; ++db) {
@@ -1751,7 +1755,7 @@ void bw_prokv_tc512_kernel(const uint16_t* __restrict__ q,
             /* ---- Phase D: 4-quarter sum + Online Softmax (with l_cent) + Quarter-D PV-MMA ---- */
             if (warp_active) {
                 float s_acc[2][4];
-                float m_tile0 = -INFINITY, m_tile1 = -INFINITY;
+                float m_tile0 = pk_neg_inf(), m_tile1 = pk_neg_inf();
                 float tile_vmax0 = 0.0f, tile_vmax1 = 0.0f;
                 uint32_t vis_mask0 = 0u, vis_mask1 = 0u;
                 const float eff_scale = cfg.scale;
@@ -1770,9 +1774,9 @@ void bw_prokv_tc512_kernel(const uint16_t* __restrict__ q,
                         const bool vis0 = r0_active && k_ok &&
                                           bw_attn::key_visible(k_pos, s_klo[r0], s_khi[r0],
                                                                s_tree[r0], s_base[r0], s_tmask[r0]);
-                        const float sv0 = vis0 ? (raw0 * eff_scale) : -INFINITY;
+                        const float sv0 = vis0 ? (raw0 * eff_scale) : pk_neg_inf();
                         s_acc[nt][c] = sv0;
-                        if (vis0 && (sv0 != -INFINITY || isnan(sv0))) {
+                        if (vis0 && (sv0 != pk_neg_inf() || isnan(sv0))) {
                             vis_mask0 |= (1u << bit);
                             m_tile0 = pk_nan_fmaxf(m_tile0, sv0);
                             if (isfinite(avs)) tile_vmax0 = fmaxf(tile_vmax0, avs);
@@ -1783,9 +1787,9 @@ void bw_prokv_tc512_kernel(const uint16_t* __restrict__ q,
                         const bool vis1 = r1_active && k_ok &&
                                           bw_attn::key_visible(k_pos, s_klo[r1], s_khi[r1],
                                                                s_tree[r1], s_base[r1], s_tmask[r1]);
-                        const float sv1 = vis1 ? (raw1 * eff_scale) : -INFINITY;
+                        const float sv1 = vis1 ? (raw1 * eff_scale) : pk_neg_inf();
                         s_acc[nt][2 + c] = sv1;
-                        if (vis1 && (sv1 != -INFINITY || isnan(sv1))) {
+                        if (vis1 && (sv1 != pk_neg_inf() || isnan(sv1))) {
                             vis_mask1 |= (1u << bit);
                             m_tile1 = pk_nan_fmaxf(m_tile1, sv1);
                             if (isfinite(avs)) tile_vmax1 = fmaxf(tile_vmax1, avs);
@@ -1805,13 +1809,13 @@ void bw_prokv_tc512_kernel(const uint16_t* __restrict__ q,
                 const float raw_inv1  = (!tile_v_nonfinite && tile_vmax1 > 0.0f && isfinite(tile_vmax1)) ? (1.0f / tile_vmax1) : 0.0f;
                 const float inv_vmax0 = isfinite(raw_inv0) ? raw_inv0 : 0.0f;
                 const float inv_vmax1 = isfinite(raw_inv1) ? raw_inv1 : 0.0f;
-                const bool upd0 = r0_active && (m_tile0 != -INFINITY || isnan(m_tile0));
-                const bool upd1 = r1_active && (m_tile1 != -INFINITY || isnan(m_tile1));
+                const bool upd0 = r0_active && (m_tile0 != pk_neg_inf() || isnan(m_tile0));
+                const bool upd1 = r1_active && (m_tile1 != pk_neg_inf() || isnan(m_tile1));
 
                 float m_new0 = m_max0, alpha0 = 1.0f, l_tile0 = 0.0f, lc_tile0 = 0.0f;
                 if (upd0) {
                     m_new0 = pk_nan_fmaxf(m_max0, m_tile0);
-                    alpha0 = (m_max0 == -INFINITY) ? 0.0f : expf(m_max0 - m_new0);
+                    alpha0 = (m_max0 == pk_neg_inf()) ? 0.0f : expf(m_max0 - m_new0);
 #pragma unroll
                     for (int db = 0; db < D_BLKS_Q; ++db) { o_acc[db][0] *= alpha0; o_acc[db][1] *= alpha0; }
 #pragma unroll
@@ -1836,7 +1840,7 @@ void bw_prokv_tc512_kernel(const uint16_t* __restrict__ q,
                 float m_new1 = m_max1, alpha1 = 1.0f, l_tile1 = 0.0f, lc_tile1 = 0.0f;
                 if (upd1) {
                     m_new1 = pk_nan_fmaxf(m_max1, m_tile1);
-                    alpha1 = (m_max1 == -INFINITY) ? 0.0f : expf(m_max1 - m_new1);
+                    alpha1 = (m_max1 == pk_neg_inf()) ? 0.0f : expf(m_max1 - m_new1);
 #pragma unroll
                     for (int db = 0; db < D_BLKS_Q; ++db) { o_acc[db][2] *= alpha1; o_acc[db][3] *= alpha1; }
 #pragma unroll
