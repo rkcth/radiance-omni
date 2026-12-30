@@ -124,6 +124,7 @@ class TestCheckWinPEImports(unittest.TestCase):
                     direct_dlls=[
                         "KERNEL32.dll",
                         "WS2_32.dll",
+                        "CRYPTBASE.dll",
                         "api-ms-win-crt-runtime-l1-1-0.dll",
                         "api-ms-win-core-synch-l1-2-0.dll",
                         "VCRUNTIME140.dll",

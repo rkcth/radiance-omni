@@ -55,6 +55,7 @@ INBOX_WIN11_DLLS: Set[str] = {
     "comdlg32.dll",
     "credui.dll",
     "crypt32.dll",
+    "cryptbase.dll",
     "d2d1.dll",
     "d3d11.dll",
     "d3d12.dll",
