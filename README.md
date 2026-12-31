@@ -50,6 +50,39 @@ Helpful CLI commands:
 - `radiance-omni self-update --check` / `--apply` & `radiance-omni rollback` — non-blocking 24h SHA-256 engine update staging and 1-command atomic rollback for native installs.
 - `radiance-omni update --check` / `--apply` — zero-telemetry, compatibility-gated check and `< 8 MiB` `.omnipatch` delta updater against [`docs/omni_manifest.json`](docs/omni_manifest.json).
 
+### Installation & First-Run FAQ
+
+- **Q: Does Radiance Omni ask for an API key after download? What if my client (Open WebUI, Cline, OpenCode, etc.) requires one?**
+  - **No** — it never prompts for an API key and runs **keyless by default** for local use (`127.0.0.1:8000`). All curated `.omni` downloads on HuggingFace are also public/ungated, so no HuggingFace token is needed either.
+  - When no key is configured on the server, any `Authorization: Bearer ...` or `X-Api-Key: ...` header sent by a client is ignored (`core/server/http.cpp`), so you can enter any dummy value (such as `none` or `local`) in clients that require a non-empty API key field.
+
+- **Q: How do I require an API key (e.g., when serving on my LAN)?**
+  - Use **`--api-key-env RADIANCE_API_KEY`** (recommended — keeps the secret out of process listings, and `radiance` refuses to start keyless if the variable is unset or empty) or **`--api-key <KEY>`**.
+  - **Via `radiance-omni run` (native Linux):** Pass `--extra-arg` — `radiance-omni` automatically writes a `0600` config file and launches `radiance --config ...`, inheriting `RADIANCE_API_KEY` from your shell:
+    ```bash
+    # Recommended (keeps the key out of process listings; refuses to start if unset/empty):
+    export RADIANCE_API_KEY="$(openssl rand -hex 32)"
+    radiance-omni run muse --host 0.0.0.0 --extra-arg '--api-key-env RADIANCE_API_KEY'
+
+    # Or inline (quick tests; visible in the launcher command line):
+    radiance-omni run muse --host 0.0.0.0 --extra-arg '--api-key your-secret-key'
+    ```
+  - **Via `radiance --config radiance.yaml` (native Linux or Docker):** Direct zero-YAML `radiance MODEL.omni` accepts only core launch flags; when running `radiance` or `docker run` directly, set `api-key-env` (or `api-key`) under `server:` in `radiance.yaml`:
+    ```yaml
+    server:
+      host: 0.0.0.0
+      port: 8000
+      api-key-env: RADIANCE_API_KEY   # or: api-key: your-secret-key
+    models:
+      muse:
+        model: /models/muse-glimmer-1.5-30b-superquant-16gb-v1.omni
+    ```
+    > **Docker note:** `radiance-omni run --runtime docker` does not forward arbitrary host environment variables into the container. To use `api-key-env` in Docker, mount `radiance.yaml` and pass `-e RADIANCE_API_KEY` to `docker run` (e.g., `docker run ... -e RADIANCE_API_KEY -v ./radiance.yaml:/etc/radiance/radiance.yaml:ro ... --config /etc/radiance/radiance.yaml`, or via Docker Compose `environment:` in [`docs/DOCKER.md`](docs/DOCKER.md)). (`radiance-omni run --runtime docker ... --extra-arg '--api-key <KEY>'` works directly via its auto-generated `0600` read-only mounted config, though `api-key-env` + `-e RADIANCE_API_KEY` is preferred.)
+  - Once enabled, every API call requires `Authorization: Bearer <KEY>` or `X-Api-Key: <KEY>` — only `/health`, `/v1/health`, `/ping`, and the dashboard page (`/` and `/dashboard`) remain accessible without a key.
+
+- **Q: How do I switch built-in profiles (`auto`, `auto_uncensored`, `prose_en`, `prose_de`)?**
+  - Pass `"control_vector": "<name>"` (or `"control_vector": false` to disable steering) in your request JSON — see [Four Built-In Profiles — `auto`, `auto_uncensored`, `prose_en` & `prose_de` in One Download](#four-built-in-profiles--auto-auto_uncensored-prose_en--prose_de-in-one-download) below.
+
 ---
 
 ## Which `.omni` Should I Use? (`v3.3.0`)
