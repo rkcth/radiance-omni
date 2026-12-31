@@ -1,12 +1,12 @@
-# User & Operator Guide
+# User and operator guide
 
-This guide covers installing, configuring, tuning, querying and operating Radiance. For multi-model fleet scheduling see [`docs/MULTIMODEL.md`](MULTIMODEL.md); for CLI tools see [`docs/TOOLS.md`](TOOLS.md); for Docker see [`docs/DOCKER.md`](DOCKER.md).
+This guide explains how to install, configure, tune, query and operate Radiance. Other topics have their own guides: [several models on one server](MULTIMODEL.md), [CLI tools](TOOLS.md) and [Docker](DOCKER.md).
 
 ---
 
-## 1. Install & Build
+## 1. Install and build
 
-### Docker (Recommended)
+### Docker (recommended)
 
 ```sh
 docker pull stilldeadcode/radiance
@@ -18,7 +18,7 @@ docker compose -f tp2.yaml up -d
 
 See [`docs/DOCKER.md`](DOCKER.md) for standalone `docker run` flags, seccomp profiles and custom `GPU_TARGETS`.
 
-### From Source
+### From source
 
 Requires Linux, git, CMake 3.21+, Ninja, C++20 (tested with ROCm 10.1's `clang`), and ROCm 10.1 or 7.2 for GPU kernels.
 
@@ -28,20 +28,20 @@ Requires Linux, git, CMake 3.21+, Ninja, C++20 (tested with ROCm 10.1's `clang`)
 cmake -S . -B build -G Ninja -DRAD_GPU_TARGETS='gfx1201'  # cross-compile
 ```
 
-To install into a prefix (which bakes in the default plugin search path):
+To install into a prefix, which also sets the default plugin search path:
 
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_INSTALL_PREFIX=/opt/radiance
 cmake --build build && cmake --install build
 ```
 
-When running directly from a build directory, point `RADIANCE_HOME` at the plugins:
+If you run from a build directory, point `RADIANCE_HOME` at the plugins:
 
 ```sh
 export RADIANCE_HOME=$PWD/build/radiance_home
 ```
 
-> **ROCm 10.1 note:** LLVM 24's VOPD pairing is disabled by default for build determinism; the Docker image patches LLVM and enables `-DRAD_HIP_VOPD_REPEATABLE=ON`.
+> **ROCm 10.1:** the build turns off LLVM 24's VOPD pairing by default, so that builds are deterministic. The Docker image patches LLVM and sets `-DRAD_HIP_VOPD_REPEATABLE=ON`.
 
 ---
 
@@ -54,9 +54,9 @@ radiance --config radiance.yaml --check   # validate and print resolved config
 radiance --config radiance.yaml           # serve
 ```
 
-Pre-2.0 CLI flags are rejected with their YAML equivalent; use `rad-yaml <flags> > radiance.yaml` to convert them.
+Radiance rejects the CLI flags from before 2.0 and prints the YAML that replaces them. To convert them, run `rad-yaml <flags> > radiance.yaml`.
 
-### Minimal Single-Model Config
+### Minimal config for one model
 
 ```yaml
 server:
@@ -76,9 +76,9 @@ models:
     kv-cache-dtype: i8
 ```
 
-`model` accepts a local `.rad` container, an unquantised Hugging Face checkpoint directory, or a Hugging Face repo ID (fetched via `scripts/hfget.sh` into `server.download-dir`, defaulting to `~/.cache/radiance/hf`).
+`model` accepts a local `.rad` container, an unquantised Hugging Face checkpoint directory, or a Hugging Face repo ID. `scripts/hfget.sh` downloads a repo into `server.download-dir` (default `~/.cache/radiance/hf`).
 
-### Key Reference
+### Key reference
 
 Run `radiance --help` for the complete schema. Most commonly used keys:
 
@@ -160,7 +160,10 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `document-page-tokens` | `1568` | Image tokens a page's picture may cost at `detail: auto` (`low` 512, `high` twice this) |
 | `document-timeout` / `document-cache-mib` | `60` / `512` | Seconds to read one PDF; host RAM keeping read files for the next turn (`0` off) |
 | `lora` / `max-loras` / `max-lora-rank` | off | Runtime PEFT LoRA adapter slots ([`docs/LORA-ROTATED.md`](LORA-ROTATED.md)) |
-| `control-vector` | off | Steering vector file(s) (`project`, `add`, or `cast` auto-router); up to 3 stacked manual slots |
+| `control-vector` | `disabled` (`on` for `.omni` files with an embedded default) | `disabled` loads no control vector. `off` and `on` load the one found for the model and set whether requests use it by default. This key does not take a file path ([`control-vectors/README.md`](../control-vectors/README.md)) |
+| `hats-profile` | none | The profile in the `.omni` file for requests that name none, such as `auto_uncensored`. Not in `v3.3.0` or `v3.4.0-preview.1` |
+| `control-vector-slots` | `0` | Number of named control vectors that can be loaded at once (`0` to `64`). `.omni` files with several profiles set this themselves |
+| `control-vector-variant` | none | A second model name, `MODEL:NAME`, whose requests always run with the control vector on |
 | `weight-sidecar` | none | Sidecar `.rad` overriding selected weights (`rad-sidecar`) |
 | `expert-profile` / `expert-pin-top` | none | Pin hottest decode experts resident in VRAM |
 | `expert-residency-save` | off | Write-on-close hot-expert VRAM residency snapshot for `expert_tiered` (<100% resident; auto-skipped at 100% resident, zero serving-time disk writes) |
@@ -173,7 +176,7 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 ### Plugin options
 
 A plugin can declare settings of its own (a kernel library's experimental switch, an architecture's
-optional path); they are set in the YAML file and nowhere else, with no flags and no environment
+optional path). You set them only in the YAML file: they have no flags and no environment
 variables. Settings live under `plugin-options:`, keyed by plugin name and then option key, at the
 top level (server-wide) and inside a `models:` entry (that model only):
 
@@ -197,7 +200,7 @@ values: two models served by one process may set one plugin differently.
 `rad-info --plugins` lists every plugin with its options, their type, allowed values, default and a
 line of help. `radiance --config radiance.yaml --check` reads the plugins (without opening them)
 and refuses an unknown plugin, an unknown key or a value of the wrong type, naming the file and line
-and the closest known name; it then prints each model's resolved options and where each value came
+and the closest known name. It then prints each model's resolved options and where each value came
 from. The same check runs before the server starts, on `POST /admin/reload`, and when a model's
 engine starts. A change to a model's options reloads that model, like any other change to its
 keys. A plugin that is installed but declines the machine (a library for another card) is accepted by the
@@ -206,39 +209,154 @@ option reads no plugin.
 
 ---
 
-## 3. Tuning Essentials
+## 3. Tuning
 
-- **KV Cache Compression:** `kv-cache-dtype: i8` halves KV VRAM with negligible quality loss; `i6r` and `i4r` (rotated 6-bit/4-bit) compress further for very long contexts. On hybrid models (Qwen3.5/3.8, GLM, Nemotron), lowering `max-num-seqs` (e.g., `8` instead of `32`) frees substantial VRAM held by per-sequence recurrent state.
-- **Large MoE Models (`placement: expert_tiered`):** Routed experts spill into `host-pool-mib` (pinned RAM) and hot experts migrate into VRAM dynamically. Note that the `amdgpu` driver limits total pinned memory to roughly `RAM - RAM/64 - 1.5 GiB`. Use `expert-profile` + `expert-pin-top` to keep decode-hot experts resident.
-- **Long Context & Prefix Caching:** Full-attention blocks are content-hashed for prefix reuse; linear-attention states are checkpointed every `checkpoint-interval` tokens. For contexts exceeding VRAM KV capacity, configure `kv-resident` / `kv-host-tokens` ([`docs/KV-STREAMING.md`](KV-STREAMING.md)).
-- **Prefill Chunking:** `max-num-batched-tokens` caps tokens per step. Larger chunks (`2048`–`4096`) amortize host-tiered expert transfers during prefill; smaller chunks reduce inter-token latency for concurrent decode streams.
-- **Speculative Decoding:** Containers with bundled DFlash2, MTP, DSpark or LiliCorr drafters activate automatically (`num-speculative-tokens: auto`). Set `num-speculative-tokens: 0` to disable, or `draft-window: adaptive` for workloads with variable acceptance rates.
-- **Multi-Card TP:** `tp: 2`, `3`, `4` and `8` are supported (see [`docs/TP3.md`](TP3.md) for arbitrary world sizes). `tp-wire: wht6` reduces all-reduce traffic on PCIe links.
-- **Runtime LoRAs & Control Vectors:** Load LoRAs via `lora:` in YAML or `POST /v1/load_lora_adapter`, then address them as `"model": "<base>:<adapter>"`. On rotated W8A8 trunks, see [`docs/LORA-ROTATED.md`](LORA-ROTATED.md). Control vectors support live updates via `/admin/control-vectors`, fingerprint-keyed shipped vector discovery (`$RADIANCE_HOME/vectors/[<model-name>-]<arch>-<n_embd>-<n_layers>-control-vector.gguf`, preserving Omni `.hats` precedence), up to 3 ordered manual slots per request (`"control_vector": ["slot1", "slot2", "slot3"]`), and native GPU **CAST v2/v3 auto-routing** (`mode: "cast"`).
-  - *Per-request selection with CAST & conditional projection:* When a CAST package is loaded, omitting `control_vector` (with `control-vector: on`), `true`, `"auto"`, or `"default"` activates CAST; `false` runs pure stock; naming manual slots runs only those slots; and `["auto", "auto-refusal"]` composes CAST with one or more manual or conditional `project` slots in the same pass with independent per-sequence latched state. Clients that cannot add custom JSON body fields (e.g., Pi / Copilot / IDE proxies) may send the optional HTTP header **`X-Control-Vector`** (allowed by CORS on `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, and `/v1/messages`): `"true"`/`"1"`/`"on"`, `"false"`/`"0"`/`"off"`, a single slot name (`"auto"`, `"refusal"`), or a comma-separated stack of up to 3 slot names (`"auto, auto-refusal"`). An explicit non-null `"control_vector"` in the JSON body always takes precedence over the header.
-  - *Unconditional vs. conditional `project` slots (Lee et al. 2024 CAST-style gating):* Any `mode: "project"` control vector (via sidecar `<stem>.json`, `POST /admin/control-vectors`, or `POST /admin/control-vectors/:name`) defaults to unconditional directional ablation (`condition_layer: -1`, zero overhead). Setting optional `"condition_layer"` (`1..n_layers-1`), `"condition_threshold"` (`tau` in `[-1.0, 1.0]`), and optional `"condition_invert"` (`false` ⇒ activate when `cos >= tau`; `true` ⇒ activate when `cos <= tau`) gates projection per sequence on the last prompt token at `condition_layer`: it computes `cos(h_avg - mu, c_hat)` against optional GGUF tensors `condition.w` (`[n_embd]` or `[hc * n_embd]`) and `condition.mu` (`[n_embd]`) — defaulting cleanly to the slot's own `direction.<condition_layer>` when `condition.w` is omitted — latches `proj_active[slot]`, leaves inactive sequences bit-identical (`0.0` perturbation), and logs `cond_proj slot=... score=... tau=... active=0|1` under `RADIANCE_CAST_TRACE=1`.
-  - *CAST v2 package format (`<stem>.gguf` + `<stem>.json`, up to 32 MiB):* GGUF tensors `router.mu [n_embd]`, `router.w [n_embd, n_routes]`, and per-layer pre-scaled `direction.<l> [n_embd, n_experts]` (broadcast to all streams) or `[hc * n_embd, n_experts]` (native per-stream steering on `hc > 1` multi-stream architectures such as Qwen4-Exp `hc=4`; standalone manual `project`/`add` GGUFs likewise accept `[n_embd]` or `[hc * n_embd]`). JSON `"mode": "cast"` with a `"cast"` object:
-    - Core routing: `router_layer`, `n_routes` (`1..16`), `n_experts` (`1..16`), `router_bias`, `route_map` (`[think_early, think_late, output]` expert indices per route, `-1` = stock), `route_names`, `expert_names`, `min_margin`.
-    - Phase & timing: `think_after` (early→late split), `think_ramp_start` / `think_ramp_end` (delayed linear steering ramp over reasoning tokens), `prefill_out_boost` (scale multiplier for Thinking-OFF decode token 0 on post-router layers), `prefill_suffix_k` (`0..4096`, default `0`; when `> 0`, steers the final `K` uncached prefill tokens `pos >= prompt_len - K` on post-router layers using the freshly-latched route while leaving shared prefix tokens `< prompt_len - K` bit-exact unmodified for prefix-cache sharing), `reroute_on_think_close` (re-latch route when `</think>` closes before answer generation).
-    - Continuous / dynamic routing: `soft_margin` (linear confidence scaling `clamp((score - min_margin) / soft_margin, 0, 1)`), `per_token_route` (unthrottled race-free per-token routing on every decode step), `top2_min_score` + `top2_compat` (optional dynamic top-2 route blending gated by a precomputed pairwise compatibility bitmask of route indices or names).
-    - CAST v3+ runtime upgrades (zero ABI break, 100% backward compatible with v1/v2 GGUFs):
-      - Per-stream steering geometry: `inject_mode` / `expert_inject_mode` (`"additive"` | `"norm_preserving"` | `"clamped_norm_preserving"`) and `target_proj` (scalar, per-expert array, or per-layer `target_proj.<l>` GGUF tensor).
-      - Rank-R subspace OOD router abstention: optional `router.ood_basis [n_embd, R]` (`F32`/`F16`, `R <= 128`) + `ood_max_dist` (abstains cleanly to stock when residual distance $d_{\text{OOD}}(z) > \tau_{\text{OOD}}$; logged with `ood_dist` & `abstained` under `RADIANCE_CAST_TRACE=1`).
-      - Commit-only speculative-rollback-exact Leaky-PID multi-gate: optional `gate.w [n_embd, K]`, `gate.b [K]`, `gate.dir.<l>` (or `expert_idx`), and `token_gates` (`K <= 4`: `kp`, `ki`, `kd`, `gamma`, `i_max`, `u_max`, `threshold`, `phase_mask`, `expert_idx`, `inject_mode`, `target_proj`). `hc_token_gate_eval` keeps committed state strictly read-only during speculative verify; only `Engine` commits accepted rows (`0..so.accepted[i]`) after `sched_.commit(res)`.
-      - Opt-in Stage-2 zero-KV `</think>` sampler logit-bias exit (`"cast": { "think_exit": { ... } }`, default `enabled: false` = zero overhead & zero prefix-cache salt change): supports `think_close_token` (auto-inferred from the model's `</think>` token when `< 0`), `min_think_tokens` hard floor (never fires below it), optional Leaky-PID trigger (`pid_gate_index`, `pid_threshold`, `pid_full`; `-1` disables PID coupling), optional absolute ceiling (`max_think_tokens`), optional adaptive per-request reserve (`reserve_output_tokens`, smoothly ramping at `max_tokens - reserve_output_tokens - ramp_tokens`), `ramp_tokens`, `bias_start`, and `bias_max`. Auto-disables immediately once `</think>` is committed, never mutates residual hidden states or KV cache, never overrides `-inf` grammar masks, and stays rollback-exact under speculative decoding.
-      - Per-effort Stage-2 override (`"cast": { "think_exit_by_effort": { "low": {...}, "medium": {...}, "high": {...}, "xhigh": {...} } }`): each effort level inherits omitted fields from base `think_exit` and applies per-request based on the resolved `reasoning_effort` (falling back to base `think_exit` when omitted or unmapped), with zero KV prefix-cache salt change.
-  - **Native C++ KV-Shared Parallel Test-Time Compute (TTC):** Strictly opt-in (`off` / `N=1` by default, zero Python proxy, zero `exec()`). Configure via CLI or `fleet.yaml` model flags:
-    - `max-ttc-seqs` (default `0` = auto `2 * max-num-seqs` when TTC is enabled, else `max-num-seqs`): expands only the lightweight decode slot pool (`Scheduler`/`BatchBuilder`/`Sampler`) for shared-prefix TTC branches without multiplying prompt KV cache reservations.
-    - `ttc-default-mode` (`off` | `auto` | `math` | `general`), `ttc-max-n` (`1..16`, default `1`), `ttc-elastic` (default `true`), `ttc-early-cancel` (default `true`), and `ttc-route-n` (`N0,N1,...` or YAML list `[1, 3, 1, ...]`, overriding `.control-vector.json` `cast.ttc_route_n` so TTC branch count is driven directly by the CAST prefill router rather than thinking level).
-    - Per-request overrides via JSON `"ttc": { "n": 3, "mode": "auto", "elastic": true, "early_cancel": true }` or CORS-allowed HTTP headers `X-TTC-N`, `X-TTC-Mode`, `X-TTC-Elastic`, `X-TTC-Early-Cancel` (JSON takes precedence; auto-bypasses to `N=1` on tool-calling requests, non-chat endpoints, multi-choice `n>1`, or internal judge calls).
-    - Elastic `N` admission smoothly steps `N` down under live scheduler concurrency and KV free-page pressure; `math` mode triggers instant early cancellation of still-running sibling branches as soon as a strict majority (`>= N/2 + 1`) agrees on the normalized `\boxed{...}` / `FINAL ANSWER:` result, falling back to a 1-shot non-recursive internal Verification Judge (math ties) or Listwise Critic (`general`/`code`). Telemetry is returned in `X-TTC-Effective-N`, `X-TTC-Strategy`, `X-TTC-Cancelled`, `X-TTC-Winner`, and `X-TTC-Judge-Calls` (or `: ttc-meta` SSE comments when `stream: true`).
-  - *Published packages:* Verified CAST packages and specialist vectors (Apache-2.0) are published at [rkcth/Radiance-Control-Vectors](https://huggingface.co/rkcth/Radiance-Control-Vectors).
+### Memory, context and speed
+
+- **KV cache type.** `kv-cache-dtype: i8` halves the VRAM for the KV cache with negligible quality loss. `i6r` and `i4r` (rotated 6-bit and 4-bit) compress more, for very long contexts. On hybrid models (Qwen3.5/3.8, GLM, Nemotron), a lower `max-num-seqs` (for example `8` instead of `32`) also frees much VRAM, because each sequence holds recurrent state.
+- **Large MoE models.** With `placement: expert_tiered`, experts that do not fit in VRAM go to `host-pool-mib` (pinned RAM), and the engine moves the busy ones into VRAM. The `amdgpu` driver limits total pinned memory to roughly `RAM - RAM/64 - 1.5 GiB`. To keep the experts that decode uses most in VRAM, set `expert-profile` and `expert-pin-top`.
+- **Prefix cache.** The engine reuses full-attention blocks by a hash of their content. It saves linear-attention state every `checkpoint-interval` tokens.
+- **Contexts larger than VRAM.** Set `kv-resident` and `kv-host-tokens` ([`docs/KV-STREAMING.md`](KV-STREAMING.md)).
+- **Prefill chunks.** `max-num-batched-tokens` limits the tokens in each step. Larger chunks (`2048` to `4096`) spread the cost of expert transfers from the host over more prefill tokens. Smaller chunks lower the delay between tokens for the other streams.
+- **Speculative decoding.** If the container has a DFlash2, MTP, DSpark or LiliCorr drafter, it starts automatically (`num-speculative-tokens: auto`). To turn it off, set `num-speculative-tokens: 0`. If the acceptance rate varies, set `draft-window: adaptive`.
+- **Several cards.** `tp` can be `2`, `3`, `4` or `8`. See [`docs/TP3.md`](TP3.md) for other sizes. `tp-wire: wht6` reduces all-reduce traffic on PCIe links.
+- **LoRA adapters.** Load them with `lora:` in the YAML file or with `POST /v1/load_lora_adapter`. A request then uses `"model": "<base>:<adapter>"`. For rotated W8A8 trunks, see [`docs/LORA-ROTATED.md`](LORA-ROTATED.md).
+
+### Control vectors
+
+A control vector steers the model during a request. Each loaded vector has a slot with a name. A request can run up to 3 slots in order, for example `"control_vector": ["slot1", "slot2", "slot3"]`. **CAST** (`mode: "cast"`) chooses the vectors automatically on the GPU, from the content of the prompt.
+
+The engine finds shipped vectors by the shape of the model: `$RADIANCE_HOME/vectors/[<model-name>-]<arch>-<n_embd>-<n_layers>-control-vector.gguf`. Omni `.hats` profiles take precedence over them. You can add and change vectors while the server runs, through `/admin/control-vectors`.
+
+**In a request**, when a CAST package is loaded:
+
+| `control_vector` | Effect |
+|---|---|
+| omitted (with `control-vector: on`), `true`, `"auto"`, `"default"` | CAST |
+| `false` | No steering |
+| slot names | Only those slots |
+| `["auto", "auto-refusal"]` | CAST and one or more manual or conditional `project` slots, in one pass. Each keeps its own state for each sequence |
+
+**In a header.** Clients that cannot change the JSON body (such as Pi, Copilot and IDE proxies) can send `X-Control-Vector`. CORS allows it on `/v1/chat/completions`, `/v1/completions`, `/v1/responses` and `/v1/messages`. If the body has a `"control_vector"` that is not null, the body wins. The header accepts:
+
+- `"true"`, `"1"` or `"on"`
+- `"false"`, `"0"` or `"off"`
+- one slot name (`"auto"`, `"refusal"`)
+- up to 3 slot names with commas (`"auto, auto-refusal"`)
+
+**Server-wide default.** `hats-profile: NAME` selects the profile in the `.omni` file for requests that send neither `control_vector` nor `X-Control-Vector`.
+
+- `auto-uncensored` and `auto_uncensored` mean the same.
+- An explicit `true` runs this profile too.
+- If the file has no profile with that name, the server does not start.
+- `POST /admin/control-vector {"enabled": false}` turns the default off until the next restart.
+
+**Published packages.** Verified CAST packages and specialist vectors (Apache-2.0) are at [rkcth/Radiance-Control-Vectors](https://huggingface.co/rkcth/Radiance-Control-Vectors).
+
+#### Conditional `project` slots
+
+A slot with `mode: "project"` removes a direction from the model's state (directional ablation). You set it in the sidecar `<stem>.json`, or with `POST /admin/control-vectors` or `POST /admin/control-vectors/:name`. By default it always acts (`condition_layer: -1`), with no overhead.
+
+To make it act only on some prompts (CAST-style gating, Lee et al. 2024), set these fields:
+
+| Field | Meaning |
+|---|---|
+| `"condition_layer"` (`1..n_layers-1`) | The layer that is tested, at the last prompt token |
+| `"condition_threshold"` (`tau`, `[-1.0, 1.0]`) | The limit for the score |
+| `"condition_invert"` (optional) | `false`: act when `cos >= tau`. `true`: act when `cos <= tau` |
+
+The score is `cos(h_avg - mu, c_hat)`. It uses the optional GGUF tensors `condition.w` (`[n_embd]` or `[hc * n_embd]`) and `condition.mu` (`[n_embd]`). Without `condition.w`, it uses the slot's own `direction.<condition_layer>`.
+
+The engine decides once for each sequence and stores the result in `proj_active[slot]`. Sequences where the slot does not act stay bit-identical (`0.0` perturbation). With `RADIANCE_CAST_TRACE=1`, the log shows `cond_proj slot=... score=... tau=... active=0|1`.
+
+#### CAST package format
+
+A package is `<stem>.gguf` and `<stem>.json`, up to 32 MiB. The GGUF file has these tensors:
+
+- `router.mu [n_embd]` and `router.w [n_embd, n_routes]`
+- `direction.<l>` for each layer, already scaled. The shape `[n_embd, n_experts]` applies to all streams. The shape `[hc * n_embd, n_experts]` steers each stream separately on multi-stream models (`hc > 1`), such as Qwen4-Exp with `hc=4`
+
+Standalone `project` and `add` GGUF files also accept `[n_embd]` or `[hc * n_embd]`.
+
+The JSON file has `"mode": "cast"` and a `"cast"` object.
+
+**Routing:**
+
+- `router_layer`, `n_routes` (`1..16`), `n_experts` (`1..16`), `router_bias`, `route_names`, `expert_names`, `min_margin`
+- `route_map`: for each route, the expert indices `[think_early, think_late, output]`. `-1` means no steering
+- `soft_margin`: scales the steering with the confidence, `clamp((score - min_margin) / soft_margin, 0, 1)`
+- `per_token_route`: chooses the route again at each decode step
+- `top2_min_score` and `top2_compat` (optional): blend the two best routes. `top2_compat` is a bitmask of compatible pairs, by route index or name
+
+**Timing:**
+
+- `think_after`: where early thinking becomes late thinking
+- `think_ramp_start` and `think_ramp_end`: raise the steering slowly over the thinking tokens
+- `prefill_out_boost`: a multiplier for the first answer token when thinking is off, on layers after the router
+- `prefill_suffix_k` (`0..4096`, default `0`): steers the last `K` uncached prompt tokens (`pos >= prompt_len - K`) on layers after the router, with the new route. Tokens `< prompt_len - K` stay bit-exact, so the prefix cache still shares them
+- `reroute_on_think_close`: chooses the route again when `</think>` closes
+
+**CAST v3+.** These fields are optional. The ABI does not change, and v1/v2 GGUF files still work.
+
+- *Steering geometry:* `inject_mode` or `expert_inject_mode` (`"additive"`, `"norm_preserving"` or `"clamped_norm_preserving"`), and `target_proj` (one number, one for each expert, or a `target_proj.<l>` GGUF tensor for each layer).
+- *Abstain on unknown prompts:* `router.ood_basis [n_embd, R]` (`F32`/`F16`, `R <= 128`) and `ood_max_dist`. If the residual distance $d_{\text{OOD}}(z) > \tau_{\text{OOD}}$, the engine does not steer. With `RADIANCE_CAST_TRACE=1`, the log shows `ood_dist` and `abstained`.
+- *Token gates (Leaky-PID):* `gate.w [n_embd, K]`, `gate.b [K]`, `gate.dir.<l>` (or `expert_idx`) and `token_gates` (`K <= 4`: `kp`, `ki`, `kd`, `gamma`, `i_max`, `u_max`, `threshold`, `phase_mask`, `expert_idx`, `inject_mode`, `target_proj`). The gates stay exact when speculative decoding rolls back. `hc_token_gate_eval` only reads the stored state, and `Engine` writes accepted rows (`0..so.accepted[i]`) after `sched_.commit(res)`.
+
+#### Early exit from thinking (`think_exit`)
+
+`"cast": { "think_exit": { ... } }` adds a sampler bias that closes `</think>`. It uses no KV cache. It is off by default (`enabled: false`), and then it has no overhead and does not change the prefix-cache salt.
+
+| Field | Meaning |
+|---|---|
+| `think_close_token` | The closing token. If `< 0`, the engine finds the model's `</think>` token |
+| `min_think_tokens` | The exit never starts before this number of tokens |
+| `pid_gate_index`, `pid_threshold`, `pid_full` | Optional trigger from a Leaky-PID gate. `-1` turns it off |
+| `max_think_tokens` | Optional absolute limit |
+| `reserve_output_tokens` | Optional: keeps tokens for the answer. The bias starts to rise at `max_tokens - reserve_output_tokens - ramp_tokens` |
+| `ramp_tokens`, `bias_start`, `bias_max` | How fast and how far the bias rises |
+
+The bias stops as soon as `</think>` is committed. It never changes the hidden states or the KV cache, and never overrides a grammar mask (`-inf`). It stays exact when speculative decoding rolls back.
+
+Sealed Vault results, with `think_exit_by_effort`:
+
+| Model | AIME | BigCodeBench-Hard | Output tokens |
+|---|---|---|---|
+| Qwen3.8-Flash-Next | 65% to 90% | 10.1% to 29.7% | |
+| Qwen3.8-27B | 61.7% to 78.3% (80.0% with TTC) | 16.9% to 30.4% | -54.3% |
+
+To use different values for each effort level, set `"cast": { "think_exit_by_effort": { "low": {...}, "medium": {...}, "high": {...}, "xhigh": {...} } }`. Fields that you leave out come from `think_exit`. The engine uses the request's `reasoning_effort`. If that is missing or has no entry, it uses `think_exit`. The prefix-cache salt does not change.
+
+### Parallel test-time compute (TTC)
+
+TTC runs several branches of one answer and returns the best. The branches share the KV cache of the prompt. It runs in C++ inside the engine, with no Python proxy and no `exec()`. It is off by default (`N=1`).
+
+Set these model options in the YAML file or on the CLI:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `ttc-default-mode` | `off` | `off`, `auto`, `math` or `general` |
+| `ttc-max-n` | `1` | Maximum number of branches (`1..16`) |
+| `ttc-elastic` | `true` | Uses fewer branches when the server is busy or free KV pages are low |
+| `ttc-early-cancel` | `true` | Stops branches that are no longer needed |
+| `ttc-route-n` | none | Number of branches for each CAST route: `N0,N1,...` or `[1, 3, 1, ...]`. Replaces `cast.ttc_route_n` in `.control-vector.json`. The CAST router then sets the number, not the thinking level |
+| `max-ttc-seqs` | `0` | Number of decode slots. `0` means `2 * max-num-seqs` when TTC is on, and `max-num-seqs` when it is off. It adds only slots (`Scheduler`/`BatchBuilder`/`Sampler`), not more prompt KV cache |
+
+A request can change these values with `"ttc": { "n": 3, "mode": "auto", "elastic": true, "early_cancel": true }`, or with the headers `X-TTC-N`, `X-TTC-Mode`, `X-TTC-Elastic` and `X-TTC-Early-Cancel`. CORS allows the headers, and the JSON value wins.
+
+TTC always uses `N=1` for requests with tools, for endpoints other than chat, for `n>1`, and for its own judge calls.
+
+How TTC picks the answer:
+
+- **`math`:** when a strict majority (`>= N/2 + 1`) agrees on the normalized `\boxed{...}` or `FINAL ANSWER:` result, the engine cancels the other branches. If there is a tie, it asks a Verification Judge once.
+- **`general` and code:** a Listwise Critic chooses.
+
+The response has the headers `X-TTC-Effective-N`, `X-TTC-Strategy`, `X-TTC-Cancelled`, `X-TTC-Winner` and `X-TTC-Judge-Calls`. With `stream: true`, `: ttc-meta` SSE comments carry the same data.
 
 ---
 
-## 4. HTTP & WebSocket API
+## 4. HTTP and WebSocket API
 
-### Endpoints Overview
+### Endpoints
 
 | Category | Endpoints |
 |---|---|
@@ -257,9 +375,9 @@ option reads no plugin.
 
 *(Chat, embeddings, images, models, rerank, audio and responses routes are also available without the `/v1` prefix.)*
 
-*Decision models answer by the container's `decision.type` (d1, clef, laya, mica, readout); the readout models (GLiDE, Meteor, Adjudex, pplx-decider, d3) are converted with `--arch readout --set decision.type=readout`, see [ARCHITECTURES.md](ARCHITECTURES.md#decision-readout-templates).*
+*Decision models answer by the container's `decision.type` (d1, clef, laya, mica, readout). Convert the readout models (GLiDE, Meteor, Adjudex, pplx-decider, d3) with `--arch readout --set decision.type=readout`. See [ARCHITECTURES.md](ARCHITECTURES.md#decision-readout-templates).*
 
-### Quick Examples
+### Examples
 
 **Chat with thinking toggle and tool calls:**
 ```sh
@@ -288,7 +406,7 @@ override either bound with `"reasoning":{"min_tokens":128,"max_tokens":2048}`. T
 aliases. `max_tokens: -1` means no thinking maximum. Radiance refuses a positive minimum when the
 request's total output allowance cannot also hold the reasoning close and an answer token.
 
-**Multimodal input** (images/video/audio must be `data:` URLs — remote URLs are refused to prevent SSRF):
+**Multimodal input** (images, video and audio must be `data:` URLs, because Radiance refuses remote URLs to prevent SSRF):
 ```json
 {"role": "user", "content": [
   {"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}},
@@ -296,14 +414,21 @@ request's total output allowance cannot also hold the reasoning close and an ans
 ]}
 ```
 
-**Files** (with `documents: true`): a PDF or a text file, inline as base64 or a `data:` URL, in OpenAI's `file` part, the Responses API's `input_file` or Anthropic's `document` block (`base64`, `text` and `content` sources; `file_id`, URLs and citations are refused):
+**Files** (with `documents: true`): a PDF or a text file, inline as base64 or a `data:` URL, in OpenAI's `file` part, the Responses API's `input_file` or Anthropic's `document` block (`base64`, `text` and `content` sources). Radiance refuses `file_id`, URLs and citations:
 ```json
 {"role": "user", "content": [
   {"type": "file", "file": {"filename": "report.pdf", "file_data": "data:application/pdf;base64,..."}},
   {"type": "text", "text": "Summarise the second section."}
 ]}
 ```
-Each page becomes a header (`--- report.pdf, page 3 of 12 ---`), a picture of the page for a model that takes images, and the page's text, as the hosted APIs give a PDF to their models. The picture is drawn to a token budget (`document-page-tokens`; a part's `detail: "low"|"high"` changes it), not at a resolution. The PDF is read by `rad-pdf` (pdfium) in a process of its own with memory, CPU and time limits, so a broken or hostile file fails its own request only. Pages render deterministically and the prefix cache keys a picture by its pixels, so a conversation that sends the same file every turn reuses its prefix; the read itself is cached by content (`document-cache-mib`). A text file (by its type or name, valid UTF-8) becomes one text part under its name. Scanned pages have no text layer: the picture carries them. Fonts a PDF does not embed are drawn with pdfium's built-in fallbacks, so a CJK document without embedded fonts may draw poorly while its text still reads.
+Each page becomes a header (`--- report.pdf, page 3 of 12 ---`), a picture of the page for a model that takes images, and the page's text. The hosted APIs give a PDF to their models in the same way.
+
+- **Picture size.** `document-page-tokens` sets a token budget for the picture, not a resolution. A part's `detail: "low"|"high"` changes it.
+- **Isolation.** `rad-pdf` (pdfium) reads the PDF in its own process, with memory, CPU and time limits. A broken or hostile file fails only its own request.
+- **Cache.** Pages render deterministically, and the prefix cache identifies a picture by its pixels. A conversation that sends the same file every turn therefore reuses its prefix. `document-cache-mib` caches the read itself, by content.
+- **Text files.** A text file (by its type or name, valid UTF-8) becomes one text part under its name.
+- **Scanned pages.** They have no text layer, so only the picture carries their content.
+- **Fonts.** If a PDF does not embed its fonts, pdfium uses its built-in ones. A CJK document without embedded fonts may look poor, but its text is still correct.
 
 **Image generation:**
 ```sh
@@ -342,8 +467,8 @@ curl -s localhost:8000/v1/audio/transcriptions \
 
 A model that reads a passage best a few clauses at a time (Ming-3.0-TTS) declares a piece size: a
 longer `input` is cut at its clauses into pieces of at most that many words (a CJK character counts
-as one), each generated in turn and returned or streamed as one response; a voice described by
-`instructions` is held across the pieces. `"split_granularity"` overrides the cut per request:
+as one). The model generates each piece in turn and returns or streams them as one response. A voice
+described by `instructions` stays the same across the pieces. `"split_granularity"` overrides the cut per request:
 `"none"` keeps the input whole, `"sentence"` or `"clause"` picks where it may be cut.
 
 **Voice library:** a model that clones a voice can serve one from `voice-dir`. The layout is
@@ -360,7 +485,7 @@ sending them in `references` would. Instructions still direct it on a model that
 request's own `references` win, and a name the library doesn't hold is the model's own voice
 (a library name shadows a built-in voice of the same name). `GET /v1/audio/voices` lists the
 library's voices that have both a clip and a transcript, as `{"voices": [...]}`. The model's
-built-in voices are not listed; their names are in the model's documentation. There is no
+built-in voices are not in that list. Their names are in the model's documentation. There is no
 default folder.
 
 **Live concurrency tuning:**
@@ -373,31 +498,57 @@ curl -s -X POST localhost:8000/admin/models/qwen3.8-27b/max-in-flight -H 'Conten
 
 ---
 
-## 5. Operations, Security & Troubleshooting
+## 5. Operations, security and troubleshooting
 
-- **Dashboard & Monitoring:** Open `http://localhost:8000/` for live VRAM, throughput, draft acceptance, queue depth and fleet state. Scrape `/metrics` with Prometheus (a Grafana dashboard is in `deploy/grafana/`).
-- **Security:** Set `server.api-key-env` before exposing the server beyond localhost. Admin routes (`/diagnostics`, `/admin/*`, LoRA load/unload, session delete) require loopback or an authenticated API key.
-- **Environment Variables:**
+- **Dashboard and monitoring:** Open `http://localhost:8000/` for live VRAM, throughput, draft acceptance, queue depth and fleet state. Scrape `/metrics` with Prometheus (a Grafana dashboard is in `deploy/grafana/`).
+- **Security:** Before you open the server to other machines, set `server.api-key-env`. Admin routes (`/diagnostics`, `/admin/*`, LoRA load/unload, session delete) require loopback or an authenticated API key.
+- **Environment variables:**
   - `RADIANCE_HOME`: colon-separated plugin search directories.
   - `RADIANCE_KERNELS`: comma/colon-separated kernel library precedence (overridden by `server.kernels`).
   - `RADIANCE_API_KEY` (or whatever `server.api-key-env` names): server auth token.
   - `RADIANCE_REL_COMPACT_MIN`: minimum sequence length for Inkling 2 relative-attention compaction.
-  - `R4D_ATTN_GQ_CHAIN`: `1` enables chained launches for gated decode attention at Flash-Next's four-rank geometry (`attn_decode_gq_`/`ghq_h256_gqa6_bs4_*`) and for its two-rank sparse int8 form (`attn_decode_ghq_h256_gqa12_i8`, at decode heights); byte-identical to plain launches (read once per process; unset uses plain launches).
-  - `RADIANCE_DS41_CHAIN`: `1` enables chained launches for DeepSeek V4.1's decode rows (the GGML-coded linears, lm_head, embedding, routed experts up to 4 tokens, small-form `moe_scatter`, `swiglu_clamped`, a layer's elementwise and mHC rows, the scored router, the sparse attention and its indexer, and the three-rank one-shot all-reduce); byte-identical to plain launches (read once per process; unset uses plain launches).
+  - `R4D_ATTN_GQ_CHAIN`: `1` enables chained launches for gated decode attention at Flash-Next's four-rank geometry (`attn_decode_gq_`/`ghq_h256_gqa6_bs4_*`) and for its two-rank sparse int8 form (`attn_decode_ghq_h256_gqa12_i8`, at decode heights). The output is byte-identical to plain launches. The engine reads it once per process. Unset uses plain launches.
+  - `RADIANCE_DS41_CHAIN`: `1` enables chained launches for DeepSeek V4.1's decode rows (the GGML-coded linears, lm_head, embedding, routed experts up to 4 tokens, small-form `moe_scatter`, `swiglu_clamped`, a layer's elementwise and mHC rows, the scored router, the sparse attention and its indexer, and the three-rank one-shot all-reduce). The output is byte-identical to plain launches. The engine reads it once per process. Unset uses plain launches.
   - `RADIANCE_R4D_CHAIN_SKIP`: comma-separated libr4d row names kept plain for one run, to measure a row's chained form against its plain one without a rebuild.
   - `RADIANCE_DS41_STEP_TRIM`: bit mask of DeepSeek V4.1 step trims, none of which changes an output byte: `1` runs the shared expert's gate_up under the router's projection at decode, `2` has each layer's router write its own row of the routing table (not with the drafter), `4` fills the shared arm's ones plane once a step instead of once a layer. Unset or `0` keeps the stock op program.
-  - `RADIANCE_DS41_AR_PCN3`: `1` fuses the all-reduce into `mhc_post_collapse_rmsnorm` at three ranks too (exact wire only; four ranks always fuse); byte-identical to the separate all-reduce.
-  - `RADIANCE_R4D_MOE_LIVE`: `n` (>= 1) has the GGML routed-expert kernel walk only experts that have rows when a step has fewer rows than experts (decode), with at least `n` rows of blocks; same tiles, same bits. Unset or `0` keeps one block row per expert slot.
+  - `RADIANCE_DS41_AR_PCN3`: `1` fuses the all-reduce into `mhc_post_collapse_rmsnorm` at three ranks too, on the exact wire only. Four ranks always fuse. The output is byte-identical to the separate all-reduce.
+  - `RADIANCE_R4D_MOE_LIVE`: `n` (>= 1) has the GGML routed-expert kernel walk only experts that have rows when a step has fewer rows than experts (decode), with at least `n` rows of blocks. The tiles and bits are the same. Unset or `0` keeps one block row per expert slot.
   - `RADIANCE_AQL_CHAIN=0`: disable chained launches at the AQL stream layer while keeping kernel arguments in VRAM.
   - `RADIANCE_AQL_CHAIN_FENCE=1`: keep the packet processor's acquire fence on every chained launch (for isolating unfenced launch races).
   - `RADIANCE_AQL_HOST_KARGS=1`: keep kernel arguments in pinned host memory even with a large BAR, to reproduce a small-BAR card.
-  - `RADIANCE_AQL_HOST_CHAIN=1`: let chained launches run where kernel arguments are in host memory (they are off by default there; the chain counter lives in that memory).
+  - `RADIANCE_AQL_HOST_CHAIN=1`: let chained launches run where kernel arguments are in host memory (they are off by default there, because the chain counter lives in that memory).
   - `RADIANCE_CPU_TAIL=1`: under `expert_tiered`, decode computes the int8 rotated experts that sit in the host pool on the CPU (AVX-512 VNNI) instead of reading them over the link. Off by default; see `docs/CPU-TAIL.md`.
-  - `RADIANCE_MOVER_SHARE`: defaults to `dma` (unset, empty, or `dma`), which shares the compute stream and sends stage and swap copies out of pinned memory to the card's DMA engine so copies keep overlapping compute; pageable and file-tier stages and the prefill stager stay on the compute stream, and without a DMA queue it behaves as `1`. `1` runs all weight mover copies on the compute stream. `0` is a diagnostic escape hatch that keeps the mover on its own stream. With `--prefix-cache-mib` set, the KV tiers' copies to the host can still cause the slowdown briefly. Measured on R9700 only.[^mover-share]
+  - `RADIANCE_MOVER_SHARE`: how the engine moves weights. Measured on R9700 only. See [`spec.md` §5.4](../spec.md#mover-on-the-compute-stream).
+    - `dma` (default, also when unset or empty): shares the compute stream. The card's DMA engine makes the stage and swap copies out of pinned memory, so copies still overlap compute. Pageable and file-tier stages and the prefill stager stay on the compute stream. Without a DMA queue, `dma` works like `1`.
+    - `1`: runs all weight copies on the compute stream.
+    - `0`: keeps the mover on its own stream, for diagnosis only.
+    - With `--prefix-cache-mib` set, the KV tiers' copies to the host can still cause the slowdown briefly.
   - `HF_TOKEN`: Hugging Face token used by `scripts/hfget.sh` for gated repos.
 - **Troubleshooting:**
-  - *Unresolved ops at startup:* Check `RADIANCE_HOME`, run `rad-info --plugins`, and verify your GPU target matches a built kernel library (`libr4d` for `gfx12`, `libhalo`/`libr3d` for `gfx11`).
-  - *OOM / host pin failure:* Check the startup memory ledger, lower `max-num-seqs`, `max-model-len`, `host-pool-mib` or `prefix-cache-mib`, or switch `kv-cache-dtype` to `i8`/`i6r`/`i4r`.
-  - *Refused legacy container:* Block-FP8, MXFP4 trunk, M2XFP4 and ParoQuant 1.x containers are refused by name; use IQ8R, IQR-V4, EXL3-V3, BF16 or GGUF containers.
+  - *Unresolved ops at startup:* Check `RADIANCE_HOME`, run `rad-info --plugins`, and make sure that your GPU target matches a built kernel library (`libr4d` for `gfx12`, `libhalo`/`libr3d` for `gfx11`).
+  - *Out of memory, or host pin failure:* Check the startup memory ledger. Then lower `max-num-seqs`, `max-model-len`, `host-pool-mib` or `prefix-cache-mib`, or switch `kv-cache-dtype` to `i8`/`i6r`/`i4r`.
+  - *Refused legacy container:* Radiance refuses Block-FP8, MXFP4 trunk, M2XFP4 and ParoQuant 1.x containers by name. Use IQ8R, IQR-V4, EXL3-V3, BF16 or GGUF containers.
   - *Self-measurement:* Set `diagnose: /tmp/diag` under a model entry to run the built-in benchmark/parity suite ([`docs/DIAGNOSE.md`](DIAGNOSE.md)).
 
+### API key
+
+Without a key, the server accepts every request and ignores the `Authorization` and `X-Api-Key` headers. With a key, each API call needs `Authorization: Bearer <KEY>` or `X-Api-Key: <KEY>`. Only `/health`, `/v1/health`, `/ping` and the dashboard page (`/` and `/dashboard`) stay open.
+
+There are two options:
+
+- `api-key: <KEY>` puts the key in the config file.
+- `api-key-env: RADIANCE_API_KEY` reads it from an environment variable. This keeps the key out of the file and out of process listings. The server does not start if the variable is unset or empty.
+
+```yaml
+server:
+  host: 0.0.0.0
+  port: 8000
+  api-key-env: RADIANCE_API_KEY   # or: api-key: your-secret-key
+models:
+  muse:
+    model: /models/muse-glimmer-1.5-30b-superquant-16gb-v1.omni
+```
+
+With `radiance-omni run`, pass `--extra-arg '--api-key <KEY>'` or `--extra-arg '--api-key-env RADIANCE_API_KEY'`. The launcher writes the setting to its config file (mode `0600`). `--api-key-env` works only with a native install, because `radiance-omni run --runtime docker` does not pass your environment variables to the container.
+
+To use `api-key-env` in Docker, mount your own `radiance.yaml` and add `-e RADIANCE_API_KEY` to `docker run`. With Compose, use `environment:` ([`docs/DOCKER.md`](DOCKER.md)).
