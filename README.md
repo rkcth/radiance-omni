@@ -196,10 +196,10 @@ curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' \
 
 ### Use one profile for every request
 
-Set `control-vector-default` on the server to choose the profile for requests that do not name one. `v3.3.0` and `v3.4.0-preview.1` do not have this option.
+Set `hats-profile` on the server to choose the profile for requests that do not name one. This option is not in `v3.3.0` or `v3.4.0-preview.1`.
 
 ```sh
-radiance-omni run nemochonk --extra-arg '--control-vector-default auto_uncensored'
+radiance-omni run nemochonk --hats-profile auto_uncensored
 ```
 
 In `radiance.yaml`, put it under the model:
@@ -208,12 +208,11 @@ In `radiance.yaml`, put it under the model:
 models:
   nemochonk:
     model: /models/nemochonk-nano-95b-a7b-iq8r-df2-v3.omni
-    control-vector-default: auto_uncensored
+    hats-profile: auto_uncensored
 ```
 
-- To combine up to three profiles, separate the names with commas.
-- A request can still choose for itself. `"control_vector": "auto"` or `true` runs `auto`, and `false` runs no vector.
-- If the model has no profile with that name, the server does not start, and the error gives the name.
+- A request can still choose for itself. `"control_vector": "auto"` runs `auto`, and `false` runs no vector.
+- If the model has no profile with that name, the server does not start, and the error lists the names that it has.
 
 On `v3.3.0` and `v3.4.0-preview.1`, the client must ask each time. Clients that cannot change the request body can send the header `X-Control-Vector: auto_uncensored`.
 

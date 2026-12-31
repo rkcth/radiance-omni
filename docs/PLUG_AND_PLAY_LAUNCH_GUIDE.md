@@ -276,6 +276,7 @@ To hide US law, tax and civics docs, use `--disable-packs region:US`.
 - Turn everything off (stock upstream behaviour): `omni-defaults: false`, `--no-omni-defaults` or `RADIANCE_OMNI_DEFAULTS=0`
 - Turn SoftShield off: `cognitive-softshield: off` in `radiance.yaml`
 - Turn sampling per route off: `hats-route-sampling: off` or `--hats-route-sampling off`
+- Run another profile for every request: `hats-profile: auto_uncensored` under `models.<name>:`, or `--hats-profile auto_uncensored`
 - Turn neutral client tools on: `hats-tools-neutral: on` or `--hats-tools-neutral on`
 
 For the licenses of the packs, see [`data/coproc_kb/PROVENANCE_LICENSES.md`](../data/coproc_kb/PROVENANCE_LICENSES.md).
