@@ -256,6 +256,8 @@ struct BwKtqiMoeCls {
     int32_t     N;
     int32_t     K;
 };
+static_assert(sizeof(BwKtqiMoeCls) == 5 * sizeof(void*) + 5 * sizeof(int64_t) + 2 * sizeof(int32_t),
+              "BwKtqiMoeCls must have zero implicit padding for CUDA Graph tape_diff");
 
 struct BwKtqiMoeOvf {
     int32_t tok;
@@ -298,7 +300,12 @@ struct BwKtqiMoeArgs {
     uint8_t         ew_f32;
     uint8_t         use_i8;      /* 1 if opt-in a8g128 IMMA mode */
     uint8_t         pad;
+    int32_t         pad2;
 };
+static_assert(sizeof(BwKtqiMoeArgs) ==
+                  4 * sizeof(BwKtqiMoeCls) + 9 * sizeof(void*) + 4 * sizeof(int64_t) +
+                  11 * sizeof(int32_t) + sizeof(float) + 8,
+              "BwKtqiMoeArgs must have zero implicit padding for CUDA Graph tape_diff");
 
 struct BwKtqiMoeFinalizeArgs {
     const int32_t*  acc_i32;
@@ -1427,7 +1434,10 @@ struct BwEmbedTqCall {
     int64_t         x_pitch;
     int64_t         M, n_embd, n_vocab;
     int32_t         bits;
+    int32_t         pad;
 };
+static_assert(sizeof(BwEmbedTqCall) == 5 * sizeof(void*) + 5 * sizeof(int64_t) + 2 * sizeof(int32_t),
+              "BwEmbedTqCall must have zero implicit padding for CUDA Graph tape_diff");
 
 __global__ __launch_bounds__(128, 4) void bw_embed_tq_kernel(BwEmbedTqCall c) {
     __shared__ float v[128];

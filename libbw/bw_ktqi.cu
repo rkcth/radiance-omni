@@ -226,7 +226,12 @@ struct BwKtqiAqParams {
     int             x_bf16;
     int             g_f32, wp_f32, scl_f32;
     float           eps, post_eps, wadd, limit;
+    int             pad;
 };
+static_assert(sizeof(BwKtqiAqParams) ==
+                  (9 + KTQI_AQ_MAX_PLANES) * sizeof(void*) + 8 * sizeof(int64_t) +
+                  6 * sizeof(int) + 4 * sizeof(float),
+              "BwKtqiAqParams must have zero implicit padding for CUDA Graph tape_diff");
 
 __device__ __forceinline__ void bw_ktqi_aq_emit_plane(
     const BwKtqiAqParams& a, const uint16_t xraw[4], bool x_bf16,

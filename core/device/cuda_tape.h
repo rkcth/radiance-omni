@@ -81,6 +81,7 @@ struct NodeDesc {
     int                  rec_kind      = 0;
     /* Kernel fields */
     const void*          func          = nullptr;
+    std::string          func_name;
     uint32_t             grid[3]       = { 0, 0, 0 };
     uint32_t             block[3]      = { 0, 0, 0 };
     uint32_t             smem_bytes    = 0;
@@ -314,6 +315,111 @@ inline void canonicalize_snapshot(GraphSnapshot* snap) {
     snap->nodes = std::move(new_nodes);
 }
 
+inline bool is_radiance_kernel_ident(const char* p, size_t len) {
+    return (len >= 3 && std::memcmp(p, "bw_", 3) == 0) ||
+           (len >= 4 && std::memcmp(p, "rad_", 4) == 0);
+}
+
+/* Classify whether a CUDA kernel symbol name belongs to Radiance (`bw_*` in libbw, `rad_*` in
+ * core), where every value-passed parameter struct is zero-initialized and static_assert-checked
+ * to have zero implicit padding. Supports unmangled C names, Itanium C++ ABI (`_Z...`, used by
+ * nvcc PTX/cubin on both Linux and Windows), and MSVC C++ ABI (`?...` / `??$...`). */
+inline bool is_radiance_cuda_kernel_name(const char* name) {
+    if (!name || !*name) return false;
+    const size_t n = std::strlen(name);
+
+    /* 1. Unmangled C / extern "C" kernel name. */
+    if (is_radiance_kernel_ident(name, n)) return true;
+
+    /* 2. MSVC C++ ABI (`?<ident>@...` or template `??$<ident>@...`). */
+    if (name[0] == '?') {
+        size_t pos = 1;
+        if (pos + 1 < n && name[pos] == '?' && name[pos + 1] == '$') pos += 2;
+        size_t end = pos;
+        while (end < n && name[end] != '@') ++end;
+        return end < n && is_radiance_kernel_ident(name + pos, end - pos);
+    }
+
+    /* 3. Itanium C++ ABI (`_Z[L]<len><ident>...` or nested `_ZN[L]<len1><ns>...<lenK><ident>(E|I)`). */
+    if (n >= 4 && name[0] == '_' && name[1] == 'Z') {
+        size_t pos = 2;
+        auto parse_source_name = [&](const char** out_p, size_t* out_len) -> bool {
+            if (pos >= n || name[pos] < '1' || name[pos] > '9') return false;
+            size_t len = 0;
+            while (pos < n && name[pos] >= '0' && name[pos] <= '9') {
+                const size_t d = static_cast<size_t>(name[pos] - '0');
+                ++pos;
+                if (len > n / 10) return false;
+                len = len * 10 + d;
+                if (len > n - pos) return false;
+            }
+            if (len == 0 || len > n - pos) return false;
+            *out_p   = name + pos;
+            *out_len = len;
+            pos += len;
+            return true;
+        };
+        auto skip_abi_tags = [&]() -> bool {
+            while (pos < n && name[pos] == 'B') {
+                ++pos;
+                const char* tag_p   = nullptr;
+                size_t      tag_len = 0;
+                if (!parse_source_name(&tag_p, &tag_len)) return false;
+            }
+            return true;
+        };
+
+        if (name[pos] == 'N') {
+            ++pos;
+            const char* last_p   = nullptr;
+            size_t      last_len = 0;
+            while (pos < n) {
+                if (name[pos] == 'L') ++pos;
+                const char* cur_p   = nullptr;
+                size_t      cur_len = 0;
+                if (!parse_source_name(&cur_p, &cur_len)) return false;
+                if (!skip_abi_tags()) return false;
+                last_p   = cur_p;
+                last_len = cur_len;
+                if (pos < n && (name[pos] == 'I' || name[pos] == 'E')) {
+                    return is_radiance_kernel_ident(last_p, last_len);
+                }
+            }
+            return false;
+        }
+
+        if (name[pos] == 'L') ++pos;
+        const char* ident_p   = nullptr;
+        size_t      ident_len = 0;
+        if (!parse_source_name(&ident_p, &ident_len)) return false;
+        if (!skip_abi_tags()) return false;
+        return is_radiance_kernel_ident(ident_p, ident_len);
+    }
+
+    return false;
+}
+
+/* Decide whether raw kernel argument bytes should be extracted and byte-compared in `tape_diff`.
+ *
+ * When the CUDA driver reports a symbol name (`cuFuncGetName` / `cuKernelGetName`, CUDA 12.3+),
+ * ONLY Radiance-owned kernels (`bw_*`, `rad_*`) have raw argument bytes compared: closed-source
+ * vendor library kernels (e.g. cuBLASLt `nvjet_*` / `cutlass_*` / `ampere_*` / `sm80_*` /
+ * `sm120_*`) pack proprietary parameter structs whose alignment padding and unused epilogue slots
+ * legitimately retain varying host-stack residue across identical calls (such as cold heuristic
+ * lookup vs warm algo-cache hit in `bw_gemm.cu`). Those nodes remain strictly verified on `func`,
+ * `grid`, `block`, `smem_bytes`, and graph edges.
+ *
+ * On older drivers lacking `cuFuncGetName` / `cuKernelGetName` (`kernel_name == nullptr`), skip
+ * raw byte comparison for opaque `extra` or `CUkernel`-only nodes as a conservative fail-open
+ * fallback (CUDA 12.3+ / 12.8 resolves names for both `CUfunction` and `CUkernel` nodes). */
+inline bool should_compare_cuda_kernel_args(const char* kernel_name,
+                                            bool is_opaque_driver_launch) {
+    if (kernel_name && *kernel_name) {
+        return is_radiance_cuda_kernel_name(kernel_name);
+    }
+    return !is_opaque_driver_launch;
+}
+
 /* Compare two normalized NodeDesc entries. Returns true if equal; otherwise writes a human-readable
  * difference into `why` and returns false. */
 inline bool node_desc_equal(const NodeDesc& a, const NodeDesc& b, char* why, int cap) {
@@ -332,8 +438,15 @@ inline bool node_desc_equal(const NodeDesc& a, const NodeDesc& b, char* why, int
         case NodeKind::Kernel:
             if (a.func != b.func) {
                 if (why && cap > 0) {
-                    std::snprintf(why, static_cast<size_t>(cap), "kernel func %p against %p",
-                                  a.func, b.func);
+                    if (!a.func_name.empty() || !b.func_name.empty()) {
+                        std::snprintf(why, static_cast<size_t>(cap),
+                                      "kernel %.128s (%p) against %.128s (%p)",
+                                      a.func_name.empty() ? "?" : a.func_name.c_str(), a.func,
+                                      b.func_name.empty() ? "?" : b.func_name.c_str(), b.func);
+                    } else {
+                        std::snprintf(why, static_cast<size_t>(cap), "kernel func %p against %p",
+                                      a.func, b.func);
+                    }
                 }
                 return false;
             }
@@ -341,13 +454,24 @@ inline bool node_desc_equal(const NodeDesc& a, const NodeDesc& b, char* why, int
                 std::memcmp(a.block, b.block, sizeof a.block) != 0 ||
                 a.smem_bytes != b.smem_bytes) {
                 if (why && cap > 0) {
-                    std::snprintf(why, static_cast<size_t>(cap),
-                                  "kernel launch config grid %ux%ux%u block %ux%ux%u smem %u "
-                                  "against grid %ux%ux%u block %ux%ux%u smem %u",
-                                  a.grid[0], a.grid[1], a.grid[2],
-                                  a.block[0], a.block[1], a.block[2], a.smem_bytes,
-                                  b.grid[0], b.grid[1], b.grid[2],
-                                  b.block[0], b.block[1], b.block[2], b.smem_bytes);
+                    if (!a.func_name.empty()) {
+                        std::snprintf(why, static_cast<size_t>(cap),
+                                      "kernel %.192s: launch config grid %ux%ux%u block %ux%ux%u smem %u "
+                                      "against grid %ux%ux%u block %ux%ux%u smem %u",
+                                      a.func_name.c_str(),
+                                      a.grid[0], a.grid[1], a.grid[2],
+                                      a.block[0], a.block[1], a.block[2], a.smem_bytes,
+                                      b.grid[0], b.grid[1], b.grid[2],
+                                      b.block[0], b.block[1], b.block[2], b.smem_bytes);
+                    } else {
+                        std::snprintf(why, static_cast<size_t>(cap),
+                                      "kernel launch config grid %ux%ux%u block %ux%ux%u smem %u "
+                                      "against grid %ux%ux%u block %ux%ux%u smem %u",
+                                      a.grid[0], a.grid[1], a.grid[2],
+                                      a.block[0], a.block[1], a.block[2], a.smem_bytes,
+                                      b.grid[0], b.grid[1], b.grid[2],
+                                      b.block[0], b.block[1], b.block[2], b.smem_bytes);
+                    }
                 }
                 return false;
             }
@@ -362,9 +486,16 @@ inline bool node_desc_equal(const NodeDesc& a, const NodeDesc& b, char* why, int
                     const size_t lim = std::min(a.arg_bytes.size(), b.arg_bytes.size());
                     while (k < lim && a.arg_bytes[k] == b.arg_bytes[k]) ++k;
                     if (why && cap > 0) {
-                        std::snprintf(why, static_cast<size_t>(cap),
-                                      "kernel arguments differ at byte %zu (%zu vs %zu bytes)",
-                                      k, a.arg_bytes.size(), b.arg_bytes.size());
+                        if (!a.func_name.empty()) {
+                            std::snprintf(why, static_cast<size_t>(cap),
+                                          "kernel %.192s: arguments differ at byte %zu (%zu vs %zu bytes)",
+                                          a.func_name.c_str(), k,
+                                          a.arg_bytes.size(), b.arg_bytes.size());
+                        } else {
+                            std::snprintf(why, static_cast<size_t>(cap),
+                                          "kernel arguments differ at byte %zu (%zu vs %zu bytes)",
+                                          k, a.arg_bytes.size(), b.arg_bytes.size());
+                        }
                     }
                     return false;
                 }

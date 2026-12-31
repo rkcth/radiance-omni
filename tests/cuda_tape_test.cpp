@@ -112,16 +112,20 @@ struct MockRuntime {
     }
 
     void launch_kernel(MockStream* s, const void* fn, uint32_t gx, uint32_t bx, uint32_t smem,
-                       const std::vector<uint8_t>& args) {
+                       const std::vector<uint8_t>& args, const char* func_name = nullptr,
+                       bool is_opaque_driver_launch = false) {
         NodeDesc nd;
         nd.kind          = NodeKind::Kernel;
         nd.rec_kind      = 0;
         nd.func          = fn;
+        if (func_name) nd.func_name = func_name;
         nd.grid[0]       = gx; nd.grid[1]  = 1; nd.grid[2]  = 1;
         nd.block[0]      = bx; nd.block[1] = 1; nd.block[2] = 1;
         nd.smem_bytes    = smem;
-        nd.has_arg_bytes = true;
-        nd.arg_bytes     = args;
+        const bool cmp_args =
+            rad::cuda_tape::should_compare_cuda_kernel_args(func_name, is_opaque_driver_launch);
+        nd.has_arg_bytes = cmp_args;
+        if (cmp_args) nd.arg_bytes = args;
         (void)add_node(s, nd);
     }
 
@@ -1023,6 +1027,138 @@ TEST(deferred_destroy_and_partial_play_failure_safety) {
     CHECK(rt.live_graphs.empty());
     CHECK(rt.live_execs.empty());
     CHECK(rt.live_events.empty());
+}
+
+TEST(radiance_cuda_kernel_name_classification_and_arg_policy) {
+    using rad::cuda_tape::is_radiance_cuda_kernel_name;
+    using rad::cuda_tape::should_compare_cuda_kernel_args;
+
+    /* Radiance-owned kernels: unmangled, Itanium ABI (Linux + Windows nvcc PTX/cubin), MSVC ABI. */
+    CHECK(is_radiance_cuda_kernel_name("bw_embed_lookup_kernel"));
+    CHECK(is_radiance_cuda_kernel_name("rad_step_advance_cuda"));
+    CHECK(is_radiance_cuda_kernel_name("_Z21rad_step_advance_cudaN3rad11AdvanceArgsE"));
+    CHECK(is_radiance_cuda_kernel_name("_Z19rad_wtab_patch_cudaN3rad9WtabPatchE"));
+    CHECK(is_radiance_cuda_kernel_name("_Z20bw_fill_vec16_kernelP5uint4xS_"));
+    CHECK(is_radiance_cuda_kernel_name("_ZL17bw_rmsnorm_kernelILi256EEEvPKv"));
+    CHECK(is_radiance_cuda_kernel_name(
+        "_ZN12_GLOBAL__N_122bw_embed_lookup_kernelEPKvN2bw10TensorViewES1_S3_PvS3_xxxxf"));
+    CHECK(is_radiance_cuda_kernel_name(
+        "_ZN32_INTERNAL_10_bw_norm_cu_1a2b3c4d17bw_rmsnorm_kernelILi256EEEvPKvN2bw10TensorViewE"));
+    CHECK(is_radiance_cuda_kernel_name(
+        "_ZNL12_GLOBAL__N_117bw_rmsnorm_kernelILi256EEEvPKv"));
+    CHECK(is_radiance_cuda_kernel_name("_ZN3fooB5cxx1110bw_my_kernEv"));
+    CHECK(is_radiance_cuda_kernel_name(
+        "?bw_embed_lookup_kernel@?A0x1234abcd@@YAXPEBXUTensorView@bw@@@Z"));
+    CHECK(is_radiance_cuda_kernel_name(
+        "??$bw_rmsnorm_kernel@$0BAA@@?A0x1234abcd@@YAXPEBXUTensorView@bw@@@Z"));
+    CHECK(is_radiance_cuda_kernel_name("?rad_step_advance_cuda@@YAXUAdvanceArgs@rad@@@Z"));
+
+    /* External NVIDIA cuBLASLt / CUTLASS / nvjet kernels must NOT be classified as Radiance-owned. */
+    CHECK(!is_radiance_cuda_kernel_name("nvjet_tst_128x64_64x4_2x1_v_bz_TNT"));
+    CHECK(!is_radiance_cuda_kernel_name(
+        "cutlass_80_tensorop_bf16_s16816gemm_bf16_128x128_32x4_tn_align8"));
+    CHECK(!is_radiance_cuda_kernel_name(
+        "ampere_bf16_s16816gemm_bf16_128x128_ldg8_stages_64x3_tn"));
+    CHECK(!is_radiance_cuda_kernel_name(
+        "sm80_xmma_gemm_bf16bf16_bf16f32_f32_tn_n_tilesize64x64x32_stage5_kernel"));
+    CHECK(!is_radiance_cuda_kernel_name("sm120_xmma_gemm_bf16_tn_kernel"));
+    CHECK(!is_radiance_cuda_kernel_name("_ZN7cutlass6KernelINS_4gemm6kernel4GemmEEE"));
+    CHECK(!is_radiance_cuda_kernel_name("_ZN6cublas14splitKreduce_kEv"));
+    /* Enclosing namespace, ABI tag, template scope, or param type must not spoof kernel ident. */
+    CHECK(!is_radiance_cuda_kernel_name("_ZN7cutlass10nvjet_kernEPN2bw10TensorViewE"));
+    CHECK(!is_radiance_cuda_kernel_name("_ZN32_INTERNAL_10_bw_norm_cu_1a2b3c4d11helper_kernEv"));
+    CHECK(!is_radiance_cuda_kernel_name("_ZN13bw_state_editB2v111helper_kernEv"));
+    CHECK(!is_radiance_cuda_kernel_name("_ZN6bw_ext3FooIiE11vendor_kernEv"));
+    CHECK(!is_radiance_cuda_kernel_name("_ZN6bw_bad!"));
+    CHECK(!is_radiance_cuda_kernel_name("?bw_missing_at_delimiter"));
+    /* Malformed / adversarial / empty inputs must never crash or misclassify. */
+    CHECK(!is_radiance_cuda_kernel_name(nullptr));
+    CHECK(!is_radiance_cuda_kernel_name(""));
+    CHECK(!is_radiance_cuda_kernel_name("_Z999999999999999999999bw_overflow"));
+    CHECK(!is_radiance_cuda_kernel_name("_Z0bw_zero"));
+    CHECK(!is_radiance_cuda_kernel_name("_Z99bw_short"));
+    CHECK(!is_radiance_cuda_kernel_name("?"));
+    CHECK(!is_radiance_cuda_kernel_name("??$"));
+
+    /* Policy gating: named Radiance -> compare; named external -> skip; unnamed -> Runtime only. */
+    CHECK(should_compare_cuda_kernel_args("_ZN12_GLOBAL__N_117bw_rmsnorm_kernelILi256EEEv", false));
+    CHECK(should_compare_cuda_kernel_args("bw_embed_lookup_kernel", true));
+    CHECK(!should_compare_cuda_kernel_args("nvjet_tst_128x64_64x4_2x1_v_bz_TNT", false));
+    CHECK(!should_compare_cuda_kernel_args("nvjet_tst_128x64_64x4_2x1_v_bz_TNT", true));
+    CHECK(should_compare_cuda_kernel_args(nullptr, false));
+    CHECK(!should_compare_cuda_kernel_args(nullptr, true));
+}
+
+TEST(cublaslt_opaque_padding_drift_does_not_fail_dflash2_audit) {
+    /* Reproduces the live RTX 5080 (sm_120) DFlash2 draft_pass=1 record-2 audit mismatch:
+     *   record 0: bw_embed_lookup_kernel (372 B, Radiance-owned)
+     *   record 1: bw_rmsnorm_kernel<256> (364 B, Radiance-owned)
+     *   record 2: cuBLASLt nvjet_* BF16 gemm_nt (360 B, byte 260 differs across cold/warm calls) */
+    MockRuntime rt;
+    Engine eng(MockTapeOps{ &rt });
+    MockStream s0{ 0 };
+
+    const char* kEmbedName = "_ZN12_GLOBAL__N_122bw_embed_lookup_kernelEPKv";
+    const char* kNormName  = "_ZN12_GLOBAL__N_117bw_rmsnorm_kernelILi256EEEvPKv";
+    const char* kLtName    = "nvjet_tst_128x64_64x4_2x1_v_bz_TNT";
+
+    std::vector<uint8_t> embed_args(372, 0x11);
+    std::vector<uint8_t> norm_args(364, 0x22);
+    std::vector<uint8_t> lt_args_rec(360, 0x33);
+    std::vector<uint8_t> lt_args_aud = lt_args_rec;
+    lt_args_aud[260] = 0x99; /* uninitialized struct padding / unused epilogue residue */
+
+    auto record_dflash2 = [&](const std::vector<uint8_t>& e_args,
+                              const std::vector<uint8_t>& lt_args,
+                              const void* lt_fn, uint32_t lt_grid) -> RadTape {
+        eng.set_stream(&s0);
+        CHECK(eng.tape_begin() == RAD_OK);
+        rt.launch_kernel(&s0, &kKernelA, 416, 256, 0, e_args, kEmbedName, false);
+        rt.launch_kernel(&s0, &kKernelB,  16, 256, 0, norm_args, kNormName, false);
+        rt.launch_kernel(&s0, lt_fn, lt_grid, 128, 16384, lt_args, kLtName, true);
+        return eng.tape_end(1);
+    };
+
+    RadTape t_rec       = record_dflash2(embed_args, lt_args_rec, &kKernelC, 26);
+    RadTape t_aud       = record_dflash2(embed_args, lt_args_aud, &kKernelC, 26);
+    RadTape t_diff_grid = record_dflash2(embed_args, lt_args_aud, &kKernelC, 52);
+    RadTape t_diff_fn   = record_dflash2(embed_args, lt_args_aud, &kKernelA, 26);
+    std::vector<uint8_t> embed_args_bad = embed_args;
+    embed_args_bad[8] ^= 0xFF;
+    RadTape t_diff_bw   = record_dflash2(embed_args_bad, lt_args_aud, &kKernelC, 26);
+
+    char why[384] = {};
+    /* Identical cuBLASLt kernel with differing byte-260 padding passes audit cleanly. */
+    CHECK(eng.tape_diff(t_rec, t_aud, why, static_cast<int>(sizeof why)) == -1);
+    /* Real launch-config or algorithm changes on the cuBLASLt node are STILL caught at record 2! */
+    CHECK(eng.tape_diff(t_rec, t_diff_grid, why, static_cast<int>(sizeof why)) == 2);
+    CHECK(std::strstr(why, kLtName) != nullptr);
+    CHECK(eng.tape_diff(t_rec, t_diff_fn, why, static_cast<int>(sizeof why)) == 2);
+    /* Real argument drift on any Radiance bw_* kernel is STILL caught with the kernel name! */
+    CHECK(eng.tape_diff(t_rec, t_diff_bw, why, static_cast<int>(sizeof why)) == 0);
+    CHECK(std::strstr(why, kEmbedName) != nullptr);
+    CHECK(std::strstr(why, "byte 8") != nullptr);
+
+    /* Very long mangled kernel names (400+ chars) must NOT truncate the diagnostic byte offset. */
+    const std::string long_bw_name = "bw_long_" + std::string(400, 'x');
+    eng.set_stream(&s0);
+    CHECK(eng.tape_begin() == RAD_OK);
+    rt.launch_kernel(&s0, &kKernelA, 16, 128, 0, embed_args, long_bw_name.c_str(), false);
+    RadTape t_long_a = eng.tape_end(1);
+    eng.set_stream(&s0);
+    CHECK(eng.tape_begin() == RAD_OK);
+    rt.launch_kernel(&s0, &kKernelA, 16, 128, 0, embed_args_bad, long_bw_name.c_str(), false);
+    RadTape t_long_b = eng.tape_end(1);
+    CHECK(eng.tape_diff(t_long_a, t_long_b, why, static_cast<int>(sizeof why)) == 0);
+    CHECK(std::strstr(why, "byte 8") != nullptr);
+
+    eng.tape_destroy(t_long_a);
+    eng.tape_destroy(t_long_b);
+    eng.tape_destroy(t_rec);
+    eng.tape_destroy(t_aud);
+    eng.tape_destroy(t_diff_grid);
+    eng.tape_destroy(t_diff_fn);
+    eng.tape_destroy(t_diff_bw);
 }
 
 RAD_TEST_MAIN()

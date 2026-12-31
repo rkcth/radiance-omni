@@ -920,6 +920,8 @@ struct CudaVmmApi {
     CUresult (CUDAAPI *graph_kernel_node_get_params)(CUgraphNode, CUDA_KERNEL_NODE_PARAMS*) = nullptr;
     CUresult (CUDAAPI *func_get_param_info)(CUfunction, size_t, size_t*, size_t*) = nullptr;
     CUresult (CUDAAPI *kernel_get_function)(CUfunction*, CUkernel) = nullptr;
+    CUresult (CUDAAPI *func_get_name)(const char**, CUfunction) = nullptr;
+    CUresult (CUDAAPI *kernel_get_name)(const char**, CUkernel) = nullptr;
     std::atomic<bool> ready { false };
 
     void clear_ptrs() noexcept {
@@ -939,6 +941,8 @@ struct CudaVmmApi {
         graph_kernel_node_get_params = nullptr;
         func_get_param_info = nullptr;
         kernel_get_function = nullptr;
+        func_get_name = nullptr;
+        kernel_get_name = nullptr;
     }
 };
 
@@ -1018,6 +1022,8 @@ bool ensure_cuda_vmm() {
         (void)load(g_vmm.graph_kernel_node_get_params, "cuGraphKernelNodeGetParams_v2");
         (void)load(g_vmm.func_get_param_info,          "cuFuncGetParamInfo");
         (void)load(g_vmm.kernel_get_function,          "cuKernelGetFunction");
+        (void)load(g_vmm.func_get_name,                "cuFuncGetName");
+        (void)load(g_vmm.kernel_get_name,              "cuKernelGetName");
         if (!ok || g_vmm.init(0) != CUDA_SUCCESS) {
             g_vmm.clear_ptrs();
             close_lib();
@@ -1465,10 +1471,40 @@ void extract_extra_arg_bytes(void* const* extra, bool* has_bytes, std::vector<ui
     }
 }
 
+const char* get_driver_kernel_name(const CUDA_KERNEL_NODE_PARAMS& drv) {
+    const char* name = nullptr;
+    if (drv.func && g_vmm.func_get_name) {
+        if (g_vmm.func_get_name(&name, drv.func) == CUDA_SUCCESS && name && *name)
+            return name;
+    }
+    if (drv.kern && g_vmm.kernel_get_name) {
+        if (g_vmm.kernel_get_name(&name, drv.kern) == CUDA_SUCCESS && name && *name)
+            return name;
+    }
+    if (!drv.func && drv.kern && g_vmm.kernel_get_function && g_vmm.func_get_name) {
+        CUfunction fn = nullptr;
+        if (g_vmm.kernel_get_function(&fn, drv.kern) == CUDA_SUCCESS && fn &&
+            g_vmm.func_get_name(&name, fn) == CUDA_SUCCESS && name && *name) {
+            return name;
+        }
+    }
+    return nullptr;
+}
+
 void extract_driver_kernel_arg_bytes(const CUDA_KERNEL_NODE_PARAMS& drv,
-                                     bool* has_bytes, std::vector<uint8_t>* out) {
+                                     bool* has_bytes, std::vector<uint8_t>* out,
+                                     std::string* out_name) {
     *has_bytes = false;
     out->clear();
+    const char* kname = get_driver_kernel_name(drv);
+    if (out_name) {
+        if (kname) *out_name = kname;
+        else       out_name->clear();
+    }
+    const bool is_opaque_driver_launch = (drv.extra != nullptr) || (!drv.func && drv.kern != nullptr);
+    if (!cuda_tape::should_compare_cuda_kernel_args(kname, is_opaque_driver_launch)) {
+        return;
+    }
     if (drv.extra) {
         extract_extra_arg_bytes(drv.extra, has_bytes, out);
         if (*has_bytes) return;
@@ -1499,18 +1535,21 @@ void extract_driver_kernel_arg_bytes(const CUDA_KERNEL_NODE_PARAMS& drv,
 }
 
 void extract_kernel_arg_bytes(cudaGraphNode_t node, const cudaKernelNodeParams& kp,
-                              bool* has_bytes, std::vector<uint8_t>* out) {
+                              bool* has_bytes, std::vector<uint8_t>* out,
+                              std::string* out_name) {
     *has_bytes = false;
     out->clear();
-    if (kp.extra) {
-        extract_extra_arg_bytes(kp.extra, has_bytes, out);
-        if (*has_bytes) return;
+    if (out_name) out_name->clear();
+    if (ensure_cuda_vmm() && g_vmm.graph_kernel_node_get_params) {
+        CUDA_KERNEL_NODE_PARAMS drv {};
+        if (g_vmm.graph_kernel_node_get_params(reinterpret_cast<CUgraphNode>(node), &drv) == CUDA_SUCCESS) {
+            extract_driver_kernel_arg_bytes(drv, has_bytes, out, out_name);
+            return;
+        }
     }
-    if (!ensure_cuda_vmm() || !g_vmm.graph_kernel_node_get_params) return;
-    CUDA_KERNEL_NODE_PARAMS drv {};
-    if (g_vmm.graph_kernel_node_get_params(reinterpret_cast<CUgraphNode>(node), &drv) != CUDA_SUCCESS)
-        return;
-    extract_driver_kernel_arg_bytes(drv, has_bytes, out);
+    /* Never compare raw `kp.extra` bytes when kernel identity cannot be verified as Radiance-owned
+     * (Radiance Runtime <<<>>> launches always use kernelParams, never CU_LAUNCH_PARAM_BUFFER_POINTER). */
+    (void)kp;
 }
 
 struct RealCudaTapeOps {
@@ -1669,7 +1708,8 @@ struct RealCudaTapeOps {
                             nd.block[1]   = drv.blockDimY;
                             nd.block[2]   = drv.blockDimZ;
                             nd.smem_bytes = drv.sharedMemBytes;
-                            extract_driver_kernel_arg_bytes(drv, &nd.has_arg_bytes, &nd.arg_bytes);
+                            extract_driver_kernel_arg_bytes(drv, &nd.has_arg_bytes, &nd.arg_bytes,
+                                                            &nd.func_name);
                             break;
                         }
                     }
@@ -1685,7 +1725,8 @@ struct RealCudaTapeOps {
                     nd.block[1]   = kp.blockDim.y;
                     nd.block[2]   = kp.blockDim.z;
                     nd.smem_bytes = kp.sharedMemBytes;
-                    extract_kernel_arg_bytes(nodes[i], kp, &nd.has_arg_bytes, &nd.arg_bytes);
+                    extract_kernel_arg_bytes(nodes[i], kp, &nd.has_arg_bytes, &nd.arg_bytes,
+                                             &nd.func_name);
                     break;
                 }
                 case cudaGraphNodeTypeMemcpy: {
