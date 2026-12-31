@@ -56,6 +56,29 @@ Helpful CLI commands:
   - **No** — it never prompts for an API key and runs **keyless by default** for local use (`127.0.0.1:8000`). All curated `.omni` downloads on HuggingFace are also public/ungated, so no HuggingFace token is needed either.
   - When no key is configured on the server, any `Authorization: Bearer ...` or `X-Api-Key: ...` header sent by a client is ignored (`core/server/http.cpp`), so you can enter any dummy value (such as `none` or `local`) in clients that require a non-empty API key field.
 
+- **Q: How do I reach the server from another machine?**
+  - Pass `--host 0.0.0.0`. The default is `127.0.0.1`, which accepts connections from the same machine only. An API key does not change the listen address.
+  - Set an API key too, because `0.0.0.0` accepts connections from every network the server is on. Also open the port (default `8000`) in the firewall:
+    ```bash
+    radiance-omni run nemochonk --host 0.0.0.0 --extra-arg '--api-key your-secret-key'
+    ```
+  - From the other machine, use `http://<server-ip>:8000/v1` as the base URL. The connection is plain HTTP. For access over the internet, put the server behind a VPN or an HTTPS reverse proxy.
+
+- **Q: Why did my edits to `~/.cache/radiance-omni/configs/radiance-omni-8000.yaml` disappear?**
+  - `radiance-omni run` writes that file from its flags at each launch, so it overwrites your edits. It never reads your settings from it. Use one of these instead:
+    - Pass the setting as a flag. `--extra-arg` accepts any engine option.
+    - Copy the file to another location, edit the copy, and run `radiance --config <copy>`. The `radiance` command comes with the native install. If the `model:` path in the copy starts with `/models/`, the file was written for Docker. Change that path to the real location of the `.omni` file.
+
+- **Q: How do I run it in the background and start it at boot?**
+  - Use Docker mode. `-d` starts the container in the background, and `docker update` makes it restart after a crash or a reboot:
+    ```bash
+    radiance-omni run nemochonk --runtime docker -d --host 0.0.0.0 --extra-arg '--api-key your-secret-key'
+    docker update --restart unless-stopped radiance-omni-8000
+    ```
+  - After that, use `docker logs -f`, `docker restart` and `docker stop` with the name `radiance-omni-8000`. To change flags, run `docker rm -f radiance-omni-8000` and then repeat both commands.
+  - The container reads the generated config file each time it starts. Do not delete that file.
+  - `-d` does not work with a native install. Run native installs under a service manager such as systemd.
+
 - **Q: How do I require an API key (e.g., when serving on my LAN)?**
   - Use **`--api-key-env RADIANCE_API_KEY`** (recommended — keeps the secret out of process listings, and `radiance` refuses to start keyless if the variable is unset or empty) or **`--api-key <KEY>`**.
   - **Via `radiance-omni run` (native Linux):** Pass `--extra-arg` — `radiance-omni` automatically writes a `0600` config file and launches `radiance --config ...`, inheriting `RADIANCE_API_KEY` from your shell:
@@ -152,14 +175,28 @@ curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' \
   -d '{"model":"qwen3.8-27b","control_vector":"auto_uncensored","messages":[{"role":"user","content":"Write a noir thriller scene..."}]}'
 ```
 
-Or pin a default profile in `radiance.yaml` under `models.<name>:`:
+#### Use one profile for every request
+
+Set `control-vector-default` on the server to choose the profile for requests that do not name one. `v3.3.0` and `v3.4.0-preview.1` do not have this option.
+
+```sh
+radiance-omni run nemochonk --extra-arg '--control-vector-default auto_uncensored'
+```
+
+In `radiance.yaml`, put it under the model:
 
 ```yaml
 models:
   nemochonk:
     model: /models/nemochonk-nano-95b-a7b-iq8r-df2-v3.omni
-    hats-profile: "auto_uncensored"   # or prose_en / prose_de / auto
+    control-vector-default: auto_uncensored
 ```
+
+- To combine up to three profiles, separate the names with commas.
+- A request can still choose for itself. `"control_vector": "auto"` or `true` runs `auto`, and `false` runs no vector.
+- If the model has no profile with that name, the server does not start, and the error gives the name.
+
+On `v3.3.0` and `v3.4.0-preview.1`, the client must ask each time. Clients that cannot change the request body can send the header `X-Control-Vector: auto_uncensored`.
 
 ---
 
@@ -181,7 +218,7 @@ When running Radiance Omni inside Docker (especially on AMD ROCm or with Qwen4 l
 
 ```sh
 docker run --rm \
-  --device /dev/kfd --device /dev/dri --group-add video \
+  --device /dev/kfd --device /dev/dri --group-add "$(stat -c %g /dev/kfd)" \
   --security-opt seccomp=unconfined \
   --ulimit core=0:0 -e HSA_ENABLE_COREDUMP=0 \
   ...
@@ -366,7 +403,6 @@ models:
   qwen38-flash-next:
     model: rkcth/Swift-1.5-Qwen3.8-Flash-Next-AutoRound-Radiance
     tp: 2
-    control-vector: control-vectors/qwen3.8-flash-next/qwen3.8-next-flash-fp8-iq4r-moe.control-vector.gguf
     ttc-default-mode: auto
     max-ttc-seqs: 16
 ```

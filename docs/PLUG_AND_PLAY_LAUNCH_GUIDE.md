@@ -29,7 +29,7 @@ Every hardware auto-default is computed live at load time from **`dp.vram_free`*
      docker run -d --name radiance --network host --init --ulimit memlock=-1 \
        --ulimit core=0:0 -e HSA_ENABLE_COREDUMP=0 \
        --device /dev/kfd --device /dev/dri --security-opt seccomp=unconfined \
-       --group-add video --group-add render \
+       --group-add "$(stat -c %g /dev/kfd)" --group-add "$(stat -c %g /dev/dri/renderD128)" \
        -v /srv/models:/models:ro \
        ghcr.io/rkcth/radiance-omni:v3.3.0 /models/qwen4-35b-a3b-superquant-rco43-df2-v4.omni --port 8000
 

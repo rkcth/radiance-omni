@@ -213,6 +213,19 @@ Then mount `-v "$HOME/radiance/radiance.yaml:/etc/radiance/radiance.yaml:ro"` an
 > - `--ulimit core=0:0`: Prevents huge crash core dumps on your root drive if anything ever aborts.
 > - `--ulimit memlock=-1`: Lets Radiance pin host RAM cleanly for fast PCIe transfers.
 
+### Reach the Server From Another Machine
+
+The server listens on `127.0.0.1` by default, so only the same machine can connect. `--network host` does not change that. To accept other machines, set the listen address and an API key in `~/radiance/radiance.yaml`:
+
+```yaml
+server:
+  host: 0.0.0.0
+  port: 8000
+  api-key: your-secret-key
+```
+
+Keep the `models:` section from the example above, and start the container with `--config /etc/radiance/radiance.yaml`. Then open port `8000` in the firewall. To start the container again after a reboot, run `docker update --restart unless-stopped radiance`.
+
 ### Everyday Docker Cheat Sheet
 
 | Action | Command |

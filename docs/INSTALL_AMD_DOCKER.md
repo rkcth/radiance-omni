@@ -158,7 +158,7 @@ docker run -d --name radiance \
   -e HSA_ENABLE_COREDUMP=0 \
   --security-opt seccomp=unconfined \
   --device /dev/kfd --device /dev/dri \
-  --group-add video --group-add render \
+  --group-add "$(stat -c %g /dev/kfd)" --group-add "$(stat -c %g /dev/dri/renderD128)" \
   -v "$HOME/models:/models:ro" \
   ghcr.io/rkcth/radiance-omni:v3.3.0 \
   /models/muse-glimmer-1.5-30b-ktq-m500-tp1-v2.omni --port 8000
@@ -202,6 +202,19 @@ Then mount `-v "$HOME/radiance/radiance.yaml:/etc/radiance/radiance.yaml:ro"` an
 > - `--ulimit core=0:0 -e HSA_ENABLE_COREDUMP=0`: Prevents ROCm from writing huge crash core files to your root drive if anything ever aborts.
 > - `--ulimit memlock=-1`: Lets Radiance pin host RAM cleanly for fast GPU transfers.
 
+### Reach the Server From Another Machine
+
+The server listens on `127.0.0.1` by default, so only the same machine can connect. `--network host` does not change that. To accept other machines, set the listen address and an API key in `~/radiance/radiance.yaml`:
+
+```yaml
+server:
+  host: 0.0.0.0
+  port: 8000
+  api-key: your-secret-key
+```
+
+Keep the `models:` section from the example above, and start the container with `--config /etc/radiance/radiance.yaml`. Then open port `8000` in the firewall. To start the container again after a reboot, run `docker update --restart unless-stopped radiance`.
+
 ### Everyday Docker Cheat Sheet
 
 | Action | Command |
@@ -217,6 +230,7 @@ Then mount `-v "$HOME/radiance/radiance.yaml:/etc/radiance/radiance.yaml:ro"` an
 
 ## Common Troubleshooting
 
+- **`unable to find group video: no matching entries in group file`:** The image has no `video` or `render` group, so Docker needs the numeric group IDs of the GPU devices. The commands in this guide read them with `stat`. If `radiance-omni run` gives this error, run `install.sh --version main` again to update the launcher.
 - **`zstd is required to extract native .tar.zst bundles`:** Install `zstd` (`sudo apt install -y zstd`, `sudo dnf install -y zstd`, or `sudo pacman -S zstd`) and re-run `install.sh --native --version v3.3.0` — or use the `.deb` package on Ubuntu/Mint/Debian.
 - **`permission denied` on `/dev/kfd` (or Docker socket):** Make sure you ran `sudo usermod -aG video,render "$USER"` (plus `docker` if using Docker) and **logged out & back in** (or rebooted).
 - **AMD RX 9000 / RDNA4 GPU not detected:** Run `uname -r` — RDNA4 requires Linux kernel **6.12+** (on Linux Mint, update via Update Manager → View → Linux Kernels).

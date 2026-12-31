@@ -17,37 +17,45 @@ All bundled `.gguf` and `.json` files are 100% compatible with both Radiance's n
 
 ---
 
-## Quick Start (`fleet.yaml`)
+## Quick start
 
-Point `control-vector:` at any bundled `.gguf` (Radiance automatically loads the sidecar `.json` with the matching stem):
+`control-vector:` takes `on`, `off` or `disabled`. It does not take a file path. Radiance finds the vector by its file name, beside the model file.
 
-```yaml
-server:
-  port: 8000
+1. Copy the `.gguf` and `.json` files to the directory of the model. Name both after the model file, without its extension:
 
-models:
-  qwen38-flash-next:
-    model: /path/to/qwen3.8-next-flash.rad
-    tp: 2
-    control-vector: control-vectors/qwen3.8-flash-next/qwen3.8-next-flash-fp8-iq4r-moe.control-vector.gguf
-    # Optional: router-coupled native C++ KV-shared parallel TTC
-    ttc-default-mode: auto
-    max-ttc-seqs: 16
+   ```sh
+   # For the model /path/to/qwen3.8-next-flash.rad
+   cp control-vectors/qwen3.8-flash-next/qwen3.8-next-flash-fp8-iq4r-moe.control-vector.gguf \
+      /path/to/qwen3.8-next-flash.control-vector.gguf
+   cp control-vectors/qwen3.8-flash-next/qwen3.8-next-flash-fp8-iq4r-moe.control-vector.json \
+      /path/to/qwen3.8-next-flash.control-vector.json
+   ```
 
-  qwen38-27b:
-    model: /path/to/qwen3.8-27b.rad
-    tp: 2
-    control-vector: control-vectors/qwen3.8-27b/qwen3.8-27b-iq8r-dflash.control-vector.gguf
-```
+2. Turn the vector on in `radiance.yaml`:
 
-Or pass it directly on the CLI:
+   ```yaml
+   server:
+     port: 8000
 
-```sh
-build/bin/radiance \
-  --model /path/to/qwen3.8-next-flash.rad \
-  --tp 2 \
-  --control-vector control-vectors/qwen3.8-flash-next/qwen3.8-next-flash-fp8-iq4r-moe.control-vector.gguf
-```
+   models:
+     qwen38-flash-next:
+       model: /path/to/qwen3.8-next-flash.rad
+       tp: 2
+       control-vector: on
+       # Optional: parallel test-time compute, driven by the vector's router
+       ttc-default-mode: auto
+       max-ttc-seqs: 16
+   ```
+
+3. Start the server:
+
+   ```sh
+   radiance --config radiance.yaml
+   ```
+
+With `control-vector: on`, the server does not start if it finds no vector. The error lists the paths it searched.
+
+`.omni` files already contain their vectors and need none of these steps. To choose which embedded profile runs by default, see [Use one profile for every request](../README.md#use-one-profile-for-every-request).
 
 ### Per-Request Control Vector Override
 
