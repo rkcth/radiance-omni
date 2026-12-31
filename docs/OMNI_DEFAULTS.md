@@ -1,155 +1,247 @@
-# Radiance Omni Smart Auto-Defaults (`OMNI-ONLY — DO NOT UPSTREAM`)
+# Automatic defaults (OMNI-ONLY)
 
-> **PERMANENT POLICY BANNER — `OMNI-ONLY — DO NOT UPSTREAM`**  
-> **Commit Trailer:** `Omni-Only: true (do not upstream)`  
-> Smart Auto-Defaults is a permanent **`rkcth/radiance-omni`** feature designed so you get **empirically pre-tested, fast, high-quality serving out of the box** without memorizing 200+ flags. Every auto-default is **deterministic** (zero profiling pauses), **transparently logged**, and **individually or globally reversible**. In Wave-2, KV cache quantization (`i8`) is promoted **strictly per verified model profile** (only after passing True-BF16 KLD + long-context NIAH verification); KV-sensitive models (`Inkling-2`) are explicitly pinned to lossless `bf16`, all untested/unknown models stay safely on lossless `bf16`, and all unverified lossy tweaks (`RADIANCE_HC_QUANT_E4M3=1`, `tp-wire: wht6`, `state-cache-dtype: f16sr`) remain strictly opt-in OFF. Building with `-DRAD_OMNI_ONLY=OFF` compiles 100% stock upstream behavior without modifying `abi/`.
+> **OMNI-ONLY: DO NOT UPSTREAM**
+> Commit trailer: `Omni-Only: true (do not upstream)`
 
----
+Radiance has more than 200 flags. Radiance Omni sets many of them for you, from the model and the hardware. The rules are deterministic: the engine does not stop to profile. It logs each value that it sets, and you can turn each one off, or all of them at once.
 
-## 30-Second Summary
+To turn everything off, use one of these:
 
-1. **Empirically Pre-Tested Per-Model Policy (Never Guess, Never Blindly Enable Lossy Tweaks):**
-   - **Verified Per-Model `i8` KV (`verified-i8`):** Only enabled automatically for models whose True-BF16 KLD delta and long-context retrieval (NIAH) have been empirically verified (currently **`qwen4exp` / Qwen4-35B-A3B**: `+0.000056 nats` / `+0.27%` True-BF16 KL, `36/36` `100%` 256K NIAH, `2.09M` KV on `2× R9700`). Automatically suppressed under `--deterministic`, KLD eval, calibration, and residual-capture modes.
-   - **KV-Sensitive Pin (`pinned-bf16-sensitive`):** Models known to be sensitive to KV quantization (**`inkling2` / Inkling-2**) are explicitly pinned to lossless `bf16` and never receive `i8` auto-promotion or `i8` VRAM advisories.
-   - **Untested / Unknown Models (`untested-safe-bf16`):** Stay safely on lossless `bf16` until empirically cleared on the per-model True-BF16 KLD matrix.
-   - **Unverified Lossy & High-Cost Tweaks Stay Strictly Opt-In OFF:** `RADIANCE_HC_QUANT_E4M3=1` (`+4.19%` True-BF16 KL), `tp-wire: wht6`, `state-cache-dtype: f16sr`/`f16`, `--multilingual-guard`, `--draft-depth-load on`, and `--spec-online-estimator on` are **never** auto-enabled.
-2. **Official Per-Model Sampling & Verified Drafter Defaults:**
-   - Verified model profiles supply official recommended sampling defaults (`temperature`, `top_p`, `top_k`, `presence_penalty`) when neither the request, server CLI/YAML, nor `generation_config.json` specifies them. Passing `"temperature": 0.0` (or any explicit sampler parameter) in an API request **always wins** so greedy benchmarks and deterministic tool calls are 100% unaffected.
-   - `qwen4exp` + **DFlash2** automatically selects **`num-speculative-tokens: 7`**, **`draft-depth: adaptive`**, **`draft-depth-load: off`** (never enables `draft-suffix` on block drafters). `qwen4exp` + **serial MTP** keeps Wave-1's proven **`num-speculative-tokens: 2`**, **`draft-suffix: on`**, **`draft-suffix-max: 6`**.
-3. **Zero Breaking Changes & One-Key Global Kill-Switch:**
-   - **Your explicit settings ALWAYS win** (per-request JSON, YAML `radiance.yaml`, `rad-yaml` / CLI flags, or environment variables).
-   - **Legacy opt-ins matching an active default still work cleanly** with zero errors (`legacy-optin-ignored`) — e.g. `kv-cache-dtype: i8` on `qwen4exp`, `draft-depth: adaptive` on `qwen4exp` DFlash2, `defer-think-grammar: true`, or `RADIANCE_DF2_ACT_Q=1`.
-   - **Global kill-switch:** Set `omni-defaults: false` in `radiance.yaml` (or `RADIANCE_OMNI_DEFAULTS=0` or `--no-omni-defaults`) to disable ALL Wave-1 + Wave-2 Omni auto-policies (reverting KV cache to `bf16`, sampling to engine base defaults, and drafting to stock base defaults).
+- `omni-defaults: false` in `radiance.yaml`
+- `--no-omni-defaults`
+- `RADIANCE_OMNI_DEFAULTS=0`
 
-> **Note on YAML vs CLI invocation:** In Radiance v2.x, the server binary starts from a YAML file (`radiance --config radiance.yaml`). YAML uses canonical keys (`omni-defaults: false`, `defer-think-grammar: false`, `kv-cache-dtype: bf16`, `draft-depth: fixed`, `temp: 0.6`, `top-p: 0.95`, `top-k: 20`, `presence-penalty: 0.0`). The `--no-omni-defaults`, `--no-defer-think-grammar`, and bare `--defer-think-grammar` switches are supported by `config_parse()` (tools and `rad-yaml`, which emits canonical YAML keys).
+The KV cache then returns to `bf16`, and sampling and drafting return to the engine's base defaults. A build with `-DRAD_OMNI_ONLY=OFF` compiles the stock upstream behaviour and does not change `abi/`.
 
 ---
 
-## Resolution Precedence
+## Summary
 
-### Config & Policy Precedence (Highest → Lowest)
-1. **Explicit User Opt-Out or Override** (`omni-defaults: false`, `kv-cache-dtype: bf16`, `draft-depth: fixed`, `num-speculative-tokens: 3`, `--no-*`, explicit env `=0`/`=1`) → `opt-out` / `user-override`
-2. **Legacy Opt-In Matching Active Default** → accepted silently with zero errors → `legacy-optin-ignored`
-3. **Omni Model / Hardware Auto-Policy** (verified per-model profile + deterministic hardware/kernel rules) → `default-on` / `auto-model` / `auto-hw`
-4. **Base Default** (stock struct/runtime default) → `base-default`
+**Your settings always win.** This applies to request JSON, `radiance.yaml`, CLI flags and environment variables. If you set a value that is already the default, the engine accepts it without an error (`legacy-optin-ignored`). Examples are `draft-depth: adaptive` on `qwen4exp` with DFlash2, `defer-think-grammar: true` and `RADIANCE_DF2_ACT_Q=1`.
 
-### Per-Request Sampling Precedence (Highest → Lowest — 5 Tiers)
-1. **API Request Parameter** (JSON `"temperature": 0.0`, `"top_p"`, `"top_k"`, `"presence_penalty"`, etc. on `/v1/chat/completions` and `/v1/completions`) — **ALWAYS wins**, including greedy `"temperature": 0.0`!
-2. **Explicit Server Config** (`--temp` / `--top-p` / `--top-k` / `--min-p` / `--presence-penalty` in CLI/YAML, `--generation-config PATH`, or `<model>.generation.json` sidecar)
-3. **HATS Per-Route Sampling** (`--hats-route-sampling auto|on|off`, default `on` when `omni-defaults: true` and a HATS CAST profile is loaded; opt out via `--hats-route-sampling off` or `--no-omni-defaults`):
-   - First honors optional per-route `routes[i].sampling` (`{temperature, top_p, top_k, presence_penalty}`) in the `.hats` manifest (applies to both Qwen and non-Qwen models; strictly validated and 100% backward compatible with v1 `.hats` bundles).
-   - Fallback built-in route-category table on **Qwen profiles** (`qwen4-35b-a3b`, `qwen35`/`qwen38`) when `.hats` omits per-route `sampling`: Coding/Math/Structured/Eval routes (`code_tech`, `math_reason`, `code_review`, `eval_verify`, `struct_extract`, `coding`, `math`, `neutral_strict`) → `T=0.6, top_p=0.95, top_k=20`; Prose/Creative/General Chat routes (`prose_creative`, `prose`, `creative`, `general_chat`, `chat`, `writing`, `humanities`) → `T=1.0, top_p=0.95, top_k=20`. Non-Qwen profiles (`gemma4`, `ripple`, `inkling2`, unknown) retain their maker defaults unless the `.hats` manifest explicitly specifies `routes[i].sampling`.
-4. **Omni Per-Model Recommended Default** (official verified model profile sampling defaults, active when `omni-defaults: true` and no explicit CLI/YAML, `--generation-config`, or sidecar overrides sampling — supersedes passive container/checkpoint `generation.*` metadata)
-5. **Passive Container/Checkpoint `generation.*` Metadata → Engine Base Default** (`temperature=1.0`, `top_p=1.0`, `top_k=0`, `min_p=0.0`, `presence_penalty=0.0`, used when `omni-defaults: false` or no model profile defines sampling)
+**KV cache.** The engine uses a compressed KV type only on models that passed tests against true BF16 (KLD) and long-context retrieval tests (NIAH). `inkling2` is sensitive to KV compression, so it is pinned to lossless `bf16`. Untested and unknown models also stay on `bf16`.
+
+**Sampling.** If the request, the server config and `generation_config.json` set no value, the engine uses the official values for the model. An explicit value in a request always wins, including `"temperature": 0.0`, so greedy benchmarks and deterministic tool calls do not change.
+
+**Drafting on `qwen4exp`:**
+
+| Drafter | Defaults |
+|---|---|
+| DFlash2 | `num-speculative-tokens: 7`, `draft-depth: adaptive`, `draft-depth-load: off`. Never `draft-suffix`, because DFlash2 is a block drafter |
+| Serial MTP | `num-speculative-tokens: 2`, `draft-suffix: on`, `draft-suffix-max: 6` |
+
+**Never on by default.** These settings lose precision, cost speed or change behaviour: `RADIANCE_HC_QUANT_E4M3=1` (+4.19% true-BF16 KL), `tp-wire: wht6`, `state-cache-dtype: f16sr` or `f16`, `--multilingual-guard`, `--draft-depth-load on` and `--spec-online-estimator on`. See [section 4](#4-settings-that-are-never-on-by-default).
+
+**YAML and CLI names.** With `radiance --config radiance.yaml`, use the YAML keys: `omni-defaults: false`, `defer-think-grammar: false`, `kv-cache-dtype: bf16`, `draft-depth: fixed`, `temp: 0.6`, `top-p: 0.95`, `top-k: 20`, `presence-penalty: 0.0`. `config_parse()` accepts the switches `--no-omni-defaults`, `--no-defer-think-grammar` and `--defer-think-grammar`. The tools and `rad-yaml` use it, and `rad-yaml` writes the YAML keys.
 
 ---
 
-## 1. Per-Model Verified Profile Matrix (Wave-2)
+## Which value wins
 
-Profiles are matched deterministically from canonical container/checkpoint metadata (`meta.arch_id`, with non-path `meta.name` token fallback — **never** host filesystem paths).
+### Configuration, highest first
 
-| Model Family (`profile_id` / `arch_id`) | Default KV Cache | True-BF16 KLD Δ & Evidence | Default Sampling (`T / top_p / top_k`) | Default Drafter | Status |
+1. Your setting or opt-out: `omni-defaults: false`, `kv-cache-dtype: bf16`, `draft-depth: fixed`, `num-speculative-tokens: 3`, `--no-*`, or an environment variable with `=0` or `=1`. `/server_info` shows `opt-out` or `user-override`.
+2. Your setting, when it equals the active default. `/server_info` shows `legacy-optin-ignored`.
+3. The Omni rule for the model or hardware. `/server_info` shows `default-on`, `auto-model` or `auto-hw`.
+4. The stock default. `/server_info` shows `base-default`.
+
+### Sampling for each request, highest first
+
+1. **The request.** For example `"temperature": 0.0`, `"top_p"`, `"top_k"` or `"presence_penalty"`, on `/v1/chat/completions` and `/v1/completions`.
+2. **The server config.** `--temp`, `--top-p`, `--top-k`, `--min-p`, `--presence-penalty`, `--generation-config PATH` or a `<model>.generation.json` file beside the model.
+3. **The HATS route** (`--hats-route-sampling auto|on|off`). It is on when `omni-defaults: true` and a HATS CAST profile is loaded. See below.
+4. **The Omni value for the model** (section 1). It replaces the `generation.*` metadata in the container or checkpoint.
+5. **The `generation.*` metadata**, then the engine's base values (`temperature=1.0`, `top_p=1.0`, `top_k=0`, `min_p=0.0`, `presence_penalty=0.0`). These apply when `omni-defaults: false`, or when the model has no sampling values in section 1.
+
+For the HATS route, the engine first reads `routes[i].sampling` (`{temperature, top_p, top_k, presence_penalty}`) in the `.hats` manifest. This works for every model. The engine validates the values, and v1 `.hats` bundles still work.
+
+If the manifest has no values, Qwen models (`qwen4-35b-a3b`, `qwen35`/`qwen38`) use this table. Other models (`gemma4`, `ripple`, `inkling2`, unknown) keep the maker's values.
+
+| Routes | Values |
+|---|---|
+| `code_tech`, `math_reason`, `code_review`, `eval_verify`, `struct_extract`, `coding`, `math`, `neutral_strict` | `T=0.6, top_p=0.95, top_k=20` |
+| `prose_creative`, `prose`, `creative`, `general_chat`, `chat`, `writing`, `humanities` | `T=1.0, top_p=0.95, top_k=20` |
+
+---
+
+## 1. Defaults for each model
+
+The engine matches a model by the metadata in its container or checkpoint (`meta.arch_id`, then tokens in `meta.name`). It never uses the file path.
+
+| Model (`profile_id` / `arch_id`) | KV cache | Evidence | Sampling | Drafter | Status |
 |---|---|---|---|---|---|
-| **Qwen4-35B-A3B**<br>(`qwen4-35b-a3b` / `qwen4exp`) | **`i8`** | **`+0.000056 nats` (`+0.27%`)** True-BF16 KL on Superquant RCO-4.3; **`36/36` (`100%`)** 256K NIAH; **`2.09M` KV** on `2× R9700` | `T=0.6`, `top_p=0.95`, `top_k=20`, `pres_pen=0.0` *(official coding default)* | **DFlash2:** `d=7` `adaptive`, `draft-depth-load=off` *(no `draft-suffix`)*<br>**Serial MTP:** `d=2` + `draft-suffix=on` (`max=6`) | **`verified-i8`** |
-| **Inkling-2**<br>(`inkling2` / `inkling2`) | **`bf16`** *(pinned)* | Empirically KV-quant sensitive — explicitly pinned lossless `bf16` (never auto-switched to `i8`; no `i8` VRAM advisory) | `T=1.0` *(official `Inkling-2-Mini` `generation_config.json`)* | Stock drafter operating point (`draft-depth=fixed`) | **`pinned-bf16-sensitive`** |
-| **Gemma 4**<br>(`gemma4` / `gemma4`) | **`bf16`** | Untested on True-BF16 KLD matrix — stays safe lossless `bf16` | `T=1.0`, `top_p=0.95`, `top_k=64` *(official `generation_config.json`)* | Stock drafter operating point | **`untested-safe-bf16`** |
-| **Qwen3.5 / Qwen3.8**<br>(`qwen35` / `qwen35`, `qwen35moe`) | **`bf16`** | Untested on True-BF16 KLD matrix — stays safe lossless `bf16` | `T=0.6`, `top_p=0.95`, `top_k=20` *(official coding default)* | Stock drafter operating point | **`untested-safe-bf16`** |
-| **Ripple (Ricursive)**<br>(`ripple` / `ricursive`) | **`bf16`** | Untested on True-BF16 KLD matrix — stays safe lossless `bf16` | `T=1.0`, `top_p=0.95` *(official `Ripple-65B-Preview` `generation_config.json`)* | Stock drafter operating point | **`untested-safe-bf16`** |
-| **DeepSeek 4.1**<br>(`deepseek41` / `deepseek41`) | **`bf16`** | Untested on True-BF16 KLD matrix — stays safe lossless `bf16` | Container / engine base default | Stock drafter operating point | **`untested-safe-bf16`** |
-| **GLM-5-Next**<br>(`glm5next` / `glm5next`) | **`bf16`** | Untested on True-BF16 KLD matrix — stays safe lossless `bf16` | Container / engine base default | Stock drafter operating point | **`untested-safe-bf16`** |
-| **Any other / unknown model**<br>(`generic`) | **`bf16`** | Untested — stays safe lossless `bf16` | Container / engine base default | Stock drafter operating point | **`untested-safe-bf16`** |
+| Qwen4-35B-A3B (`qwen4-35b-a3b` / `qwen4exp`) | `i6-4r`, or `i4r` when VRAM is tight | RDNA4, Blackwell and Ada: 0.000280 KLD on `sm_120`, 6/6 128K NIAH | `T=0.6`, `top_p=0.95`, `top_k=20`, `presence_penalty=0.0` | DFlash2: `d=7` `adaptive`, `draft-depth-load=off`<br>Serial MTP: `d=2`, `draft-suffix=on` (`max=6`) | `verified-i6-4r` |
+| Qwen3.8-Flash-Next (`qwen3.8-flash-next` / `qwen4exp`) | `i6r` on AMD RDNA4 | 1K KL 0.0129 (`i8`: 0.0210), 98.1% Top-1, 12/12 RULER, 19/20 Dev20 | `T=0.6`, `top_p=0.95`, `top_k=20`, `presence_penalty=0.0` | Same as Qwen4-35B-A3B | `verified-i6r` |
+| Qwen3.8-27B (`qwen3.8-27b` / `qwen35`) | `i6-4r`, or `i4r` when VRAM is tight | 0.000048 / 0.000042 KLD on RDNA4, 0.000061 on `sm_120`, 6/6 NIAH, 104/120 vs 103/120 Dev | `T=0.6`, `top_p=0.95`, `top_k=20` | Stock | `verified-i6-4r` |
+| Other dense Qwen3.5 / Qwen3.8 (`qwen35` / `qwen35`) | `i8` | Generic Qwen3.5/3.8 dense geometry | `T=0.6`, `top_p=0.95`, `top_k=20` | Stock | `verified-i8` |
+| Qwen3.5 MoE (`qwen35moe` / `qwen35moe`) | `bf16` | Not tested | `T=0.6`, `top_p=0.95`, `top_k=20` | Stock | `untested-safe-bf16` |
+| Muse Glimmer 1.5 (`museglimmer-1.5` / `museglimmer`, `museglimmer_ktq`) | `i6-4r` on AMD RDNA4, `i6r` on NVIDIA | `i6-4r`: 219K context on 16 GB, 290/320 (tie). `i6r`: 0.0131 KLD, 6/6 NIAH, 270K context | `T=1.0`, `top_p=1.0`, `min_p=0.005` | DFlash2: `draft-coupling=on`, `draft-verify=block` (+15.0% overall, +17.5% code) | `verified-i6-4r` |
+| NemoChonk (`nemochonk` / `mistrallarge5`, `nemochonk_ktq`) | `fp8` | 18/18 RULER (`bf16`: 17/18), 20/20 Disjoint Dev, 100% Top-1 at 1K | `T=1.0`, `top_p=1.0`, `min_p=0.005` | Causal DFlash2 with block verify. All-VRAM: adaptive `d ∈ {3,5,7}`. `ExpertTiered`: fixed `d=3` | `verified-fp8` |
+| Gemma 4 (`gemma4` / `gemma4`) | `bf16`. From `v3.4.0`, dense models on AMD RDNA4 (`libr4d`) use `i6-4r` with `PRO-KV` | `bf16`: not tested. `PRO-KV`: 120/140 vs 118/140 dev, 20/20 recall at 32K/64K, 2.84× context | `T=1.0`, `top_p=0.95`, `top_k=64` | Stock | `untested-safe-bf16` (`verified-i6-4r` with `PRO-KV`) |
+| Inkling-2 (`inkling2` / `inkling2`) | `bf16` (pinned) | Sensitive to KV compression. Never switched, and no `i8` advisory | `T=1.0` | Stock (`draft-depth=fixed`) | `pinned-bf16-sensitive` |
+| Ripple (`ripple` / `ricursive`) | `bf16` | Not tested | `T=1.0`, `top_p=0.95` | Stock | `untested-safe-bf16` |
+| DeepSeek 4.1 (`deepseek41` / `deepseek41`) | `bf16` | Not tested | Container or engine default | Stock | `untested-safe-bf16` |
+| GLM-5-Next (`glm5next` / `glm5next`) | `bf16` | Not tested | Container or engine default | Stock | `untested-safe-bf16` |
+| Any other model (`generic`) | `bf16` | Not tested | Container or engine default | Stock | `untested-safe-bf16` |
 
-> **Deterministic / KLD / Calibration / Capture Safety Gate:** Even for `verified-i8` profiles (`qwen4exp`), Radiance Omni **NEVER** auto-switches `kv-cache-dtype` to `i8` or auto-enables speculative drafting when `--deterministic`, `--kld-*`, `--calib-*`, or `RADIANCE_CVEC_CAPTURE_FILE` is active.
+If the backend is not certified for a type, or does not have its kernels, the engine falls back in this order: `i6-4r`, `i6r`, `i8`, `bf16`.
+
+The sampling values come from the maker: the official coding defaults for Qwen, and `generation_config.json` for `Inkling-2-Mini`, Gemma 4 and `Ripple-65B-Preview`.
+
+**Test and capture runs.** The engine does not change `kv-cache-dtype` or turn on drafting when `--deterministic`, `--kld-*`, `--calib-*` or `RADIANCE_CVEC_CAPTURE_FILE` is active.
 
 ---
 
-## 2. Tracked Lossless Kernel & Hardware Defaults (`default-on` / `auto-hw` in `/server_info`)
+## 2. Lossless kernel settings
 
-Every setting below appears in `/server_info["resolved_defaults"]["settings"]` when applicable to the active backend, loaded kernel library, and model, has **0.000000 True-BF16 KL drift**, and has verified bit-exact (or mathematically exact) output parity.
+These settings appear in `/server_info["resolved_defaults"]["settings"]` when they apply to the backend, the kernel library and the model. Each has 0.000000 true-BF16 KL drift, and tests confirmed that the output is bit-exact or mathematically exact.
 
-| `/server_info` Key | Source | What It Does | Proven Gain | How to Opt Out |
+"Exact `0`" means that only the value `0` turns the setting off.
+
+| Key | Source | What it does | Measured result | Turn it off |
 |---|---|---|---|---|
-| **`defer-think-grammar`** | `default-on` | Skips GBNF mask walks while a reasoning model is inside `<think>...</think>`, activating immediately on the first answer token *(base default ON; matches `-DRAD_OMNI_ONLY=OFF`)* | **`-87.0%` GBNF mask fills**, `0` walks in `<think>`, `100%` valid JSON, `6/6` bit-exact | YAML: `defer-think-grammar: false`<br>CLI: `--no-defer-think-grammar` |
-| **`aql-chain`** | `auto-hw` | Removes packet-processor barriers on AQL queues where the architecture plugin measured a gain (`pb.chain_pays`) | **`-10%` to `-31%`** decode step time (`0` scalar-cache violations) | Env: `RADIANCE_AQL_CHAIN=0` *(exact `"0"`)* |
-| **`aql-host-epoch`** | `default-on` | Skips redundant host epoch bumps on AQL queues *(AQL backend)* | **`-10 to -16 µs/step`** `c=1`, `6/6` bit-exact | Env: `RADIANCE_AQL_HOST_EPOCH=0` *(exact `"0"`)* |
-| **`ctx-coalesce`** | `default-on` | Coalesces adjacent `Ctx::play_pass` replay ranges | **`-7 µs/step`** `c=1`, `6/6` bit-exact | Env: `RADIANCE_CTX_COALESCE=0` *(exact `"0"`)* |
-| **`tier-throttle`** | `default-on` | Rate-limits steady-decode heat balance to every 2 steps | **`-13 to -15 µs/step`** `c=1`, `6/6` bit-exact | Env: `RADIANCE_TIER_THROTTLE=0` *(`atoi == 0` disables)* |
-| **`spechub-chain`** | `default-on` | Eliminates AQL barrier breaks around device `spechub` coupling/verify ops *(active when AQL chaining + device `spechub` + coupled drafting + active speculation are enabled)* | `6/6` bit-exact; composes with `DF2_ACT_Q` (`+2.4%..+6.8%` `c=4`) | Env: `RADIANCE_SPECHUB_CHAIN=0` *(exact `"0"`)* |
-| **`moe-iqr-rtb2`** | `default-on` | Uses 2-tile `moe_iqr` decode on RDNA4 (`gfx12*`) + AQL for IQR-trellis MoE models | **`-15 µs/step`** `c=1`, `6/6` bit-exact | Env: `RADIANCE_MOE_IQR_RTB2=0` *(exact `"0"`)* |
-| **`df2-act-q`** | `default-on` | Fuses SiLU + Hadamard + `i8` quant (`gated_had_quant_i8g`) in active rotated-int8 / IQR-trellis (`W8h`) DFlash2 drafters | **`-32 to -40 µs/step`** (`+0.4%` `c=1`), `6/6` bit-exact, `0 B` VRAM | Env: `RADIANCE_DF2_ACT_Q=0` *(exact `"0"`)* |
-| **`hc-wread`** | `default-on` | Fuses `hc_write + hc_read` on RDNA4 E4M3 HC layers along non-AR paths (`TP=1`, etc.; preempted by `ar_hc_write` at `TP=2` and exact `TP=4`; CAST/HATS `wflush()` safe) | **`-258 µs/step` (`c=4`) / `-266 µs/step` (`c=8`)**, `6/6` bit-exact | Env: `RADIANCE_HC_WREAD=0` or `RADIANCE_HC_WRITE_READ=0` |
-| **`bf16-hc-mode`** | `default-on` (`wmma`) | Runs chained 100% lossless BF16 HyperConn WMMA Form G / Form S / Kernel B3 on RDNA4 + AQL BF16-HC models (`0` VGPR spills) | **`+14.6%..+21.4%` `c=1`** (`364.8 tok/s`), **`0.000000` True-BF16 KL** | Env: `RADIANCE_BF16_HC_MODE=off` *(or `scalar`)* |
-| **`bf16-hc-wread`** | `default-on` (`rows>8`) | Fuses BF16 `hc_write + hc_read` via WMMA Form S-WR for `rows > 8` along non-AR paths (`rows <= 8` uses hot-L2 chained `hc_write_kernel` + Form G WMMA; CAST/HATS safe) | **`+4.7%..+14.0%` `TP=1 c=4`** (`523.4 tok/s`) with **`244.7 tok/s` `TP=1 c=1`** | Env: `RADIANCE_BF16_HC_WREAD=0` *(or `RADIANCE_HC_WREAD=0`)* |
-| **`gemm-multi`** | `default-on` | Uses chained `gemm_nt_q_multi` (`M <= 16`) for attention Q/K/V and DFlash2 projections on AQL | Saves **35 launches/step** (`-601 µs/step` `d=7 c=8`), bit-exact | Env: `RADIANCE_GEMM_MULTI=0` *(exact `"0"`)* |
-| **`dflash-conv-fused`** | `default-on` | Fuses DFlash2 `dflash_conv_had_quant_i8g` + vectorized `dflash_conv_add_rmsnorm` on AQL | **`-50..-250 µs/step`** composed on DFlash2, `0` VGPR spills, bit-exact | Env: `RADIANCE_DFLASH_CONV_FUSED=0` *(exact `"0"`)* |
-| **`tail-identity`** | `default-on` | Bypasses tail `gather_rows` via exact `rad_batch_out_ids_identity()` + sparse `output_hc` on `qwen4exp` | **`-4.0%` 8K prefill TTFT** (`+4.2%` prefill tok/s), bit-exact | Env: `RADIANCE_TAIL_IDENTITY=0` *(exact `"0"`)* |
-| **`qsa-fused-tail`** | `default-on` | Guarded chained `qsa_work_bkey_tail` on `qwen4exp` AQL with automatic `ckpt_cut` / tree-verify fallback | **`+2.3%` `c=1` / `+13.7%` `c=4` 4K QSA**, `4/4` bit-exact | Env: `RADIANCE_QSA_FUSED_TAIL=0` *(exact `"0"`)* |
-| **`bw-pdl`** *(Wave-2)* | `default-on` | Enables NVIDIA Hopper/Blackwell Programmatic Dependent Launch (`PDL`) on CUDA `sm_90+` when a PDL-capable `libbw` kernel plugin is loaded | Overlaps tail/prologue launches on `sm_90+`, bit-exact | Env: `RADIANCE_BW_PDL=0` *(case-insensitive bool)* |
-| **`bw-kv-raw8`** *(Wave-2)* | `base-default` (`off`) | Opt-in raw 8-bit KV SMEM staging (`i8`/`fp8` KV on CUDA `sm_90+` when a raw8-capable `libbw` plugin is loaded, halving `sK + sV_T` SMEM `2.0×`) | Opt-in pending live Blackwell A/B; bit-exact | Opt in: `RADIANCE_BW_KV_RAW8=1` *(case-insensitive bool)* |
-| **`mlguard-gpu`** *(Wave-2)* | `default-on` *(when `--multilingual-guard` active)* | Runs zero-sync GPU multilingual guard (`sample_mguard_gate` + `sample_mguard_apply`), eliminating host readback sync when `--multilingual-guard` is enabled | Preserves issue-ahead pipelining when guard is active | Env: `RADIANCE_MLGUARD_GPU=0` *(exact `"0"`, CPU fallback)* |
+| `defer-think-grammar` | `default-on` | Skips GBNF grammar masks inside `<think>...</think>` and starts them at the first answer token. Also on with `-DRAD_OMNI_ONLY=OFF` | -87.0% GBNF mask fills, 0 walks in `<think>`, 100% valid JSON, 6/6 bit-exact | `defer-think-grammar: false` or `--no-defer-think-grammar` |
+| `aql-chain` | `auto-hw` | Removes packet-processor barriers on AQL queues, where the architecture plugin measured a gain (`pb.chain_pays`) | -10% to -31% decode step time (0 scalar-cache violations) | `RADIANCE_AQL_CHAIN=0` (exact `0`) |
+| `aql-host-epoch` | `default-on` | Skips redundant host epoch bumps on AQL queues (AQL backend) | -10 to -16 µs/step at `c=1`, 6/6 bit-exact | `RADIANCE_AQL_HOST_EPOCH=0` (exact `0`) |
+| `ctx-coalesce` | `default-on` | Merges adjacent `Ctx::play_pass` replay ranges | -7 µs/step at `c=1`, 6/6 bit-exact | `RADIANCE_CTX_COALESCE=0` (exact `0`) |
+| `tier-throttle` | `default-on` | Limits the heat balance to every 2 steps in steady decode | -13 to -15 µs/step at `c=1`, 6/6 bit-exact | `RADIANCE_TIER_THROTTLE=0` (`atoi == 0`) |
+| `spechub-chain` | `default-on` | Removes AQL barrier breaks around the device `spechub` coupling and verify ops. Needs AQL chaining, device `spechub`, coupled drafting and active speculation | 6/6 bit-exact. Works with `DF2_ACT_Q` (+2.4% to +6.8% at `c=4`) | `RADIANCE_SPECHUB_CHAIN=0` (exact `0`) |
+| `moe-iqr-rtb2` | `default-on` | Uses 2-tile `moe_iqr` decode for IQR-trellis MoE models on RDNA4 (`gfx12*`) with AQL | -15 µs/step at `c=1`, 6/6 bit-exact | `RADIANCE_MOE_IQR_RTB2=0` (exact `0`) |
+| `df2-act-q` | `default-on` | Fuses SiLU, Hadamard and `i8` quantization (`gated_had_quant_i8g`) in rotated-int8 or IQR-trellis (`W8h`) DFlash2 drafters | -32 to -40 µs/step (+0.4% at `c=1`), 6/6 bit-exact, `0 B` VRAM | `RADIANCE_DF2_ACT_Q=0` (exact `0`) |
+| `hc-wread` | `default-on` | Fuses `hc_write + hc_read` in E4M3 HC layers on RDNA4, on paths without all-reduce (such as `TP=1`). `ar_hc_write` replaces it at `TP=2` and exact `TP=4`. Safe with the CAST/HATS `wflush()` | -258 µs/step at `c=4`, -266 µs/step at `c=8`, 6/6 bit-exact | `RADIANCE_HC_WREAD=0` or `RADIANCE_HC_WRITE_READ=0` |
+| `bf16-hc-mode` | `default-on` (`wmma`) | Runs chained, lossless BF16 HyperConn WMMA (Form G, Form S, Kernel B3) on RDNA4 with AQL for BF16-HC models (0 VGPR spills) | +14.6% to +21.4% at `c=1` (364.8 tok/s), 0.000000 true-BF16 KL | `RADIANCE_BF16_HC_MODE=off` (or `scalar`) |
+| `bf16-hc-wread` | `default-on` (`rows>8`) | Fuses BF16 `hc_write + hc_read` with WMMA Form S-WR for `rows > 8`, on paths without all-reduce. For `rows <= 8` it uses the hot-L2 chained `hc_write_kernel` and Form G WMMA. Safe with CAST/HATS | +4.7% to +14.0% at `TP=1 c=4` (523.4 tok/s), 244.7 tok/s at `TP=1 c=1` | `RADIANCE_BF16_HC_WREAD=0` (or `RADIANCE_HC_WREAD=0`) |
+| `gemm-multi` | `default-on` | Uses chained `gemm_nt_q_multi` (`M <= 16`) for attention Q/K/V and DFlash2 projections on AQL | Saves 35 launches per step (-601 µs/step at `d=7 c=8`), bit-exact | `RADIANCE_GEMM_MULTI=0` (exact `0`) |
+| `dflash-conv-fused` | `default-on` | Fuses DFlash2 `dflash_conv_had_quant_i8g` and the vectorized `dflash_conv_add_rmsnorm` on AQL | -50 to -250 µs/step on DFlash2, 0 VGPR spills, bit-exact | `RADIANCE_DFLASH_CONV_FUSED=0` (exact `0`) |
+| `tail-identity` | `default-on` | Skips the last `gather_rows` on `qwen4exp`, with an exact `rad_batch_out_ids_identity()` check and a sparse `output_hc` | -4.0% time to first token at 8K prefill (+4.2% prefill tok/s), bit-exact | `RADIANCE_TAIL_IDENTITY=0` (exact `0`) |
+| `qsa-fused-tail` | `default-on` | Uses a guarded, chained `qsa_work_bkey_tail` on `qwen4exp` with AQL. Falls back automatically for `ckpt_cut` and tree verify | +2.3% at `c=1` and +13.7% at `c=4` on 4K QSA, 4/4 bit-exact | `RADIANCE_QSA_FUSED_TAIL=0` (exact `0`) |
+| `bw-pdl` | `default-on` | Uses NVIDIA Programmatic Dependent Launch (PDL) on CUDA `sm_90+` (Hopper, Blackwell) when the `libbw` plugin supports it | Overlaps the end of one launch with the start of the next, bit-exact | `RADIANCE_BW_PDL=0` (any-case boolean) |
+| `bw-kv-raw8` | `base-default` (`off`) | Stages raw 8-bit KV in SMEM (`i8`/`fp8` KV, CUDA `sm_90+`, a `libbw` plugin with raw8). Halves `sK + sV_T` SMEM (2.0×) | Opt-in until a live Blackwell A/B test. Bit-exact | Turn it on: `RADIANCE_BW_KV_RAW8=1` (any-case boolean) |
+| `mlguard-gpu` | `default-on` with `--multilingual-guard` | Runs the multilingual guard on the GPU (`sample_mguard_gate` and `sample_mguard_apply`), with no readback to the host | Keeps issue-ahead pipelining when the guard is active | `RADIANCE_MLGUARD_GPU=0` (exact `0`, uses the CPU) |
 
 ---
 
-## 3. Model & Hardware Auto-Policy Rules (`auto-model` / `auto-hw`)
+## 3. Rules for the model and the hardware
 
-| `/server_info` Key | Source | Auto-Policy Rule | Trigger | Opt-Out Switch |
+In this table, "normal mode" means not `--deterministic`, KLD, calibration or capture.
+
+| Key | Source | Rule | When | Turn it off or change it |
 |---|---|---|---|---|
-| **`kv-cache-dtype`** | `auto-model` | Promotes `kv-cache-dtype: i8` **only** for `verified-i8` profiles (`qwen4exp`); pins lossless `bf16` for `pinned-bf16-sensitive` (`inkling2`); keeps `bf16` for all untested models | Matched verified profile in non-deterministic, non-KLD, non-calib, non-capture mode | YAML: `kv-cache-dtype: bf16` (or `omni-defaults: false`) |
-| **`num-speculative-tokens`**, **`draft-depth`**, **`draft-coupling`** *(Qwen4 DFlash2 — Wave-2)* | `auto-model` | Automatically selects `num-speculative-tokens: 7`, `draft-depth: adaptive`, `draft-coupling: on`, and keeps `draft-depth-load: off` (never sets `draft-suffix` on block drafters) unless user configured drafting explicitly | `arch == qwen4exp` with DFlash2 + coupled DFlash2 ops, non-deterministic/non-KLD/non-calib/non-capture mode | YAML: `draft-depth: fixed`, explicit `num-speculative-tokens: N`, or `omni-defaults: false` |
-| **`num-speculative-tokens`**, **`draft-suffix`**, **`draft-suffix-max`** *(Qwen4 Serial MTP — Wave-1)* | `auto-model` | Automatically selects `num-speculative-tokens: 2`, `draft-suffix: on`, `draft-suffix-max: 6` unless user explicitly configured any drafting knob | `arch == qwen4exp` with serial MTP head (no DFlash2), non-deterministic/non-KLD/non-calib/non-capture mode | YAML: `draft-suffix: off`, explicit `num-speculative-tokens: N`, or `omni-defaults: false` |
-| **`default-temperature`**, **`default-top-p`**, **`default-top-k`**, **`default-presence-penalty`** *(Wave-2)* | `auto-model` | Supplies official per-model recommended sampling defaults when no per-request JSON, CLI/YAML override, or `generation_config.json` specifies them | Matched model profile with verified official sampling config | Per-request JSON (`"temperature": 0.0`, etc.), CLI/YAML `--temp`/`--top-p`/`--top-k`, or `omni-defaults: false` |
-| **`hc-ta24`** | `auto-model` | Uses `ta=16` (`off`) on **BF16 HC** models; `ta=24` (`on`) only on **E4M3 HC** models | RDNA4 (`gfx12*`) + AQL + multi-stream HC model with known HC weight dtype | `RADIANCE_HC_TA24=0\|1` |
-| **`df2-repl`** | `auto-hw` | Keeps DFlash2 sharded (`off`) on **`TP<=2`** (`+1.6%` `c=1` / `+4.6%` `c=4`, `-110 MiB/card`) | `arch == qwen4exp` with DFlash2 and `TP >= 2` | `RADIANCE_DF2_REPL=1` *(exact `"1"`)* |
-| **`control-vector`** *(on `.omni` v1.0)* | `auto-model` | Automatically activates the container's embedded default `.hats` profile when serving `.omni` v1.0 | `.omni` v1.0 container with embedded default HATS section | YAML: `control-vector: disabled` or `omni-defaults: false` |
-| **`hats-route-sampling`** *(OMNI-ONLY)* | `auto-model` | Adapts unset per-request sampling (`temperature`, `top_p`, `top_k`, `presence_penalty`) to the latched prefill HATS route (manifest `routes[i].sampling` first, then built-in Qwen coding `T=0.6` / prose `T=1.0` table; non-Qwen preserves maker defaults unless manifest specifies); user API & CLI/`--generation-config` always win | `omni-defaults: true` and active HATS CAST profile | CLI/YAML: `--hats-route-sampling off` / `hats-route-sampling: off` (or `omni-defaults: false`) |
-| **`hats-tools-neutral`** *(OMNI-ONLY)* | `base-default` (`off`, strictly opt-in) | Strictly opt-in (`default: off`, `auto` resolves to `off`) so real-world agent harnesses always keep full HATS CAST steering and per-route sampling alongside caller tools (while Guard 2 fence suspension protects `<tool_call>`/code blocks). Explicit `--hats-tools-neutral on` neutralizes CAST task-steering experts on client `tools` / tool-history turns while preserving `auto_refusal` | Explicit CLI/YAML `--hats-tools-neutral on` / `hats-tools-neutral: on` only | CLI/YAML: `--hats-tools-neutral on` (opt-in) / `--hats-tools-neutral off` (default) |
-| **`checkpoint-interval`** *(Wave-3)* | `base-default` (`2048`) | Keeps stock **`2048`** tokens so prefill runs at full `2048`-token chunks (never clamps prefill below default `max-num-batched-tokens` (`2048`); `msg-boundary-ckpt` already snapshots every exact turn boundary) | Always kept at `2048` unless user passes `--checkpoint-interval N` | CLI/YAML: `--checkpoint-interval <N>` |
-| **`prefix-resume`** *(Wave-3)* | `default-on` | Sets **`nearest`** resume (deepest cached snapshot instead of cold-chunk grid); stays **`exact`** under `--deterministic`, KLD, calib, and capture | `omni-defaults: true` in non-deterministic, non-KLD, non-calib, non-capture, prefix-cache-enabled mode | YAML: `prefix-resume: exact` (or `omni-defaults: false`) |
-| **`msg-boundary-ckpt`** *(Wave-3)* | `default-on` | Snapshots linear state at chat message boundaries (`on`) for exact multi-turn & tool-loop cache hits | `omni-defaults: true` in non-deterministic, non-KLD, non-calib, non-capture, prefix-cache-enabled mode | YAML: `msg-boundary-ckpt: off` (or `omni-defaults: false`) |
-| **`think-loop-breaker`** *(v3.3.0 Arm B2-Net)* | `default-on` | Thinking-only token-ID pure loop detector (`L ∈ {48, 32}` × `≥ 3` non-overlapping in trailing `W = 4096` with exact `memcmp`, OR `512`-tok unique 4-gram ratio `< 28%` after `≥ 2048` / `< 25%` at `1024..2047`) with in-place close-tag injection and `0%` touch on visible output, tools, code fences, or non-thinking models | `omni-defaults: true` outside `--deterministic`, KLD, calib, and cvec-capture | CLI/YAML/Env: `--think-loop-breaker off` / `think-loop-breaker: false` / `RADIANCE_THINK_LOOP_BREAKER=0` (or `omni-defaults: false`) |
-| **`think-safety-net`** *(v3.3.0 Arm B2-Net)* | `default-on` | Universal remaining-budget close reserve (`remaining_tokens ≤ min(2048, int(0.15 × max_tokens))` when `max_tokens ≥ 1024`) protecting every thinking model and non-HATS config from `vis_empty` truncation while cooperating cleanly with HATS `think_exit=1` (zero duplicate close tag) | `omni-defaults: true` outside `--deterministic`, KLD, calib, and cvec-capture | CLI/YAML/Env: `--think-safety-net off` / `think-safety-net: false` / `RADIANCE_THINK_SAFETY_NET=0` (or `omni-defaults: false`) |
-| **`think-soft-ceiling`** *(v3.3.0 Opt-In)* | `base-default` (`0`, strictly opt-in) | Optional exact `<think>` token ceiling (e.g. `10240`) for latency-bounded SWE/agent deployments; stays `0` (OFF) by default so deep Olympiad/Codeforces proofs are never truncated early | Explicit CLI/YAML/Env `--think-soft-ceiling N` / `think-soft-ceiling: N` / `RADIANCE_THINK_SOFT_CEILING=N` only | CLI/YAML: `--think-soft-ceiling 0` |
-| **`checkpoint-draft-window`** *(Wave-3)* | `auto-model` | Preserves block-drafter (DFlash2) sliding-window KV in checkpoint slots (`~5 MiB/slot`) so prefix hits avoid draft refill | Active block drafter + `checkpoint-interval > 0` + `>= 8 GiB` available host RAM | YAML: `checkpoint-draft-window: false` / CLI: `--no-checkpoint-draft-window` |
-| **`prefix-cache-mib`** *(Wave-3)* | `auto-hw` | Dynamically sized from **usable System RAM** (after cgroup/OS/fleet `host_margin` & host pools): solo **`4096 MiB`** (`>= 48 GiB`), **`2048 MiB`** (`>= 24 GiB`), **`1024 MiB`** (`>= 16 GiB`), **`512 MiB`** (`>= 10 GiB`), **`0`** (`< 10 GiB`); automatically halved & capped at `2048 MiB` when **co-resident or fleet-managed** so sibling models retain host headroom | Usable host RAM `>= 10 GiB` (solo) / `>= 16 GiB` (co-resident) and `kv-resident: 0` | YAML: `prefix-cache-mib: 0` (or `omni-defaults: false`) |
-| **`ngram-placement`** *(Wave-3)* | `auto-model` | Defaults **`disk`** on all `qwen4exp` tiers (`16 GB`, `32 GB`, `2× 32 GB`, co-resident, and `64–96 GB+`): keeps the lossless BF16 PLE n-gram table (`40–47.7 GiB`) on NVMe/disk for **`0 B` VRAM**, **`0 B` pinned host RAM**, and **instant boot** (vs. `~90s` load + `40–48 GiB` System RAM burn for `ram`, which offers near-zero speed benefit on NVMe SSDs), with automatic fallback to `auto` (`vram` → `ram`) if no host n-gram gather plugin is loaded. **Docker note:** pass `--security-opt seccomp=unconfined` so `ngram-placement: disk` uses `io_uring` at full speed instead of falling back to synchronous `pread()` (see [`docs/DOCKER.md`](DOCKER.md)) | `arch == qwen4exp` and `omni-defaults: true` | YAML: `ngram-placement: auto` (or `ram` on slow HDDs/SATA SSDs, or `vram`) |
-| **`cognitive-softshield`** *(Wave-3)* | `auto-model` *(when CAST `.hats` active on Qwen4)* | Automatically discovers bundled `$RADIANCE_HOME/vectors/qwen4_cognitive_softshield_v1.bin` on `Qwen4-35B-A3B` when CAST `.hats` is active (or via `--cognitive-softshield auto`). `0%` overhead when CAST is inactive; never leaks path | `Qwen4-35B-A3B` (`qwen4exp`, `n_embd=2048, n_layers=40`) with active CAST `.hats` and `omni-defaults: true` | YAML: `cognitive-softshield: off` (or `omni-defaults: false`) |
-| **`vision-tower-placement`** *(v3.3.0)* | `auto-hw` | Headroom-gated auto-placement (`--vision-tower-placement auto\|vram\|ram`): keeps vision tower in **`vram`** iff live post-static headroom fits `vision_tower_bytes_per_card` alongside zero expert eviction, the safe KV floor (`max(32768, max_num_seqs * 8192)` tokens in active KV dtype + fixed/window KV), runtime overhead, and `>= 1.5 GiB` safety margin (`1.6×–3.3×` lower decode freeze on 32 GB & `TP=2`); otherwise pins in host **`ram`** (100% OOM-proof & KV-starvation-proof on 16 GB & tight 24/32 GB cards) | Vision models with unset or `--vision-tower-placement auto` in non-deterministic/non-KLD/non-calib/non-capture mode | CLI/YAML: `--vision-tower-placement vram\|ram` (or `omni-defaults: false`) |
-| **`mm-max-patches`** *(v3.3.0)* | `auto-hw` | Two-tier vision-stall & VRAM guardrail on vision models: **`2048`** on tight live headroom (`free - static < 4.5 GiB`, cutting ViT activation/staging `~1.40 → 0.18 GiB`), and **`4096`** (`~1,010` visual tokens) on non-tight multi-agent configs (`max_num_seqs >= 4`, preventing 4K-token single-image decode freezes while keeping 100% IDE OCR fidelity); stock **`16384`** on roomy low-concurrency (`max_num_seqs < 4`) configs | Vision models with unset or `--mm-max-patches auto` in non-deterministic/non-KLD/non-calib/non-capture mode | CLI/YAML: `--mm-max-patches 16384` (or any explicit integer, or `omni-defaults: false`) |
-| **`advisories[]`** (`key: "kv-cache-dtype"`) | `ADVISORY` | After `configure_kv()`, if an **untested** model running lossless `bf16` KV fits `< 32,768` tokens AND `< max-model-len`, logs a read-only advisory suggesting `--kv-cache-dtype i8` *(never fires when `i8` is already active or on `pinned-bf16-sensitive` models like Inkling-2!)* | Post-KV-budget shortfall on untested `bf16` model | Pass `kv-cache-dtype: i8` explicitly or `omni-defaults: false` |
+| `kv-cache-dtype` | `auto-model`, `auto-hw` | Uses the verified type from section 1. Keeps `bf16` for `inkling2` and for untested models | A verified model in normal mode | `kv-cache-dtype: bf16` |
+| `num-speculative-tokens`, `draft-depth`, `draft-coupling` (Qwen4 DFlash2) | `auto-model` | `num-speculative-tokens: 7`, `draft-depth: adaptive`, `draft-coupling: on`. Keeps `draft-depth-load: off` and never sets `draft-suffix` | `qwen4exp` with DFlash2 and its coupled ops, in normal mode, and you set no drafting option | `draft-depth: fixed` or `num-speculative-tokens: N` |
+| `num-speculative-tokens`, `draft-suffix`, `draft-suffix-max` (Qwen4 serial MTP) | `auto-model` | `num-speculative-tokens: 2`, `draft-suffix: on`, `draft-suffix-max: 6` | `qwen4exp` with a serial MTP head and no DFlash2, in normal mode, and you set no drafting option | `draft-suffix: off` or `num-speculative-tokens: N` |
+| `default-temperature`, `default-top-p`, `default-top-k`, `default-presence-penalty` | `auto-model` | The official sampling values for the model | A model with verified sampling values, and no value from the request, CLI/YAML or `generation_config.json` | Request JSON, or `--temp`, `--top-p`, `--top-k` |
+| `hc-ta24` | `auto-model` | `ta=16` (`off`) on BF16 HC models, `ta=24` (`on`) only on E4M3 HC models | RDNA4 (`gfx12*`), AQL, and a multi-stream HC model with a known HC weight type | `RADIANCE_HC_TA24=0\|1` |
+| `df2-repl` | `auto-hw` | Keeps DFlash2 sharded (`off`) on `TP<=2` (+1.6% at `c=1`, +4.6% at `c=4`, -110 MiB per card) | `qwen4exp` with DFlash2 and `TP >= 2` | `RADIANCE_DF2_REPL=1` (exact `1`) |
+| `control-vector` (on `.omni` v1.0) | `auto-model` | Turns on the default `.hats` profile in the container | An `.omni` v1.0 file with a default HATS section | `control-vector: disabled`. To run another profile by default: `hats-profile: NAME` |
+| `hats-route-sampling` | `auto-model` | Sets sampling values that the request leaves out (`temperature`, `top_p`, `top_k`, `presence_penalty`) from the HATS route. See [Which value wins](#which-value-wins) | `omni-defaults: true` and an active HATS CAST profile | `hats-route-sampling: off` or `--hats-route-sampling off` |
+| `hats-tools-neutral` | `base-default` (`off`) | `off`, and `auto` also means `off`. Agent clients that send tools keep full HATS steering and sampling per route. Guard 2 protects `<tool_call>` and code blocks. `on` removes task steering on turns with client `tools` or tool history, and keeps `auto_refusal` | Only if you set it to `on` | `hats-tools-neutral: on` or `--hats-tools-neutral on` |
+| `checkpoint-interval` | `base-default` (`2048`) | Keeps the stock 2048 tokens. A lower value would cut prefill chunks below the default `max-num-batched-tokens` (`2048`). `msg-boundary-ckpt` already takes a snapshot at each turn | Always | `--checkpoint-interval <N>` |
+| `prefix-resume` | `default-on` | `nearest`: resumes from the deepest cached snapshot. Stays `exact` outside normal mode | Normal mode, with the prefix cache on | `prefix-resume: exact` |
+| `msg-boundary-ckpt` | `default-on` | `on`: takes a snapshot of the linear state at each chat message, for exact cache hits in multi-turn chats and tool loops | Normal mode, with the prefix cache on | `msg-boundary-ckpt: off` |
+| `think-loop-breaker` | `default-on` | Finds loops in thinking blocks and closes the block. See [below](#loop-breaker-and-safety-net) | Normal mode | `think-loop-breaker: false`, `--think-loop-breaker off` or `RADIANCE_THINK_LOOP_BREAKER=0` |
+| `think-safety-net` | `default-on` | Keeps part of the token budget for the answer. See [below](#loop-breaker-and-safety-net) | Normal mode | `think-safety-net: false`, `--think-safety-net off` or `RADIANCE_THINK_SAFETY_NET=0` |
+| `think-soft-ceiling` | `base-default` (`0`) | An optional limit on `<think>` tokens (for example `10240`), for agents that need a bounded delay. It is off, so long proofs are not cut short | Only if you set `think-soft-ceiling: N`, `--think-soft-ceiling N` or `RADIANCE_THINK_SOFT_CEILING=N` | `--think-soft-ceiling 0` |
+| `checkpoint-draft-window` | `auto-model` | Keeps the sliding-window KV of a block drafter (DFlash2) in the checkpoints (about 5 MiB per slot), so a prefix hit does not refill the draft | An active block drafter, `checkpoint-interval > 0` and at least 8 GiB of free host RAM | `checkpoint-draft-window: false` or `--no-checkpoint-draft-window` |
+| `prefix-cache-mib` | `auto-hw` | Sized from usable RAM. See [below](#prefix-cache-size) | `kv-resident: 0`, and at least 10 GiB of usable RAM (16 GiB with other models) | `prefix-cache-mib: 0` |
+| `ngram-placement` | `auto-model` | Keeps the PLE n-gram table in RAM or on disk. See [below](#ple-table-placement) | `qwen4exp` | `ngram-placement: auto`, `ram`, `vram` or `disk` |
+| `cognitive-softshield` | `auto-model` | Loads the bundled `$RADIANCE_HOME/vectors/qwen4_cognitive_softshield_v1.bin`. 0% overhead when CAST is inactive. Never shows the path | `Qwen4-35B-A3B` (`n_embd=2048, n_layers=40`) with active CAST `.hats`, or `--cognitive-softshield auto` | `cognitive-softshield: off` |
+| `vision-tower-placement` | `auto-hw` | Puts the vision tower in VRAM or RAM. See [below](#vision-limits) | Vision models in normal mode, if unset or `auto` | `--vision-tower-placement vram\|ram` |
+| `mm-max-patches` | `auto-hw` | Limits the image size. See [below](#vision-limits) | Vision models in normal mode, if unset or `auto` | `--mm-max-patches 16384`, or any number |
+| `advisories[]` (`key: "kv-cache-dtype"`) | `ADVISORY` | Logs a suggestion to use `--kv-cache-dtype i8`. Changes nothing. Never appears if `i8` is active, or on `inkling2` | An untested `bf16` model whose KV cache holds fewer than 32,768 tokens and fewer than `max-model-len` | Set `kv-cache-dtype: i8` |
 
----
+`omni-defaults: false` turns off every rule in this table.
 
-## 4. Strictly Opt-In Settings (Never Auto-Enabled)
+### Loop breaker and safety net
 
-### A. Unverified Lossy / Numerical-Trade-Off Optimizations (Require Explicit Opt-In)
+Both are part of Arm B2-Net (`v3.3.0`).
 
-| Setting | Default | Upside When Enabled | Measured Cost / Trade-Off |
-|---|---|---|---|
-| `kv-cache-dtype: i8` *(on untested or KV-sensitive models)* | **`bf16`** (lossless) | **~2× KV token capacity** & lower long-context KV bandwidth | Unverified KLD on untested models; Inkling-2 is empirically KV-sensitive. Only `verified-i8` profiles (`qwen4exp`) promote `i8` automatically. |
-| `kv-cache-dtype: i6r\|i4r\|fp8` | **`bf16`** *(or `i8` on `verified-i8`)* | Higher KV compression | Higher numerical distortion — always explicit opt-in. |
-| `RADIANCE_HC_QUANT_E4M3=1` *(exact `"1"`)* | **`0` (OFF)** | **`+14.0%..+14.9%` `c=1`**, **`-300 MiB/card` VRAM** on BF16-HC Qwen4 | **LOSSY: `+4.19%` True-BF16 Mean KL** (`0.020928 → 0.021804`). Never default ON. |
-| `state-cache-dtype: f16sr` *(or `f16`)* | **`f32`** | **Halves GDN recurrent state VRAM** & checkpoint RAM | Pending True-BF16 KLD verification; stays strictly opt-in. |
-| `tp-wire: wht6` | **`exact`** | `2.4×` less PCIe all-reduce traffic on `TP=2` prefill chunks | Lossy 6-bit WHT / tiered int8 cross-rank sum. |
-| `prefix-resume: nearest` *(override: `exact`)* / `checkpoint-dtype: bf16\|f16` / `tp-attn-split: rows` | `nearest` *(Wave-3; `exact` in `--deterministic`)* / `f32` / `heads` | Faster multi-turn resume / `2×` checkpoint slots / faster TP prefill | `prefix-resume: nearest` is auto-enabled in interactive serving and automatically reverted to `exact` under `--deterministic`, KLD, calib, and capture modes; `checkpoint-dtype` and `tp-attn-split` remain strictly opt-in. |
+**`think-loop-breaker`** works on token IDs, only inside thinking blocks. It never changes visible output, tools, code fences or models that do not think. When it finds a loop, it inserts the close tag. A loop is one of these:
 
-### B. High-Cost, Behavioral, Disk-Writing & Security Opt-Ins
+- The same sequence of `L ∈ {48, 32}` tokens appears at least 3 times, without overlap, in the last `W = 4096` tokens. The match is exact (`memcmp`).
+- In the last 512 tokens, fewer than 28% of the 4-grams are unique, after at least 2048 thinking tokens. Between 1024 and 2047 tokens, the limit is 25%.
 
-| Setting | Default | Why It Stays Opt-In |
+**`think-safety-net`** closes the thinking block when `remaining_tokens ≤ min(2048, int(0.15 × max_tokens))` and `max_tokens ≥ 1024`. This prevents an empty answer (`vis_empty`) on every thinking model, with or without HATS. It works together with HATS `think_exit=1` and never adds a second close tag.
+
+### Prefix cache size
+
+Usable RAM is the system RAM after the cgroup limit, the OS and fleet margin (`host_margin`) and the host pools.
+
+| Usable RAM | One model | With other models on the server |
+|---|---:|---:|
+| `>= 48 GiB` | 4096 MiB | 2048 MiB |
+| `>= 24 GiB` | 2048 MiB | 1024 MiB |
+| `>= 16 GiB` | 1024 MiB | 512 MiB |
+| `>= 10 GiB` | 512 MiB | 0 |
+| `< 10 GiB` | 0 | 0 |
+
+### PLE table placement
+
+The engine compares the usable RAM with the size of the PLE table plus 24 GiB. If it does not know the table size, it uses a default of 40 GiB.
+
+- **Enough RAM:** the placement stays `auto`, and the table goes into RAM. Prefill then runs at full speed. Reads from disk made prefill 24.2% slower (9,138 instead of 12,059 tok/s on 8K to 64K BetterBench prefill).
+- **Not enough RAM:** `disk`. The lossless table stays on the NVMe drive, with `0 B` of VRAM and `0 B` of pinned RAM.
+
+In Docker, pass `--security-opt seccomp=unconfined`, or `disk` falls back from `io_uring` to synchronous `pread()` ([`docs/DOCKER.md`](DOCKER.md)). On slow HDDs or SATA SSDs, use `ram`.
+
+### Vision limits
+
+**`vision-tower-placement`** chooses `vram` only if the free VRAM, after the static weights, has room for all of these:
+
+- the vision tower (`vision_tower_bytes_per_card`), with no expert evicted
+- the minimum KV cache: `max(32768, max_num_seqs * 8192)` tokens in the active KV type, plus fixed and window KV
+- the runtime overhead and a safety margin of at least 1.5 GiB
+
+In VRAM, images stall decoding 1.6× to 3.3× less on 32 GB and `TP=2`. Otherwise the engine pins the tower in RAM. On 16 GB and tight 24/32 GB cards, this prevents out-of-memory errors and a KV cache that is too small.
+
+**`mm-max-patches`** has three values:
+
+| Value | When | Effect |
 |---|---|---|
-| `multilingual-guard: auto\|PATH` | **OFF** | Behavioral script-leak guard (opt in with `multilingual-guard: auto` for bundled Qwen4-35B-A3B `v2b` guard, or an explicit `.bin` path); `/server_info` reports only `"on"` / `"off"` (never `PATH`). When enabled on a supported GPU backend, `mlguard-gpu` automatically uses the zero-sync GPU path unless `RADIANCE_MLGUARD_GPU=0`. |
-| `cognitive-softshield: auto\|PATH\|off` | **Auto on Qwen4 CAST `.hats`** *(OFF elsewhere)* | On-policy 4-head cognitive-state soft-shield (`Q4CS0001`). Auto-discovered from `$RADIANCE_HOME/vectors/qwen4_cognitive_softshield_v1.bin` for `Qwen4-35B-A3B` when CAST `.hats` is active (`cognitive-softshield: off` opts out; `0%` overhead when off; never leaks `PATH`). |
-| `loop-breaker: on\|c1` | **OFF** | Opt-in pure-CPU `<think>`-scoped C1+C2 loop-breaker (`0%` overhead when off). |
-| `grammar-jump-forward: on` | **OFF** | Opt-in lossless token-level grammar-as-drafter jump-forward (`0%` overhead when off). |
-| `draft-depth-load: on` / `spec-online-estimator: on` | **OFF** | Proven `T=0.6` regressions (`-9%..-11%` `c=2..8` for `draft-depth-load`; `-8.8%/-15.1%` `c=1..2` for `spec-online-estimator`). |
-| `spec-verify-budget: N` | **`0` (OFF)** | Opt-in verify token cap; stays `0` unless explicitly configured. |
-| `prefix-cache-save: FILE` & `expert-residency-save: FILE` | **OFF** | Writes persistent files to disk on shutdown — requires explicit operator path. |
-| `dashboard-readonly-remote: true` | **OFF** | Security exposure must always be explicit. |
+| `2048` | Little free VRAM (`free - static < 4.5 GiB`) | Cuts ViT memory from about 1.40 to 0.18 GiB |
+| `4096` (about 1,010 visual tokens) | `max_num_seqs >= 4` | Prevents long decode stalls from one 4K-token image. OCR of IDE screenshots stays fully accurate |
+| `16384` (stock) | `max_num_seqs < 4` | |
 
 ---
 
-## 5. Inspecting Active Auto-Defaults at Runtime
+## 4. Settings that are never on by default
 
-### 1. Startup Log (`[omni-defaults]`)
+### Settings that can lose precision
+
+| Setting | Default | Benefit | Cost |
+|---|---|---|---|
+| `kv-cache-dtype: i8` on untested or KV-sensitive models | `bf16` (lossless) | About 2× KV capacity, and less KV bandwidth on long contexts | KLD is not verified on untested models. Inkling-2 is sensitive to KV compression |
+| `kv-cache-dtype: i6-4r\|i6r\|i4r\|fp8` on models without a verified profile | `bf16` | More compression | More numerical error |
+| `RADIANCE_HC_QUANT_E4M3=1` (exact `1`) | `0` (off) | +14.0% to +14.9% at `c=1` and -300 MiB VRAM per card on BF16-HC Qwen4 | +4.19% true-BF16 mean KL (0.020928 to 0.021804) |
+| `state-cache-dtype: f16sr` (or `f16`) | `f32` | Halves the VRAM for the GDN recurrent state, and the checkpoint RAM | True-BF16 KLD is not verified yet |
+| `tp-wire: wht6` | `exact` | 2.4× less PCIe all-reduce traffic on `TP=2` prefill chunks | Lossy: 6-bit WHT / tiered int8 sum between ranks |
+| `checkpoint-dtype: bf16\|f16` | `f32` | 2× checkpoint slots | |
+| `tp-attn-split: rows` | `heads` | Faster TP prefill | |
+
+`prefix-resume: nearest` was in this group before. It is now on in normal serving (section 3).
+
+### Settings that change behaviour, write files or open access
+
+| Setting | Default | Why it is opt-in |
+|---|---|---|
+| `multilingual-guard: auto\|PATH` | Off | Changes output to block stray scripts. `auto` loads the bundled `v2b` guard for Qwen4-35B-A3B, or give a `.bin` path. `/server_info` shows only `"on"` or `"off"`, never the path. On a supported GPU it uses `mlguard-gpu`, unless `RADIANCE_MLGUARD_GPU=0` |
+| `cognitive-softshield: auto\|PATH\|off` | Automatic on Qwen4 with CAST `.hats`, off elsewhere | A soft shield with 4 heads (`Q4CS0001`). See section 3 |
+| `loop-breaker: on\|c1` | Off | A CPU loop breaker (C1+C2) for `<think>`. 0% overhead when off |
+| `grammar-jump-forward: on` | Off | Lossless: uses the grammar as a drafter. 0% overhead when off |
+| `draft-depth-load: on` | Off | Slower at `T=0.6`: -9% to -11% at `c=2` to `c=8` |
+| `spec-online-estimator: on` | Off | Slower at `T=0.6`: -8.8% at `c=1`, -15.1% at `c=2` |
+| `spec-verify-budget: N` | `0` (off) | A limit on verify tokens |
+| `prefix-cache-save: FILE`, `expert-residency-save: FILE` | Off | Writes files to disk at shutdown, so you must give a path |
+| `dashboard-readonly-remote: true` | Off | Opens the dashboard to other machines |
+
+---
+
+## 5. See the active defaults
+
+### Startup log
+
+The lines start with `[omni-defaults]`. This example is from an older version, which used `i8` KV on Qwen4-35B-A3B:
+
 ```text
 [omni-defaults] policy=active (opt out globally: --no-omni-defaults | docs/OMNI_DEFAULTS.md)
 [omni-defaults]   hardware : gfx1201 x2 (31.86 GiB/card, TP=2, P2P=on, host_avail=112.4 GiB)
@@ -169,25 +261,29 @@ Every setting below appears in `/server_info["resolved_defaults"]["settings"]` w
 [omni-defaults]   opt-outs : none
 ```
 
-### 2. Live HTTP Inspection (`GET /server_info`)
+### `GET /server_info`
+
 ```sh
 curl -s http://localhost:8000/server_info | jq '.resolved_defaults'
 ```
 
-Top-level fields under `"resolved_defaults"` (strictly zero host filesystem paths or secrets):
-- `"omni_policy_active"` — `true` unless disabled via `omni-defaults: false`, `RADIANCE_OMNI_DEFAULTS=0`, or `--no-omni-defaults`
-- `"master_opt_out"` — `"--no-omni-defaults"`
-- `"context"` — `{ "gpu_arch", "device_backend", "tp", "p2p", "min_card_vram_mib", "model_arch", "drafter", "container_kind" }`
-- `"model_profile"` — `{ "matched", "id", "display_name", "kv_test_status", "kv_cache_dtype", "kv_evidence", "sampling_defaults", "sampling_evidence" }`
-- `"settings"` — map of canonical setting key → `{ "value", "base", "source", "opt_out", "reason" }`
-- `"advisories"` — array of read-only `{ "key", "message" }` objects
+`"resolved_defaults"` never contains file paths or secrets. It has these fields:
+
+- `"omni_policy_active"`: `true`, unless you turned the defaults off
+- `"master_opt_out"`: `"--no-omni-defaults"`
+- `"context"`: `{ "gpu_arch", "device_backend", "tp", "p2p", "min_card_vram_mib", "model_arch", "drafter", "container_kind" }`
+- `"model_profile"`: `{ "matched", "id", "display_name", "kv_test_status", "kv_cache_dtype", "kv_evidence", "sampling_defaults", "sampling_evidence" }`
+- `"settings"`: for each key, `{ "value", "base", "source", "opt_out", "reason" }`
+- `"advisories"`: a list of `{ "key", "message" }`
 
 ---
 
-## 6. Quick Opt-Out & Override Recipes
+## 6. Examples
+
+Each example is a separate `radiance.yaml`.
 
 ```yaml
-# Example 1: Opt out of verified i8 KV cache on Qwen4 (keep all other Omni defaults)
+# Example 1: Keep the KV cache lossless on Qwen4 (keep all other Omni defaults)
 models:
   qwen4-bf16:
     model: /srv/ai/models/rad/keptn-qwen4-35b-a3b-ktq-v1-m464-dflash2.rad
@@ -219,7 +315,7 @@ models:
     omni-defaults: false             # reverts KV->bf16, sampling->base, drafting->base
 ```
 
-Per-request greedy override example (always overrides server & model-profile sampling):
+This request is greedy, whatever the server and model defaults are:
 ```json
 {
   "model": "qwen4",
@@ -228,7 +324,4 @@ Per-request greedy override example (always overrides server & model-profile sam
 }
 ```
 
-Equivalent environment / build switches:
-- Global policy kill-switch: `RADIANCE_OMNI_DEFAULTS=0`, YAML `omni-defaults: false`, or CLI `--no-omni-defaults`.
-- Kernel/backend toggles: `RADIANCE_BW_PDL=0`, `RADIANCE_BW_KV_RAW8=1`, `RADIANCE_MLGUARD_GPU=0`, `RADIANCE_DF2_ACT_Q=0`, `RADIANCE_AQL_CHAIN=0`, etc.
-- Compile-time stock upstream build: `-DRAD_OMNI_ONLY=OFF`.
+Kernel and backend settings are environment variables, for example `RADIANCE_BW_PDL=0`, `RADIANCE_BW_KV_RAW8=1`, `RADIANCE_MLGUARD_GPU=0`, `RADIANCE_DF2_ACT_Q=0` and `RADIANCE_AQL_CHAIN=0`. Section 2 lists them.

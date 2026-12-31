@@ -3611,7 +3611,7 @@ std::string Fleet::reload() {
             /* Empty members: a name a reload turned back into a model loses its routing in the
              * same lock hold that registers it -- no request can see it registered but unrouted. */
             front_.add(e.name, e.aliases, nf.load_timeout_ms, required, {},
-                       e.cfg.control_vector_slots > 0, e.cfg.max_ctx, false, e.capabilities,
+                       e.may_name_vectors(), e.cfg.max_ctx, false, e.capabilities,
                        e.cfg.lora, e.metadata);
             front_.seed_caps(e.name, caps_cache_.recall(e));
             RAD_INFO("model %s: added", e.name.c_str());
@@ -3634,7 +3634,7 @@ std::string Fleet::reload() {
         }
         if (live_eng) live_eng->set_front_aliases(e.aliases);
         front_.update(e.name, e.aliases, nf.load_timeout_ms, required,
-                      e.cfg.control_vector_slots > 0, e.cfg.max_ctx, e.capabilities, reconfigured,
+                      e.may_name_vectors(), e.cfg.max_ctx, e.capabilities, reconfigured,
                       e.cfg.lora, e.metadata);
         front_.seed_caps(e.name, caps_cache_.recall(e));
     }
@@ -4567,7 +4567,7 @@ int Fleet::run() {
     for (const ModelEntry& e : fc_.models) {
         const bool required = e.preloads(fc_.models.size());
         front_.add(e.name, e.aliases, fc_.load_timeout_ms, required, {},
-                   e.cfg.control_vector_slots > 0, e.cfg.max_ctx, false, e.capabilities,
+                   e.may_name_vectors(), e.cfg.max_ctx, false, e.capabilities,
                    e.cfg.lora, e.metadata);
         front_.seed_caps(e.name, caps_cache_.recall(e));
         if (required) preload.push_back(e.name);

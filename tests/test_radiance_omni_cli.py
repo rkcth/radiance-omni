@@ -2757,6 +2757,16 @@ class TestNonBlockingAutoUpdateAndEngineGate(unittest.TestCase):
             self.assertEqual(r_un_esc.returncode, 0, msg=r_un_esc.stderr)
             self.assertTrue((victim_dir / "v9.9.9-cuda12" / "bin" / "radiance").is_file())
 
+    def test_generated_yaml_says_it_is_overwritten_and_takes_a_default_profile(self) -> None:
+        flags = cli.parse_extra_args(["--hats-profile auto_uncensored", "--api-key k"])
+        text = cli.render_runtime_yaml("nemochonk", "/m/a.omni", "0.0.0.0", 8000, 1, False, flags)
+        comments = [ln for ln in text.splitlines() if ln.startswith("#")]
+        self.assertIn("overwrites this file", " ".join(comments))
+        server, models = text.split("models:\n")
+        self.assertIn('host: "0.0.0.0"', server)
+        self.assertIn('api-key: "k"', server)
+        self.assertIn('hats-profile: "auto_uncensored"', models)
+
     def test_security_allowlist_tar_escape_ssrf_yaml_perms_and_96gb_ttc_vision(self) -> None:
         # 1. Manifest allowlist rejects RCE/network/anti-benchmaxxing flags & future schema versions
         base = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))

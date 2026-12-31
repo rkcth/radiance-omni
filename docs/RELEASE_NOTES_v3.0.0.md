@@ -43,6 +43,8 @@ Every launch Qwen `.omni` bundle (`Qwen4-35B-A3B` BF16-PLE & DF2, `Qwen3.8-27B`,
 
 ## 3. Verified `v3.0.0` QualityBench Results (`N = 1,324`, `T = 0.6`, Local `2× R9700`)
 
+![Radiance Omni v3.0.0 Qwen Family QualityBench](assets/v300_qwen_family_qualitybench.png)
+
 Protocol: 100% apples-to-apples (`Stock` vs `Omni Release`), identical prompts/graders/seeds (`seed=42`, `max_tokens=16384`), `"temperature"` omitted on both arms so both run identical `T=0.6, top_p=0.95, top_k=20` coding defaults, `--security-opt seccomp=unconfined` (`io_uring` active):
 
 | Model / Reference | Topology | AIME (60) | BFCL (400) | IFEval (541) | BCB-Hard (148) | LCB v6 (175) | Macro-5 | Micro-5 (`N=1,324`) | 16K Trunc | Wall Time |

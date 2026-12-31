@@ -1,12 +1,14 @@
-# Radiance Omni Workload Profiles & Non-Blocking Auto-Update (`OMNI-ONLY`)
+# Workload profiles and auto-update (OMNI-ONLY)
 
-> **OMNI-ONLY — DO NOT UPSTREAM** (`Omni-Only: true (do not upstream)`)
+> **OMNI-ONLY: DO NOT UPSTREAM** (`Omni-Only: true (do not upstream)`)
 
-`radiance-omni` uses a **data-driven two-layer JSON manifest** (`docs/omni_manifest.json`) to tune concurrency, KV-cache precision, TTC suppression, vision-tower guardrails, and host-RAM KV streaming per hardware tier (`16 GB`, `32 GB`, `64 GB`, `96 GB`) and per model — with **zero C++ engine rebuilds** when new `.omni` models ship.
+A workload profile is a set of launch flags for one kind of use. It sets concurrency, KV cache precision, test-time compute (TTC), vision limits and KV streaming from host RAM. The values depend on the model and the VRAM size (16 GB, 32 GB, 64 GB, 96 GB).
+
+`radiance-omni` reads the profiles from a JSON manifest, `docs/omni_manifest.json`. A new `.omni` model needs only a new manifest entry, not a new engine build.
 
 ---
 
-## 1. Quick Start
+## 1. Quick start
 
 ```sh
 # Balanced default (~2 concurrent agents per 16 GB VRAM)
@@ -29,22 +31,58 @@ radiance-omni models --profile quality --json
 
 ---
 
-## 2. The 4 Workload Profiles
+## 2. The four profiles
 
-| Profile | Aliases | Target Concurrency | KV & Memory Strategy | Vision, TTC & Multi-Turn Tuning |
-|---|---|---|---|---|
-| **`balanced`** *(default)* | `default` | **~2 agents / 16 GB VRAM** (`16 GB → 2`, `32 GB → 4`, `64 GB → 8`, `96 GB → 12`) | Keeps each model's empirically verified zero-drop KV (`i6-4r`, `i6r`, `fp8`, `bf16`) | Uses engine DirectOmni defaults (no extra YAML needed) |
-| **`quality`** | `max-quality`, `fidelity` | `16 GB → 1`, `32 GB → 2`, `64 GB → 2`, `96 GB → 4` | Upgrades KV **only where measurable KLD exists** (e.g. Muse 1.5 `16 GB → i8`, `32 GB → bf16`; Flash-Next `→ bf16`) and prefers higher-precision variants when VRAM & disk fit. Models with zero measurable KV loss (Qwen4, Qwen3.8-27B, NemoChonk, Gemma 4) stay identical to `balanced` KV so VRAM is never wasted. | Keeps full context & verified HATS/CAST steering |
-| **`multi-agent`** | `heavy-multi-agent`, `agents` | **>= 2 agents / 16 GB VRAM** (`16 GB → 2–4`, `32 GB → 4–8`, `64 GB → 8–16`, `96 GB → 12–16`, tuned per model) | Compact verified KV (`i4r` on Qwen4/Qwen3.8-27B 16 GB, `i6-4r` on Muse/32 GB+, `fp8` on NemoChonk, `bf16` on Gemma 4), `max-num-batched-tokens: 4096` | Explicitly disables throughput-hurting TTC (`--ttc-default-mode off`, `--ttc-max-n 1`, `--ttc-route-n 1`), sets `msg-boundary-ckpt: on`, `prefix-resume: nearest`, `omni-drop-prior-think: auto`, and applies parameterized `mm-max-patches` (`2048` on 16 GB, `4096` on 32 GB+) + `vision-tower-placement` (`ram` on 16–32 GB, `vram` on 64 GB+) **only on vision-capable models** (`has_vision: true`, omitted if `--mm-max-patches 0`) |
-| **`long-context`** | `long`, `longctx`, `mega-context` | `1–2` mega-context sessions (`128K` on 16 GB, `256K` on 32–64 GB, `512K` on 96 GB) | Tightest NIAH-verified KV (`i4r` / `i6-4r` / `fp8` / `bf16`) | Automatically adds host-RAM `kvstream` hints (`kv-resident`, `kv-host-tokens`) when detected host RAM meets the model's threshold (skipped conservatively if RAM is low or unknown) |
+| Profile | Aliases | Use it for |
+|---|---|---|
+| `balanced` (default) | `default` | About 2 agents for each 16 GB of VRAM |
+| `quality` | `max-quality`, `fidelity` | Fewer requests at once, with higher precision |
+| `multi-agent` | `heavy-multi-agent`, `agents` | At least 2 agents for each 16 GB of VRAM |
+| `long-context` | `long`, `longctx`, `mega-context` | 1 or 2 sessions with a very long context |
 
-> **Zero Benchmaxxing Policy:** No workload profile ever disables `omni_*` tools, strips offline KBs, or enables `--hats-tools-neutral on` (manifest validation uses a strict safe-tuning allowlist that rejects any tool-disabling, `--hats-tools-neutral`, network-boundary, or executable-path flag). Engine auto-defaults keep `omni_5` active on Qwen4 and full HATS/CAST steering active across all models; pass `--with-tools` to explicitly activate native C++ `omni_5` on any model.
+Concurrent requests by VRAM size:
+
+| Profile | 16 GB | 32 GB | 64 GB | 96 GB |
+|---|---:|---:|---:|---:|
+| `balanced` | 2 | 4 | 8 | 12 |
+| `quality` | 1 | 2 | 2 | 4 |
+| `multi-agent` (depends on the model) | 2 to 4 | 4 to 8 | 8 to 16 | 12 to 16 |
+
+### `balanced`
+
+Each model keeps its verified KV type (`i6-4r`, `i6r`, `fp8` or `bf16`). The engine's DirectOmni defaults apply, and no extra YAML is needed.
+
+### `quality`
+
+- The profile raises KV precision only where a loss (KLD) can be measured. Muse 1.5 uses `i8` on 16 GB and `bf16` on 32 GB. Flash-Next uses `bf16`.
+- Qwen4, Qwen3.8-27B, NemoChonk and Gemma 4 have no measurable KV loss. They keep the same KV as `balanced`, so no VRAM is wasted.
+- If VRAM and disk space allow, the profile prefers a model variant with higher precision.
+- Full context and verified HATS/CAST steering stay on.
+
+### `multi-agent`
+
+- **KV:** compact verified types. `i4r` on Qwen4 and Qwen3.8-27B with 16 GB, `i6-4r` on Muse and on 32 GB+, `fp8` on NemoChonk, `bf16` on Gemma 4. It also sets `max-num-batched-tokens: 4096`.
+- **TTC:** off, because it lowers throughput (`--ttc-default-mode off`, `--ttc-max-n 1`, `--ttc-route-n 1`).
+- **Multi-turn cache:** `msg-boundary-ckpt: on`, `prefix-resume: nearest`, `omni-drop-prior-think: auto`.
+- **Vision:** only on models with `has_vision: true`, and not if you pass `--mm-max-patches 0`. `mm-max-patches` is `2048` on 16 GB and `4096` on 32 GB+. `vision-tower-placement` is `ram` on 16 to 32 GB and `vram` on 64 GB+.
+
+### `long-context`
+
+- **Context:** 128K on 16 GB, 256K on 32 to 64 GB, 512K on 96 GB.
+- **KV:** the most compact type that passed the long-context retrieval test (NIAH): `i4r`, `i6-4r`, `fp8` or `bf16`.
+- **Host RAM:** if the host has enough RAM for the model, the profile adds `kvstream` hints (`kv-resident`, `kv-host-tokens`). It leaves them out if RAM is low or unknown.
+
+### What a profile never changes
+
+No profile turns off `omni_*` tools, removes offline knowledge bases or sets `--hats-tools-neutral on`. The manifest check has an allowlist of safe tuning flags. It rejects flags that turn off tools, set `--hats-tools-neutral`, cross a network boundary or name an executable path.
+
+By default, the engine keeps `omni_5` on for Qwen4 and HATS/CAST steering on for all models. To turn on the native C++ `omni_5` tools for any model, pass `--with-tools`.
 
 ---
 
-## 3. Per-Flag User Overrides (100% Precedence)
+## 3. Override a profile
 
-Any explicit CLI flag or repeatable `--extra-arg` **always overrides** the profile's computed value with zero duplication:
+A CLI flag or `--extra-arg` that you pass always replaces the profile's value. You can repeat `--extra-arg`.
 
 ```sh
 # Override specific knobs on top of a profile
@@ -61,32 +99,52 @@ radiance-omni run muse --profile quality \
   --dry-run
 ```
 
-When only DirectOmni-native flags are active (such as default `balanced`), `radiance-omni` invokes `radiance <model.omni> ...` directly. When a profile or override sets extended engine keys (`--kv-cache-dtype`, `--mm-max-patches`, `--vision-tower-placement`, `--kv-resident`, `--max-num-batched-tokens`, `--ttc-default-mode`, etc.), `radiance-omni` renders a validated private (`0600`) runtime YAML config (`$XDG_CACHE_HOME/radiance-omni/configs/<name>.yaml`, preserving the `"default"` model alias) and passes `--config` cleanly in both native and Docker modes (bind-mounting only that single file in Docker).
+How the launcher starts the engine depends on the flags:
+
+- **Only DirectOmni flags** (such as the default `balanced`): it runs `radiance <model.omni> ...`.
+- **Other engine keys** (`--kv-cache-dtype`, `--mm-max-patches`, `--vision-tower-placement`, `--kv-resident`, `--max-num-batched-tokens`, `--ttc-default-mode` and others): it writes a private config file (mode `0600`) and passes it with `--config`.
+
+The file is `$XDG_CACHE_HOME/radiance-omni/configs/<name>.yaml`, and it keeps the `"default"` model alias. In Docker mode, the launcher mounts only that file. The launcher writes the file again at each launch, so do not edit it.
 
 ---
 
-## 4. Two-Layer Data-Driven Manifest & Cached Refresh
+## 4. The manifest and its cache
 
-`docs/omni_manifest.json` (`manifest_schema_version: 2`, backward-compatible `schema_version: 1`) separates:
-1. **Top-level `profiles`:** Shared defaults across hardware tiers (`16gb`, `32gb`, `64gb`, `96gb`), `vision_tier_defaults`, aliases, and `kvstream_defaults`.
-2. **Per-model / per-variant `profile_overrides`, `has_vision`, & `min_engine_version`:** Model-specific KV, backend (`amd`/`nvidia`), tier, and `kvstream` tuning. Adding a brand-new `.omni` model only updates `docs/omni_manifest.json` — no engine rebuild required.
+`docs/omni_manifest.json` (`manifest_schema_version: 2`, compatible with `schema_version: 1`) has two layers:
 
-`radiance-omni` caches the validated manifest at `$XDG_CACHE_HOME/radiance-omni/manifest.json` with a **6-hour TTL** and a **2-second** network timeout:
-- Strictly validates JSON schema (`manifest_schema_version <= 2`), HTTPS-only URLs (no HTTPS→HTTP downgrade redirects), filenames, SHA-256 digests, and an explicit allowlist of safe workload-tuning flags before accepting any remote manifest.
-- Normal `radiance-omni run` reads the local/cached manifest immediately (`0 ms` startup wait) and refreshes stale manifests asynchronously in the background worker; pass `--refresh` for an immediate foreground refresh.
-- Falls back cleanly to the last valid cache or bundled manifest when offline.
-- Opt out of all network manifest/update calls with `--offline` or `RADIANCE_OMNI_OFFLINE=1`.
+1. **`profiles`** at the top level: shared defaults for each VRAM size (`16gb`, `32gb`, `64gb`, `96gb`), aliases, `vision_tier_defaults` and `kvstream_defaults`.
+2. **`profile_overrides`, `has_vision` and `min_engine_version`** for each model or variant: KV, backend (`amd`/`nvidia`), VRAM size and `kvstream` settings.
+
+`radiance-omni` keeps a checked copy at `$XDG_CACHE_HOME/radiance-omni/manifest.json` for 6 hours. The network timeout is 2 seconds.
+
+- `radiance-omni run` uses the local copy at once. If the copy is old, a background worker refreshes it. To refresh it immediately, pass `--refresh`.
+- Before it accepts a remote manifest, the launcher checks:
+  - the JSON schema (`manifest_schema_version <= 2`)
+  - that URLs use HTTPS and do not redirect to HTTP
+  - file names and SHA-256 digests
+  - that each tuning flag is on the allowlist
+- Without a network connection, it uses the last valid copy or the bundled manifest.
+- To stop all manifest and update requests, use `--offline` or `RADIANCE_OMNI_OFFLINE=1`.
 
 ---
 
-## 5. Non-Blocking Auto-Update & Atomic Rollback
+## 5. Auto-update and rollback
 
-Following the Chrome / VS Code update model, normal launches **never freeze** waiting for network checks:
+A normal launch does not wait for the network.
 
-- **Background check (at most once per 24h):** Cached in `$XDG_CACHE_HOME/radiance-omni/update_state.json` with a strict `2s` timeout and detached double-forked worker (zero zombies). Disable anytime via `--no-auto-update`, `RADIANCE_OMNI_NO_AUTO_UPDATE=1`, `RADIANCE_OMNI_AUTO_UPDATE=0`, or `--offline`.
-- **Staged native swap (zero disruption):** For user-managed native `.tar.zst` installs (`~/.local/share/radiance-omni` or `~/.local/opt/radiance-omni`), compatible same-major & same-ABI updates are streamed to disk, SHA-256 verified against the GitHub Release's independent `SHA256SUMS.txt`, safely extracted with strict member/symlink confinement, smoke-tested into `releases/<ver>`, pointed to by `current.next`, and atomically swapped into `current` on the **next launch** while preserving `previous` for instant rollback and pruning obsolete generations.
-- **Sticky rollback:** Rolling back via `radiance-omni rollback` / `radiance-omni self-update --rollback` clears `current.next` and records `rolled_back_from` in `update_state.json` so background auto-update will never silently re-stage the version you rolled back from.
-- **Hard gate only when required:** If a selected model's `min_engine_version` (or `container_abi`) exceeds the installed engine, `radiance-omni run` stops clearly with a 1-command upgrade prompt — or upgrades cleanly in the foreground if `--auto-update-now` is passed. Breaking major upgrades (`v3.x → v4.0`) always require explicit `--allow-major`.
+**Background check.** At most once every 24 hours, a detached process checks for a new engine, with a timeout of 2 seconds. It stores the result in `$XDG_CACHE_HOME/radiance-omni/update_state.json`. To turn the check off, use `--no-auto-update`, `RADIANCE_OMNI_NO_AUTO_UPDATE=1`, `RADIANCE_OMNI_AUTO_UPDATE=0` or `--offline`.
+
+**Update of a native install.** This applies to `.tar.zst` installs in `~/.local/share/radiance-omni` or `~/.local/opt/radiance-omni`. The new version must have the same major version and the same ABI.
+
+1. The updater downloads the release and checks it against `SHA256SUMS.txt` from the GitHub release.
+2. It extracts the files, with strict checks on archive members and symlinks.
+3. It runs a smoke test in `releases/<ver>` and points `current.next` at that version.
+4. At the next launch, it swaps the new version into `current` in one atomic step.
+5. It keeps `previous` for rollback and removes older versions.
+
+**Rollback.** `radiance-omni rollback` and `radiance-omni self-update --rollback` clear `current.next` and write `rolled_back_from` to `update_state.json`. The background update then does not install that version again.
+
+**Required upgrades.** If a model needs a newer engine (`min_engine_version` or `container_abi`), `radiance-omni run` stops and prints the upgrade command. With `--auto-update-now`, it upgrades first and then continues. A major upgrade (`v3.x` to `v4.0`) always needs `--allow-major`.
 
 ```sh
 # Inspect engine update status & staged releases
@@ -103,7 +161,7 @@ radiance-omni self-update --rollback
 radiance-omni rollback
 ```
 
-Native installer staging & rollback flags (`install.sh`):
+`install.sh` has the same functions for native installs:
 ```sh
 sh install.sh --native --version v3.3.0 --stage
 sh install.sh --activate-staged

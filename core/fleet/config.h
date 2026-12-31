@@ -106,6 +106,10 @@ struct ModelEntry {
      * configure identical engines, which is what hot reload compares (§10). */
     std::vector<std::string> args;
     Config                   cfg;
+
+    /* Whether a request may name a control vector before the model opens. An .omni container's
+     * embedded profiles get slots only once it does, so its server judges the name. */
+    bool may_name_vectors() const;
 };
 
 struct Group {

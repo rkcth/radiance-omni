@@ -45,24 +45,26 @@ rad-convert <input> -o <model.rad> [options]
 A GGUF split (`<name>-00001-of-0000N.gguf` .. `<name>-0000N-of-0000N.gguf`, as `gguf-split` writes it) is given by its first part: the other parts are read from beside it and the split converts as one checkpoint. A missing part, a part whose `split.*` keys disagree with the first's, a tensor in two parts, or naming a part other than the first stops the conversion.
 
 **Common flags:**
-- `--recipe FILE` — Quantisation recipe file (see syntax below).
-- `--quant 'PATTERN=QUANTISER:k=v,...'` — Inline rule prepended ahead of `--recipe` (repeatable).
-- `--expert-stats FILE` — Ranks the model's experts for `rank:` recipe rules (below) from a `radiance-expert-stats` JSON (the file `--expert-stats` serves at runtime): its `decode` counts summed per expert over layers, rank 1 the busiest. Required when any rule names a rank.
-- `--list-quantizers` — Print all loaded quantisers and their options.
-- `--draft-model DIR` — Bundle a separate drafter repo (e.g. DFlash2) under `draft.`.
-- `--add FILE` — Merge additional `.safetensors` files (e.g. separate VAE / text encoder).
-- `--tokenizer F` / `--tokenizer2 F` / `--chat-template F` — Bake tokenizer(s) or override chat template.
-- `--imatrix F` — Apply llama.cpp importance matrix for weighting and expert popularity profile.
-- `--set K=V` — Set metadata key seen by declare and written into container (repeatable).
-- `--max-ctx N` / `--max-tok N` / `--kv-cache-dtype bf16|i8` — Declare bounds used to verify kernel coverage.
-- `--gpus 0,1` — GPUs used by HIP-accelerated quantisers (e.g. trellis GPTQ).
-- `--reuse C --in-place [--replace]` — Append or replace weights in an existing container without rewriting untouched planes.
+- `--recipe FILE`: Quantisation recipe file (see syntax below).
+- `--quant 'PATTERN=QUANTISER:k=v,...'`: Inline rule prepended ahead of `--recipe` (repeatable).
+- `--expert-stats FILE`: Ranks the model's experts for the `rank:` recipe rules below. It reads a `radiance-expert-stats` JSON (the file `--expert-stats` serves at runtime) and adds up the `decode` counts of each expert over all layers. Rank 1 is the busiest. You need this flag if a rule names a rank.
+- `--list-quantizers`: Print all loaded quantisers and their options.
+- `--draft-model DIR`: Bundle a separate drafter repo (e.g. DFlash2) under `draft.`.
+- `--add FILE`: Merge additional `.safetensors` files (e.g. separate VAE / text encoder).
+- `--tokenizer F` / `--tokenizer2 F` / `--chat-template F`: Bake tokenizer(s) or override chat template.
+- `--imatrix F`: Apply llama.cpp importance matrix for weighting and expert popularity profile.
+- `--set K=V`: Set metadata key seen by declare and written into container (repeatable).
+- `--max-ctx N` / `--max-tok N` / `--kv-cache-dtype bf16|i8`: Declare bounds used to verify kernel coverage.
+- `--gpus 0,1`: GPUs used by HIP-accelerated quantisers (e.g. trellis GPTQ).
+- `--reuse C --in-place [--replace]`: Append or replace weights in an existing container without rewriting untouched planes.
 
-### Recipe Syntax
+### Recipe syntax
 
-One rule per line (`#` starts a comment); the **first** glob pattern matching a logical weight name wins. Unmatched weights keep their checkpoint encoding. `$VAR` expands environment variables.
+Write one rule per line (`#` starts a comment). The **first** glob pattern that matches a logical weight name wins. Unmatched weights keep their checkpoint encoding. `$VAR` expands environment variables.
 
-A pattern may instead be `rank:LO-HI` — a **place in the expert order** given by `--expert-stats`, 1-based, negatives from the end (`rank:-128--1` is the coldest tail), `rank:*` the whole order. It matches a routed expert's weights (a name with `_exps.<id>.`) when that expert's rank falls in the range, and nothing else; `rank:LO-HI:GLOB` wants the place **and** a name the glob matches (one expert's gate_up and down share a rank but not their options). Any number of ranges over any parts of the order stores one model at several rates — `--expert-stats` prints what each rule decides and a per-rate summary — and what no rank rule covers is decided by the rules below, like any other weight.
+A pattern may instead be `rank:LO-HI`, a place in the expert order that `--expert-stats` gives. Ranks start at 1, and negative ranks count from the end (`rank:-128--1` is the 128 least used experts). `rank:*` is the whole order. It matches a routed expert's weights (a name with `_exps.<id>.`) when that expert's rank is in the range, and nothing else. `rank:LO-HI:GLOB` needs both the rank and a name that the glob matches, because one expert's gate_up and down share a rank but not their options.
+
+You can use any number of ranges, to store one model at several rates. `--expert-stats` prints what each rule decides and a summary for each rate. The other rules decide the weights that no rank rule covers.
 
 ```text
 # PATTERN                   QUANTISER   KEY=VALUE ...
@@ -73,13 +75,13 @@ A pattern may instead be `rank:LO-HI` — a **place in the expert order** given 
 ```
 
 **Built-in quantisers (`libquant` + `plugin/exl3quant`):**
-- `rtn` — Round-to-nearest (`rule=absmax|mx|fixed|search`).
-- `gptq` — Hessian error feedback (`act_order=1`, `tcq_order=1`, `cd=N`, `rescale=1`, `dyn=1`).
-- `gptqsim` — Runs `gptq` and stores decoded plain `bf16` (W16A16 simulation).
-- `awq`, `autoround`, `paroquant` — Activation-aware / learned rounding / Givens rotation quantisers.
-- `ggml` — 19 llama.cpp K-/I-quant and legacy formats (`q4_0`..`q8_0`, `q2_K`..`q6_K`, `iq1_s`..`iq4_xs`).
-- `m2xfp4`, `bf16x12`, `cast` — Specialised formats and plain float casts.
-- `exl3i` (`plugin/exl3quant`) — EXL3-V3 trellis import at any 1/8-bit rate (`mad` codebook).
+- `rtn`: Round-to-nearest (`rule=absmax|mx|fixed|search`).
+- `gptq`: Hessian error feedback (`act_order=1`, `tcq_order=1`, `cd=N`, `rescale=1`, `dyn=1`).
+- `gptqsim`: Runs `gptq` and stores decoded plain `bf16` (W16A16 simulation).
+- `awq`, `autoround`, `paroquant`: Activation-aware / learned rounding / Givens rotation quantisers.
+- `ggml`: 19 llama.cpp K-/I-quant and legacy formats (`q4_0`..`q8_0`, `q2_K`..`q6_K`, `iq1_s`..`iq4_xs`).
+- `m2xfp4`, `bf16x12`, `cast`: Specialised formats and plain float casts.
+- `exl3i` (`plugin/exl3quant`): EXL3-V3 trellis import at any 1/8-bit rate (`mad` codebook).
 
 See `data/recipes/` for production recipes and [`docs/IQR.md`](IQR.md) / [`docs/MOE-W4.md`](MOE-W4.md) for format details.
 
@@ -87,7 +89,7 @@ See `data/recipes/` for production recipes and [`docs/IQR.md`](IQR.md) / [`docs/
 
 ## `rad-sidecar`
 
-Quantises a subset of plain weights from an existing `.rad` into a small sidecar container loaded via `weight-sidecar:` in `radiance.yaml`:
+Quantises a subset of plain weights from an existing `.rad` into a small sidecar container that you load with `weight-sidecar:` in `radiance.yaml`:
 
 ```sh
 rad-sidecar model.rad -o sidecar.rad --recipe sidecar.recipe
@@ -140,9 +142,20 @@ rad-export /path/to/hf-finetune -o out.rad --recipe data/recipes/q38-27b-iq8r.re
 
 ---
 
-## Built-In Engine Modes
+## `.omni` and `.hats` containers
+
+- **`.hats` v1.0** (`<model>-v<N>.hats`) holds control vectors in one file: a UTF-8 JSON manifest and 64-byte aligned row-major tensors. SHA-256 covers the whole file, and `artifact_version` is at least 1 and only increases.
+- **`.omni` v1.0** (`<model>-v<N>.omni`) is a 4 KiB-aligned, Merkle-rooted file. It contains:
+  - an unchanged RAD2 `WEIGHTS` section at offset `4096`. The engine maps it with `RadFile::open_slice` `mmap`, so it copies no weights and keeps `O_DIRECT` alignment.
+  - the `.hats` profiles (`auto` by default, `auto_uncensored` on request), which need no CLI flags.
+  - memory metadata in `hardware.profiles[]`.
+- **Tools:** `rad-info` reads `.rad`, `.omni` and `.hats` files. `omni-pack` builds `.omni` files. `omni-cvec` has `list`, `verify`, `extract`, `remove` and `add`. `add` appends a few MB and does not touch the weight bytes.
+
+---
+
+## Built-in engine modes
 
 Configured under a model entry in `radiance.yaml`:
-- **`diagnose: DIR`** — Runs the built-in latency, throughput, concurrency and parity measurement suite ([`docs/DIAGNOSE.md`](DIAGNOSE.md)).
-- **`calib-corpus` / `calib-dir`** — Records activation Hessians/Grams for GPTQ/IQR calibration.
-- **`kld-record` / `kld-eval`** — Measures KL divergence between a reference container and a quantised container.
+- **`diagnose: DIR`**: Runs the built-in latency, throughput, concurrency and parity measurement suite ([`docs/DIAGNOSE.md`](DIAGNOSE.md)).
+- **`calib-corpus` / `calib-dir`**: Records activation Hessians/Grams for GPTQ/IQR calibration.
+- **`kld-record` / `kld-eval`**: Measures KL divergence between a reference container and a quantised container.

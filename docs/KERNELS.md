@@ -13,12 +13,15 @@ Radiance loads kernel libraries from `$RADIANCE_HOME/kernels/*.so` in alphabetic
 | `libv20` | AMD Vega 20 (`^gfx906`: Instinct MI50/MI60, Radeon VII) | Production HIP kernels for Vega 20 (opt-in via `-DRAD_GPU_TARGETS=gfx906`) |
 | `libcdna` | AMD CDNA1 (`^gfx908`: Instinct MI100) | Production MFMA HIP kernels for CDNA1 (opt-in via `-DRAD_GPU_TARGETS=gfx908`) |
 | `libgeneric` | All AMD GPU targets (`^gfx`) | Shared hardware-neutral HIP kernels loaded behind `libr4d`, `libhalo`, `libr3d`, `libr2d`, `libv20` and `libcdna` |
+| `libbw` | NVIDIA Ada (`sm_89`) and Blackwell (`sm_120`) | CUDA kernels: `cuBLASLt`, paged FlashAttention, rotated `i6-4r`/`i6r`/`i4r` KV, sparse KV streaming from host RAM, HATS/CAST v3+ steering, Ripple `lerp_sigmoid`. The backend (`core/device/cuda_device.cpp`) sets its memory budget from `cudaMemGetInfo`. 599/599 tests pass on a live RTX PRO 6000 (`sm_120`) and L40S (`sm_89`) |
 | `libavx` | x86-64 CPU (AVX-512 / AVX2+FMA / AVX / scalar) | Production host kernels, runtime-dispatched by CPU feature |
 | `libref` | Host C++ | Reference oracle for `rad-kbench` and unit tests |
 | `plugin/exl3i` | AMD RDNA4 (`^gfx12`) | EXL3-V3 trellis linear and token-table kernels |
 | `plugin/glm` | AMD RDNA4 (`^gfx12`) + host ref | Fused GLM-5.3-Flash SwiGLU/quant and int8 MLA kernels |
 | `plugin/spechub` | AMD RDNA3/4 (`^gfx1[12]`) + host ref | Maximal-coupling speculative draft verification kernels |
 | `plugin/lora_plain` | Host (optional, standalone) | Decodes rotated int8 (`fwht128`) weights to bf16 for runtime LoRA |
+
+On RDNA4, the `r4dchain` hang guard keeps long chained runs stable. It fixes the race between HDP and `write_index`, enforces a margin before a slot is reused, and uses relaxed polling on all-reduce barriers.
 
 ## Verifying & Benchmarking with `rad-kbench`
 
