@@ -12,7 +12,7 @@ The native packages (`.tar.zst` and `.deb`) and the Docker image `ghcr.io/rkcth/
 
 - **AMD RDNA4:** Radeon RX 9070, RX 9070 XT and Radeon AI PRO R9700 (`gfx1201`, `gfx12-generic`)
 - **AMD RDNA3 and Strix Halo:** Radeon RX 7000 series (`gfx11-generic`) and Ryzen AI Max / Strix Halo (`gfx1151`)
-- **x86-64 CPU:** used automatically (`libavx` / `libref`) if no GPU is available
+- **x86-64 CPU:** used if no GPU is available, but only for models that have CPU kernels (see [Option 2B](#option-2b-docker-run-with-a-cpu-only))
 
 An AMD GPU needs two things:
 
@@ -45,6 +45,8 @@ radiance-omni run gemma4          # Gemma-4-31B-it 2-profile .omni bundle (6.99x
 ```
 
 - On a machine without a display, or with GPUs from several vendors, add `--backend rocm` to the `install.sh` line to select the ROCm bundle.
+- Without `--runtime native`, `radiance-omni run` uses Docker if it finds no supported AMD GPU. With it, the command stops with an error instead.
+- The `v3.3.0` install has an older model list, so its first `run nemochonk` selects the `v2` file. To get the `v3` file, add `--refresh`.
 - `v3.2.0` `.omni` files work with `v3.3.0`. You do not need to download them again.
 - To upgrade `v3.1.x` `.omni` files, run `radiance-omni update --apply`. It downloads `.omnipatch` deltas under 8 MiB.
 
@@ -197,6 +199,8 @@ docker run -d --name radiance \
 - With 2 matching GPUs, add `--tp 2` after `--port 8000`.
 
 #### Option 2B: `docker run` with a CPU only
+
+Not every model runs on a CPU. If a model has operations without a fast CPU kernel, the server does not start, and the log says `resolve only to a reference implementation`. In a test of `v3.3.0`, `qwen3.8-27b-exl3-3.50bpw-16gb-v2.omni` stopped with this error. The `--debug-accept-reference-kernels` option lets such a model start, but it is too slow for normal use.
 
 This is the same command without `--device /dev/kfd --device /dev/dri` and the GPU groups:
 

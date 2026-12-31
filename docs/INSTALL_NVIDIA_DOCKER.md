@@ -23,7 +23,7 @@ The image tags `:cuda-latest`, `:blackwell-v3.3.0` and `:blackwell-latest` point
 **Limits:**
 
 - **Several Ada cards (`2× 4090`) and mixed cards (`3090 + 4090`) are experimental**, until live tests of multi-GPU P2P and the host mailbox pass. On a mixed host, `radiance-omni` sets `CUDA_VISIBLE_DEVICES` to the supported `sm_89` and `sm_120` GPUs. The engine refuses to start on an unsupported card and prints a `CUDA_VISIBLE_DEVICES` hint.
-- **RTX 20 and 30 series (`sm_75` to `sm_86`) are not supported.** You can still run on the CPU: see [Option 2B in the AMD and CPU guide](INSTALL_AMD_DOCKER.md#option-2b-docker-run-with-a-cpu-only).
+- **RTX 20 and 30 series (`sm_75` to `sm_86`) are not supported.** Some models can run on the CPU: see [Option 2B in the AMD and CPU guide](INSTALL_AMD_DOCKER.md#option-2b-docker-run-with-a-cpu-only).
 
 ---
 
@@ -49,6 +49,8 @@ radiance-omni run gemma4          # Gemma-4-31B-it 2-profile .omni bundle (6.99x
 ```
 
 - On a machine without a display, or with GPUs from several vendors, add `--backend cuda12` to the `install.sh` line to select the CUDA bundle.
+- Without `--runtime native`, `radiance-omni run` uses Docker if it finds no supported NVIDIA GPU. With it, the command stops with an error instead.
+- The `v3.3.0` install has an older model list, so its first `run nemochonk` selects the `v2` file. To get the `v3` file, add `--refresh`.
 - `v3.2.0` `.omni` files work with `v3.3.0`. You do not need to download them again.
 - To upgrade `v3.1.x` `.omni` files, run `radiance-omni update --apply`. It downloads `.omnipatch` deltas under 8 MiB.
 

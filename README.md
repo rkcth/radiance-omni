@@ -6,7 +6,7 @@ It runs on this hardware:
 
 - AMD RDNA4, RDNA3, Strix Halo and RDNA2
 - NVIDIA Ada Lovelace (`sm_89`: RTX 40-series, L40S) and Blackwell (`sm_120`: RTX 50-series, RTX PRO 6000)
-- x86-64 CPU
+- x86-64 CPU, for models that have CPU kernels (see [CPU only](docs/INSTALL_AMD_DOCKER.md#option-2b-docker-run-with-a-cpu-only))
 
 ![Radiance Omni v3.2.0 BetterBench 26.12.2.2 Speed Shootout](docs/assets/v320_betterbench_speed_shootout.jpg)
 
@@ -88,7 +88,7 @@ RX 9000 cards also need Linux 6.12 or newer. RTX 20 and 30 series cards are not 
    Native:
 
    ```bash
-   radiance-omni run <model> --host 0.0.0.0 --extra-arg "--api-key $KEY"
+   radiance-omni run <model> --host 0.0.0.0 --extra-arg "--api-key $KEY" --runtime native
    ```
 
    Other machines can connect to this server. To use it only on the same machine, skip step 4 and leave out `--host` and `--extra-arg`.
@@ -130,6 +130,7 @@ To keep your settings in a file instead, write your own `radiance.yaml`. See the
 | Other machines cannot connect | The default address is `127.0.0.1`. Add `--host 0.0.0.0` and open the port in the firewall. An API key does not change the address |
 | `401`, or the client asks for a key | With `--api-key`, each request needs the key. Only `/health`, `/v1/health`, `/ping` and the dashboard page work without it. See [API key](docs/GUIDE.md#api-key) |
 | The server stops when the terminal closes | A native install runs in the terminal. Use Docker, or run it under a service manager |
+| `--runtime native bundle backend is ... which does not match` | The launcher found no supported GPU for the native install. Run `radiance-omni doctor`. Without `--runtime native`, the launcher uses Docker in this case |
 | `--detach is only supported with --runtime docker` | Add `--runtime docker` |
 | `radiance: command not found` | The Docker install has only `radiance-omni`. The `radiance` command comes with the native install |
 | `unable to find group video` | The launcher is too old. Run the Docker `install.sh` line from step 1 again |
@@ -149,7 +150,7 @@ To keep your settings in a file instead, write your own `radiance.yaml`. See the
 
 An `.omni` bundle is one file that holds the weights, the drafter, the HATS profiles and the hardware metadata. It verifies itself, and the same file works on AMD and NVIDIA. `v3.2.0` files work with `v3.3.0`, so you do not need to download them again.
 
-Start a model with `radiance-omni run <alias>`.
+Start a model with `radiance-omni run <alias>`. The `v3.3.0` native install has an older model list, so its first `run nemochonk` selects the `v2` file. To get the `v3` file, add `--refresh`.
 
 | Hardware and priority | Alias | Model | File (size) | QualityBench / Disjoint-Dev | Speed and fit, verified on `v3.2.0` / `v3.3.0` |
 |---|---|---|---|---:|---|
