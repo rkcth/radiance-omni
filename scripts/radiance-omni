@@ -217,7 +217,7 @@ SAFE_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 EMBEDDED_MANIFEST: Dict[str, Any] = {
     "schema_version": 1,
     "manifest_schema_version": 2,
-    "updated_at": "2026-12-27",
+    "updated_at": "2026-12-31",
     "latest_engine_semver": "3.3.0",
     "latest_engine_tag": "v3.3.0",
     "container_abi": 1,
@@ -616,13 +616,13 @@ EMBEDDED_MANIFEST: Dict[str, Any] = {
             "variants": {
                 "iq8r": {
                     "label": "IQ8R + tlwu DFlash2 d=3 (16 GB tiered / 2x 32 GB / 96 GB)",
-                    "filename": "nemochonk-nano-95b-a7b-iq8r-df2-v2.omni",
+                    "filename": "nemochonk-nano-95b-a7b-iq8r-df2-v3.omni",
                     "hf_repo": "rkcth/NemoChonk-Nano-95B-A7B-Radiance-Omni",
-                    "url": "https://huggingface.co/rkcth/NemoChonk-Nano-95B-A7B-Radiance-Omni/resolve/main/nemochonk-nano-95b-a7b-iq8r-df2-v2.omni",
-                    "size_bytes": 58147722048,
-                    "sha256": "1d1930fa5e44e1202587da8638f1f7538aeb4658c3b641f67261eeb49d23c0ea",
-                    "directory_sha256": "ebddb565504f0b9f8d6bbd03551882e3e57921bd324ccf829d937e7f72f5ceb1",
-                    "artifact_version": 2,
+                    "url": "https://huggingface.co/rkcth/NemoChonk-Nano-95B-A7B-Radiance-Omni/resolve/main/nemochonk-nano-95b-a7b-iq8r-df2-v3.omni",
+                    "size_bytes": 58148254528,
+                    "sha256": "e3b8736c30d3bc31a1afe81eedafe95bdb802d0e0672588a819f490ce3608806",
+                    "directory_sha256": "e83767967bf73af37d1f6de992a9d3997d6ae879f87cfe5809b0e4bbc557d1cb",
+                    "artifact_version": 3,
                     "artifact_semver": "3.2.0",
                     "min_engine_semver": "3.2.0",
                     "container_abi": 1,
@@ -638,7 +638,20 @@ EMBEDDED_MANIFEST: Dict[str, Any] = {
                     "min_ram_gb": 64,
                     "default_tp": 1,
                     "available_on_hf": True,
-                    "patches": []
+                    "patches": [
+                        {
+                            "filename": "nemochonk-nano-95b-a7b-iq8r-df2-v2_to_v3.omnipatch",
+                            "url": "https://huggingface.co/rkcth/NemoChonk-Nano-95B-A7B-Radiance-Omni/resolve/main/patches/nemochonk-nano-95b-a7b-iq8r-df2-v2_to_v3.omnipatch",
+                            "size_bytes": 925056,
+                            "sha256": "6b184a07901aaffc55cb715953ae068aa0f4b4cdf76b1442d303e832345eb9d3",
+                            "from_artifact_version": 2,
+                            "to_artifact_version": 3,
+                            "from_dir_sha256": "ebddb565504f0b9f8d6bbd03551882e3e57921bd324ccf829d937e7f72f5ceb1",
+                            "to_dir_sha256": "e83767967bf73af37d1f6de992a9d3997d6ae879f87cfe5809b0e4bbc557d1cb",
+                            "min_engine_semver": "3.2.0",
+                            "container_abi": 1
+                        }
+                    ]
                 }
             }
         },

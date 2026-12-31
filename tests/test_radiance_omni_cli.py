@@ -354,7 +354,31 @@ class TestManifestAndSemver(unittest.TestCase):
                 self.assertLess(p["from_artifact_version"], p["to_artifact_version"])
                 self.assertGreater(p["size_bytes"], 0)
                 patch_count += 1
-        self.assertEqual(patch_count, 5)
+        self.assertEqual(patch_count, 6)
+
+        # Verify NemoChonk v3 target and v2 -> v3 .omnipatch delta selection
+        nc = next(m for m in disk_manifest["models"] if m["id"] == "nemochonk")
+        nc_var = nc["variants"]["iq8r"]
+        self.assertEqual(nc_var["filename"], "nemochonk-nano-95b-a7b-iq8r-df2-v3.omni")
+        self.assertEqual(nc_var["size_bytes"], 58148254528)
+        self.assertEqual(nc_var["artifact_version"], 3)
+        self.assertEqual(len(nc_var["patches"]), 1)
+        matched = cli._select_matching_patch(
+            {
+                "local_directory_sha256": "ebddb565504f0b9f8d6bbd03551882e3e57921bd324ccf829d937e7f72f5ceb1",
+                "local_artifact_version": 2,
+                "remote_directory_sha256": nc_var["directory_sha256"],
+                "remote_artifact_version": nc_var["artifact_version"],
+                "min_engine_semver": nc_var["min_engine_semver"],
+                "patches": nc_var["patches"],
+            },
+            local_engine_semver="3.3.0",
+            local_container_abi=1,
+        )
+        self.assertIsNotNone(matched)
+        assert matched is not None
+        self.assertEqual(matched["filename"], "nemochonk-nano-95b-a7b-iq8r-df2-v2_to_v3.omnipatch")
+        self.assertEqual(matched["size_bytes"], 925056)
 
     def test_manifest_rejects_path_traversal_and_malformed_types(self) -> None:
         bad = json.loads(json.dumps(cli.EMBEDDED_MANIFEST))
@@ -2139,7 +2163,7 @@ class TestWorkloadProfilesAndManifestCache(unittest.TestCase):
             with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": cache_td}, clear=False):
                 os.environ.pop("RADIANCE_OMNI_OFFLINE", None)
                 remote = json.loads(json.dumps(cli.EMBEDDED_MANIFEST))
-                remote["updated_at"] = "2026-12-30"
+                remote["updated_at"] = "2099-01-01"
                 # Add a brand-new model strictly via JSON manifest (zero engine rebuilds!)
                 new_model = json.loads(json.dumps(remote["models"][0]))
                 new_model["id"] = "nova-test-40b"
