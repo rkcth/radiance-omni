@@ -305,6 +305,7 @@ EMBEDDED_MANIFEST: Dict[str, Any] = {
                     "max-num-seqs": 16
                 }
             },
+            "vision_16gb_min_host_ram_gib": 56,
             "vision_tier_defaults": {
                 "16gb": {
                     "mm-max-patches": 2048,
@@ -432,9 +433,7 @@ EMBEDDED_MANIFEST: Dict[str, Any] = {
                             },
                             "tier_flags": {
                                 "16gb": {
-                                    "max-num-seqs": 2,
-                                    "mm-max-patches": 2048,
-                                    "vision-tower-placement": "ram"
+                                    "max-num-seqs": 2
                                 },
                                 "32gb": {
                                     "max-num-seqs": 6,
@@ -582,9 +581,7 @@ EMBEDDED_MANIFEST: Dict[str, Any] = {
                     },
                     "tier_flags": {
                         "16gb": {
-                            "max-num-seqs": 2,
-                            "mm-max-patches": 2048,
-                            "vision-tower-placement": "ram"
+                            "max-num-seqs": 2
                         },
                         "32gb": {
                             "max-num-seqs": 4,
@@ -676,9 +673,7 @@ EMBEDDED_MANIFEST: Dict[str, Any] = {
                     "tier_flags": {
                         "16gb": {
                             "kv-cache-dtype": "i4r",
-                            "max-num-seqs": 3,
-                            "mm-max-patches": 2048,
-                            "vision-tower-placement": "ram"
+                            "max-num-seqs": 3
                         },
                         "32gb": {
                             "kv-cache-dtype": "i6-4r",
@@ -810,9 +805,7 @@ EMBEDDED_MANIFEST: Dict[str, Any] = {
                     "tier_flags": {
                         "16gb": {
                             "kv-cache-dtype": "i4r",
-                            "max-num-seqs": 4,
-                            "mm-max-patches": 2048,
-                            "vision-tower-placement": "ram"
+                            "max-num-seqs": 4
                         },
                         "32gb": {
                             "kv-cache-dtype": "i6-4r",
@@ -1680,6 +1673,10 @@ def validate_manifest(data: Any) -> Dict[str, Any]:
                     if not isinstance(tkey, str) or not SAFE_TIER_KEY_RE.fullmatch(tkey):
                         raise ValueError(f"Manifest profiles['{pkey}'].tier_defaults invalid tier: {tkey!r}")
                     _validate_flag_map(tval, f"profiles.{pkey}.tier_defaults.{tkey}")
+            if "vision_16gb_min_host_ram_gib" in pdef and pdef["vision_16gb_min_host_ram_gib"] is not None:
+                v = pdef["vision_16gb_min_host_ram_gib"]
+                if not _is_strict_number(v) or float(v) < 0:
+                    raise ValueError(f"Manifest profiles['{pkey}'].vision_16gb_min_host_ram_gib must be >= 0")
             if "vision_tier_defaults" in pdef and pdef["vision_tier_defaults"] is not None:
                 vtd = pdef["vision_tier_defaults"]
                 if not isinstance(vtd, dict):
@@ -2185,6 +2182,24 @@ def resolve_workload_profile(
     if not has_vision:
         flags.pop("--vision-tower-placement", None)
         flags.pop("--mm-max-patches", None)
+    elif tier == "16gb":
+        # Vision hardware policy on 16 GB VRAM tier (<= 18 GiB): never force mm-max-patches=2048 +
+        # vision-tower-placement=ram when host RAM < 56 GiB (e.g. 32 GB desktop PCs); let the
+        # engine auto-disable the vision tower cleanly instead of OOMing or hitting RAD_E_INVAL.
+        vision_min_ram = float(pdef.get("vision_16gb_min_host_ram_gib", 56.0))
+        ram_gib = hw.get("ram_gib")
+        if ram_gib is not None and float(ram_gib) < vision_min_ram:
+            had_vision_flags = (
+                "--vision-tower-placement" in flags or "--mm-max-patches" in flags
+            )
+            flags.pop("--vision-tower-placement", None)
+            flags.pop("--mm-max-patches", None)
+            if had_vision_flags:
+                notes.append(
+                    f"16 GB tier with {float(ram_gib):.1f} GiB RAM (< {vision_min_ram:.0f} GiB): "
+                    "omitted vision-tower RAM offload (engine auto-disables vision; pass "
+                    "--mm-max-patches 2048 --vision-tower-placement ram to override)"
+                )
 
     # Apply host-RAM kvstream hints conservatively when enabled & detected host RAM meets threshold
     kvstream_active = False

@@ -3542,5 +3542,128 @@ class TestAmdDockerNumericGids(unittest.TestCase):
             self.assertEqual(cli._resolve_amd_device_gids(), ["44", "990"])
 
 
+class TestVisionHardwarePolicy16Gb(unittest.TestCase):
+    """PR 1: 16 GB VRAM tier must NOT force mm-max-patches=2048 + vision-tower-placement=ram when host RAM < 56 GiB."""
+
+    def _hw_probe(self, *, vram_gib: int, ram_gib: int, backend: str = "nvidia") -> MockProbe:
+        files: Dict[str, str] = {
+            "/etc/os-release": 'PRETTY_NAME="Ubuntu 24.04.2 LTS"\nID=ubuntu\nVERSION_CODENAME=noble\n',
+            "/proc/meminfo": f"MemTotal:       {ram_gib * 1024 * 1024} kB\n",
+        }
+        if backend == "nvidia":
+            cmds: Dict[Any, Any] = {
+                (
+                    "nvidia-smi",
+                    "--query-gpu=name,memory.total,driver_version,compute_cap",
+                    "--format=csv,noheader,nounits",
+                ): cli.CmdResult(0, f"NVIDIA GeForce RTX 5070 Ti, {vram_gib * 1024}, 570.124.04, 12.0\n"),
+                ("docker", "info", "--format", "{{.ServerVersion}}"): cli.CmdResult(0, "27.5.1\n"),
+            }
+            files["/etc/docker/daemon.json"] = '{"runtimes": {"nvidia": {"path": "nvidia-container-runtime"}}}'
+            return MockProbe(
+                files=files,
+                binaries={"docker", "curl", "nvidia-smi", "nvidia-ctk"},
+                cmd_outputs=cmds,
+                session_groups=["rob", "docker"],
+            )
+        files["/sys/class/drm/card0/device/vendor"] = "0x1002\n"
+        files["/sys/class/drm/card0/device/device"] = "0x7550\n"
+        files["/sys/class/drm/card0/device/mem_info_vram_total"] = str(vram_gib * 1024 ** 3)
+        return MockProbe(
+            files=files,
+            dirs={"/sys/class/drm": ["card0", "renderD128"]},
+            existing_paths={"/dev/kfd", "/dev/dri"},
+            rw_paths={"/dev/kfd"},
+            uname_release="6.12.10-generic",
+            binaries={"docker", "curl", "rocminfo"},
+            cmd_outputs={
+                ("rocminfo",): cli.CmdResult(0, "  Name: gfx1201\n"),
+                ("docker", "info", "--format", "{{.ServerVersion}}"): cli.CmdResult(0, "27.5.1\n"),
+            },
+            session_groups=["rob", "docker", "video", "render"],
+        )
+
+    def test_16gb_32gb_ram_does_not_force_vision_ram_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as cache_td:
+            with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": cache_td, "RADIANCE_OMNI_OFFLINE": "1"}, clear=False):
+                # 16 GB VRAM + 32 GB RAM (~31.1 GiB < 56 GiB): multi-agent omits vision-tower-placement & mm-max-patches
+                p16_32 = self._hw_probe(vram_gib=16, ram_gib=31, backend="nvidia")
+                for model_id in ("muse", "qwen3.8-27b", "qwen4"):
+                    rc, out, err = _run_cli(["run", model_id, "--profile", "multi-agent", "--dry-run"], p16_32)
+                    self.assertEqual(rc, 0, msg=err)
+                    self.assertNotIn("    --vision-tower-placement", out)
+                    self.assertNotIn("    --mm-max-patches", out)
+                    self.assertNotIn("vision-tower-placement:", out)
+                    self.assertNotIn("mm-max-patches:", out)
+                    self.assertIn("omitted vision-tower RAM offload", out)
+
+                # Explicit user override on 16 GB + 32 GB RAM is still strictly honored!
+                rc_ov, out_ov, err_ov = _run_cli(
+                    [
+                        "run", "muse", "--profile", "multi-agent",
+                        "--mm-max-patches", "2048",
+                        "--vision-tower-placement", "ram",
+                        "--dry-run",
+                    ],
+                    p16_32,
+                )
+                self.assertEqual(rc_ov, 0, msg=err_ov)
+                self.assertIn("--mm-max-patches 2048", out_ov)
+                self.assertIn("--vision-tower-placement ram", out_ov)
+
+    def test_16gb_64gb_ram_keeps_vision_ram_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as cache_td:
+            with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": cache_td, "RADIANCE_OMNI_OFFLINE": "1"}, clear=False):
+                # 16 GB VRAM + 62 GiB RAM (>= 56 GiB): multi-agent keeps mm-max-patches=2048 + vision-tower-placement=ram
+                p16_64 = self._hw_probe(vram_gib=16, ram_gib=62, backend="amd")
+                rc, out, err = _run_cli(["run", "muse", "--profile", "multi-agent", "--dry-run"], p16_64)
+                self.assertEqual(rc, 0, msg=err)
+                self.assertIn("--mm-max-patches 2048", out)
+                self.assertIn("--vision-tower-placement ram", out)
+
+    def test_cached_legacy_manifest_tier_flags_still_stripped_below_56gib(self) -> None:
+        # Even if a cached manifest explicitly lists mm-max-patches=2048 + vision-tower-placement=ram
+        # inside tier_flags["16gb"], resolve_workload_profile strips them when host RAM < 56 GiB.
+        legacy_model = {
+            "id": "legacy-vlm",
+            "has_vision": True,
+            "profile_overrides": {
+                "multi-agent": {
+                    "tier_flags": {
+                        "16gb": {
+                            "max-num-seqs": 2,
+                            "mm-max-patches": 2048,
+                            "vision-tower-placement": "ram",
+                        }
+                    }
+                }
+            },
+        }
+        res_low = cli.resolve_workload_profile(
+            "multi-agent",
+            cli.EMBEDDED_MANIFEST,
+            legacy_model,
+            None,
+            {"per_gpu_vram_gib": 16.0, "total_vram_gib": 16.0, "gpu_count": 1, "ram_gib": 31.1},
+            "nvidia",
+            tp=1,
+        )
+        self.assertNotIn("--vision-tower-placement", res_low["flags"])
+        self.assertNotIn("--mm-max-patches", res_low["flags"])
+        self.assertEqual(res_low["flags"].get("--max-num-seqs"), "2")
+
+        res_high = cli.resolve_workload_profile(
+            "multi-agent",
+            cli.EMBEDDED_MANIFEST,
+            legacy_model,
+            None,
+            {"per_gpu_vram_gib": 16.0, "total_vram_gib": 16.0, "gpu_count": 1, "ram_gib": 62.5},
+            "nvidia",
+            tp=1,
+        )
+        self.assertEqual(res_high["flags"].get("--vision-tower-placement"), "ram")
+        self.assertEqual(res_high["flags"].get("--mm-max-patches"), "2048")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

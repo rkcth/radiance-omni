@@ -58,6 +58,11 @@ constexpr int64_t kMmMaxPatchesMultiAgentMinSeqs = 4;      /* concurrency thresh
 constexpr int64_t kVisionKvFloorMinTokens   = 32768;       /* minimum safe KV token floor preserved before placing vision tower in VRAM */
 constexpr int64_t kVisionKvFloorPerSeqTokens = 8192;       /* per-sequence safe KV token floor preserved before placing vision tower in VRAM */
 constexpr int64_t kVisionVramSafetyMarginBytes = 3ll << 29; /* 1.5 GiB extra headroom above KV floor + runtime overhead required for VRAM vision placement */
+constexpr int64_t kVisionRamPolicyMinTotalBytes = 56ll << 30; /* 56 GiB total RAM threshold (32 GB reports ~31.1 GiB, 64 GB reports ~62-64 GiB) */
+constexpr int64_t kVisionVramDirectMinBytes     = 22ll << 30; /* >= 22 GiB VRAM (24 GB+ GPUs) keeps vision tower in VRAM */
+constexpr int64_t kDesktopTightRamMaxBytes      = 36ll << 30; /* <= 36 GiB total RAM desktop host threshold for host-headroom clamping */
+constexpr int64_t kBaseHostHeadroomMiB          = 4096;       /* stock default Config::host_headroom_mib */
+constexpr int64_t kHostHeadroomFloorMiB         = 512;        /* safe auto host-headroom-mib floor on tight <= 36 GiB desktop hosts */
 
 constexpr int64_t kBaseMaxNumSeqs           = 256;         /* stock base --max-num-seqs */
 constexpr int64_t kMaxSeqs16Gb              = 2;           /* <= 18 GiB/card */
@@ -137,6 +142,7 @@ struct AutoPolicyContext {
     int64_t      min_card_vram_bytes      = 0; /* total physical VRAM of smallest rank card */
     int64_t      min_card_free_vram_bytes = -1; /* live free/claimable VRAM per card after headroom & co-resident models (< 0 => fallback to min_card_vram_bytes) */
     int          vram_co_resident         = -1; /* per-card occupancy probe (< 0 => infer from min_card_free/min_card_vram; 0 => solo; 1 => co-resident/capped) */
+    int64_t      host_mem_total_bytes     = 0; /* total physical host RAM (MemTotal / GlobalMemoryStatusEx; 0 => unprobed) */
     int64_t      host_mem_avail_bytes     = 0; /* raw OS MemAvailable */
     int64_t      host_mem_usable_bytes    = -1; /* usable host RAM after cgroup/host_margin/fleet headroom & host pools (< 0 => fallback to host_mem_avail_bytes) */
     bool         fleet_managed            = false; /* true when running inside multi-model Fleet broker */
@@ -150,6 +156,7 @@ struct AutoPolicyContext {
     int64_t      model_gqa                    = 0;  /* effective per-rank GQA ratio (after TP head replication) */
     int64_t      model_n_ctx_train            = 0;  /* meta.n_ctx_train (native training context; 0 => unknown) */
     int64_t      static_weight_bytes_per_card = -1; /* estimated resident non-expert GPU weight bytes per card (< 0 => unknown; excludes vision tower when tower_placement == Ram) */
+    int64_t      draft_weight_bytes_per_card  = 0;  /* estimated optional speculative drafter weight bytes per card (subset of static_weight_bytes_per_card when drafter active) */
     int64_t      expert_weight_bytes_per_card = 0;  /* estimated routed MoE expert bytes per card (0 => dense) */
     int64_t      vision_tower_bytes_per_card  = 0;  /* active unsharded encoder tower bytes per card whenever media is enabled (0 => no tower / media off) */
     int64_t      vision_tower_sharded_bytes_per_card = 0; /* subset of vision_tower_bytes_per_card that is TP-sharded (each rank pins its own shard; 0 on all currently shipped RAD_SHARD_NONE arch encoders, with resolve_table_placement() / broker pin_for() enforcing post-declare WeightFootprint::tower_sharded) */

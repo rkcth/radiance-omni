@@ -4124,7 +4124,9 @@ TEST(v310_zeroyaml_vram_aware_ctx_seqs_and_vision_offload) {
         CHECK_EQ(c16.max_seqs, 2);
 
         /* Re-declare with static_weights_include_vision=false where vision reverts to VRAM (low RAM):
-         * vision_static_delta adds the tower back so max_ctx accounts for the restored tower! */
+         * vision_static_delta adds the tower back so Zero-OOM Step 3 steps max_seqs 2 -> 1
+         * (704 MiB KV budget minus 322 MiB fixed -> 382 MiB -> 16384 ctx without OOM), while an
+         * explicit --max-num-seqs 2 lock still steps max_ctx down to 8192! */
         auto q38_revert = q38_redeclared;
         q38_revert.host_mem_avail_bytes  = 2LL * kGiB;
         q38_revert.host_mem_usable_bytes = 2LL * kGiB;
@@ -4132,8 +4134,16 @@ TEST(v310_zeroyaml_vram_aware_ctx_seqs_and_vision_offload) {
         omni::ResolvedDefaults rd16_rev;
         omni::resolve_auto_defaults(q38_revert, &c16_rev, &rd16_rev, empty_env);
         CHECK_EQ(c16_rev.tower_placement, TablePlacement::Vram);
-        /* 14.93 - 1.25 - 12.93 = 0.75 GiB elastic -> 704 MiB KV budget minus 644 MiB fixed -> steps to 8192! */
-        CHECK_EQ(c16_rev.max_ctx, 8192);
+        CHECK_EQ(c16_rev.max_seqs, 1);
+        CHECK_EQ(c16_rev.max_ctx, 16384);
+
+        Config c16_rev_s2;
+        REQUIRE_EQ(parse_cli({ "--max-num-seqs", "2" }, &c16_rev_s2), RAD_OK);
+        omni::ResolvedDefaults rd16_rev_s2;
+        omni::resolve_auto_defaults(q38_revert, &c16_rev_s2, &rd16_rev_s2, empty_env);
+        CHECK_EQ(c16_rev_s2.tower_placement, TablePlacement::Vram);
+        CHECK_EQ(c16_rev_s2.max_seqs, 2);
+        CHECK_EQ(c16_rev_s2.max_ctx, 8192);
 
         /* 32 GB full R9700: i6r + max_tok=2048 + vision=vram + seqs=8 + ctx=131072! */
         auto q38_32 = q38;
@@ -7016,6 +7026,198 @@ TEST(v340_gemma4_prokv_and_1x32gb_swa_max_num_seqs_defaults) {
         omni::ResolvedDefaults rd_s8;
         omni::resolve_auto_defaults(ctx, &c_s8, &rd_s8, empty_env);
         CHECK_EQ(c_s8.max_seqs, 8);
+    }
+}
+
+TEST(v340_vision_hw_policy_and_zero_oom_desktop_autofit) {
+    constexpr int64_t kMiB = 1ll << 20;
+    constexpr int64_t kGiB = 1ll << 30;
+    const auto empty_env = map_env({});
+
+    auto make_desktop_vlm = [&](int64_t vram_b, int64_t free_vram_b,
+                                int64_t total_ram_b, int64_t avail_ram_b, int64_t usable_ram_b) {
+        omni::AutoPolicyContext ctx{};
+        ctx.gpu_arch                      = "sm_120";
+        ctx.device_backend                = "cuda";
+        ctx.n_cards                       = 1;
+        ctx.tp                            = 1;
+        ctx.min_card_vram_bytes           = vram_b;
+        ctx.min_card_free_vram_bytes      = free_vram_b;
+        ctx.host_mem_total_bytes          = total_ram_b;
+        ctx.host_mem_avail_bytes          = avail_ram_b;
+        ctx.host_mem_usable_bytes         = usable_ram_b;
+        ctx.model_arch                    = "museglimmer";
+        ctx.model_head_dim                = 256;
+        ctx.model_gqa                     = 8;
+        ctx.model_n_ctx_train             = 262144;
+        ctx.static_weight_bytes_per_card  = (int64_t)(13.45 * kGiB); /* 11.80 trunk + 1.65 ViT */
+        ctx.vision_tower_bytes_per_card   = (int64_t)(1.65 * kGiB);
+        ctx.vision_tower_present          = 1;
+        ctx.static_weights_include_vision = true;
+        ctx.embed_bytes_per_card          = (int64_t)(1.50 * kGiB);
+        ctx.kv_bytes_per_tok_bf16         = 13312;
+        ctx.kv_fixed_bytes_per_seq        = 320LL * kMiB;
+        ctx.has_kv_i8_ops                 = true;
+        ctx.has_kv_i6r_ops                = true;
+        ctx.has_dflash2                   = true;
+        ctx.probe.draft_depth             = 7;
+        ctx.probe.draft_depth_fixed       = 1;
+        ctx.probe.enc_merge               = 4;
+        ctx.container_kind                = "omni";
+        ctx.is_omni_container             = true;
+        return ctx;
+    };
+
+    /* 1. <= 18 GiB VRAM & < 56 GiB total RAM (16 GB VRAM + 32 GB RAM desktop PC reporting 31.1 GiB):
+     *    Auto-disables vision tower (mm-max-patches=0) & suppresses tower_placement=Ram! */
+    {
+        const auto ctx = make_desktop_vlm(16LL * kGiB, (int64_t)(15.0 * kGiB),
+                                          (int64_t)(31.1 * kGiB), 20LL * kGiB, 16LL * kGiB);
+        Config c;
+        REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(ctx, &c, &rd, empty_env);
+        CHECK_EQ(c.mm_max_patches, 0);
+        CHECK_EQ(c.tower_placement, TablePlacement::Vram);
+        CHECK_EQ(c.given.count("--vision-tower-placement"), (size_t)0);
+        REQUIRE(rd.find("mm-max-patches") != nullptr);
+        CHECK_EQ(rd.find("mm-max-patches")->value, std::string("0"));
+        CHECK_EQ(rd.find("mm-max-patches")->source, omni::DefaultSource::AutoHw);
+
+        /* Double-resolve idempotency & clean rollback under --no-omni-defaults. */
+        omni::ResolvedDefaults rd2;
+        omni::resolve_auto_defaults(ctx, &c, &rd2, empty_env);
+        CHECK_EQ(c.mm_max_patches, 0);
+        CHECK_EQ(c.tower_placement, TablePlacement::Vram);
+
+        c.omni_defaults = false;
+        omni::ResolvedDefaults rd_off;
+        omni::resolve_auto_defaults(ctx, &c, &rd_off, empty_env);
+        CHECK_EQ(c.mm_max_patches, -1);
+
+        /* Explicit --mm-max-patches 2048 OR --vision-tower-placement ram overrides auto-disable! */
+        Config c_mm_ov;
+        REQUIRE_EQ(parse_cli({ "--mm-max-patches", "2048" }, &c_mm_ov), RAD_OK);
+        omni::ResolvedDefaults rd_mm_ov;
+        omni::resolve_auto_defaults(ctx, &c_mm_ov, &rd_mm_ov, empty_env);
+        CHECK_EQ(c_mm_ov.mm_max_patches, 2048);
+        CHECK_EQ(c_mm_ov.tower_placement, TablePlacement::Ram);
+
+        Config c_tp_ov;
+        REQUIRE_EQ(parse_cli({ "--vision-tower-placement", "ram" }, &c_tp_ov), RAD_OK);
+        omni::ResolvedDefaults rd_tp_ov;
+        omni::resolve_auto_defaults(ctx, &c_tp_ov, &rd_tp_ov, empty_env);
+        CHECK(c_tp_ov.mm_max_patches != 0);
+        CHECK_EQ(c_tp_ov.tower_placement, TablePlacement::Ram);
+    }
+
+    /* 2. <= 18 GiB VRAM & >= 56 GiB total RAM (16 GB VRAM + 64 GB RAM PC reporting 62.5 GiB):
+     *    Enables vision tower in RAM (vision-tower-placement=ram) & caps patches cleanly. */
+    {
+        const auto ctx = make_desktop_vlm(16LL * kGiB, (int64_t)(15.0 * kGiB),
+                                          (int64_t)(62.5 * kGiB), 48LL * kGiB, 44LL * kGiB);
+        Config c;
+        REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(ctx, &c, &rd, empty_env);
+        CHECK_EQ(c.tower_placement, TablePlacement::Ram);
+        CHECK_EQ(c.mm_max_patches, 2048);
+        CHECK_EQ(c.host_headroom_mib, omni::kBaseHostHeadroomMiB); /* > 36 GiB RAM untouched */
+    }
+
+    /* 3. >= 22 GiB VRAM (24 GB RTX 4090 + 32 GB RAM desktop PC):
+     *    Keeps vision enabled in VRAM (vision-tower-placement=vram)! */
+    {
+        auto ctx24 = make_desktop_vlm(24LL * kGiB, (int64_t)(22.5 * kGiB),
+                                      (int64_t)(31.1 * kGiB), 20LL * kGiB, 16LL * kGiB);
+        Config c24;
+        REQUIRE_EQ(parse_cli({}, &c24), RAD_OK);
+        omni::ResolvedDefaults rd24;
+        omni::resolve_auto_defaults(ctx24, &c24, &rd24, empty_env);
+        CHECK(c24.mm_max_patches != 0);
+        CHECK_EQ(c24.tower_placement, TablePlacement::Vram);
+    }
+
+    /* 4. Zero-OOM Fit Ladder Step 2: <= 36 GiB desktop host with tight available RAM clamps
+     *    auto host-headroom-mib cleanly toward safe 512 MiB floor (respecting explicit overrides). */
+    {
+        auto ctx_tight_ram = make_desktop_vlm(16LL * kGiB, (int64_t)(15.0 * kGiB),
+                                              (int64_t)(31.1 * kGiB), (int64_t)(5.0 * kGiB),
+                                              (int64_t)(1.0 * kGiB));
+        Config c;
+        REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(ctx_tight_ram, &c, &rd, empty_env);
+        CHECK(c.host_headroom_mib >= omni::kHostHeadroomFloorMiB);
+        CHECK(c.host_headroom_mib < omni::kBaseHostHeadroomMiB);
+        REQUIRE(rd.find("host-headroom-mib") != nullptr);
+        CHECK_EQ(rd.find("host-headroom-mib")->source, omni::DefaultSource::AutoHw);
+        /* Adjusted usable host RAM reflects reclaimed headroom! */
+        CHECK(rd.ctx.host_mem_usable_bytes > ctx_tight_ram.host_mem_usable_bytes);
+
+        /* Explicit --host-headroom-mib 3072 is strictly preserved. */
+        Config c_ov;
+        REQUIRE_EQ(parse_cli({ "--host-headroom-mib", "3072" }, &c_ov), RAD_OK);
+        omni::ResolvedDefaults rd_ov;
+        omni::resolve_auto_defaults(ctx_tight_ram, &c_ov, &rd_ov, empty_env);
+        CHECK_EQ(c_ov.host_headroom_mib, 3072);
+        CHECK_EQ(rd_ov.find("host-headroom-mib")->source, omni::DefaultSource::UserOverride);
+    }
+
+    /* 5. Zero-OOM Fit Ladder Step 3: Tight VRAM / tight checkpoint RAM steps max-num-seqs 2 -> 1
+     *    and max-model-len 32K -> 16K -> 8K cleanly (respecting explicit user flags). */
+    {
+        auto ctx_tight = make_desktop_vlm(16LL * kGiB, (int64_t)(13.8 * kGiB),
+                                          (int64_t)(31.1 * kGiB), (int64_t)(5.0 * kGiB),
+                                          (int64_t)(1.0 * kGiB));
+        ctx_tight.kv_fixed_bytes_per_seq = 500LL * kMiB;
+        Config c;
+        REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(ctx_tight, &c, &rd, empty_env);
+        CHECK_EQ(c.mm_max_patches, 0);
+        CHECK_EQ(c.max_seqs, 1);
+        CHECK(c.max_ctx <= 16384 && c.max_ctx >= 8192);
+    }
+
+    /* 6. Zero-OOM Fit Ladder Step 4: Last resort before OOM when VRAM is still short of static
+     *    weights + min KV (and no layer_offload spill pool): auto-disables speculative drafter
+     *    (n_spec = 0) while strictly respecting explicit --num-speculative-tokens N! */
+    {
+        auto ctx_oom = make_desktop_vlm(16LL * kGiB, (int64_t)(13.0 * kGiB),
+                                        (int64_t)(31.1 * kGiB), (int64_t)(4.0 * kGiB),
+                                        (int64_t)(2.0 * kGiB));
+        ctx_oom.static_weight_bytes_per_card = (int64_t)(13.8 * kGiB); /* 12.15 trunk+df2 + 1.65 ViT */
+        ctx_oom.draft_weight_bytes_per_card  = (int64_t)(1.10 * kGiB);
+        ctx_oom.embed_bytes_per_card         = (int64_t)(3.0 * kGiB);  /* leaves no RAM spill pool */
+        Config c;
+        REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(ctx_oom, &c, &rd, empty_env);
+        CHECK_EQ(c.mm_max_patches, 0);
+        CHECK_EQ(c.max_seqs, 1);
+        CHECK_EQ(c.max_ctx, 8192);
+        CHECK_EQ(c.n_spec, 0);
+        CHECK_EQ(rd.effective_n_spec, 0);
+        REQUIRE(rd.find("num-speculative-tokens") != nullptr);
+        CHECK_EQ(rd.find("num-speculative-tokens")->value, std::string("0"));
+        CHECK_EQ(rd.find("num-speculative-tokens")->source, omni::DefaultSource::AutoHw);
+
+        /* Explicit user lock --num-speculative-tokens 5 is strictly preserved! */
+        Config c_lock;
+        REQUIRE_EQ(parse_cli({ "--num-speculative-tokens", "5" }, &c_lock), RAD_OK);
+        omni::ResolvedDefaults rd_lock;
+        omni::resolve_auto_defaults(ctx_oom, &c_lock, &rd_lock, empty_env);
+        CHECK_EQ(c_lock.n_spec, 5);
+
+        /* Clean idempotent rollback when re-resolving on a roomy 32 GB GPU. */
+        auto ctx_roomy = ctx_oom;
+        ctx_roomy.min_card_vram_bytes      = 32LL * kGiB;
+        ctx_roomy.min_card_free_vram_bytes = 30LL * kGiB;
+        omni::ResolvedDefaults rd_roomy;
+        omni::resolve_auto_defaults(ctx_roomy, &c, &rd_roomy, empty_env);
+        CHECK_EQ(c.n_spec, -1);
+        CHECK_EQ(rd_roomy.effective_n_spec, 7);
     }
 }
 

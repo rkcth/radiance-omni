@@ -694,9 +694,15 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
     if (tw == TablePlacement::Ram) {
         if (tower_max == 0) {
             const auto mm_git = cfg_.given.find("--mm-max-patches");
+            const bool mm_is_omni_auto =
+                mm_git != cfg_.given.end() && mm_git->second.rfind("omni-auto", 0) == 0;
             const bool mm_user_explicit =
-                mm_git != cfg_.given.end() && mm_git->second.rfind("omni-auto", 0) != 0;
-            if (tower_is_omni_auto) {
+                mm_git != cfg_.given.end() && !mm_is_omni_auto;
+            if (tower_is_omni_auto || (cfg_.mm_max_patches == 0 && mm_is_omni_auto)) {
+                if (!tower_is_omni_auto) {
+                    RAD_INFO("[omni-auto] --vision-tower-placement ram suppressed: --mm-max-patches "
+                             "auto-resolved to 0 by hardware policy (no encoder tower loaded)");
+                }
                 tw = TablePlacement::Vram;
                 cfg_.tower_placement = TablePlacement::Vram;
                 cfg_.given.erase("--vision-tower-placement");
@@ -2242,6 +2248,8 @@ int Engine::declare() {
         actx.vram_co_resident = vram_co_resident;
         actx.fleet_managed = (broker_ != nullptr);
         actx.is_unified_memory = any_unified;
+        const int64_t host_total = meminfo_bytes("MemTotal");
+        actx.host_mem_total_bytes = host_total > 0 ? host_total : 0;
         const int64_t host_avail = meminfo_bytes("MemAvailable");
         actx.host_mem_avail_bytes = host_avail > 0 ? host_avail : 0;
         /* Live usable host RAM: clamp MemAvailable to any tighter cgroup limit, then subtract
@@ -2810,6 +2818,11 @@ int Engine::declare() {
                 return std::strstr(wname, "ngram") != nullptr ||
                        std::strstr(wname, "per_layer_embd") != nullptr;
             };
+            auto is_draft_weight = [&](const char* wname) -> bool {
+                if (!wname || !*wname) return false;
+                return starts_with_s(wname, "mtp.") || starts_with_s(wname, "draft.") ||
+                       starts_with_s(wname, "dflash.");
+            };
             auto is_offcard_weight = [&](const char* wname) -> bool {
                 if (!wname || !*wname) return false;
                 if (cfg_.ngram_placement != TablePlacement::Vram && is_ngram_weight(wname))
@@ -2818,9 +2831,7 @@ int Engine::declare() {
                     return true;
                 if (!media_enabled_audio && is_audio_only_weight(wname))
                     return true;
-                if (skip_draft &&
-                    (starts_with_s(wname, "mtp.") || starts_with_s(wname, "draft.") ||
-                     starts_with_s(wname, "dflash.")))
+                if (skip_draft && is_draft_weight(wname))
                     return true;
                 return false;
             };
@@ -2830,6 +2841,7 @@ int Engine::declare() {
                        std::strstr(wname, ".experts.") != nullptr;
             };
             uint64_t static_sharded_w = 0;
+            uint64_t draft_sharded_w = 0;
             uint64_t expert_sharded_w = 0;
             uint64_t vision_unsharded_w = 0;
             uint64_t embed_sharded_w = 0;
@@ -2851,6 +2863,7 @@ int Engine::declare() {
                     add_sat(expert_sharded_w, bytes);
                 } else {
                     add_sat(static_sharded_w, bytes);
+                    if (is_draft_weight(nm)) add_sat(draft_sharded_w, bytes);
                 }
             };
             if (file_ || side_) {
@@ -2916,6 +2929,7 @@ int Engine::declare() {
                 uint64_t static_per_card = static_sharded_w / tp_u;
                 if (!tower_in_ram) add_sat(static_per_card, vision_unsharded_w);
                 actx.static_weight_bytes_per_card = clamp_i64(static_per_card);
+                actx.draft_weight_bytes_per_card  = clamp_i64(draft_sharded_w / tp_u);
                 actx.expert_weight_bytes_per_card = clamp_i64(expert_sharded_w / tp_u);
                 actx.vision_tower_bytes_per_card  = media_disabled ? 0 : clamp_i64(vision_unsharded_w);
                 actx.static_weights_include_vision = !tower_in_ram;
@@ -3336,6 +3350,13 @@ int Engine::declare() {
 
         actx.probe = arch_probe_;
         rad::omni::resolve_auto_defaults(actx, &cfg_, &resolved_defaults_);
+
+        if (auto it = cfg_.given.find("--num-speculative-tokens");
+            it != cfg_.given.end() && it->second == "omni-auto (zero-oom-drafter-off)") {
+            RAD_INFO("[omni-auto] VRAM short of static weights + min KV after auto-fit; "
+                     "auto-disabled optional speculative drafter (--num-speculative-tokens 0) "
+                     "as last resort before OOM (pass --num-speculative-tokens auto to override)");
+        }
 
         for (const rad::omni::ResolvedDefault& entry : resolved_defaults_.entries) {
             if (!entry.changed_from_base) continue;
