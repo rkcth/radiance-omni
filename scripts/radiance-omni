@@ -5743,6 +5743,45 @@ def ensure_model_downloaded(
     return target
 
 
+def _resolve_amd_device_gids() -> List[str]:
+    """Resolve host numeric GIDs for AMD ROCm/DRI devices and video/render groups.
+
+    Docker resolves named `--group-add` entries (e.g. `video`, `render`) against the
+    container's `/etc/group`, which fails on slim/scratch images lacking those entries
+    and can map to mismatched GIDs across Linux distros. Resolve host numeric GIDs
+    instead, skipping root (GID 0).
+    """
+    gids: Set[int] = set()
+
+    dev_paths: List[str] = ["/dev/kfd"]
+    try:
+        dri_entries = sorted(os.listdir("/dev/dri"))
+    except OSError:
+        dri_entries = []
+    for entry in dri_entries:
+        if re.fullmatch(r"(?:renderD|card)\d+", entry):
+            dev_paths.append(f"/dev/dri/{entry}")
+
+    for path in dev_paths:
+        try:
+            gid = int(os.stat(path).st_gid)
+            if gid > 0:
+                gids.add(gid)
+        except OSError:
+            pass
+
+    if grp is not None:
+        for group_name in ("video", "render"):
+            try:
+                gid = int(grp.getgrnam(group_name).gr_gid)
+                if gid > 0:
+                    gids.add(gid)
+            except (KeyError, OSError, AttributeError, ValueError):
+                pass
+
+    return [str(gid) for gid in sorted(gids)]
+
+
 def build_docker_run_command(
     model_path: Path,
     backend: str,
@@ -5804,18 +5843,9 @@ def build_docker_run_command(
     )
 
     if backend == "amd":
-        cmd.extend(
-            [
-                "--device",
-                "/dev/kfd",
-                "--device",
-                "/dev/dri",
-                "--group-add",
-                "video",
-                "--group-add",
-                "render",
-            ]
-        )
+        cmd.extend(["--device", "/dev/kfd", "--device", "/dev/dri"])
+        for gid in _resolve_amd_device_gids():
+            cmd.extend(["--group-add", gid])
     elif backend == "nvidia":
         # Always enforce PCI_BUS_ID ordering so CUDA_VISIBLE_DEVICES integer indices match
         # nvidia-smi NVML / PCI Bus ID enumeration 1:1 on heterogeneous rigs (e.g. 3090 + 4090).

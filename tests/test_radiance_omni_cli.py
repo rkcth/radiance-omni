@@ -1001,6 +1001,8 @@ class TestListAndDryRun(unittest.TestCase):
         self.assertNotIn("radiance-omni-proxy", out)
         self.assertIn("--omni-tools omni_5", out)
         self.assertIn("--port 8010", out)
+        self.assertNotIn("--group-add video", out)
+        self.assertNotIn("--group-add render", out)
         self.assertNotIn("--hats-tools-neutral on", out)
         self.assertNotIn("--client-tools-exclusive", out)
         self.assertEqual(err, "")
@@ -3317,6 +3319,203 @@ class TestNonBlockingAutoUpdateAndEngineGate(unittest.TestCase):
                 st_data = json.loads(st_path.read_text(encoding="utf-8"))
                 self.assertEqual(st_data.get("rolled_back_from"), "3.3.0")
                 self.assertEqual(st_data.get("installed_engine_semver"), "3.2.0")
+
+
+class TestAmdDockerNumericGids(unittest.TestCase):
+    """Verify AMD Docker runs pass numeric host GIDs (never named video/render or 0)."""
+
+    @staticmethod
+    def _group_add_values(cmd: Sequence[str]) -> List[str]:
+        vals: List[str] = []
+        for i, tok in enumerate(cmd):
+            if tok == "--group-add" and i + 1 < len(cmd):
+                vals.append(cmd[i + 1])
+        return vals
+
+    @staticmethod
+    def _make_dev_stat(
+        stat_map: Dict[str, Any],
+        *,
+        recorded: Optional[List[str]] = None,
+    ) -> Any:
+        orig_stat = os.stat
+
+        def _fake_stat(path: Any, *args: Any, **kwargs: Any) -> Any:
+            p = os.fspath(path)
+            if isinstance(p, str) and (p == "/dev/kfd" or p.startswith("/dev/dri/")):
+                if recorded is not None:
+                    recorded.append(p)
+                if p in stat_map:
+                    return stat_map[p]
+                raise FileNotFoundError(p)
+            return orig_stat(path, *args, **kwargs)
+
+        return _fake_stat
+
+    @staticmethod
+    def _make_dev_listdir(dri_entries: Optional[List[str]]) -> Any:
+        orig_listdir = os.listdir
+
+        def _fake_listdir(path: Any = ".") -> List[str]:
+            p = os.fspath(path)
+            if p == "/dev/dri":
+                if dri_entries is None:
+                    raise FileNotFoundError("/dev/dri")
+                return list(dri_entries)
+            return orig_listdir(path)
+
+        return _fake_listdir
+
+    def test_amd_docker_command_emits_numeric_gids_never_named(self) -> None:
+        stat_map = {
+            "/dev/kfd": mock.Mock(st_gid=990),
+            "/dev/dri/renderD128": mock.Mock(st_gid=990),
+            "/dev/dri/renderD129": mock.Mock(st_gid=990),
+            "/dev/dri/card0": mock.Mock(st_gid=44),
+            "/dev/dri/card1": mock.Mock(st_gid=44),
+        }
+        stated_paths: List[str] = []
+        fake_grp = mock.Mock()
+        fake_grp.getgrnam.side_effect = lambda name: {"video": mock.Mock(gr_gid=44), "render": mock.Mock(gr_gid=990)}[name]
+
+        with tempfile.TemporaryDirectory() as td:
+            model = Path(td) / "nemochonk.omni"
+            with (
+                mock.patch.object(
+                    cli.os,
+                    "listdir",
+                    side_effect=self._make_dev_listdir(["by-path", "card1", "card0", "renderD129", "renderD128"]),
+                ),
+                mock.patch.object(cli.os, "stat", side_effect=self._make_dev_stat(stat_map, recorded=stated_paths)),
+                mock.patch.object(cli, "grp", fake_grp),
+            ):
+                cmd = cli.build_docker_run_command(
+                    model_path=model,
+                    backend="amd",
+                    image=cli.DEFAULT_IMAGE_AMD,
+                    port=8000,
+                    tools_port=8001,
+                    tp=2,
+                    with_tools=False,
+                    container_name="radiance-test",
+                    detach=False,
+                )
+
+        group_adds = self._group_add_values(cmd)
+        self.assertEqual(group_adds, ["44", "990"])
+        self.assertNotIn("video", group_adds)
+        self.assertNotIn("render", group_adds)
+        self.assertTrue(all(g.isdigit() and int(g) > 0 for g in group_adds))
+        self.assertNotIn("/dev/dri/by-path", stated_paths)
+
+    def test_resolve_amd_device_gids_dedup_numeric_sort_and_distinct_sources(self) -> None:
+        stat_map = {
+            "/dev/kfd": mock.Mock(st_gid=985),
+            "/dev/dri/renderD128": mock.Mock(st_gid=990),
+            "/dev/dri/card0": mock.Mock(st_gid=44),
+        }
+        fake_grp = mock.Mock()
+        fake_grp.getgrnam.side_effect = lambda name: {"video": mock.Mock(gr_gid=44), "render": mock.Mock(gr_gid=109)}[name]
+
+        with (
+            mock.patch.object(cli.os, "listdir", side_effect=self._make_dev_listdir(["renderD128", "card0"])),
+            mock.patch.object(cli.os, "stat", side_effect=self._make_dev_stat(stat_map)),
+            mock.patch.object(cli, "grp", fake_grp),
+        ):
+            # Numeric sort: 44 < 109 < 985 < 990 (not lexicographic "109" < "44")
+            self.assertEqual(cli._resolve_amd_device_gids(), ["44", "109", "985", "990"])
+
+    def test_resolve_amd_device_gids_never_emits_zero_root_gid(self) -> None:
+        stat_partial = {
+            "/dev/kfd": mock.Mock(st_gid=0),
+            "/dev/dri/renderD128": mock.Mock(st_gid=0),
+            "/dev/dri/card0": mock.Mock(st_gid=44),
+        }
+        fake_grp_partial = mock.Mock()
+        fake_grp_partial.getgrnam.side_effect = lambda name: {"video": mock.Mock(gr_gid=0), "render": mock.Mock(gr_gid=990)}[name]
+
+        with (
+            mock.patch.object(cli.os, "listdir", side_effect=self._make_dev_listdir(["card0", "renderD128"])),
+            mock.patch.object(cli.os, "stat", side_effect=self._make_dev_stat(stat_partial)),
+            mock.patch.object(cli, "grp", fake_grp_partial),
+        ):
+            gids = cli._resolve_amd_device_gids()
+            self.assertEqual(gids, ["44", "990"])
+            self.assertNotIn("0", gids)
+
+        # If every source reports GID 0, omit --group-add entirely (never emit 0 or named groups)
+        stat_all_zero = {
+            "/dev/kfd": mock.Mock(st_gid=0),
+            "/dev/dri/renderD128": mock.Mock(st_gid=0),
+            "/dev/dri/card0": mock.Mock(st_gid=0),
+        }
+        fake_grp_zero = mock.Mock()
+        fake_grp_zero.getgrnam.return_value = mock.Mock(gr_gid=0)
+        with tempfile.TemporaryDirectory() as td:
+            model = Path(td) / "nemochonk.omni"
+            with (
+                mock.patch.object(cli.os, "listdir", side_effect=self._make_dev_listdir(["card0", "renderD128"])),
+                mock.patch.object(cli.os, "stat", side_effect=self._make_dev_stat(stat_all_zero)),
+                mock.patch.object(cli, "grp", fake_grp_zero),
+            ):
+                cmd = cli.build_docker_run_command(
+                    model_path=model,
+                    backend="amd",
+                    image=cli.DEFAULT_IMAGE_AMD,
+                    port=8000,
+                    tools_port=8001,
+                    tp=1,
+                    with_tools=False,
+                    container_name="radiance-zero",
+                    detach=False,
+                )
+        self.assertEqual(self._group_add_values(cmd), [])
+        self.assertNotIn("--group-add", cmd)
+
+    def test_resolve_amd_device_gids_graceful_when_devices_or_groups_absent(self) -> None:
+        fake_grp_missing = mock.Mock()
+        fake_grp_missing.getgrnam.side_effect = KeyError("missing group")
+
+        # 1. Both devices and host groups absent (e.g. non-AMD host or dry-run container)
+        with tempfile.TemporaryDirectory() as td:
+            model = Path(td) / "nemochonk.omni"
+            with (
+                mock.patch.object(cli.os, "listdir", side_effect=self._make_dev_listdir(None)),
+                mock.patch.object(cli.os, "stat", side_effect=self._make_dev_stat({})),
+                mock.patch.object(cli, "grp", fake_grp_missing),
+            ):
+                self.assertEqual(cli._resolve_amd_device_gids(), [])
+                cmd = cli.build_docker_run_command(
+                    model_path=model,
+                    backend="amd",
+                    image=cli.DEFAULT_IMAGE_AMD,
+                    port=8000,
+                    tools_port=8001,
+                    tp=1,
+                    with_tools=False,
+                    container_name="radiance-absent",
+                    detach=False,
+                )
+        self.assertIn("/dev/kfd", cmd)
+        self.assertIn("/dev/dri", cmd)
+        self.assertNotIn("--group-add", cmd)
+
+        # 2. Non-POSIX / Windows (grp is None) with no devices -> empty list, no crash
+        with (
+            mock.patch.object(cli.os, "listdir", side_effect=self._make_dev_listdir(None)),
+            mock.patch.object(cli.os, "stat", side_effect=self._make_dev_stat({})),
+            mock.patch.object(cli, "grp", None),
+        ):
+            self.assertEqual(cli._resolve_amd_device_gids(), [])
+
+        # 3. Missing video/render entries in /etc/group still resolves GIDs from /dev/kfd and /dev/dri/*
+        dev_stats = {"/dev/kfd": mock.Mock(st_gid=990), "/dev/dri/card0": mock.Mock(st_gid=44)}
+        with (
+            mock.patch.object(cli.os, "listdir", side_effect=self._make_dev_listdir(["card0"])),
+            mock.patch.object(cli.os, "stat", side_effect=self._make_dev_stat(dev_stats)),
+            mock.patch.object(cli, "grp", fake_grp_missing),
+        ):
+            self.assertEqual(cli._resolve_amd_device_gids(), ["44", "990"])
 
 
 if __name__ == "__main__":
