@@ -1221,15 +1221,23 @@ TEST(yaml_alias_bomb_deep_nesting_and_nonfinite_numbers_are_refused) {
 
 #ifdef RAD_OMNI_ONLY
 TEST(yaml_and_direct_omni_support_hats_profile_flag) {
-    /* 1. YAML model key `hats-profile:` maps cleanly into ModelEntry::cfg.hats_profile. */
+    /* 1. YAML model key `hats-profile:` (unquoted, double-quoted, and hyphenated) maps cleanly into ModelEntry::cfg.hats_profile. */
     rad::fleet::FleetConfig fc;
     REQUIRE_EQ(yload(
         "models:\n"
         "  nemochonk:\n"
         "    model: /tmp/nemochonk.omni\n"
-        "    hats-profile: auto_uncensored\n", &fc), RAD_OK);
-    REQUIRE_EQ(fc.models.size(), (size_t)1);
+        "    hats-profile: auto_uncensored\n"
+        "  muse:\n"
+        "    model: /tmp/muse.omni\n"
+        "    hats-profile: \"auto_uncensored\"\n"
+        "  qwen:\n"
+        "    model: /tmp/qwen.omni\n"
+        "    hats-profile: \"auto-uncensored\"\n", &fc), RAD_OK);
+    REQUIRE_EQ(fc.models.size(), (size_t)3);
     CHECK_EQ(fc.models[0].cfg.hats_profile, std::string("auto_uncensored"));
+    CHECK_EQ(fc.models[1].cfg.hats_profile, std::string("auto_uncensored"));
+    CHECK_EQ(fc.models[2].cfg.hats_profile, std::string("auto-uncensored"));
 
     /* Invalid YAML hats-profile value is refused. */
     CHECK(refused(

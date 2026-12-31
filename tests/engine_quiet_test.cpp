@@ -403,12 +403,48 @@ TEST(omni_auto_slot_promotion_registers_secondary_non_cast_and_skips_default_and
         Engine e(cfg);
         REQUIRE_EQ(Access::open_omni(e, omni_4p, &err), RAD_OK);
 
-        /* Existing profiles resolve cleanly. */
+        /* Existing profiles resolve cleanly (exact match). */
         for (const char* nm : { "auto", "auto_uncensored", "prose_en", "prose_de" }) {
             std::string lerr;
             const rad::OmniSectionInfo* sec = Access::lookup_hats_profile(e, nm, &lerr);
             REQUIRE(sec != nullptr);
             CHECK_EQ(sec->name, std::string(nm));
+        }
+
+        /* Hyphen/underscore-normalized lowercase fallback (e.g. auto-uncensored -> auto_uncensored). */
+        struct NormCase { const char* query; const char* canonical; };
+        for (const NormCase& tc : std::initializer_list<NormCase>{
+                 { "auto-uncensored", "auto_uncensored" },
+                 { "AUTO-UNCENSORED", "auto_uncensored" },
+                 { "Auto_Uncensored", "auto_uncensored" },
+                 { "prose-en",        "prose_en" },
+                 { "PROSE-DE",        "prose_de" },
+                 { "AUTO",            "auto" },
+             }) {
+            std::string lerr;
+            const rad::OmniSectionInfo* sec = Access::lookup_hats_profile(e, tc.query, &lerr);
+            REQUIRE(sec != nullptr);
+            CHECK_EQ(sec->name, std::string(tc.canonical));
+        }
+
+        /* Exact match takes priority when sections differ only by hyphen vs underscore. */
+        {
+            const std::string omni_exact = dir + "/exact_vs_norm.omni";
+            rad::OmniPackOptions pe;
+            pe.out_path = omni_exact;
+            pe.artifact_version = 1;
+            pe.hats.push_back({ "auto_uncensored", p_ref, true });
+            pe.hats.push_back({ "auto-uncensored", p_pe,  false });
+            REQUIRE_EQ(rad::omni_pack(pe, &err), RAD_OK);
+            Engine e_ex(cfg);
+            REQUIRE_EQ(Access::open_omni(e_ex, omni_exact, &err), RAD_OK);
+            std::string lerr;
+            const rad::OmniSectionInfo* s_u = Access::lookup_hats_profile(e_ex, "auto_uncensored", &lerr);
+            const rad::OmniSectionInfo* s_h = Access::lookup_hats_profile(e_ex, "auto-uncensored", &lerr);
+            REQUIRE(s_u != nullptr);
+            REQUIRE(s_h != nullptr);
+            CHECK_EQ(s_u->name, std::string("auto_uncensored"));
+            CHECK_EQ(s_h->name, std::string("auto-uncensored"));
         }
 
         /* Missing profile fails loudly and lists ALL available embedded profile names! */

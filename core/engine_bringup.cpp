@@ -1465,6 +1465,21 @@ const OmniSectionInfo* Engine::lookup_omni_hats_profile(const std::string& profi
     for (const OmniSectionInfo* sec : secs) {
         if (sec && sec->name == profile_name) return sec;
     }
+    /* Fallback: hyphen/underscore-normalized lowercase match so e.g. "auto-uncensored" or
+     * "prose-en" resolves seamlessly to "auto_uncensored" / "prose_en". */
+    auto normalize_key = [](const std::string& s) {
+        std::string out;
+        out.reserve(s.size());
+        for (unsigned char ch : s) {
+            if (ch == '-') out.push_back('_');
+            else           out.push_back((char)std::tolower(ch));
+        }
+        return out;
+    };
+    const std::string want_norm = normalize_key(profile_name);
+    for (const OmniSectionInfo* sec : secs) {
+        if (sec && normalize_key(sec->name) == want_norm) return sec;
+    }
     if (err) {
         std::string avail;
         for (const OmniSectionInfo* sec : secs) {
@@ -3745,6 +3760,11 @@ int Engine::declare() {
         if (!omni_selected_hats) {
             RAD_ERR("%s", lookup_err.c_str());
             return RAD_E_NOTFOUND;
+        }
+        if (cfg_.hats_profile != omni_selected_hats->name) {
+            RAD_INFO("omni: normalized --hats-profile '%s' -> '%s'",
+                     cfg_.hats_profile.c_str(), omni_selected_hats->name.c_str());
+            cfg_.hats_profile = omni_selected_hats->name;
         }
         if (cfg_.control_vector == "disabled" && !cfg_.control_vector_given) {
             cfg_.control_vector = "on";

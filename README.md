@@ -81,7 +81,7 @@ Helpful CLI commands:
   - Once enabled, every API call requires `Authorization: Bearer <KEY>` or `X-Api-Key: <KEY>` — only `/health`, `/v1/health`, `/ping`, and the dashboard page (`/` and `/dashboard`) remain accessible without a key.
 
 - **Q: How do I switch built-in profiles (`auto`, `auto_uncensored`, `prose_en`, `prose_de`)?**
-  - **Server-wide default (every request):** Pass `--hats-profile <name>` at launch (e.g., `radiance-omni run nemochonk --hats-profile auto_uncensored` or `hats-profile: auto_uncensored` in YAML). All other embedded profiles remain selectable per request.
+  - **Server-wide default (every request):** Pass `--hats-profile <name>` at launch (e.g., `radiance-omni run nemochonk --hats-profile auto_uncensored`) or set `hats-profile: "auto_uncensored"` under `models.<name>:` in `radiance.yaml` (both `auto_uncensored` and `auto-uncensored` are accepted). All other embedded profiles remain selectable per request.
   - **Per-request override:** Pass `"control_vector": "<name>"` (or `"control_vector": false` to disable steering) in your request JSON — see [Four Built-In Profiles — `auto`, `auto_uncensored`, `prose_en` & `prose_de` in One Download](#four-built-in-profiles--auto-auto_uncensored-prose_en--prose_de-in-one-download) below.
 
 ---
@@ -140,7 +140,7 @@ In **`v3.2.0`**, five Tier-1 flagship models (**Muse-Glimmer-1.5-30B** 16 GB & 3
 - **`false`:** Disables all control vectors on that request (`"control_vector": false`).
 
 ```sh
-# Set a server-wide default profile for every request (e.g. auto_uncensored, prose_en, prose_de):
+# Set a server-wide default profile for every request (accepts auto_uncensored / auto-uncensored, prose_en, prose_de):
 radiance-omni run nemochonk --hats-profile auto_uncensored
 
 # Or switch per request without restarting the server (normal default is `auto`):
@@ -150,6 +150,15 @@ curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' \
 # Uncensored mode on a single chat/stream (HATS CAST + think_exit + uncensored):
 curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' \
   -d '{"model":"qwen3.8-27b","control_vector":"auto_uncensored","messages":[{"role":"user","content":"Write a noir thriller scene..."}]}'
+```
+
+Or pin a default profile in `radiance.yaml` under `models.<name>:`:
+
+```yaml
+models:
+  nemochonk:
+    model: /models/nemochonk-nano-95b-a7b-iq8r-df2-v3.omni
+    hats-profile: "auto_uncensored"   # or prose_en / prose_de / auto
 ```
 
 ---
@@ -350,6 +359,10 @@ server:
   port: 8000
 
 models:
+  muse:
+    model: /models/muse-glimmer-1.5-30b-ktq-m500-tp1-v2.omni
+    # Optional: activate an embedded HATS profile for every request (auto_uncensored / prose_en / prose_de)
+    hats-profile: "auto_uncensored"
   qwen38-flash-next:
     model: rkcth/Swift-1.5-Qwen3.8-Flash-Next-AutoRound-Radiance
     tp: 2

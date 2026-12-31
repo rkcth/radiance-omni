@@ -178,5 +178,6 @@ Both `radiance-coproc-mcp`, `radiance-omni-proxy`, and `cos_exec_cli` support fi
 - Opt into Qwen4 Multilingual Guard: add `multilingual-guard: auto` to `radiance.yaml`
 - Opt out of SoftShield only: add `cognitive-softshield: off` to `radiance.yaml`
 - Opt out of HATS per-route sampling: add `hats-route-sampling: off` to `radiance.yaml` (or CLI `--hats-route-sampling off`); opt into client-tools neutral pass-through: add `hats-tools-neutral: on` (or CLI `--hats-tools-neutral on`)
+- Set a server-wide default embedded `.omni` HATS profile: add `hats-profile: "auto_uncensored"` under `models.<name>:` in `radiance.yaml` (or CLI `--hats-profile auto_uncensored`; hyphenated aliases like `auto-uncensored` normalize automatically)
 - Disable ALL Omni auto-defaults (100% stock upstream behavior): add `omni-defaults: false` (or `RADIANCE_OMNI_DEFAULTS=0`)
 - Full reference: [`docs/OMNI_DEFAULTS.md`](OMNI_DEFAULTS.md) · [`data/coproc_kb/PROVENANCE_LICENSES.md`](../data/coproc_kb/PROVENANCE_LICENSES.md)
