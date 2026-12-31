@@ -514,6 +514,29 @@ TEST(a_closed_omni_model_may_be_asked_for_a_profile_by_name) {
     CHECK(fc.models[4].may_name_vectors());
 }
 
+/* Under Omni defaults, omni-defaults: false disables implicit .omni control-vector loading unless
+ * the user explicitly opts back in via hats-profile or control-vector (not "disabled"). */
+TEST(closed_omni_model_respects_omni_defaults_false_in_may_name_vectors) {
+    fleet::FleetConfig fc;
+    CHECK_EQ(yload("models:\n"
+                   "  a:\n    model: /m/a.omni\n    omni-defaults: false\n"
+                   "  b:\n    model: /m/b.omni\n    omni-defaults: false\n"
+                   "    hats-profile: auto_uncensored\n"
+                   "  c:\n    model: /m/c.omni\n    omni-defaults: false\n"
+                   "    control-vector: on\n"
+                   "  d:\n    model: /m/d.omni\n    omni-defaults: false\n"
+                   "    control-vector: disabled\n", &fc), RAD_OK);
+    CHECK_EQ(fc.models.size(), 4u);
+#ifdef RAD_OMNI_ONLY
+    CHECK(!fc.models[0].may_name_vectors());
+#else
+    CHECK(fc.models[0].may_name_vectors());
+#endif
+    CHECK(fc.models[1].may_name_vectors());
+    CHECK(fc.models[2].may_name_vectors());
+    CHECK(!fc.models[3].may_name_vectors());
+}
+
 /* The variant's name is listed per model, as MODEL:NAME, so one name under defaults: gives every
  * model a variant of its own without a collision: the switch for a whole fleet at once. */
 TEST(a_control_vector_variant_under_defaults_reaches_every_model) {

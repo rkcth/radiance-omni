@@ -1632,9 +1632,14 @@ bool has_omni_extension(const std::string& path) {
 }
 
 bool ModelEntry::may_name_vectors() const {
-    return cfg.control_vector_slots > 0 ||
-           (has_omni_extension(cfg.model) &&
-            !(cfg.control_vector_given && cfg.control_vector == "disabled"));
+    if (cfg.control_vector_slots > 0) return true;
+    if (!has_omni_extension(cfg.model)) return false;
+    if (cfg.control_vector_given) return cfg.control_vector != "disabled";
+#ifdef RAD_OMNI_ONLY
+    return cfg.omni_defaults || !cfg.hats_profile.empty();
+#else
+    return true;
+#endif
 }
 
 CliRequest parse_cli(int argc, const char* const* argv) {

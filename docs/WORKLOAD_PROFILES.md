@@ -50,7 +50,7 @@ Concurrent requests by VRAM size:
 
 ### `balanced`
 
-Each model keeps its verified KV type (`i6-4r`, `i6r`, `fp8` or `bf16`). The engine's DirectOmni defaults apply, and no extra YAML is needed.
+Each model keeps its verified KV type (`i6-4r`, `i6r`, `fp8` or `bf16`). The engine's DirectOmni defaults — including the hardware-aware Vision Tower Policy (`<= 18 GiB` VRAM & `< 56 GiB` RAM auto-disables vision `mm-max-patches=0`; `<= 18 GiB` VRAM & `>= 56 GiB` RAM uses `vision-tower-placement=ram`; `>= 22 GiB` VRAM uses `vram`) and the 4-step Zero-OOM Desktop Auto-Fit Ladder — apply automatically, and no extra YAML is needed.
 
 ### `quality`
 
@@ -64,7 +64,10 @@ Each model keeps its verified KV type (`i6-4r`, `i6r`, `fp8` or `bf16`). The eng
 - **KV:** compact verified types. `i4r` on Qwen4 and Qwen3.8-27B with 16 GB, `i6-4r` on Muse and on 32 GB+, `fp8` on NemoChonk, `bf16` on Gemma 4. It also sets `max-num-batched-tokens: 4096`.
 - **TTC:** off, because it lowers throughput (`--ttc-default-mode off`, `--ttc-max-n 1`, `--ttc-route-n 1`).
 - **Multi-turn cache:** `msg-boundary-ckpt: on`, `prefix-resume: nearest`, `omni-drop-prior-think: auto`.
-- **Vision:** only on models with `has_vision: true`, and not if you pass `--mm-max-patches 0`. `mm-max-patches` is `2048` on 16 GB and `4096` on 32 GB+. `vision-tower-placement` is `ram` on 16 to 32 GB and `vram` on 64 GB+.
+- **Vision:** only on models with `has_vision: true`, and not if you pass `--mm-max-patches 0`. Hardware-aware policy applies automatically:
+  - **`<= 18 GiB` VRAM and `< 56 GiB` RAM:** vision is auto-disabled (`mm-max-patches=0`) and implicit `vision-tower-placement=ram` is suppressed to prevent paging/OOM on 16 GB VRAM / 32 GB RAM PCs (explicit user overrides still win).
+  - **`<= 18 GiB` VRAM and `>= 56 GiB` RAM:** `vision-tower-placement: ram` with `mm-max-patches: 2048`.
+  - **`>= 22 GiB` VRAM (32 GB+ tiers):** `mm-max-patches: 4096`, with `vision-tower-placement: vram` when VRAM headroom fits the tower and KV cache (otherwise `ram`).
 
 ### `long-context`
 
