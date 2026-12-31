@@ -496,6 +496,24 @@ TEST(control_vector_slots_are_per_model) {
     CHECK_EQ(fc.models[1].cfg.control_vector, "disabled");
 }
 
+/* A closed model's file is not read, so an .omni container, whose embedded profiles get slots when
+ * it opens, may be named a profile before it does; a vector switched off may not. */
+TEST(a_closed_omni_model_may_be_asked_for_a_profile_by_name) {
+    fleet::FleetConfig fc;
+    CHECK_EQ(yload("models:\n  a:\n    model: /m/a.omni\n"
+                   "    hats-profile: auto_uncensored\n"
+                   "  b:\n    model: /m/b.omni\n"
+                   "  c:\n    model: /m/c.omni\n    control-vector: disabled\n"
+                   "  d:\n    model: /m/d.rad\n"
+                   "  e:\n    model: /m/e.rad\n    control-vector-slots: 2\n", &fc), RAD_OK);
+    CHECK_EQ(fc.models[0].cfg.hats_profile, std::string("auto_uncensored"));
+    CHECK(fc.models[0].may_name_vectors());
+    CHECK(fc.models[1].may_name_vectors());
+    CHECK(!fc.models[2].may_name_vectors());
+    CHECK(!fc.models[3].may_name_vectors());
+    CHECK(fc.models[4].may_name_vectors());
+}
+
 /* The variant's name is listed per model, as MODEL:NAME, so one name under defaults: gives every
  * model a variant of its own without a collision: the switch for a whole fleet at once. */
 TEST(a_control_vector_variant_under_defaults_reaches_every_model) {

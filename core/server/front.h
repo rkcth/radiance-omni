@@ -105,7 +105,8 @@ public:
      * currently routes to. Members are looked up when a request routes, so they may be added
      * after the virtual name; the list may also clear again (a reload that turned the name back
      * into a model passes empty members), in the same lock hold as the registration.
-     * `cvec_names`: it has control-vector slots, so a request waking it may name one.
+     * `cvec_names`: it has, or may open with, control-vector slots, so a request waking it may
+     * name one.
      * `max_model_len`: its configured context, which its card reports while no engine can
      * (0: not configured, and the card says nothing until the model opens). */
     void add(const std::string& name, const std::vector<std::string>& aliases, int64_t wait_ms,

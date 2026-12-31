@@ -1631,6 +1631,12 @@ bool has_omni_extension(const std::string& path) {
            ascii_lower((unsigned char)path[ext + 4]) == 'i';
 }
 
+bool ModelEntry::may_name_vectors() const {
+    return cfg.control_vector_slots > 0 ||
+           (has_omni_extension(cfg.model) &&
+            !(cfg.control_vector_given && cfg.control_vector == "disabled"));
+}
+
 CliRequest parse_cli(int argc, const char* const* argv) {
     CliRequest req;
     if (!argv || argc <= 1) {
