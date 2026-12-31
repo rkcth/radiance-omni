@@ -146,8 +146,9 @@ In this table, "normal mode" means not `--deterministic`, KLD, calibration or ca
 | `prefix-cache-mib` | `auto-hw` | Sized from usable RAM. See [below](#prefix-cache-size) | `kv-resident: 0`, and at least 10 GiB of usable RAM (16 GiB with other models) | `prefix-cache-mib: 0` |
 | `ngram-placement` | `auto-model` | Keeps the PLE n-gram table in RAM or on disk. See [below](#ple-table-placement) | `qwen4exp` | `ngram-placement: auto`, `ram`, `vram` or `disk` |
 | `cognitive-softshield` | `auto-model` | Loads the bundled `$RADIANCE_HOME/vectors/qwen4_cognitive_softshield_v1.bin`. 0% overhead when CAST is inactive. Never shows the path | `Qwen4-35B-A3B` (`n_embd=2048, n_layers=40`) with active CAST `.hats`, or `--cognitive-softshield auto` | `cognitive-softshield: off` |
-| `vision-tower-placement` | `auto-hw` | Puts the vision tower in VRAM or RAM. See [below](#vision-limits) | Vision models in normal mode, if unset or `auto` | `--vision-tower-placement vram\|ram` |
-| `mm-max-patches` | `auto-hw` | Limits the image size. See [below](#vision-limits) | Vision models in normal mode, if unset or `auto` | `--mm-max-patches 16384`, or any number |
+| `vision-tower-placement` | `auto-hw` | Hardware-aware placement (`vram`, `ram`, or suppressed when vision is auto-disabled). See [below](#vision-limits-and-zero-oom-desktop-auto-fit-ladder) | Vision models in normal mode, if unset or `auto` | `--vision-tower-placement vram\|ram` |
+| `mm-max-patches` | `auto-hw` | Limits or auto-disables vision (`0`, `2048`, `4096`, `16384`). See [below](#vision-limits-and-zero-oom-desktop-auto-fit-ladder) | Vision models in normal mode, if unset or `auto` | `--mm-max-patches 16384` (or `2048`, `0`) |
+| `host-headroom-mib` | `auto-hw` | Clamps auto host RAM headroom down toward a `512 MiB` floor on tight-RAM desktop hosts (`<= 36 GiB` RAM) as part of the Zero-OOM Auto-Fit Ladder. See [below](#vision-limits-and-zero-oom-desktop-auto-fit-ladder) | Tight-RAM desktop hosts in normal mode, if unset | `--host-headroom-mib 4096` |
 | `advisories[]` (`key: "kv-cache-dtype"`) | `ADVISORY` | Logs a suggestion to use `--kv-cache-dtype i8`. Changes nothing. Never appears if `i8` is active, or on `inkling2` | An untested `bf16` model whose KV cache holds fewer than 32,768 tokens and fewer than `max-model-len` | Set `kv-cache-dtype: i8` |
 
 `omni-defaults: false` turns off every rule in this table.
@@ -184,23 +185,31 @@ The engine compares the usable RAM with the size of the PLE table plus 24 GiB. I
 
 In Docker, pass `--security-opt seccomp=unconfined`, or `disk` falls back from `io_uring` to synchronous `pread()` ([`docs/DOCKER.md`](DOCKER.md)). On slow HDDs or SATA SSDs, use `ram`.
 
-### Vision limits
+### Vision limits and Zero-OOM Desktop Auto-Fit Ladder
 
-**`vision-tower-placement`** chooses `vram` only if the free VRAM, after the static weights, has room for all of these:
+**Vision tower hardware policy (`vision-tower-placement` and `mm-max-patches`):**
 
-- the vision tower (`vision_tower_bytes_per_card`), with no expert evicted
-- the minimum KV cache: `max(32768, max_num_seqs * 8192)` tokens in the active KV type, plus fixed and window KV
-- the runtime overhead and a safety margin of at least 1.5 GiB
+| Detected hardware | Default policy | Why |
+|---|---|---|
+| `<= 18 GiB` VRAM and `< 56 GiB` total RAM (e.g. 16 GB GPU + 32 GB RAM desktop) | Vision auto-disabled (`mm-max-patches=0`); implicit `vision-tower-placement=ram` suppressed | Prevents paging/OOM when pinning a multi-GB vision tower alongside model host allocations. Explicit `--mm-max-patches` or `--vision-tower-placement` always overrides |
+| `<= 18 GiB` VRAM and `>= 56 GiB` total RAM (e.g. 16 GB GPU + 64 GB+ RAM) | `vision-tower-placement=ram` (with `mm-max-patches=2048` when free VRAM `< 4.5 GiB`) | Keeps vision available in ample host RAM without starving 16 GB VRAM or KV cache |
+| `>= 22 GiB` VRAM (24 GB / 32 GB / multi-GPU) | `vision-tower-placement=vram` when free VRAM fits the tower, minimum KV cache (`max(32768, max_num_seqs * 8192)` tokens plus fixed/window KV), and `>= 1.5 GiB` safety margin; otherwise `ram` | Cuts image decode stalls 1.6× to 3.3× on 32 GB and `TP=2` without risking OOM |
 
-In VRAM, images stall decoding 1.6× to 3.3× less on 32 GB and `TP=2`. Otherwise the engine pins the tower in RAM. On 16 GB and tight 24/32 GB cards, this prevents out-of-memory errors and a KV cache that is too small.
-
-**`mm-max-patches`** has three values:
+**`mm-max-patches`** values when vision is active:
 
 | Value | When | Effect |
 |---|---|---|
+| `0` | `<= 18 GiB` VRAM and `< 56 GiB` total RAM (unless user overrides) | Auto-disables vision tower on tight desktop RAM/VRAM |
 | `2048` | Little free VRAM (`free - static < 4.5 GiB`) | Cuts ViT memory from about 1.40 to 0.18 GiB |
 | `4096` (about 1,010 visual tokens) | `max_num_seqs >= 4` | Prevents long decode stalls from one 4K-token image. OCR of IDE screenshots stays fully accurate |
 | `16384` (stock) | `max_num_seqs < 4` | |
+
+**Zero-OOM Desktop Auto-Fit Ladder (4 steps):** on tight desktop hosts (`omni-defaults: true`, non-deterministic/non-calib/non-fleet), the engine steps down cleanly before ever hitting OOM:
+
+1. **Auto-disable vision** (`mm-max-patches=0`) on `<= 18 GiB` VRAM + `< 56 GiB` total RAM hosts.
+2. **Clamp auto `host-headroom-mib`** smoothly toward a `512 MiB` floor (128 MiB aligned) on `<= 36 GiB` tight-RAM hosts so pinned token embeddings do not force VRAM OOM.
+3. **Step concurrency and context** (`max-num-seqs`: `2 -> 1`, then `max-model-len`: `32K -> 16K -> 8K`) if VRAM is still tight.
+4. **Last-resort drafter shed:** disable optional speculative drafting (`num-speculative-tokens=0`) only if required to avoid OOM.
 
 ---
 

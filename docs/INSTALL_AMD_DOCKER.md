@@ -270,7 +270,7 @@ Keep the `models:` section from the example above, and start the container with 
 
 ## Troubleshooting
 
-- **`unable to find group video: no matching entries in group file`:** The image has no `video` or `render` group, so Docker needs the numeric group IDs of the GPU devices. The commands in this guide read them with `stat`. If `radiance-omni run` gives this error, run `install.sh --version main` again to update the launcher.
+- **`unable to find group video: no matching entries in group file`:** The image has no `video` or `render` group, so Docker needs the numeric group IDs of the GPU devices. The commands in this guide read them with `stat`. If `radiance-omni run` gives this error, run `curl -fsSL https://raw.githubusercontent.com/rkcth/radiance-omni/main/install.sh | sh` to update the launcher.
 - **`zstd is required to extract native .tar.zst bundles`:** Install `zstd` (`sudo apt install -y zstd`, `sudo dnf install -y zstd` or `sudo pacman -S zstd`) and run `install.sh --native --version v3.3.0` again. On Ubuntu, Mint and Debian you can use the `.deb` package instead.
 - **`permission denied` on `/dev/kfd` or the Docker socket:** Run `sudo usermod -aG video,render "$USER"` (add `docker` if you use Docker). Then log out and log in again, or reboot.
 - **RX 9000 / RDNA4 GPU not detected:** Run `uname -r`. RDNA4 needs Linux 6.12+. On Linux Mint, update it in Update Manager → View → Linux Kernels.
