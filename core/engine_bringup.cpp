@@ -1445,6 +1445,40 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     return bc;
 }
 
+const OmniSectionInfo* Engine::lookup_omni_hats_profile(const std::string& profile_name,
+                                                        std::string* err) const {
+    if (!omni_) {
+        if (err) {
+            *err = "--hats-profile '" + profile_name +
+                   "': requires an .omni container with embedded HATS profiles";
+        }
+        return nullptr;
+    }
+    const std::vector<const OmniSectionInfo*> secs = omni_->hats_sections();
+    if (secs.empty()) {
+        if (err) {
+            *err = "--hats-profile '" + profile_name +
+                   "': this .omni container embeds no HATS profiles";
+        }
+        return nullptr;
+    }
+    for (const OmniSectionInfo* sec : secs) {
+        if (sec && sec->name == profile_name) return sec;
+    }
+    if (err) {
+        std::string avail;
+        for (const OmniSectionInfo* sec : secs) {
+            if (!sec) continue;
+            if (!avail.empty()) avail += ", ";
+            avail += sec->name;
+        }
+        *err = "--hats-profile '" + profile_name +
+               "': not found in this .omni container (available embedded HATS profiles: " +
+               avail + ")";
+    }
+    return nullptr;
+}
+
 int Engine::promote_omni_cvec_slots(const OmniSectionInfo* def_sec,
                                     const ControlVector& primary_cv) {
     if (cfg_.control_vector_slots != 0 || !omni_ || omni_->hats_sections().size() <= 1) return 0;
@@ -1472,7 +1506,13 @@ int Engine::promote_omni_cvec_slots(const OmniSectionInfo* def_sec,
         ++secondary_count;
     }
     if (secondary_count > 0) {
-        const int want = std::min(kCvecMaxSlots, std::max(4, secondary_count + 2));
+        const int extra_named_primary =
+            (primary_cv.mode != CvecMode::Cast && def_sec &&
+             control_vector_name_ok(def_sec->name) && def_sec->name != kCvecDefaultSlot)
+                ? 1
+                : 0;
+        const int want = std::min(kCvecMaxSlots,
+                                  std::max(4, secondary_count + 2 + extra_named_primary));
         if (CvecSlots::fits(want, meta_.n_layers, meta_.n_embd, n_hc)) {
             cfg_.control_vector_slots = want;
             RAD_INFO("omni: auto-enabling %d control-vector slot(s) for %d embedded per-request "
@@ -1483,7 +1523,8 @@ int Engine::promote_omni_cvec_slots(const OmniSectionInfo* def_sec,
 }
 
 int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried,
-                               const ControlVector* preloaded) {
+                               const ControlVector* preloaded,
+                               const OmniSectionInfo* primary_sec) {
     const std::string arch = meta_.arch_id ? meta_.arch_id : "";
     const int n = cfg_.control_vector_slots;
     const int64_t n_hc = model_hc_streams(meta_);
@@ -1524,10 +1565,11 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
     /* Pre-load any additional named embedded HATS sections from an .omni container BEFORE sizing
      * the device arena so secondary rank-2 / dual-probe sections enable the extended tail cleanly. */
     std::vector<std::pair<std::string, ControlVector>> extra_hats;
+    const OmniSectionInfo* omni_primary_sec =
+        omni_ ? (primary_sec ? primary_sec : omni_->default_hats_section()) : nullptr;
     if (omni_) {
-        const OmniSectionInfo* def_sec = omni_->default_hats_section();
         for (const OmniSectionInfo* sec : omni_->hats_sections()) {
-            if (sec == def_sec) continue;
+            if (sec == omni_primary_sec) continue;
             if (!control_vector_name_ok(sec->name)) continue;
             if (have_primary && sec->name == kCvecDefaultSlot) continue;
             if (have_primary && cv.mode == CvecMode::Cast && sec->name == kCvecAutoSlot) continue;
@@ -1726,6 +1768,14 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
             if (slots->install_cond_ext(kCvecDefaultSlot, cv, stage_slot, &why) != RAD_OK) {
                 RAD_ERR("--control-vector-slots: %s: %s", primary_label.c_str(), why.c_str());
                 return RAD_E_INVAL;
+            }
+            if (omni_primary_sec && control_vector_name_ok(omni_primary_sec->name) &&
+                omni_primary_sec->name != kCvecDefaultSlot && !slots->has(omni_primary_sec->name)) {
+                std::string serr;
+                if (slots->install_cond_ext(omni_primary_sec->name, cv, stage_slot, &serr) != RAD_OK) {
+                    RAD_WARN("omni: could not also register primary HATS profile '%s' by name: %s",
+                             omni_primary_sec->name.c_str(), serr.c_str());
+                }
             }
             table.artifact_version = cv.artifact_version;
             table.artifact_semver  = cv.artifact_semver;
@@ -3682,9 +3732,27 @@ int Engine::declare() {
      * does not fit this model is refused: the operator asked for the feature. The operation's
      * parameters come from the package's own JSON. The flag's value is the request default. */
     /* When serving an .omni container with an embedded default HATS section and no explicit
-     * --control-vector CLI override, auto-enable the embedded HATS bundle cleanly. */
+     * --control-vector CLI override, auto-enable the embedded HATS bundle cleanly.
+     * When --hats-profile <NAME> is explicitly passed, strictly resolve that embedded profile
+     * (failing loudly with all available profile names if absent) and activate it as the
+     * server-wide default while keeping all other embedded profiles selectable per request. */
     const OmniSectionInfo* omni_def_hats = omni_ ? omni_->default_hats_section() : nullptr;
-    if (omni_def_hats && cfg_.control_vector == "disabled" && !cfg_.control_vector_given
+    const OmniSectionInfo* omni_selected_hats = nullptr;
+#ifdef RAD_OMNI_ONLY
+    if (!cfg_.hats_profile.empty()) {
+        std::string lookup_err;
+        omni_selected_hats = lookup_omni_hats_profile(cfg_.hats_profile, &lookup_err);
+        if (!omni_selected_hats) {
+            RAD_ERR("%s", lookup_err.c_str());
+            return RAD_E_NOTFOUND;
+        }
+        if (cfg_.control_vector == "disabled" && !cfg_.control_vector_given) {
+            cfg_.control_vector = "on";
+        }
+    }
+#endif
+    if (!omni_selected_hats && omni_def_hats && cfg_.control_vector == "disabled" &&
+        !cfg_.control_vector_given
 #ifdef RAD_OMNI_ONLY
         && cfg_.omni_defaults
 #endif
@@ -3711,30 +3779,78 @@ int Engine::declare() {
         const std::string arch = meta_.arch_id ? meta_.arch_id : "";
         std::string proj_path, tried;
         bool prefer_omni_cv = false;
-        (void) control_vector_discover(cfg_.model, arch, cfg_.radiance_home, &proj_path, &tried,
-                                       meta_.n_embd, meta_.n_layers, {},
-                                       omni_def_hats != nullptr, &prefer_omni_cv);
+        if (omni_selected_hats) {
+            prefer_omni_cv = true;
+        } else {
+            (void) control_vector_discover(cfg_.model, arch, cfg_.radiance_home, &proj_path, &tried,
+                                           meta_.n_embd, meta_.n_layers, {},
+                                           omni_def_hats != nullptr, &prefer_omni_cv);
+        }
         ControlVector omni_cv;
         bool use_omni_cv = false;
+        const OmniSectionInfo* omni_primary_sec = nullptr;
         std::string why;
-        if (prefer_omni_cv && omni_def_hats) {
+        auto load_omni_hats_section = [&](const OmniSectionInfo& sec, ControlVector* dst,
+                                          std::string* err_out) -> int {
             std::vector<uint8_t> hbytes;
-            if (omni_->read_section_bytes(*omni_def_hats, &hbytes, /*verify_sha256=*/true, &why) != RAD_OK) {
-                RAD_ERR("omni: embedded HATS '%s': %s", omni_def_hats->name.c_str(), why.c_str());
+            if (omni_->read_section_bytes(sec, &hbytes, /*verify_sha256=*/true, err_out) != RAD_OK)
                 return RAD_E_FORMAT;
-            }
-            const std::string lbl = cfg_.model + "#hats:" + omni_def_hats->name;
+            const std::string lbl = cfg_.model + "#hats:" + sec.name;
             if (control_vector_load_memory(hbytes.data(), hbytes.size(), lbl, arch,
-                                           meta_.n_embd, meta_.n_layers, &omni_cv, &why,
+                                           meta_.n_embd, meta_.n_layers, dst, err_out,
                                            {}, model_hc_streams(meta_),
-                                           pb.control_vector_glp, meta_.name) != RAD_OK) {
-                RAD_ERR("omni: embedded HATS '%s': %s", omni_def_hats->name.c_str(), why.c_str());
+                                           pb.control_vector_glp, meta_.name) != RAD_OK)
                 return RAD_E_INVAL;
+            return RAD_OK;
+        };
+        if (prefer_omni_cv && (omni_selected_hats || omni_def_hats)) {
+            const OmniSectionInfo* target_sec = omni_selected_hats ? omni_selected_hats : omni_def_hats;
+            ControlVector target_cv;
+            const int lrc = load_omni_hats_section(*target_sec, &target_cv, &why);
+            if (lrc != RAD_OK) {
+                RAD_ERR("omni: embedded HATS '%s': %s", target_sec->name.c_str(), why.c_str());
+                return lrc;
+            }
+            /* If the user selected a non-CAST profile (e.g. auto_uncensored, prose_en, prose_de)
+             * inside a multi-profile .omni that also embeds a CAST router (e.g. auto), keep the
+             * CAST section as primary so auto_uncensored composes with CAST + think_exit and
+             * per-request "control_vector": "auto" remains available alongside all named slots! */
+            bool loaded_cast_companion = false;
+            if (omni_selected_hats && target_cv.mode != CvecMode::Cast && !pb.control_vector_glp &&
+                omni_ && omni_->hats_sections().size() > 1) {
+                auto try_cast_sec = [&](const OmniSectionInfo* cand) -> bool {
+                    if (!cand || cand == target_sec) return false;
+                    ControlVector cand_cv;
+                    std::string cerr;
+                    if (load_omni_hats_section(*cand, &cand_cv, &cerr) == RAD_OK &&
+                        cand_cv.mode == CvecMode::Cast) {
+                        omni_cv = std::move(cand_cv);
+                        omni_primary_sec = cand;
+                        return true;
+                    }
+                    return false;
+                };
+                if (try_cast_sec(omni_def_hats)) {
+                    loaded_cast_companion = true;
+                } else {
+                    for (const OmniSectionInfo* cand : omni_->hats_sections()) {
+                        if (try_cast_sec(cand)) { loaded_cast_companion = true; break; }
+                    }
+                }
+            }
+            if (!loaded_cast_companion) {
+                omni_cv = std::move(target_cv);
+                omni_primary_sec = target_sec;
             }
             use_omni_cv = true;
+            if (omni_selected_hats) {
+                RAD_INFO("omni: activating embedded HATS profile '%s' as server-wide default (v%u)",
+                         omni_selected_hats->name.c_str(),
+                         omni_selected_hats->section_artifact_version);
+            }
             if (!pb.control_vector_glp && cfg_.control_vector_slots == 0 && omni_ &&
                 omni_->hats_sections().size() > 1) {
-                (void)promote_omni_cvec_slots(omni_def_hats, omni_cv);
+                (void)promote_omni_cvec_slots(omni_primary_sec, omni_cv);
             }
         }
         if (pb.control_vector_glp && cfg_.control_vector_slots > 0) {
@@ -3745,7 +3861,8 @@ int Engine::declare() {
         }
         if (cfg_.control_vector_slots > 0) {
             /* A table of slots, uploaded to while serving. */
-            RAD_TRY(cvec_slots_bringup(proj_path, tried, use_omni_cv ? &omni_cv : nullptr));
+            RAD_TRY(cvec_slots_bringup(proj_path, tried, use_omni_cv ? &omni_cv : nullptr,
+                                       use_omni_cv ? omni_primary_sec : nullptr));
         } else if (use_omni_cv) {
             cvec_ = std::move(omni_cv);
         } else if (proj_path.empty()) {

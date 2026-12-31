@@ -11073,4 +11073,85 @@ TEST(cast_with_embedded_auto_uncensored_slot_handles_all_request_forms) {
     }
 }
 
+TEST(server_wide_hats_profile_default_and_per_request_overrides) {
+    /* 1. --hats-profile auto_uncensored: omitted control_vector runs CAST + auto_uncensored by
+     *    default, while per-request "auto", "prose_en", and false still override seamlessly! */
+    {
+        FakeCvecSlots cv;
+        cv.def = true;
+        std::string why;
+        REQUIRE_EQ(cv.slots.remove("default", &why), RAD_OK);
+        REQUIRE_EQ(cv.slots.remove("b", &why), RAD_OK);
+        REQUIRE_EQ(cv.slots.seed("auto_uncensored", FakeCvecSlots::vector(2), &why), RAD_OK);
+        REQUIRE_EQ(cv.slots.seed("prose_en", FakeCvecSlots::vector(3), &why), RAD_OK);
+        Fixture f(Fixture::Tweak{ [&](ServerOptions&, Deps& d) {
+            cv.wire(d);
+            d.control_vector.has_cast         = [] { return true; };
+            d.control_vector.has_auto_refusal = [] { return false; };
+            d.control_vector.cast_salt        = [] { return uint64_t{ 0xCAFE1234ull }; };
+            d.control_vector.default_profile  = [] { return std::string("auto_uncensored"); };
+        } });
+        const auto last = [&f] { return f.sched.seen.back(); };
+
+        /* Default (omitted, null, true) activates BOTH CAST and auto_uncensored slot! */
+        for (const char* field : { "", R"("control_vector":null)", R"("control_vector":true)" }) {
+            CHECK_EQ(cvec_chat(f, field).status, 200);
+            CHECK(last().use_cast);
+            CHECK(last().sp.use_control_vector);
+            CHECK(last().cvec_hold != nullptr);
+        }
+        const uint64_t def_unc_salt = last().cvec_salt;
+
+        /* Explicit per-request "auto" switches back to pure CAST (no manual slot)! */
+        CHECK_EQ(cvec_chat(f, R"("control_vector":"auto")").status, 200);
+        CHECK(last().use_cast);
+        CHECK(!last().sp.use_control_vector);
+        CHECK(!last().cvec_hold);
+        CHECK_EQ(last().cvec_salt, uint64_t{ 0xCAFE1234ull });
+
+        /* Explicit per-request "prose_en" switches to pure prose_en (no CAST)! */
+        CHECK_EQ(cvec_chat(f, R"("control_vector":"prose_en")").status, 200);
+        CHECK(!last().use_cast);
+        CHECK(last().sp.use_control_vector);
+        CHECK(last().cvec_hold != nullptr);
+        CHECK(last().cvec_salt != def_unc_salt);
+
+        /* Explicit per-request false disables all control vectors! */
+        CHECK_EQ(cvec_chat(f, R"("control_vector":false)").status, 200);
+        CHECK(!last().use_cast);
+        CHECK(!last().sp.use_control_vector);
+        CHECK(!last().cvec_hold);
+    }
+
+    /* 2. --hats-profile prose_en: omitted control_vector runs pure prose_en (no CAST), while
+     *    explicit "auto" still activates CAST cleanly! */
+    {
+        FakeCvecSlots cv;
+        cv.def = true;
+        std::string why;
+        REQUIRE_EQ(cv.slots.remove("default", &why), RAD_OK);
+        REQUIRE_EQ(cv.slots.remove("b", &why), RAD_OK);
+        REQUIRE_EQ(cv.slots.seed("auto_uncensored", FakeCvecSlots::vector(2), &why), RAD_OK);
+        REQUIRE_EQ(cv.slots.seed("prose_en", FakeCvecSlots::vector(3), &why), RAD_OK);
+        Fixture f(Fixture::Tweak{ [&](ServerOptions&, Deps& d) {
+            cv.wire(d);
+            d.control_vector.has_cast         = [] { return true; };
+            d.control_vector.has_auto_refusal = [] { return false; };
+            d.control_vector.cast_salt        = [] { return uint64_t{ 0xCAFE1234ull }; };
+            d.control_vector.default_profile  = [] { return std::string("prose_en"); };
+        } });
+        const auto last = [&f] { return f.sched.seen.back(); };
+
+        CHECK_EQ(cvec_chat(f, "").status, 200);
+        CHECK(!last().use_cast);
+        CHECK(last().sp.use_control_vector);
+        CHECK(last().cvec_hold != nullptr);
+
+        CHECK_EQ(cvec_chat(f, R"("control_vector":"auto")").status, 200);
+        CHECK(last().use_cast);
+        CHECK(!last().sp.use_control_vector);
+        CHECK(!last().cvec_hold);
+    }
+}
+
 RAD_TEST_MAIN()

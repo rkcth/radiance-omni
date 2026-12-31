@@ -2371,6 +2371,11 @@ struct Config {
      *       client tool-history requests without an explicit named `control_vector` while
      *       strictly preserving `auto_refusal` safety gating. */
     std::string hats_tools_neutral  = "off";
+    /* OMNI-ONLY — DO NOT UPSTREAM (Omni-Only: true (do not upstream)):
+     * Server-wide default embedded HATS profile name from an .omni container
+     * (--hats-profile <NAME>, e.g. auto_uncensored, prose_en, prose_de, auto).
+     * Empty (default) uses the container's default HATS section ("auto"). */
+    std::string hats_profile;
     /* OMNI-ONLY — DO NOT UPSTREAM: Arm C One-Shot Post-Prefill Recurrent-State Editing
      * (LPTune-style GDN & GDP State Edit, optionally Route-Gated via CAST). Default OFF. */
     std::string state_edit_path;

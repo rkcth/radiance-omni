@@ -841,6 +841,9 @@ static const Flag g_flags[] = {
     { "--hats-tools-neutral",  "MODE", "off (default) | on | auto -- strictly opt-in: neutralize HATS task steering\n"
     "                                    on requests with non-empty client tools unless a named control_vector\n"
     "                                    is given (OMNI-ONLY; default/auto is off; preserves auto_refusal)" },
+    { "--hats-profile",        "NAME", "embedded .omni HATS profile to activate as server-wide default\n"
+    "                                    (OMNI-ONLY; e.g. auto_uncensored, prose_en, prose_de, auto;\n"
+    "                                    all other embedded profiles remain selectable per request)" },
     { "--omni-tools",          "MODE", "auto (default with --omni-defaults) | off | omni_5 | omni_4_nolua -- native C++ in-runtime\n"
     "                                    offline omni_* tool loop (OMNI-ONLY; aliases: on, omni_5_scoped_v3)" },
     { "--omni-kb-path",        "DIR",  "override offline coproc_kb/ directory for --omni-tools (OMNI-ONLY)" },
@@ -2497,6 +2500,15 @@ int config_parse(int argc, char** argv, Config* c, bool dry_run) {
                 return RAD_E_INVAL;
             }
         }
+        else if (S("--hats-profile")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            if (!v[0] || v[0] == '-' || v[0] == '.' || !control_vector_name_ok(v)) {
+                RAD_ERR("--hats-profile takes a valid embedded profile name (1..64 chars from "
+                        "[A-Za-z0-9._-], no leading '-' or '.') -- got '%s'", v);
+                return RAD_E_INVAL;
+            }
+            c->hats_profile = v;
+        }
         else if (S("--state-edit")) {
             if (!(v = need(i))) return RAD_E_INVAL;
             c->state_edit_path = v;
@@ -2872,6 +2884,13 @@ int config_parse(int argc, char** argv, Config* c, bool dry_run) {
         }
         c->control_vector = "off";
     }
+#ifdef RAD_OMNI_ONLY
+    if (!c->hats_profile.empty() && c->control_vector == "disabled" && c->control_vector_given) {
+        RAD_ERR("--hats-profile %s cannot be combined with --control-vector disabled",
+                c->hats_profile.c_str());
+        return RAD_E_INVAL;
+    }
+#endif
     if (!c->control_vector_variant.empty()) {
         if (c->control_vector == "disabled") {
             RAD_ERR("--control-vector-variant needs --control-vector off or on: with no vector "
@@ -3551,6 +3570,7 @@ const ShowRow kShow[] = {
     } },
     { "--hats-route-sampling", [](const Config& c) { return c.hats_route_sampling; } },
     { "--hats-tools-neutral",  [](const Config& c) { return c.hats_tools_neutral; } },
+    { "--hats-profile",        [](const Config& c) { return or_none(c.hats_profile, "auto (container default)"); } },
     { "--omni-tools",          [](const Config& c) { return c.omni_tools_mode; } },
     { "--omni-kb-path",        [](const Config& c) { return or_none(c.omni_kb_path, "auto"); } },
     { "--omni-skillpacks-dir", [](const Config& c) { return or_none(c.omni_skillpacks_dir, "auto"); } },

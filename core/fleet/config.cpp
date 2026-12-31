@@ -1736,7 +1736,8 @@ CliRequest parse_cli(int argc, const char* const* argv) {
             a == "--omni-enable-packs" || a == "--omni-disable-packs" ||
             a == "--omni-disable-tools" || a == "--omni-drop-prior-think" ||
             a == "--omni-max-tool-rounds" || a == "--omni-lua-timeout-ms" ||
-            a == "--omni-lua-workers" || a == "--omni-cos-cli") {
+            a == "--omni-lua-workers" || a == "--omni-cos-cli" ||
+            a == "--hats-profile") {
             if (i + 1 >= argc || !argv[i + 1]) { missing_val = a; break; }
             has_omni_flags = true;
             if (!seen_omni_flags.insert(a).second && dup_omni_flag.empty()) dup_omni_flag = a;

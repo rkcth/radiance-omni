@@ -745,6 +745,10 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
             if (!r.control_vector_name.empty())  req_names.push_back(r.control_vector_name);
             if (!r.control_vector_name2.empty()) req_names.push_back(r.control_vector_name2);
             if (!r.control_vector_name3.empty()) req_names.push_back(r.control_vector_name3);
+            if (req_names.empty() && deps_.control_vector.default_profile) {
+                const std::string def_prof = deps_.control_vector.default_profile();
+                if (!def_prof.empty()) req_names.push_back(def_prof);
+            }
             if (req_names.empty()) {
                 if (has_cast) {
                     use_cast = true;

@@ -523,6 +523,10 @@ int Engine::run_server() {
     }
 
 #ifdef RAD_OMNI_ONLY
+    if (cvec_.loaded() && !cfg_.hats_profile.empty() &&
+        cvec_slots_ && cvec_slots_->has(cfg_.hats_profile)) {
+        d.control_vector.default_profile = [this] { return cfg_.hats_profile; };
+    }
     d.control_vector.hats_tools_neutral = [this] {
         return rad::omni::hats_tools_neutral_effective(cfg_);
     };

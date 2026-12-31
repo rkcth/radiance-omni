@@ -114,6 +114,7 @@ struct Deps {
         std::function<bool()>        cast_suppress_steer_on_tools;
         std::function<bool()>        hats_route_sampling;
         std::function<bool()>        hats_tools_neutral;
+        std::function<std::string()> default_profile;
         std::function<uint64_t()>    cast_salt;
         std::function<std::string()> json;
         /* --control-vector-slots (core/cvec.h, CvecSlots); all null without it, and the single

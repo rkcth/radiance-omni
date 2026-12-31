@@ -1750,7 +1750,10 @@ private:
     std::unique_ptr<CvecSlots>     cvec_slots_;
     int  promote_omni_cvec_slots(const OmniSectionInfo* def_sec, const ControlVector& primary_cv);
     int  cvec_slots_bringup(const std::string& file, const std::string& tried,
-                            const ControlVector* preloaded = nullptr);
+                            const ControlVector* preloaded = nullptr,
+                            const OmniSectionInfo* primary_sec = nullptr);
+    const OmniSectionInfo* lookup_omni_hats_profile(const std::string& profile_name,
+                                                    std::string* err) const;
     int  cvec_write(int slot, const std::vector<float>& rows, const std::vector<float>& rows2,
                     const std::vector<float>& cond_rec, const std::vector<float>& probe2_rec,
                     std::string* err);

@@ -8706,7 +8706,16 @@ std::string Engine::cvec_json() const {
             o["scale"] = cvec_.has_cast() ? cvec_.user_scale : 0.0;
             o["file"] = cvec_.has_cast() ? cvec_.path : "";
             o["slots"] = cvec_slots_->size();
+#ifdef RAD_OMNI_ONLY
+            if (!cfg_.hats_profile.empty()) {
+                o["default_name"] = cfg_.hats_profile;
+                o["hats_profile"] = cfg_.hats_profile;
+            } else {
+                o["default_name"] = cvec_.has_cast() ? kCvecAutoSlot : kCvecDefaultSlot;
+            }
+#else
             o["default_name"] = cvec_.has_cast() ? kCvecAutoSlot : kCvecDefaultSlot;
+#endif
             mode = cvec_.has_cast() ? CvecMode::Cast : CvecMode::Project;
             int first = 0, last = 0;
             float strength = 0.0f;

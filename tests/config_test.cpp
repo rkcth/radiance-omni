@@ -858,6 +858,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--omni-kb-path", { "/tmp/kb" } },
         { "--omni-skillpacks-dir", { "/tmp/sp" } },
         { "--omni-enable-packs", { "vulkan" } },
+        { "--hats-profile", { "auto_uncensored" } },
         { "--omni-disable-packs", { "music" } },
         { "--omni-disable-tools", { "omni_lua" } },
         { "--omni-drop-prior-think", { "always" } },
@@ -2516,5 +2517,47 @@ TEST(the_per_card_budget_flag_accepts_on_or_off_and_refuses_others) {
         CHECK(has(log, "--per-card-budget"));
     }
 }
+
+#ifdef RAD_OMNI_ONLY
+TEST(hats_profile_flag_parses_validates_and_rejects_disabled_conflict) {
+    Config def;
+    CHECK_EQ(parse({}, &def), RAD_OK);
+    CHECK(def.hats_profile.empty());
+
+    for (const char* ok : { "auto", "auto_uncensored", "prose_en", "prose_de", "custom-v2.1" }) {
+        Config c;
+        CHECK_EQ(parse({ "--hats-profile", ok }, &c), RAD_OK);
+        CHECK_EQ(c.hats_profile, std::string(ok));
+    }
+
+    /* Invalid / unsafe names rejected cleanly. */
+    for (const char* bad : { "", "-evil", "bad space", "foo:bar", "../escape" }) {
+        Config c;
+        int st = RAD_OK;
+        const std::string log = stderr_of([&] { st = parse({ "--hats-profile", bad }, &c); });
+        CHECK_EQ(st, (int)RAD_E_INVAL);
+        CHECK(has(log, "--hats-profile"));
+    }
+
+    /* Contradictory --hats-profile + explicit --control-vector disabled is refused. */
+    {
+        Config c;
+        int st = RAD_OK;
+        const std::string log = stderr_of([&] {
+            st = parse({ "--hats-profile", "auto_uncensored", "--control-vector", "disabled" }, &c);
+        });
+        CHECK_EQ(st, (int)RAD_E_INVAL);
+        CHECK(has(log, "--hats-profile"));
+    }
+
+    /* Combining with --control-vector on or off is valid. */
+    {
+        Config c;
+        CHECK_EQ(parse({ "--hats-profile", "prose_en", "--control-vector", "on" }, &c), RAD_OK);
+        CHECK_EQ(c.hats_profile, std::string("prose_en"));
+        CHECK_EQ(c.control_vector, std::string("on"));
+    }
+}
+#endif
 
 RAD_TEST_MAIN()

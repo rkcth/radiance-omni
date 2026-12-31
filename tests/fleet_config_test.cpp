@@ -1219,4 +1219,34 @@ TEST(yaml_alias_bomb_deep_nesting_and_nonfinite_numbers_are_refused) {
     CHECK(meta.at("big").is_number_float());
 }
 
+#ifdef RAD_OMNI_ONLY
+TEST(yaml_and_direct_omni_support_hats_profile_flag) {
+    /* 1. YAML model key `hats-profile:` maps cleanly into ModelEntry::cfg.hats_profile. */
+    rad::fleet::FleetConfig fc;
+    REQUIRE_EQ(yload(
+        "models:\n"
+        "  nemochonk:\n"
+        "    model: /tmp/nemochonk.omni\n"
+        "    hats-profile: auto_uncensored\n", &fc), RAD_OK);
+    REQUIRE_EQ(fc.models.size(), (size_t)1);
+    CHECK_EQ(fc.models[0].cfg.hats_profile, std::string("auto_uncensored"));
+
+    /* Invalid YAML hats-profile value is refused. */
+    CHECK(refused(
+        "models:\n"
+        "  nemochonk:\n"
+        "    model: /tmp/nemochonk.omni\n"
+        "    hats-profile: \"bad space\"\n"));
+
+    /* 2. DirectOmni CLI (`radiance model.omni --hats-profile auto_uncensored`) works with zero YAML. */
+    const char* argv[] = { "radiance", "/tmp/nonexistent-test.omni", "--hats-profile", "auto_uncensored" };
+    const rad::fleet::CliRequest req = rad::fleet::parse_cli(4, argv);
+    CHECK_EQ((int)req.action, (int)rad::fleet::CliAction::DirectOmni);
+    rad::fleet::FleetConfig dfc;
+    REQUIRE_EQ(rad::fleet::load_direct_omni(req, &dfc), RAD_OK);
+    REQUIRE_EQ(dfc.models.size(), (size_t)1);
+    CHECK_EQ(dfc.models[0].cfg.hats_profile, std::string("auto_uncensored"));
+}
+#endif
+
 RAD_TEST_MAIN()

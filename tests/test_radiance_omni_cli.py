@@ -3665,5 +3665,64 @@ class TestVisionHardwarePolicy16Gb(unittest.TestCase):
         self.assertEqual(res_high["flags"].get("--mm-max-patches"), "2048")
 
 
+class TestHatsProfileDefaultFlag(unittest.TestCase):
+    """PR 2: Server-wide --hats-profile default flag in DirectOmni and YAML modes."""
+
+    def _hw_probe(self) -> MockProbe:
+        files: Dict[str, str] = {
+            "/etc/os-release": 'PRETTY_NAME="Ubuntu 24.04.2 LTS"\nID=ubuntu\nVERSION_CODENAME=noble\n',
+            "/proc/meminfo": f"MemTotal:       {64 * 1024 * 1024} kB\n",
+            "/sys/class/drm/card0/device/vendor": "0x1002\n",
+            "/sys/class/drm/card0/device/device": "0x7550\n",
+            "/sys/class/drm/card0/device/mem_info_vram_total": str(32 * 1024 ** 3),
+        }
+        return MockProbe(
+            files=files,
+            dirs={"/sys/class/drm": ["card0", "renderD128"]},
+            existing_paths={"/dev/kfd", "/dev/dri"},
+            rw_paths={"/dev/kfd"},
+            uname_release="6.12.10-generic",
+            binaries={"docker", "curl", "rocminfo"},
+            cmd_outputs={
+                ("rocminfo",): cli.CmdResult(0, "  Name: gfx1201\n"),
+                ("docker", "info", "--format", "{{.ServerVersion}}"): cli.CmdResult(0, "27.5.1\n"),
+            },
+            session_groups=["rob", "docker", "video", "render"],
+        )
+
+    def test_hats_profile_direct_omni_and_yaml_modes(self) -> None:
+        self.assertIn("--hats-profile", cli.DIRECT_OMNI_FLAGS)
+        with tempfile.TemporaryDirectory() as cache_td:
+            with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": cache_td, "RADIANCE_OMNI_OFFLINE": "1"}, clear=False):
+                probe = self._hw_probe()
+
+                # 1. Balanced profile + --hats-profile auto_uncensored stays DirectOmni (zero YAML!)
+                rc, out, err = _run_cli(
+                    ["run", "nemochonk", "--hats-profile", "auto_uncensored", "--dry-run"],
+                    probe,
+                )
+                self.assertEqual(rc, 0, msg=err)
+                self.assertIn("--hats-profile auto_uncensored", out)
+                self.assertNotIn("Generated runtime config", out)
+
+                # 2. Multi-agent profile (YAML mode) + --hats-profile prose_en renders hats-profile under models:
+                rc_y, out_y, err_y = _run_cli(
+                    ["run", "muse", "--profile", "multi-agent", "--hats-profile", "prose_en", "--dry-run"],
+                    probe,
+                )
+                self.assertEqual(rc_y, 0, msg=err_y)
+                self.assertIn("Generated runtime config", out_y)
+                self.assertIn('    hats-profile: "prose_en"', out_y)
+
+                # 3. Invalid --hats-profile rejected cleanly with exit 2
+                for bad in ("-bad", "has space", "foo:bar", ""):
+                    rc_b, _, err_b = _run_cli(
+                        ["run", "nemochonk", f"--hats-profile={bad}", "--dry-run"],
+                        probe,
+                    )
+                    self.assertEqual(rc_b, 2)
+                    self.assertIn("invalid --hats-profile", err_b)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

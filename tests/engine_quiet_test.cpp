@@ -15,11 +15,17 @@ struct EngineQuietTestAccess {
     static void stop_quiet(Engine& e) { e.stopping_.store(true);e.quiet_cv_.notify_all(); }
     /* --control-vector-slots over a model of 4 layers, 8 wide. */
     static int slots_bringup(Engine& e, const std::string& file,
-                             const ControlVector* preloaded = nullptr) {
+                             const ControlVector* preloaded = nullptr,
+                             const OmniSectionInfo* primary_sec = nullptr) {
         e.meta_.arch_id = "qwen4exp";
         e.meta_.n_layers = 4;
         e.meta_.n_embd = 8;
-        return e.cvec_slots_bringup(file, "nowhere", preloaded);
+        return e.cvec_slots_bringup(file, "nowhere", preloaded, primary_sec);
+    }
+    static const OmniSectionInfo* lookup_hats_profile(const Engine& e,
+                                                      const std::string& name,
+                                                      std::string* err) {
+        return e.lookup_omni_hats_profile(name, err);
     }
     static int promote_omni_slots(Engine& e, const OmniSectionInfo* def_sec,
                                   const ControlVector& primary) {
@@ -363,6 +369,99 @@ TEST(omni_auto_slot_promotion_registers_secondary_non_cast_and_skips_default_and
         CHECK(check.find_section(OMNI_SEC_HATS, "auto_uncensored") != nullptr);
         CHECK(check.find_section(OMNI_SEC_HATS, "default") == nullptr);
         CHECK(check.find_section(OMNI_SEC_HATS, "alt_cast") == nullptr);
+    }
+
+    /* 4. --hats-profile lookup & multi-profile slot promotion (auto, auto_uncensored, prose_en, prose_de). */
+    const std::string p_pe = dir + "/prose_en.hats";
+    const std::string p_pd = dir + "/prose_de.hats";
+    write_proj(p_pe, 5, 1);
+    write_proj(p_pd, 6, 1);
+    const std::string omni_4p = dir + "/four_profiles.omni";
+    {
+        rad::OmniPackOptions po;
+        po.out_path = omni_4p;
+        po.artifact_version = 1;
+        po.hats.push_back({ "auto", p_cast, true });
+        po.hats.push_back({ "auto_uncensored", p_ref, false });
+        po.hats.push_back({ "prose_en", p_pe, false });
+        po.hats.push_back({ "prose_de", p_pd, false });
+        REQUIRE_EQ(rad::omni_pack(po, &err), RAD_OK);
+
+        /* Non-.omni engine refuses lookup with clear message. */
+        {
+            rad::Config cfg;
+            Engine e_no_omni(cfg);
+            std::string lerr;
+            CHECK(Access::lookup_hats_profile(e_no_omni, "auto_uncensored", &lerr) == nullptr);
+            CHECK(lerr.find(".omni") != std::string::npos);
+        }
+
+        rad::Config cfg;
+        cfg.control_vector = "on";
+        cfg.control_vector_slots = 0;
+        cfg.hats_profile = "auto_uncensored";
+        Engine e(cfg);
+        REQUIRE_EQ(Access::open_omni(e, omni_4p, &err), RAD_OK);
+
+        /* Existing profiles resolve cleanly. */
+        for (const char* nm : { "auto", "auto_uncensored", "prose_en", "prose_de" }) {
+            std::string lerr;
+            const rad::OmniSectionInfo* sec = Access::lookup_hats_profile(e, nm, &lerr);
+            REQUIRE(sec != nullptr);
+            CHECK_EQ(sec->name, std::string(nm));
+        }
+
+        /* Missing profile fails loudly and lists ALL available embedded profile names! */
+        {
+            std::string lerr;
+            CHECK(Access::lookup_hats_profile(e, "nonexistent", &lerr) == nullptr);
+            CHECK(lerr.find("nonexistent") != std::string::npos);
+            CHECK(lerr.find("auto") != std::string::npos);
+            CHECK(lerr.find("auto_uncensored") != std::string::npos);
+            CHECK(lerr.find("prose_en") != std::string::npos);
+            CHECK(lerr.find("prose_de") != std::string::npos);
+        }
+
+        /* CAST companion primary keeps CAST active + promotes all 3 non-CAST profiles as slots! */
+        const int n_sec = Access::promote_omni_slots(
+            e, Access::omni(e).default_hats_section(), primary_cv);
+        CHECK_EQ(n_sec, 3);
+        CHECK(Access::cfg(e).control_vector_slots >= 5);
+        REQUIRE_EQ(Access::slots_bringup(e, "", &primary_cv, Access::omni(e).default_hats_section()), RAD_OK);
+        CHECK(Access::table(e).has_cast());
+        CHECK(Access::slots(e).has("auto_uncensored"));
+        CHECK(Access::slots(e).has("prose_en"));
+        CHECK(Access::slots(e).has("prose_de"));
+    }
+
+    /* 5. Non-CAST-only .omni with --hats-profile prose_de promotes prose_de as default + registers both prose_de & prose_en! */
+    const std::string omni_nc = dir + "/non_cast_two.omni";
+    {
+        rad::OmniPackOptions po;
+        po.out_path = omni_nc;
+        po.artifact_version = 1;
+        po.hats.push_back({ "prose_en", p_pe, true });
+        po.hats.push_back({ "prose_de", p_pd, false });
+        REQUIRE_EQ(rad::omni_pack(po, &err), RAD_OK);
+
+        rad::ControlVector pd_cv;
+        REQUIRE_EQ(rad::control_vector_load(p_pd, "qwen4exp", D, n_layers, &pd_cv, &err), RAD_OK);
+
+        rad::Config cfg;
+        cfg.control_vector = "on";
+        cfg.control_vector_slots = 0;
+        cfg.hats_profile = "prose_de";
+        Engine e(cfg);
+        REQUIRE_EQ(Access::open_omni(e, omni_nc, &err), RAD_OK);
+        std::string lerr;
+        const rad::OmniSectionInfo* sel = Access::lookup_hats_profile(e, "prose_de", &lerr);
+        REQUIRE(sel != nullptr);
+        const int n_sec = Access::promote_omni_slots(e, sel, pd_cv);
+        CHECK_EQ(n_sec, 1);
+        REQUIRE_EQ(Access::slots_bringup(e, "", &pd_cv, sel), RAD_OK);
+        CHECK(Access::slots(e).has("default"));
+        CHECK(Access::slots(e).has("prose_de"));
+        CHECK(Access::slots(e).has("prose_en"));
     }
 }
 

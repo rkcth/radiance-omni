@@ -134,6 +134,7 @@ DIRECT_OMNI_FLAGS: Set[str] = {
     "--omni-lua-workers",
     "--omni-cos-cli",
     "--omni-no-kb",
+    "--hats-profile",
     "--download-dir",
     "--revision",
     "--model-revision",
@@ -6374,12 +6375,24 @@ def cmd_run(args: argparse.Namespace, probe: SystemProbe) -> int:
         backend,
         tp=tp,
     )
+    hats_profile_arg = getattr(args, "hats_profile", None)
+    if hats_profile_arg is not None:
+        hats_profile_arg = str(hats_profile_arg).strip()
+        if not hats_profile_arg or len(hats_profile_arg) > 64 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", hats_profile_arg):
+            print(
+                f"radiance-omni run: error: invalid --hats-profile {hats_profile_arg!r} "
+                "(expected 1..64 chars from [A-Za-z0-9._-], no leading '-')",
+                file=sys.stderr,
+            )
+            return 2
+
     cli_overrides: Dict[str, Optional[str]] = {
         "--max-num-seqs": str(args.max_num_seqs) if getattr(args, "max_num_seqs", None) is not None else None,
         "--max-model-len": str(args.max_model_len) if getattr(args, "max_model_len", None) is not None else None,
         "--kv-cache-dtype": getattr(args, "kv_cache_dtype", None),
         "--mm-max-patches": str(args.mm_max_patches) if getattr(args, "mm_max_patches", None) is not None else None,
         "--vision-tower-placement": getattr(args, "vision_tower_placement", None),
+        "--hats-profile": hats_profile_arg,
     }
     try:
         rem_extra_strs = [f"{f}={v}" if v is not None else f for f, v in filtered_extra_pairs]
@@ -7184,6 +7197,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--kv-cache-dtype", default=None, help="Override profile KV cache dtype (e.g. bf16, i8, i6-4r, i6r, i4r, fp8).")
     p_run.add_argument("--mm-max-patches", type=int, default=None, help="Override profile vision max patches (--mm-max-patches).")
     p_run.add_argument("--vision-tower-placement", choices=("ram", "vram"), default=None, help="Override profile vision tower placement (ram|vram).")
+    p_run.add_argument("--hats-profile", default=None, help="Server-wide default embedded HATS profile for all requests (e.g. auto_uncensored, prose_en, prose_de, auto).")
     p_run.add_argument("--extra-arg", action="append", default=None, help="Extra engine flag override (repeatable, e.g. --extra-arg='--kv-cache-dtype bf16'); always overrides profile defaults.")
     p_run.add_argument("--with-tools", action="store_true", help="Enable native C++ in-runtime omni_5 offline KB/tools directly on --port (zero Python proxy).")
     p_run.add_argument("--dry-run", action="store_true", help="Print resolved model, profile flags, image, and command without running.")
