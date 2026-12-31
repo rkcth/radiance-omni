@@ -121,7 +121,7 @@ jobs:
           }
           cmake @cmakeArgs
 
-      - name: Build radiance.exe, libbw.dll, bw_selftest.exe, libref.dll, libavx.dll, libquant.dll, and arch plugins
+      - name: Build radiance.exe, libbw.dll, bw_selftest.exe, libref.dll, libavx.dll, quantizers, and arch plugins
         shell: pwsh
         run: |
           cmake --build build --parallel --target `
@@ -131,15 +131,25 @@ jobs:
             libref `
             libavx `
             libquant `
+            ktqquant `
             spechub `
             glm `
+            museglimmer `
+            mistrallarge5 `
             qwen35_bf16 `
             qwen35_fp8 `
             qwen4exp_fp8 `
             gemma4_bf16 `
             llama_fp8 `
+            gemma4_ktq `
+            qwen35_ktq `
+            qwen4_ktq `
+            nemochonk_ktq `
+            museglimmer_ktq `
+            rad_omni_kb_unpack `
             rad-info `
             omni-pack `
+            omni-cvec `
             rad-schemas `
             cos_exec_cli
 
@@ -228,7 +238,11 @@ jobs:
           foreach ($dllPath in @(
             $libbw,
             (Resolve-Path "build\radiance_home\quantizers\libquant.dll").Path,
-            (Resolve-Path "build\radiance_home\architectures\qwen4exp_fp8.dll").Path
+            (Resolve-Path "build\radiance_home\quantizers\ktqquant.dll").Path,
+            (Resolve-Path "build\radiance_home\architectures\qwen4exp_fp8.dll").Path,
+            (Resolve-Path "build\radiance_home\architectures\museglimmer.dll").Path,
+            (Resolve-Path "build\radiance_home\architectures\mistrallarge5.dll").Path,
+            (Resolve-Path "build\radiance_home\architectures\museglimmer_ktq.dll").Path
           )) {
             $depOut = (& dumpbin /DEPENDENTS $dllPath 2>&1 | Out-String)
             Write-Host "=== Dependents of $(Split-Path -Leaf $dllPath) ==="
@@ -239,10 +253,16 @@ jobs:
               throw "$dllPath has a non-delayed import on virtual radiance_host.dll!"
             }
           }
-          $archDepOut = (& dumpbin /DEPENDENTS (Resolve-Path "build\radiance_home\architectures\qwen4exp_fp8.dll").Path 2>&1 | Out-String)
-          $archDelayParts = $archDepOut -split "(?i)Image has the following delay load dependencies:"
-          if ($archDelayParts.Count -lt 2 -or $archDelayParts[1] -notmatch "(?i)radiance_host\.dll") {
-            throw "qwen4exp_fp8.dll missing expected delay-load dependency on radiance_host.dll"
+          foreach ($archDll in @(
+            "build\radiance_home\architectures\qwen4exp_fp8.dll",
+            "build\radiance_home\architectures\museglimmer.dll",
+            "build\radiance_home\architectures\mistrallarge5.dll"
+          )) {
+            $archDepOut = (& dumpbin /DEPENDENTS (Resolve-Path $archDll).Path 2>&1 | Out-String)
+            $archDelayParts = $archDepOut -split "(?i)Image has the following delay load dependencies:"
+            if ($archDelayParts.Count -lt 2 -or $archDelayParts[1] -notmatch "(?i)radiance_host\.dll") {
+              throw "$archDll missing expected delay-load dependency on radiance_host.dll"
+            }
           }
           if ($exeExportsOut -notmatch "\brad_dev_alloc\b") {
             throw "radiance.exe missing expected host ABI export rad_dev_alloc"
@@ -315,14 +335,69 @@ jobs:
             (Join-Path $stage "share\radiance\quantizers"), `
             (Join-Path $stage "share\radiance\architectures") | Out-Null
 
-          Copy-Item build\bin\radiance.exe, build\bin\bw_selftest.exe, build\bin\rad-schemas.exe, build\bin\rad-info.exe, build\bin\*.dll `
+          Copy-Item `
+            build\bin\radiance.exe, `
+            build\bin\cos_exec_cli.exe, `
+            build\bin\bw_selftest.exe, `
+            build\bin\rad-schemas.exe, `
+            build\bin\rad-info.exe, `
+            build\bin\omni-pack.exe, `
+            build\bin\omni-cvec.exe, `
+            build\bin\*.dll `
             (Join-Path $stage "bin")
-          Copy-Item build\radiance_home\kernels\libbw.dll, build\radiance_home\kernels\libref.dll, build\radiance_home\kernels\libavx.dll `
+          Copy-Item `
+            build\radiance_home\kernels\libbw.dll, `
+            build\radiance_home\kernels\libref.dll, `
+            build\radiance_home\kernels\libavx.dll, `
+            build\radiance_home\kernels\spechub.dll, `
+            build\radiance_home\kernels\glm.dll `
             (Join-Path $stage "share\radiance\kernels")
-          Copy-Item build\radiance_home\quantizers\libquant.dll `
+          Copy-Item build\radiance_home\quantizers\*.dll `
             (Join-Path $stage "share\radiance\quantizers")
           Copy-Item build\radiance_home\architectures\*.dll `
             (Join-Path $stage "share\radiance\architectures")
+          foreach ($optDir in @("vectors", "coproc_kb", "skillpacks")) {
+            $srcDir = Join-Path "build\radiance_home" $optDir
+            if (Test-Path $srcDir) {
+              Copy-Item -Recurse $srcDir (Join-Path $stage "share\radiance\$optDir")
+            }
+          }
+          foreach ($doc in @("LICENSE", "NOTICE")) {
+            if (Test-Path $doc) {
+              Copy-Item $doc $stage
+            }
+          }
+
+          $expectedStageFiles = @(
+            "bin\radiance.exe",
+            "bin\cos_exec_cli.exe",
+            "bin\omni-pack.exe",
+            "bin\omni-cvec.exe",
+            "share\radiance\kernels\libbw.dll",
+            "share\radiance\kernels\libavx.dll",
+            "share\radiance\kernels\libref.dll",
+            "share\radiance\quantizers\libquant.dll",
+            "share\radiance\quantizers\ktqquant.dll",
+            "share\radiance\architectures\museglimmer.dll",
+            "share\radiance\architectures\mistrallarge5.dll",
+            "share\radiance\architectures\museglimmer_ktq.dll",
+            "share\radiance\architectures\nemochonk_ktq.dll",
+            "share\radiance\architectures\qwen35_ktq.dll",
+            "share\radiance\architectures\qwen4_ktq.dll",
+            "share\radiance\architectures\gemma4_ktq.dll",
+            "share\radiance\architectures\qwen35_bf16.dll",
+            "share\radiance\architectures\qwen35_fp8.dll",
+            "share\radiance\architectures\qwen4exp_fp8.dll",
+            "share\radiance\architectures\gemma4_bf16.dll",
+            "share\radiance\architectures\llama_fp8.dll"
+          )
+          foreach ($rel in $expectedStageFiles) {
+            $p = Join-Path $stage $rel
+            if (-not (Test-Path $p)) {
+              throw "Missing expected staged bundle file: $rel"
+            }
+          }
+
           python scripts/check_win_pe_imports.py `
             --bin-dir (Join-Path $stage "bin") `
             --plugin-dir (Join-Path $stage "share\radiance") `
