@@ -272,10 +272,14 @@ void read_host(const std::string& root, HostFacts* h) {
         if (rad::win::query_mem_info(&mi)) {
             h->mem_total     = mi.total_phys;
             h->mem_available = mi.avail_phys;
-            if (mi.total_pagefile > mi.total_phys)
-                h->swap_total = mi.total_pagefile - mi.total_phys;
-            if (mi.avail_pagefile > mi.avail_phys)
-                h->swap_free  = mi.avail_pagefile - mi.avail_phys;
+        }
+        /* Query true OS pagefile allocation and usage via EnumPageFilesW() rather than
+         * GlobalMemoryStatusEx() ullTotalPageFile / ullAvailPageFile, which report system
+         * commit charge (RAM + pagefile) rather than actual pagefile bytes paged to disk. */
+        int64_t pf_total = -1, pf_used = -1;
+        if (rad::win::query_pagefile_usage(&pf_total, &pf_used) && pf_total >= 0 && pf_used >= 0) {
+            h->swap_total = pf_total;
+            h->swap_free  = pf_total > pf_used ? (pf_total - pf_used) : 0;
         }
         return;
     }

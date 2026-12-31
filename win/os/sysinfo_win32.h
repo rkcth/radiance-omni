@@ -13,12 +13,17 @@ namespace win {
 struct WinMemInfo {
     int64_t total_phys = -1;
     int64_t avail_phys = -1;
-    int64_t total_pagefile = -1;
-    int64_t avail_pagefile = -1;
+    int64_t total_pagefile = -1;  /* GlobalMemoryStatusEx ullTotalPageFile (system commit limit) */
+    int64_t avail_pagefile = -1;  /* GlobalMemoryStatusEx ullAvailPageFile (available commit) */
 };
 
 /* Query GlobalMemoryStatusEx(). Returns true on success. */
 bool query_mem_info(WinMemInfo* out);
+
+/* Query true OS pagefile allocation and in-use bytes via EnumPageFilesW().
+ * Returns true on success with *total_bytes >= 0 and 0 <= *used_bytes <= *total_bytes
+ * (both 0 when pagefiles are disabled). Returns false on API error (outputs set to -1). */
+bool query_pagefile_usage(int64_t* total_bytes, int64_t* used_bytes);
 
 /* Query CPU brand string via __cpuid(0x80000002..0x80000004). */
 std::string query_cpu_brand();

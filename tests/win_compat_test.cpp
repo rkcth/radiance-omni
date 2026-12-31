@@ -12,6 +12,10 @@
 #include "plugin/registry.h"
 #include "rad_abi.h"
 #include "rad_builder.h"
+#ifdef _WIN32
+#include "diag/diag.h"
+#include "sysinfo_win32.h"
+#endif
 
 #include <cerrno>
 #include <cstdint>
@@ -245,5 +249,30 @@ TEST(review_regression_guards) {
     }
     ::unlink(p.c_str());
 }
+
+#ifdef _WIN32
+/* 7. Win32 true OS pagefile swap reporting via EnumPageFilesW() (never commit charge). */
+TEST(win32_pagefile_swap_reporting) {
+    /* Null output pointers must fail cleanly and reset non-null outputs to -1. */
+    int64_t pf_total = 1234, pf_used = 5678;
+    CHECK(!rad::win::query_pagefile_usage(nullptr, &pf_used));
+    CHECK_EQ(pf_used, -1);
+    CHECK(!rad::win::query_pagefile_usage(&pf_total, nullptr));
+    CHECK_EQ(pf_total, -1);
+
+    /* Direct EnumPageFilesW query must succeed with 0 <= used <= total. */
+    CHECK(rad::win::query_pagefile_usage(&pf_total, &pf_used));
+    CHECK(pf_total >= 0);
+    CHECK(pf_used >= 0);
+    CHECK(pf_used <= pf_total);
+
+    /* diag::collect("") must populate swap_total / swap_free consistently from pagefile usage. */
+    const rad::diag::Facts facts = rad::diag::collect("");
+    CHECK(facts.host.mem_total > 0);
+    CHECK(facts.host.swap_total >= 0);
+    CHECK(facts.host.swap_free >= 0);
+    CHECK(facts.host.swap_free <= facts.host.swap_total);
+}
+#endif
 
 RAD_TEST_MAIN()

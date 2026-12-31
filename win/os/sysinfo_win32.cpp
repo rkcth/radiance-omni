@@ -6,11 +6,16 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <psapi.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -29,6 +34,62 @@ bool query_mem_info(WinMemInfo* out) {
     out->avail_phys     = static_cast<int64_t>(ms.ullAvailPhys);
     out->total_pagefile = static_cast<int64_t>(ms.ullTotalPageFile);
     out->avail_pagefile = static_cast<int64_t>(ms.ullAvailPageFile);
+    return true;
+}
+
+namespace {
+
+constexpr uint64_t kMaxInt64U = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+
+uint64_t mul_sat_i64(uint64_t a, uint64_t b) {
+    if (a == 0 || b == 0) return 0;
+    if (a > kMaxInt64U / b) return kMaxInt64U;
+    return a * b;
+}
+
+uint64_t add_sat_i64(uint64_t a, uint64_t b) {
+    return (b > kMaxInt64U - a) ? kMaxInt64U : (a + b);
+}
+
+struct PageFileAccum {
+    uint64_t page_size   = 4096;
+    uint64_t total_bytes = 0;
+    uint64_t used_bytes  = 0;
+};
+
+BOOL CALLBACK enum_pagefile_cb(LPVOID ctx_ptr,
+                               PENUM_PAGE_FILE_INFORMATION info,
+                               LPCWSTR /*filename*/) {
+    if (!ctx_ptr || !info || info->cb < sizeof(ENUM_PAGE_FILE_INFORMATION)) return TRUE;
+    auto* acc = static_cast<PageFileAccum*>(ctx_ptr);
+    const uint64_t pf_total_pages = static_cast<uint64_t>(info->TotalSize);
+    const uint64_t pf_used_pages =
+        std::min<uint64_t>(static_cast<uint64_t>(info->TotalInUse), pf_total_pages);
+    const uint64_t pf_total_bytes = mul_sat_i64(pf_total_pages, acc->page_size);
+    const uint64_t pf_used_bytes =
+        std::min(mul_sat_i64(pf_used_pages, acc->page_size), pf_total_bytes);
+    acc->total_bytes = add_sat_i64(acc->total_bytes, pf_total_bytes);
+    acc->used_bytes =
+        std::min(add_sat_i64(acc->used_bytes, pf_used_bytes), acc->total_bytes);
+    return TRUE;
+}
+
+}  /* namespace */
+
+bool query_pagefile_usage(int64_t* total_bytes, int64_t* used_bytes) {
+    if (total_bytes) *total_bytes = -1;
+    if (used_bytes)  *used_bytes  = -1;
+    if (!total_bytes || !used_bytes) return false;
+
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    PageFileAccum acc{};
+    acc.page_size = si.dwPageSize ? static_cast<uint64_t>(si.dwPageSize) : 4096ull;
+
+    if (!EnumPageFilesW(&enum_pagefile_cb, &acc)) return false;
+
+    *total_bytes = static_cast<int64_t>(acc.total_bytes);
+    *used_bytes  = static_cast<int64_t>(std::min(acc.used_bytes, acc.total_bytes));
     return true;
 }
 
