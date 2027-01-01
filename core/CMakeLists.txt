@@ -110,7 +110,7 @@ if(RAD_OMNI_ONLY)
   endif()
   target_link_libraries(rad_core PUBLIC rad_coproc)
 endif()
-set(RAD_OMNI_ENGINE_SEMVER "3.3.0" CACHE STRING "Radiance Omni engine SemVer for .omnipatch/.omni compatibility checks")
+set(RAD_OMNI_ENGINE_SEMVER "3.4.0" CACHE STRING "Radiance Omni engine SemVer for .omnipatch/.omni compatibility checks")
 target_compile_definitions(rad_core PUBLIC RAD_VERSION="${PROJECT_VERSION}" RAD_OMNI_ENGINE_SEMVER="${RAD_OMNI_ENGINE_SEMVER}")
 if(RAD_ENABLE_KV_ROLLBACK_TEST_HOOK)
   # Scheduler is embedded in Engine and its test-only callback changes its class layout.

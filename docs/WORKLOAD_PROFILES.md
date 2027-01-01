@@ -166,7 +166,7 @@ radiance-omni rollback
 
 `install.sh` has the same functions for native installs:
 ```sh
-sh install.sh --native --version v3.3.0 --stage
+sh install.sh --native --version v3.4.0 --stage
 sh install.sh --activate-staged
 sh install.sh --rollback
 ```

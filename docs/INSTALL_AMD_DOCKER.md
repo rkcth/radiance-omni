@@ -1,6 +1,6 @@
 # Installing Radiance Omni on Linux (AMD GPUs and CPU)
 
-This guide installs Radiance Omni `v3.3.0` on Linux (Linux Mint, Ubuntu, Debian, Fedora, Arch) with an AMD GPU or with a CPU only. You do not need to compile anything. Docker is optional.
+This guide installs Radiance Omni `v3.4.0` on Linux (Linux Mint, Ubuntu, Debian, Fedora, Arch) with an AMD GPU or with a CPU only. You do not need to compile anything. Docker is optional.
 
 For an NVIDIA RTX 40-series (Ada) or RTX 50-series (Blackwell) GPU, use the [NVIDIA install guide](INSTALL_NVIDIA_DOCKER.md).
 
@@ -8,7 +8,7 @@ For an NVIDIA RTX 40-series (Ada) or RTX 50-series (Blackwell) GPU, use the [NVI
 
 ## Before you start
 
-The native packages (`.tar.zst` and `.deb`) and the Docker image `ghcr.io/rkcth/radiance-omni:v3.3.0` (`:latest`) contain GPU kernels for this hardware:
+The native packages (`.tar.zst` and `.deb`) and the Docker image `ghcr.io/rkcth/radiance-omni:v3.4.0` (`:latest`) contain GPU kernels for this hardware:
 
 - **AMD RDNA4:** Radeon RX 9070, RX 9070 XT and Radeon AI PRO R9700 (`gfx1201`, `gfx12-generic`)
 - **AMD RDNA3 and Strix Halo:** Radeon RX 7000 series (`gfx11-generic`) and Ryzen AI Max / Strix Halo (`gfx1151`)
@@ -31,7 +31,7 @@ This option does not need `sudo`. It installs the ROCm engine and the `radiance-
 
 ```bash
 # Requires zstd (one-time if not already installed: sudo apt install -y zstd  /  sudo dnf install -y zstd  /  sudo pacman -S zstd)
-curl -fsSL https://raw.githubusercontent.com/rkcth/radiance-omni/main/install.sh | sh -s -- --native --version v3.3.0
+curl -fsSL https://raw.githubusercontent.com/rkcth/radiance-omni/main/install.sh | sh -s -- --native --version v3.4.0
 export PATH="$HOME/.local/bin:$PATH"
 
 # Verify kernel, video/render groups, and GPU readiness
@@ -46,8 +46,7 @@ radiance-omni run gemma4          # Gemma-4-31B-it 2-profile .omni bundle (6.99x
 
 - On a machine without a display, or with GPUs from several vendors, add `--backend rocm` to the `install.sh` line to select the ROCm bundle.
 - Without `--runtime native`, `radiance-omni run` uses Docker if it finds no supported AMD GPU. With it, the command stops with an error instead.
-- The `v3.3.0` install has an older model list, so its first `run nemochonk` selects the `v2` file. To get the `v3` file, add `--refresh`.
-- `v3.2.0` `.omni` files work with `v3.3.0`. You do not need to download them again.
+- `v3.2.0` and `v3.3.0` `.omni` files work with `v3.4.0`. You do not need to download them again.
 - To upgrade `v3.1.x` `.omni` files, run `radiance-omni update --apply`. It downloads `.omnipatch` deltas under 8 MiB.
 
 ### Option 1B: `.deb` package (Ubuntu 22.04+, Linux Mint 21+, Debian)
@@ -55,27 +54,27 @@ radiance-omni run gemma4          # Gemma-4-31B-it 2-profile .omni bundle (6.99x
 The package installs to `/opt/radiance-omni/`. It links `radiance`, `radiance-omni`, `omni-cvec`, `omni-pack`, `rad-info`, `rad-convert` and `cos_exec_cli` into `/usr/bin/`, so you do not need to change `PATH`.
 
 ```bash
-curl -fLO https://github.com/rkcth/radiance-omni/releases/download/v3.3.0/radiance-omni-rocm_3.3.0-1_amd64.deb
-sudo apt install ./radiance-omni-rocm_3.3.0-1_amd64.deb
+curl -fLO https://github.com/rkcth/radiance-omni/releases/download/v3.4.0/radiance-omni-rocm_3.4.0-1_amd64.deb
+sudo apt install ./radiance-omni-rocm_3.4.0-1_amd64.deb
 
 radiance-omni doctor
 radiance-omni list
 radiance-omni run muse
 ```
 
-All packages and `SHA256SUMS.txt` are at [`github.com/rkcth/radiance-omni/releases/tag/v3.3.0`](https://github.com/rkcth/radiance-omni/releases/tag/v3.3.0).
+All packages and `SHA256SUMS.txt` are at [`github.com/rkcth/radiance-omni/releases/tag/v3.4.0`](https://github.com/rkcth/radiance-omni/releases/tag/v3.4.0).
 
 To start a downloaded `.omni` file without the CLI, run `radiance ~/models/<file>.omni --port 8000`.
 
 ---
 
-## Which `.omni` should I use? (`v3.3.0`)
+## Which `.omni` should I use? (`v3.4.0`)
 
-An `.omni` bundle is one file that holds the weights, the drafter, the HATS profiles and the hardware metadata. The same file works with the native install, AMD ROCm Docker (`:v3.3.0`) and NVIDIA CUDA (`:cuda-v3.3.0`).
+An `.omni` bundle is one file that holds the weights, the drafter, the HATS profiles and the hardware metadata. The same file works with the native install, AMD ROCm Docker (`:v3.4.0`) and NVIDIA CUDA (`:cuda-v3.4.0`).
 
 `radiance-omni run <alias>` downloads and checks the right file. You can also download files yourself into `~/models/` from [https://huggingface.co/rkcth](https://huggingface.co/rkcth).
 
-Benchmark scores and speeds for each file are in the [README](../README.md#which-omni-should-i-use-v330).
+Benchmark scores and speeds for each file are in the [README](../README.md#which-omni-should-i-use-v340).
 
 | Hardware and priority | Model | File (size) | Fit on AMD |
 |---|---|---|---|
@@ -91,7 +90,7 @@ Benchmark scores and speeds for each file are in the [README](../README.md#which
 
 ### What the server sets for you
 
-**KV cache type.** `v3.3.0` selects a certified type for each model on AMD:
+**KV cache type.** `v3.4.0` selects a certified type for each model on AMD:
 
 | Model | KV type |
 |---|---|
@@ -168,7 +167,7 @@ docker --version
 #### With the CLI
 
 ```bash
-# 1. Install CLI only (Docker mode — pulls pinned :v3.3.0 automatically)
+# 1. Install CLI only (Docker mode — pulls pinned :v3.4.0 automatically)
 curl -fsSL https://raw.githubusercontent.com/rkcth/radiance-omni/main/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
 
@@ -191,7 +190,7 @@ docker run -d --name radiance \
   --device /dev/kfd --device /dev/dri \
   --group-add "$(stat -c %g /dev/kfd)" --group-add "$(stat -c %g /dev/dri/renderD128)" \
   -v "$HOME/models:/models:ro" \
-  ghcr.io/rkcth/radiance-omni:v3.3.0 \
+  ghcr.io/rkcth/radiance-omni:v3.4.0 \
   /models/muse-glimmer-1.5-30b-ktq-m500-tp1-v2.omni --port 8000
 ```
 
@@ -209,7 +208,7 @@ docker run -d --name radiance \
   --network host --init --ulimit memlock=-1 --ulimit core=0:0 \
   --security-opt seccomp=unconfined \
   -v "$HOME/models:/models:ro" \
-  ghcr.io/rkcth/radiance-omni:v3.3.0 \
+  ghcr.io/rkcth/radiance-omni:v3.4.0 \
   /models/YOUR_MODEL.omni --port 8000
 ```
 
@@ -271,7 +270,7 @@ Keep the `models:` section from the example above, and start the container with 
 ## Troubleshooting
 
 - **`unable to find group video: no matching entries in group file`:** The image has no `video` or `render` group, so Docker needs the numeric group IDs of the GPU devices. The commands in this guide read them with `stat`. If `radiance-omni run` gives this error, run `curl -fsSL https://raw.githubusercontent.com/rkcth/radiance-omni/main/install.sh | sh` to update the launcher.
-- **`zstd is required to extract native .tar.zst bundles`:** Install `zstd` (`sudo apt install -y zstd`, `sudo dnf install -y zstd` or `sudo pacman -S zstd`) and run `install.sh --native --version v3.3.0` again. On Ubuntu, Mint and Debian you can use the `.deb` package instead.
+- **`zstd is required to extract native .tar.zst bundles`:** Install `zstd` (`sudo apt install -y zstd`, `sudo dnf install -y zstd` or `sudo pacman -S zstd`) and run `install.sh --native --version v3.4.0` again. On Ubuntu, Mint and Debian you can use the `.deb` package instead.
 - **`permission denied` on `/dev/kfd` or the Docker socket:** Run `sudo usermod -aG video,render "$USER"` (add `docker` if you use Docker). Then log out and log in again, or reboot.
 - **RX 9000 / RDNA4 GPU not detected:** Run `uname -r`. RDNA4 needs Linux 6.12+. On Linux Mint, update it in Update Manager → View → Linux Kernels.
 - **Slow Qwen4 start, or an `io_uring` warning in the log (Docker):** Add `--security-opt seccomp=unconfined` to the `docker run` command.

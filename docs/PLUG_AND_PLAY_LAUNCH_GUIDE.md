@@ -67,14 +67,14 @@ The 16 GB file is EXL3 at 3.50 bpw. The 32 GB file is IQ8R.
 
 ```bash
 # Option A — Zero-sudo relocatable .tar.zst (any x86-64 Linux distro; requires zstd):
-curl -fsSL https://raw.githubusercontent.com/rkcth/radiance-omni/main/install.sh | sh -s -- --native --version v3.3.0
+curl -fsSL https://raw.githubusercontent.com/rkcth/radiance-omni/main/install.sh | sh -s -- --native --version v3.4.0
 radiance-omni run muse            # auto-picks 16gb SuperQuant vs 32gb m500!
 radiance-omni run qwen4 --profile multi-agent  # data-driven workload profile!
 radiance-omni update --apply      # upgrades existing .omni files via < 8 MiB .omnipatch deltas!
 
 # Option B — Native .deb package on Ubuntu 22.04+ / Linux Mint 21+ / Debian (swap cuda -> rocm for AMD):
-curl -fLO https://github.com/rkcth/radiance-omni/releases/download/v3.3.0/radiance-omni-cuda_3.3.0-1_amd64.deb
-sudo apt install ./radiance-omni-cuda_3.3.0-1_amd64.deb
+curl -fLO https://github.com/rkcth/radiance-omni/releases/download/v3.4.0/radiance-omni-cuda_3.4.0-1_amd64.deb
+sudo apt install ./radiance-omni-cuda_3.4.0-1_amd64.deb
 ```
 
 ### Docker
@@ -88,14 +88,14 @@ docker run -d --name radiance --network host --init --ulimit memlock=-1 \
   --device /dev/kfd --device /dev/dri --security-opt seccomp=unconfined \
   --group-add "$(stat -c %g /dev/kfd)" --group-add "$(stat -c %g /dev/dri/renderD128)" \
   -v /srv/models:/models:ro \
-  ghcr.io/rkcth/radiance-omni:v3.3.0 /models/qwen4-35b-a3b-superquant-rco43-df2-v4.omni --port 8000
+  ghcr.io/rkcth/radiance-omni:v3.4.0 /models/qwen4-35b-a3b-superquant-rco43-df2-v4.omni --port 8000
 
 # NVIDIA RTX 40-series (Ada sm_89) & RTX 50-series / RTX PRO 6000 (Blackwell sm_120):
 docker run -d --name radiance --network host --init --ulimit memlock=-1 \
   --ulimit core=0:0 -e HSA_ENABLE_COREDUMP=0 \
   --gpus all --security-opt seccomp=unconfined \
   -v /srv/models:/models:ro \
-  ghcr.io/rkcth/radiance-omni:cuda-v3.3.0 /models/muse-glimmer-1.5-30b-superquant-16gb-v1.omni --port 8000
+  ghcr.io/rkcth/radiance-omni:cuda-v3.4.0 /models/muse-glimmer-1.5-30b-superquant-16gb-v1.omni --port 8000
 ```
 
 ---
@@ -118,7 +118,7 @@ In every layout, if RAM is short, the PLE table stays on disk (`ngram-placement:
 
 ---
 
-## What is on by default in `v3.3.0`
+## What is on by default in `v3.4.0`
 
 ### Prefix cache for multi-turn chats (all models)
 

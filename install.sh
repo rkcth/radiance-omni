@@ -4,8 +4,8 @@
 # Zero-friction Linux installer for Radiance Omni (CLI + optional zero-Docker native tarball).
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/rkcth/radiance-omni/main/install.sh | sh
-#   curl -fsSL https://raw.githubusercontent.com/rkcth/radiance-omni/main/install.sh | sh -s -- --native --version v3.3.0
-#   sh install.sh --tarball /path/to/radiance-omni-v3.3.0-linux-x86_64-cuda12.tar.zst --sha256 <hex>
+#   curl -fsSL https://raw.githubusercontent.com/rkcth/radiance-omni/main/install.sh | sh -s -- --native --version v3.4.0
+#   sh install.sh --tarball /path/to/radiance-omni-v3.4.0-linux-x86_64-cuda12.tar.zst --sha256 <hex>
 #   sh install.sh --rollback
 #   sh install.sh --from-dir /path/to/checkout
 #   sh install.sh --uninstall
@@ -775,7 +775,7 @@ if [ "$NATIVE_MODE" -eq 1 ]; then
     validate_repo "$REPO"
     validate_ref "$VERSION"
     if [ "$VERSION" = "main" ]; then
-      err "--native requires a pinned release tag (e.g. --version v3.3.0) or --tarball <file>"
+      err "--native requires a pinned release tag (e.g. --version v3.4.0) or --tarball <file>"
       exit 1
     fi
     command -v curl >/dev/null 2>&1 || { err "curl is required for online native installation"; exit 1; }

@@ -2,14 +2,14 @@
   "schema_version": 1,
   "manifest_schema_version": 2,
   "updated_at": "2026-12-31",
-  "latest_engine_semver": "3.3.0",
-  "latest_engine_tag": "v3.3.0",
+  "latest_engine_semver": "3.4.0",
+  "latest_engine_tag": "v3.4.0",
   "container_abi": 1,
   "images": {
-    "amd": "ghcr.io/rkcth/radiance-omni:v3.3.0",
-    "nvidia": "ghcr.io/rkcth/radiance-omni:cuda-v3.3.0",
-    "nvidia_blackwell": "ghcr.io/rkcth/radiance-omni:blackwell-v3.3.0",
-    "cpu": "ghcr.io/rkcth/radiance-omni:v3.3.0"
+    "amd": "ghcr.io/rkcth/radiance-omni:v3.4.0",
+    "nvidia": "ghcr.io/rkcth/radiance-omni:cuda-v3.4.0",
+    "nvidia_blackwell": "ghcr.io/rkcth/radiance-omni:blackwell-v3.4.0",
+    "cpu": "ghcr.io/rkcth/radiance-omni:v3.4.0"
   },
   "profiles": {
     "balanced": {

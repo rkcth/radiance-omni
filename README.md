@@ -10,7 +10,7 @@ It runs on this hardware:
 
 ![Radiance Omni v3.2.0 BetterBench 26.12.2.2 Speed Shootout](docs/assets/v320_betterbench_speed_shootout.jpg)
 
-The current release is `v3.3.0` ([release notes](docs/RELEASE_NOTES_v3.3.0.md)).
+The current release is `v3.4.0` ([release notes](docs/RELEASE_NOTES_v3.4.0.md)).
 
 Prebuilt packages and containers are available, so you do not need to compile anything. Start with the [Quick start](#quick-start).
 
@@ -50,7 +50,7 @@ RX 9000 cards also need Linux 6.12 or newer. RTX 20 and 30 series cards are not 
    Native:
 
    ```bash
-   curl -fsSL https://raw.githubusercontent.com/rkcth/radiance-omni/main/install.sh | sh -s -- --native --version v3.3.0
+   curl -fsSL https://raw.githubusercontent.com/rkcth/radiance-omni/main/install.sh | sh -s -- --native --version v3.4.0
    ```
 
    Ubuntu, Mint and Debian also have a native `.deb` package: see the [AMD](docs/INSTALL_AMD_DOCKER.md) or [NVIDIA](docs/INSTALL_NVIDIA_DOCKER.md) guide.
@@ -68,7 +68,7 @@ RX 9000 cards also need Linux 6.12 or newer. RTX 20 and 30 series cards are not 
    radiance-omni list
    ```
 
-   [Which `.omni` should I use?](#which-omni-should-i-use-v330) compares the models for each GPU size.
+   [Which `.omni` should I use?](#which-omni-should-i-use-v340) compares the models for each GPU size.
 
 4. Create an API key. Keep the key that this prints.
 
@@ -146,13 +146,13 @@ To keep your settings in a file instead, write your own `radiance.yaml`. See the
 
 ---
 
-## Which `.omni` should I use? (`v3.3.0`)
+## Which `.omni` should I use? (`v3.4.0`)
 
-An `.omni` bundle is one file that holds the weights, the drafter, the HATS profiles and the hardware metadata. It verifies itself, and the same file works on AMD and NVIDIA. `v3.2.0` files work with `v3.3.0`, so you do not need to download them again.
+An `.omni` bundle is one file that holds the weights, the drafter, the HATS profiles and the hardware metadata. It verifies itself, and the same file works on AMD and NVIDIA. `v3.2.0` and `v3.3.0` files work with `v3.4.0`, so you do not need to download them again.
 
-Start a model with `radiance-omni run <alias>`. The `v3.3.0` native install has an older model list, so its first `run nemochonk` selects the `v2` file. To get the `v3` file, add `--refresh`.
+Start a model with `radiance-omni run <alias>`. (If you are still on `v3.3.0`, add `--refresh` once or upgrade to `v3.4.0` so `run nemochonk` selects the `v3` file.)
 
-| Hardware and priority | Alias | Model | File (size) | QualityBench / Disjoint-Dev | Speed and fit, verified on `v3.2.0` / `v3.3.0` |
+| Hardware and priority | Alias | Model | File (size) | QualityBench / Disjoint-Dev | Speed and fit, verified on `v3.2.0`–`v3.4.0` |
 |---|---|---|---|---:|---|
 | 16 GB GPU, highest quality (RTX 5070 Ti / 5060 Ti / 4070 Ti Super, RX 9070 / 9070 XT) | `muse` | [Muse-Glimmer-1.5-30B Calibrated SuperQuant](https://huggingface.co/rkcth/Muse-Glimmer-1.5-30B-Radiance-Omni) | `muse-glimmer-1.5-30b-superquant-16gb-v1.omni` (17.24 GiB) | 91.25% (Disjoint-Dev 292/320; the 32 GB `m500` scores 90.00%) | 13.06 GiB VRAM with DFlash2, vision in RAM. 174.2 tok/s (`c=1`, +29.6%). 219.2K context (13.0× vs stock) with `i6-4r` |
 | 16 GB GPU, fast dense all-rounder (RTX 5070 Ti / 5060 Ti / 4070 Ti Super, RX 9070 / 9070 XT) | `qwen3.8-27b` | [Qwen3.8-27B 3.50 bpw EXL3-v3.1 QAD](https://huggingface.co/rkcth/Qwen3.8-27B-Radiance-Omni) | `qwen3.8-27b-exl3-3.50bpw-16gb-v2.omni` (13.37 GiB, 3.8 KiB patch) | 71.75% (IQ8R reference; 104/120 Disjoint-Dev with `i6-4r`) | 12.07 GiB VRAM with DFlash2, vision in RAM. 130.1 tok/s (`c=1`), 311.7 tok/s (`c=8`). +90.9% context (47K at a 15 GiB cap with `i4r`, up to 70K with `i6-4r`) |
@@ -196,7 +196,7 @@ curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' \
 
 ### Use one profile for every request
 
-Set `hats-profile` on the server to choose the profile for requests that do not name one. This option is not in `v3.3.0` or `v3.4.0-preview.1`.
+Set `hats-profile` on the server to choose the profile for requests that do not name one (new in `v3.4.0`).
 
 ```sh
 radiance-omni run nemochonk --hats-profile auto_uncensored
@@ -214,7 +214,7 @@ models:
 - A request can still choose for itself. `"control_vector": "auto"` runs `auto`, and `false` runs no vector.
 - If the model has no profile with that name, the server does not start, and the error lists the names that it has.
 
-On `v3.3.0` and `v3.4.0-preview.1`, the client must ask each time. Clients that cannot change the request body can send the header `X-Control-Vector: auto_uncensored`.
+On older `v3.3.0` and `v3.4.0-preview.1` builds, the client must ask each time. Clients that cannot change the request body can send the header `X-Control-Vector: auto_uncensored`.
 
 ---
 
@@ -271,7 +271,7 @@ The full collection is at [https://huggingface.co/rkcth](https://huggingface.co/
 
 ## Hardware requirements
 
-The table in [Which `.omni` should I use?](#which-omni-should-i-use-v330) gives the hardware for each `.omni` file. For `.rad` models and recipes, [`data/recipes/VRAM_TIERS.md`](data/recipes/VRAM_TIERS.md) lists the valid VRAM and system RAM configurations.
+The table in [Which `.omni` should I use?](#which-omni-should-i-use-v340) gives the hardware for each `.omni` file. For `.rad` models and recipes, [`data/recipes/VRAM_TIERS.md`](data/recipes/VRAM_TIERS.md) lists the valid VRAM and system RAM configurations.
 
 ---
 
@@ -432,7 +432,7 @@ ctest --preset full   # host + gpu + out-of-tree plugin rebuild (oot)
 
 ### Release notes
 
-[`v3.3.0`](docs/RELEASE_NOTES_v3.3.0.md), [`v3.2.0`](docs/RELEASE_NOTES_v3.2.0.md), [`v3.1.1`](docs/RELEASE_NOTES_v3.1.1.md), [`v3.1.0`](docs/RELEASE_NOTES_v3.1.0.md), [`v3.0.0`](docs/RELEASE_NOTES_v3.0.0.md) (with the QualityBench comparison against Claude Sonnet 5.5 and Opus 5.5), [`v2.9.0`](docs/RELEASE_NOTES_v2.9.0.md)
+[`v3.4.0`](docs/RELEASE_NOTES_v3.4.0.md), [`v3.3.0`](docs/RELEASE_NOTES_v3.3.0.md), [`v3.2.0`](docs/RELEASE_NOTES_v3.2.0.md), [`v3.1.1`](docs/RELEASE_NOTES_v3.1.1.md), [`v3.1.0`](docs/RELEASE_NOTES_v3.1.0.md), [`v3.0.0`](docs/RELEASE_NOTES_v3.0.0.md) (with the QualityBench comparison against Claude Sonnet 5.5 and Opus 5.5), [`v2.9.0`](docs/RELEASE_NOTES_v2.9.0.md)
 
 ---
 
