@@ -284,7 +284,7 @@ void Server::video_caps(json& caps, const IVideoGen* gen) {
     caps["video_default_size"]   = std::to_string(info.default_width) + "x" +
                                    std::to_string(info.default_height);
     caps["video_max_text"]       = info.max_text;
-    caps["video_image_cond"]     = info.image_cond && mm::decoder_available() &&
+    caps["video_image_cond"]     = info.image_cond && mm::image_decoder_available() &&
                                    (info.image_crf <= 0 || mm::h264_roundtrip_available());
     caps["video_keyframes"]      = info.max_enc_side > 0;
     if (info.keyframes_with_refs) caps["video_keyframes_with_refs"] = true;

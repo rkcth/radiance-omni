@@ -1068,10 +1068,10 @@ public:
     MultimodalBridge(const mm::Processor* p, uint32_t modalities) : p_(p), mod_(modalities) {}
 
     bool accepts(MediaKind k) const override {
-        if (!p_ || !mm::decoder_available()) return false;
-        if (k == MediaKind::Image) return (mod_ & RAD_MM_IMAGE) != 0;
-        if (k == MediaKind::Video) return (mod_ & RAD_MM_VIDEO) != 0;
-        if (k == MediaKind::Audio) return (mod_ & RAD_MM_AUDIO) != 0 && p_->has_audio();
+        if (!p_) return false;
+        if (k == MediaKind::Image) return mm::image_decoder_available() && (mod_ & RAD_MM_IMAGE) != 0;
+        if (k == MediaKind::Video) return mm::decoder_available() && (mod_ & RAD_MM_VIDEO) != 0;
+        if (k == MediaKind::Audio) return mm::decoder_available() && (mod_ & RAD_MM_AUDIO) != 0 && p_->has_audio();
         return false;
     }
 
@@ -1110,7 +1110,7 @@ public:
 
     int encoder_image(const uint8_t* bytes, size_t n, int32_t ratio, int32_t max_side,
                       mm::Frame* out, std::string* why) override {
-        if (!p_ || !mm::decoder_available()) {
+        if (!p_ || !mm::image_decoder_available()) {
             if (why) *why = "no picture decoder is available";
             return RAD_E_UNSUPPORTED;
         }
@@ -1119,7 +1119,7 @@ public:
 
     int encoder_image_canvas(const uint8_t* bytes, size_t n, int32_t w, int32_t h, bool cover,
                              mm::Frame* out, std::string* why) override {
-        if (!p_ || !mm::decoder_available()) {
+        if (!p_ || !mm::image_decoder_available()) {
             if (why) *why = "no picture decoder is available";
             return RAD_E_UNSUPPORTED;
         }

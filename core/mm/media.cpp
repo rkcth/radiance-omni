@@ -22,6 +22,12 @@ extern "C" {
 #include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
 }
+#elif defined(_WIN32)
+#include <windows.h>
+#include <objbase.h>
+#include <wincodec.h>
+#include <climits>
+#include <new>
 #endif
 
 namespace rad {
@@ -29,7 +35,361 @@ namespace mm {
 
 #ifndef RAD_HAVE_FFMPEG
 
+#ifdef _WIN32
+
+namespace {
+
+constexpr uint32_t kWicMaxSourceSide = 32768;
+
+struct ComGuard {
+    HRESULT hr = E_FAIL;
+    bool    should_uninit = false;
+
+    ComGuard() {
+        hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        if (SUCCEEDED(hr)) should_uninit = true;
+    }
+    ~ComGuard() {
+        if (should_uninit) CoUninitialize();
+    }
+    bool ok() const { return SUCCEEDED(hr) || hr == RPC_E_CHANGED_MODE; }
+
+    ComGuard(const ComGuard&) = delete;
+    ComGuard& operator=(const ComGuard&) = delete;
+};
+
+template <typename T>
+class ComPtr {
+public:
+    ComPtr() = default;
+    ~ComPtr() { reset(); }
+    ComPtr(const ComPtr&) = delete;
+    ComPtr& operator=(const ComPtr&) = delete;
+    ComPtr(ComPtr&& o) noexcept : p_(o.p_) { o.p_ = nullptr; }
+    ComPtr& operator=(ComPtr&& o) noexcept {
+        if (this != &o) {
+            reset();
+            p_ = o.p_;
+            o.p_ = nullptr;
+        }
+        return *this;
+    }
+
+    void reset(T* p = nullptr) {
+        if (p_) p_->Release();
+        p_ = p;
+    }
+    T*  get() const { return p_; }
+    T*  operator->() const { return p_; }
+    explicit operator bool() const { return p_ != nullptr; }
+    T** put() {
+        reset();
+        return &p_;
+    }
+
+private:
+    T* p_ = nullptr;
+};
+
+struct PropVariantGuard {
+    PROPVARIANT pv;
+    PropVariantGuard() { PropVariantInit(&pv); }
+    ~PropVariantGuard() { PropVariantClear(&pv); }
+    void reset() {
+        PropVariantClear(&pv);
+        PropVariantInit(&pv);
+    }
+    PropVariantGuard(const PropVariantGuard&) = delete;
+    PropVariantGuard& operator=(const PropVariantGuard&) = delete;
+};
+
+std::string hr_hex(HRESULT hr) {
+    char b[24];
+    std::snprintf(b, sizeof(b), "0x%08lx", static_cast<unsigned long>(hr));
+    return b;
+}
+
+/* Read EXIF Orientation (tag 274) when present on JPEG/TIFF/WebP frames and map it to WIC's
+ * rotate-then-flip transform flags. Gracefully returns WICBitmapTransformRotate0 when metadata
+ * is absent or unsupported (e.g. PNG/BMP/GIF). */
+WICBitmapTransformOptions wic_exif_transform(IWICBitmapFrameDecode* frame) {
+    ComPtr<IWICMetadataQueryReader> reader;
+    if (FAILED(frame->GetMetadataQueryReader(reader.put())) || !reader)
+        return WICBitmapTransformRotate0;
+
+    static constexpr const wchar_t* kQueries[] = {
+        L"/app1/ifd/{ushort=274}",
+        L"/ifd/{ushort=274}",
+        L"System.Photo.Orientation",
+    };
+    PropVariantGuard prop;
+    uint16_t orient = 1;
+    for (const wchar_t* q : kQueries) {
+        prop.reset();
+        if (SUCCEEDED(reader->GetMetadataByName(q, &prop.pv))) {
+            if (prop.pv.vt == VT_UI2) {
+                orient = prop.pv.uiVal;
+                break;
+            }
+            if (prop.pv.vt == VT_UI4 && prop.pv.ulVal <= 8u) {
+                orient = static_cast<uint16_t>(prop.pv.ulVal);
+                break;
+            }
+            if (prop.pv.vt == VT_I2 && prop.pv.iVal >= 1 && prop.pv.iVal <= 8) {
+                orient = static_cast<uint16_t>(prop.pv.iVal);
+                break;
+            }
+            if (prop.pv.vt == VT_I4 && prop.pv.lVal >= 1 && prop.pv.lVal <= 8) {
+                orient = static_cast<uint16_t>(prop.pv.lVal);
+                break;
+            }
+        }
+    }
+    switch (orient) {
+        case 2: return WICBitmapTransformFlipHorizontal;
+        case 3: return WICBitmapTransformRotate180;
+        case 4: return WICBitmapTransformFlipVertical;
+        case 5: return static_cast<WICBitmapTransformOptions>(
+                    WICBitmapTransformRotate90 | WICBitmapTransformFlipHorizontal);
+        case 6: return WICBitmapTransformRotate90;
+        case 7: return static_cast<WICBitmapTransformOptions>(
+                    WICBitmapTransformRotate270 | WICBitmapTransformFlipHorizontal);
+        case 8: return WICBitmapTransformRotate270;
+        default: return WICBitmapTransformRotate0;
+    }
+}
+
+int wic_check_dims(UINT w, UINT h, int64_t max_pixels, std::string* why) {
+    if (w == 0 || h == 0) {
+        *why = "the image has no size";
+        return RAD_E_INVAL;
+    }
+    if (w > kWicMaxSourceSide || h > kWicMaxSourceSide) {
+        *why = "the image is " + std::to_string(w) + "x" + std::to_string(h) +
+               ", over the server's " + std::to_string(kWicMaxSourceSide) + "-pixel side limit";
+        return RAD_E_INVAL;
+    }
+    const uint64_t pixels = static_cast<uint64_t>(w) * static_cast<uint64_t>(h);
+    if (pixels > static_cast<uint64_t>(max_pixels)) {
+        *why = "the image is " + std::to_string(w) + "x" + std::to_string(h) +
+               ", over the server's " + std::to_string(max_pixels) + "-pixel limit for a source";
+        return RAD_E_INVAL;
+    }
+    return RAD_OK;
+}
+
+int wic_decode_image_impl(const uint8_t* data, size_t n, int64_t max_pixels,
+                          REFWICPixelFormatGUID target_fmt, uint32_t channels,
+                          int32_t* out_w, int32_t* out_h, std::vector<uint8_t>* out_bytes,
+                          std::string* why) {
+    std::string local_why;
+    if (!why) why = &local_why;
+    if (!data || n == 0) {
+        *why = "empty";
+        return RAD_E_INVAL;
+    }
+    if (max_pixels <= 0) {
+        *why = "invalid max_pixels limit";
+        return RAD_E_INVAL;
+    }
+    if (n > static_cast<size_t>(UINT32_MAX)) {
+        *why = "image buffer exceeds 4 GiB";
+        return RAD_E_INVAL;
+    }
+    if (!out_w || !out_h || !out_bytes) {
+        *why = "null output frame";
+        return RAD_E_INVAL;
+    }
+
+    /* ComGuard MUST be declared first so every ComPtr releases BEFORE CoUninitialize(). */
+    ComGuard com;
+    if (!com.ok()) {
+        *why = "Windows COM initialization failed (" + hr_hex(com.hr) + ")";
+        return RAD_E_IO;
+    }
+
+    ComPtr<IWICImagingFactory> factory;
+    HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                  IID_PPV_ARGS(factory.put()));
+    if (FAILED(hr) || !factory) {
+        *why = "Windows WIC factory unavailable (" + hr_hex(hr) + ")";
+        return RAD_E_UNSUPPORTED;
+    }
+
+    ComPtr<IWICStream> stream;
+    hr = factory->CreateStream(stream.put());
+    if (FAILED(hr) || !stream) {
+        *why = "Windows WIC stream creation failed (" + hr_hex(hr) + ")";
+        return RAD_E_NOMEM;
+    }
+    hr = stream->InitializeFromMemory(const_cast<BYTE*>(reinterpret_cast<const BYTE*>(data)),
+                                      static_cast<DWORD>(n));
+    if (FAILED(hr)) {
+        *why = "Windows WIC memory stream initialization failed (" + hr_hex(hr) + ")";
+        return RAD_E_INVAL;
+    }
+
+    ComPtr<IWICBitmapDecoder> decoder;
+    hr = factory->CreateDecoderFromStream(stream.get(), nullptr, WICDecodeMetadataCacheOnDemand,
+                                          decoder.put());
+    if (FAILED(hr) || !decoder) {
+        *why = "not a recognised image format (" + hr_hex(hr) + ")";
+        return RAD_E_INVAL;
+    }
+
+    ComPtr<IWICBitmapFrameDecode> frame;
+    hr = decoder->GetFrame(0, frame.put());
+    if (FAILED(hr) || !frame) {
+        *why = "could not read image frame (" + hr_hex(hr) + ")";
+        return RAD_E_INVAL;
+    }
+
+    /* Enforce pixel limit BEFORE pixel conversion/decoding to block decompression bombs. */
+    UINT raw_w = 0, raw_h = 0;
+    hr = frame->GetSize(&raw_w, &raw_h);
+    if (FAILED(hr)) {
+        *why = "could not read image dimensions (" + hr_hex(hr) + ")";
+        return RAD_E_INVAL;
+    }
+    RAD_TRY(wic_check_dims(raw_w, raw_h, max_pixels, why));
+
+    const WICBitmapTransformOptions xform = wic_exif_transform(frame.get());
+
+    ComPtr<IWICFormatConverter> converter;
+    hr = factory->CreateFormatConverter(converter.put());
+    if (FAILED(hr) || !converter) {
+        *why = "Windows WIC format converter creation failed (" + hr_hex(hr) + ")";
+        return RAD_E_NOMEM;
+    }
+    hr = converter->Initialize(frame.get(), target_fmt, WICBitmapDitherTypeNone, nullptr, 0.0,
+                               WICBitmapPaletteTypeCustom);
+    if (FAILED(hr)) {
+        *why = "Windows WIC pixel format conversion failed (" + hr_hex(hr) + ")";
+        return RAD_E_INVAL;
+    }
+
+    IWICBitmapSource* source = converter.get();
+    ComPtr<IWICBitmapFlipRotator> rotator;
+    if (xform != WICBitmapTransformRotate0) {
+        hr = factory->CreateBitmapFlipRotator(rotator.put());
+        if (FAILED(hr) || !rotator) {
+            *why = "Windows WIC flip/rotator creation failed (" + hr_hex(hr) + ")";
+            return RAD_E_NOMEM;
+        }
+        hr = rotator->Initialize(converter.get(), xform);
+        if (FAILED(hr)) {
+            *why = "Windows WIC EXIF orientation transform failed (" + hr_hex(hr) + ")";
+            return RAD_E_INVAL;
+        }
+        source = rotator.get();
+    }
+
+    UINT final_w = 0, final_h = 0;
+    hr = source->GetSize(&final_w, &final_h);
+    if (FAILED(hr)) {
+        *why = "could not read transformed image dimensions (" + hr_hex(hr) + ")";
+        return RAD_E_INVAL;
+    }
+    RAD_TRY(wic_check_dims(final_w, final_h, max_pixels, why));
+
+    const uint64_t stride64 = static_cast<uint64_t>(final_w) * static_cast<uint64_t>(channels);
+    const uint64_t total64  = stride64 * static_cast<uint64_t>(final_h);
+    if (stride64 == 0 || stride64 > UINT32_MAX || total64 == 0 || total64 > UINT32_MAX) {
+        *why = "decoded image buffer exceeds 4 GiB";
+        return RAD_E_INVAL;
+    }
+
+    std::vector<uint8_t> buf;
+    try {
+        buf.resize(static_cast<size_t>(total64));
+    } catch (const std::bad_alloc&) {
+        *why = "out of memory";
+        return RAD_E_NOMEM;
+    }
+
+    hr = source->CopyPixels(nullptr, static_cast<UINT>(stride64), static_cast<UINT>(total64),
+                            buf.data());
+    if (FAILED(hr)) {
+        *why = "Windows WIC pixel decode failed (" + hr_hex(hr) + ")";
+        return RAD_E_INVAL;
+    }
+
+    *out_w     = static_cast<int32_t>(final_w);
+    *out_h     = static_cast<int32_t>(final_h);
+    *out_bytes = std::move(buf);
+    return RAD_OK;
+}
+
+int wic_no_av_decoder(std::string* why) {
+    if (why) *why = "video/audio decoding requires FFmpeg (RAD_WITH_FFMPEG=ON); "
+                    "this Windows build uses native WIC (images only)";
+    return RAD_E_UNSUPPORTED;
+}
+
+}  /* namespace */
+
 bool decoder_available() { return false; }
+
+bool image_decoder_available() { return true; }
+
+std::string decoder_version() {
+    return "Windows WIC (images: PNG/JPEG/WebP/BMP/GIF/TIFF; video/audio absent)";
+}
+
+int decode_image(const uint8_t* data, size_t n, int64_t max_pixels, Frame* out, std::string* why) {
+    if (!out) {
+        if (why) *why = "null output frame";
+        return RAD_E_INVAL;
+    }
+    return wic_decode_image_impl(data, n, max_pixels, GUID_WICPixelFormat24bppRGB, 3u,
+                                 &out->w, &out->h, &out->rgb, why);
+}
+
+int decode_image_rgba(const uint8_t* data, size_t n, int64_t max_pixels, FrameRGBA* out,
+                      std::string* why) {
+    if (!out) {
+        if (why) *why = "null output frame";
+        return RAD_E_INVAL;
+    }
+    return wic_decode_image_impl(data, n, max_pixels, GUID_WICPixelFormat32bppRGBA, 4u,
+                                 &out->w, &out->h, &out->rgba, why);
+}
+
+int encode_image(const uint8_t*, int32_t, int32_t, int32_t, const std::string&, int32_t,
+                 std::vector<uint8_t>*, std::string* why) {
+    if (why) *why = "image encoding requires FFmpeg (RAD_WITH_FFMPEG=ON); "
+                    "this Windows build uses native WIC (image decoding only)";
+    return RAD_E_UNSUPPORTED;
+}
+
+int decode_video(const uint8_t*, size_t, SampleFn, const void*, int64_t, Video*,
+                 std::string* why) {
+    return wic_no_av_decoder(why);
+}
+
+int decode_restoration_clip(const uint8_t*, size_t, int, int, int64_t, std::vector<Frame>*,
+                            int*, int*, std::string* why, std::shared_ptr<AacTrack>*) {
+    return wic_no_av_decoder(why);
+}
+
+int h264_roundtrip(const Frame&, int32_t, Frame*, std::string* why) {
+    if (why) *why = "H.264 roundtrip requires FFmpeg (RAD_WITH_FFMPEG=ON); "
+                    "this Windows build uses native WIC (images only)";
+    return RAD_E_UNSUPPORTED;
+}
+
+bool h264_roundtrip_available() { return false; }
+
+int decode_audio(const uint8_t*, size_t, int32_t, int64_t, std::vector<float>*,
+                 std::string* why, int32_t) {
+    return wic_no_av_decoder(why);
+}
+
+#else  /* !RAD_HAVE_FFMPEG && !_WIN32 */
+
+bool decoder_available() { return false; }
+
+bool image_decoder_available() { return false; }
 
 std::string decoder_version() { return "absent (built without libav*)"; }
 
@@ -62,9 +422,13 @@ int decode_audio(const uint8_t*, size_t, int32_t, int64_t, std::vector<float>*,
     return no_decoder(why);
 }
 
+#endif  /* _WIN32 */
+
 #else
 
 bool decoder_available() { return true; }
+
+bool image_decoder_available() { return true; }
 
 std::string decoder_version() {
     const unsigned v = avformat_version();

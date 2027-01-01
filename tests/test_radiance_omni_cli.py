@@ -3621,6 +3621,15 @@ class TestVisionHardwarePolicy16Gb(unittest.TestCase):
                 self.assertIn("--mm-max-patches 2048", out_ov)
                 self.assertIn("--vision-tower-placement ram", out_ov)
 
+                # Clean 1-line opt-in (--mm-max-patches 2048 alone) passes cleanly; engine auto-places tower in RAM!
+                rc_one, out_one, err_one = _run_cli(
+                    ["run", "muse", "--profile", "multi-agent", "--mm-max-patches", "2048", "--dry-run"],
+                    p16_32,
+                )
+                self.assertEqual(rc_one, 0, msg=err_one)
+                self.assertIn("--mm-max-patches 2048", out_one)
+                self.assertNotIn("    --vision-tower-placement", out_one)
+
     def test_16gb_64gb_ram_keeps_vision_ram_flags(self) -> None:
         with tempfile.TemporaryDirectory() as cache_td:
             with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": cache_td, "RADIANCE_OMNI_OFFLINE": "1"}, clear=False):

@@ -130,6 +130,9 @@ endif()
 if(RAD_FFMPEG_FOUND)
   target_compile_definitions(rad_core PRIVATE RAD_HAVE_FFMPEG=1)
   target_link_libraries(rad_core PUBLIC PkgConfig::RAD_FFMPEG)
+elseif(WIN32)
+  # Native Windows Imaging Component (WIC) still-image decoding via COM (ole32 + static WIC GUIDs).
+  target_link_libraries(rad_core PUBLIC ole32 windowscodecs)
 endif()
 
 if(RAD_HIP_FOUND)

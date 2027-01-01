@@ -2199,7 +2199,7 @@ def resolve_workload_profile(
                 notes.append(
                     f"16 GB tier with {float(ram_gib):.1f} GiB RAM (< {vision_min_ram:.0f} GiB): "
                     "omitted vision-tower RAM offload (engine auto-disables vision; pass "
-                    "--mm-max-patches 2048 --vision-tower-placement ram to override)"
+                    "--mm-max-patches 2048 to opt in — engine auto-places vision tower in RAM)"
                 )
 
     # Apply host-RAM kvstream hints conservatively when enabled & detected host RAM meets threshold

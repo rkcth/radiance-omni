@@ -1055,7 +1055,9 @@ int Engine::run_server() {
         }
         o.allow_image = (encd.modalities & RAD_MM_IMAGE) != 0;
         o.allow_video = (encd.modalities & RAD_MM_VIDEO) != 0;
-        if (!mm::decoder_available())
+        const bool image_active = o.allow_image && mm::image_decoder_available();
+        const bool video_active = o.allow_video && mm::decoder_available();
+        if (!image_active && !video_active)
             RAD_WARN("media: the '%s' encoder is loaded but this build has no media decoder "
                      "(RAD_WITH_FFMPEG), so every media part will be refused",
                      ranks_[0]->program.encoder_name.c_str());
@@ -1083,7 +1085,7 @@ int Engine::run_server() {
             RAD_INFO("media: %s%s through '%s'; an image becomes at most %d soft tokens (a "
                      "request's image_tokens may ask for 70..1120), a video %d a frame at %.3g "
                      "frames a second, at most %d frames; %lld patches a pass",
-                     o.allow_image ? "images" : "", o.allow_video ? " and video" : "",
+                     image_active ? "images" : "", video_active ? " and video" : "",
                      ranks_[0]->program.encoder_name.c_str(), mm_proc->config().image_soft_tokens,
                      mm_proc->config().video_soft_tokens, mm_proc->config().fps,
                      mm_proc->config().max_frames, (long long)encd.max_patches);
@@ -1097,8 +1099,8 @@ int Engine::run_server() {
             RAD_INFO("media: %s%s through '%s'; an image becomes one tile of %d..%d patches "
                      "(a quarter as many tokens), a video frame about %d patches, %d frames a "
                      "tubelet at %.3g frames a second, at most %d frames, no pruning; %lld "
-                     "patches a pass", o.allow_image ? "images" : "",
-                     o.allow_video ? " and video" : "", ranks_[0]->program.encoder_name.c_str(),
+                     "patches a pass", image_active ? "images" : "",
+                     video_active ? " and video" : "", ranks_[0]->program.encoder_name.c_str(),
                      mm_proc->config().radio_min_patches, mm_proc->config().radio_max_patches,
                      mm_proc->config().radio_video_patches, mm_proc->config().radio_tubelet,
                      mm_proc->config().fps, mm_proc->config().max_frames,
@@ -1106,10 +1108,13 @@ int Engine::run_server() {
         else
             RAD_INFO("media: %s%s through '%s'; an image resizes to at most %lld pixels (%lld "
                      "patches a pass), a video to %lld pixels over all its frames",
-                     o.allow_image ? "images" : "", o.allow_video ? " and video" : "",
+                     image_active ? "images" : "", video_active ? " and video" : "",
                      ranks_[0]->program.encoder_name.c_str(),
                      (long long)mm_proc->config().image_max_pixels, (long long)encd.max_patches,
                      (long long)mm_proc->config().video_max_pixels);
+        if (image_active && o.allow_video && !video_active)
+            RAD_INFO("media: images decoded via %s (video parts require RAD_WITH_FFMPEG=ON)",
+                     mm::decoder_version().c_str());
     }
     /* Audio, when the program declared an audio encoder: framing comes from the container; the
      * encoder states the frame width and frames per output row. */

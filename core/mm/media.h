@@ -34,12 +34,15 @@ struct FrameRGBA {
     std::vector<uint8_t> rgba;         /* [h, w, 4] */
 };
 
-/* Whether this build has a decoder. */
+/* Whether this build has a full media decoder (FFmpeg: image, video, audio, and encoding). */
 bool decoder_available();
 
-/* "libavformat <version>" when the decoder is built in, "absent (built without libav*)" when it
- * is not: one string for the startup report and /diagnostics, so a build that refuses every media
- * part shows it there. */
+/* Whether this build can decode still images (true with FFmpeg, or on Windows via native WIC). */
+bool image_decoder_available();
+
+/* "libavformat <version>" when FFmpeg is built in, "Windows WIC (...)" on Windows builds without
+ * FFmpeg, or "absent (built without libav*)" otherwise: one string for the startup report and
+ * /diagnostics. */
 std::string decoder_version();
 
 /* The first frame of an image (or of anything with a video stream). Refuses a source over
