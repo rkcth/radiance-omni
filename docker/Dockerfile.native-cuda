@@ -60,7 +60,7 @@ ARG PATCHELF_SHA256
 ARG CUDA_ARCHITECTURES="89-real;120-real;120-virtual"
 ARG CUDA_JOBS=1
 ARG JOBS=4
-ARG VERSION=3.3.0
+ARG VERSION=3.4.0
 
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \

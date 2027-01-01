@@ -1,6 +1,6 @@
 # Installing Radiance Omni on Linux (NVIDIA Ada and Blackwell GPUs)
 
-This guide installs Radiance Omni `v3.3.0` on Linux (Linux Mint, Ubuntu, Debian, Fedora, Arch) with an NVIDIA RTX 40-series (Ada Lovelace, `sm_89`), RTX 50-series or RTX PRO 6000 (Blackwell, `sm_120`) GPU. You do not need to compile anything. Docker is optional.
+This guide installs Radiance Omni `v3.4.0` on Linux (Linux Mint, Ubuntu, Debian, Fedora, Arch) with an NVIDIA RTX 40-series (Ada Lovelace, `sm_89`), RTX 50-series or RTX PRO 6000 (Blackwell, `sm_120`) GPU. You do not need to compile anything. Docker is optional.
 
 For an AMD GPU or a CPU only, use the [AMD and CPU install guide](INSTALL_AMD_DOCKER.md).
 
@@ -10,7 +10,7 @@ For an AMD GPU or a CPU only, use the [AMD and CPU install guide](INSTALL_AMD_DO
 
 **Driver.** You need NVIDIA Linux driver `570` or newer, for the CUDA 12.8 runtime and `cuBLASLt 12.8`. Run `nvidia-smi` to see your version. On Linux Mint, open **Driver Manager** and select `nvidia-driver-570-open` or newer. You do not need a CUDA toolkit. The NVIDIA Container Toolkit is necessary only for Docker.
 
-**GPU.** The native packages (`.tar.zst` and `.deb`) and the Docker image `ghcr.io/rkcth/radiance-omni:cuda-v3.3.0` support these cards:
+**GPU.** The native packages (`.tar.zst` and `.deb`) and the Docker image `ghcr.io/rkcth/radiance-omni:cuda-v3.4.0` support these cards:
 
 | Cards | Models |
 |---|---|
@@ -18,7 +18,7 @@ For an AMD GPU or a CPU only, use the [AMD and CPU install guide](INSTALL_AMD_DO
 | Consumer Blackwell (`sm_120`) | RTX 5060 Ti (16 GB), RTX 5070 / 5070 Ti (16 GB), RTX 5080 (16 GB), RTX 5090 (32 GB) |
 | Workstation | L40S and RTX 5000 to 6000 Ada (`sm_89`), RTX PRO 6000 (96 GB, `sm_120`) |
 
-The image tags `:cuda-latest`, `:blackwell-v3.3.0` and `:blackwell-latest` point to the same build (`89-real;120-real;120-virtual`).
+The image tags `:cuda-latest`, `:blackwell-v3.4.0` and `:blackwell-latest` point to the same build (`89-real;120-real;120-virtual`).
 
 **Limits:**
 
@@ -35,7 +35,7 @@ This option does not need `sudo`. It installs the CUDA 12.8 engine and the `radi
 
 ```bash
 # Requires zstd (one-time if not already installed: sudo apt install -y zstd  /  sudo dnf install -y zstd  /  sudo pacman -S zstd)
-curl -fsSL https://raw.githubusercontent.com/rkcth/radiance-omni/main/install.sh | sh -s -- --native --version v3.3.0
+curl -fsSL https://raw.githubusercontent.com/rkcth/radiance-omni/main/install.sh | sh -s -- --native --version v3.4.0
 export PATH="$HOME/.local/bin:$PATH"
 
 # Verify your NVIDIA driver (>= 570) and GPU architecture (Ada sm_89 / Blackwell sm_120)
@@ -50,8 +50,7 @@ radiance-omni run gemma4          # Gemma-4-31B-it 2-profile .omni bundle (6.99x
 
 - On a machine without a display, or with GPUs from several vendors, add `--backend cuda12` to the `install.sh` line to select the CUDA bundle.
 - Without `--runtime native`, `radiance-omni run` uses Docker if it finds no supported NVIDIA GPU. With it, the command stops with an error instead.
-- The `v3.3.0` install has an older model list, so its first `run nemochonk` selects the `v2` file. To get the `v3` file, add `--refresh`.
-- `v3.2.0` `.omni` files work with `v3.3.0`. You do not need to download them again.
+- `v3.2.0` and `v3.3.0` `.omni` files work with `v3.4.0`. You do not need to download them again.
 - To upgrade `v3.1.x` `.omni` files, run `radiance-omni update --apply`. It downloads `.omnipatch` deltas under 8 MiB.
 
 ### Option 1B: `.deb` package (Ubuntu 22.04+, Linux Mint 21+, Debian)
@@ -59,27 +58,27 @@ radiance-omni run gemma4          # Gemma-4-31B-it 2-profile .omni bundle (6.99x
 The package installs to `/opt/radiance-omni/`. It links `radiance`, `radiance-omni`, `omni-cvec`, `omni-pack`, `rad-info`, `rad-convert` and `cos_exec_cli` into `/usr/bin/`, so you do not need to change `PATH`.
 
 ```bash
-curl -fLO https://github.com/rkcth/radiance-omni/releases/download/v3.3.0/radiance-omni-cuda_3.3.0-1_amd64.deb
-sudo apt install ./radiance-omni-cuda_3.3.0-1_amd64.deb
+curl -fLO https://github.com/rkcth/radiance-omni/releases/download/v3.4.0/radiance-omni-cuda_3.4.0-1_amd64.deb
+sudo apt install ./radiance-omni-cuda_3.4.0-1_amd64.deb
 
 radiance-omni doctor
 radiance-omni list
 radiance-omni run muse
 ```
 
-All packages and `SHA256SUMS.txt` are at [`github.com/rkcth/radiance-omni/releases/tag/v3.3.0`](https://github.com/rkcth/radiance-omni/releases/tag/v3.3.0).
+All packages and `SHA256SUMS.txt` are at [`github.com/rkcth/radiance-omni/releases/tag/v3.4.0`](https://github.com/rkcth/radiance-omni/releases/tag/v3.4.0).
 
 To start a downloaded `.omni` file without the CLI, run `radiance ~/models/<file>.omni --port 8000`.
 
 ---
 
-## Which `.omni` should I use? (`v3.3.0`)
+## Which `.omni` should I use? (`v3.4.0`)
 
-An `.omni` bundle is one file that holds the weights, the drafter, the HATS profiles and the hardware metadata. The same file works with the native install, NVIDIA CUDA Docker (`:cuda-v3.3.0`) and AMD ROCm (`:v3.3.0`).
+An `.omni` bundle is one file that holds the weights, the drafter, the HATS profiles and the hardware metadata. The same file works with the native install, NVIDIA CUDA Docker (`:cuda-v3.4.0`) and AMD ROCm (`:v3.4.0`).
 
 `radiance-omni run <alias>` downloads and checks the right file. You can also download files yourself into `~/models/` from [https://huggingface.co/rkcth](https://huggingface.co/rkcth).
 
-Benchmark scores for each file are in the [README](../README.md#which-omni-should-i-use-v330).
+Benchmark scores for each file are in the [README](../README.md#which-omni-should-i-use-v340).
 
 | Hardware and priority | Model | File (size) | Fit on NVIDIA |
 |---|---|---|---|
@@ -95,7 +94,7 @@ Benchmark scores for each file are in the [README](../README.md#which-omni-shoul
 
 ### What the server sets for you
 
-**KV cache type.** `v3.3.0` selects a certified type for each model on NVIDIA:
+**KV cache type.** `v3.4.0` selects a certified type for each model on NVIDIA:
 
 | Model | KV type |
 |---|---|
@@ -186,7 +185,7 @@ This self-test checks the GPU, Docker and the NVIDIA toolkit together. It needs 
 ```bash
 docker run --rm --gpus all --ulimit core=0:0 \
   --entrypoint bw_selftest \
-  ghcr.io/rkcth/radiance-omni:cuda-v3.3.0 \
+  ghcr.io/rkcth/radiance-omni:cuda-v3.4.0 \
   --require-gpu /opt/radiance/share/radiance/kernels/libbw.so /opt/radiance/share/radiance/kernels/libref.so
 ```
 
@@ -197,7 +196,7 @@ If the result shows `0 failed`, Docker is ready.
 #### With the CLI
 
 ```bash
-# 1. Install CLI only (Docker mode — pulls pinned :cuda-v3.3.0 automatically)
+# 1. Install CLI only (Docker mode — pulls pinned :cuda-v3.4.0 automatically)
 curl -fsSL https://raw.githubusercontent.com/rkcth/radiance-omni/main/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
 
@@ -217,7 +216,7 @@ docker run -d --name radiance \
   --network host --init --ulimit memlock=-1 --ulimit core=0:0 \
   --security-opt seccomp=unconfined --gpus all \
   -v "$HOME/models:/models:ro" \
-  ghcr.io/rkcth/radiance-omni:cuda-v3.3.0 \
+  ghcr.io/rkcth/radiance-omni:cuda-v3.4.0 \
   /models/muse-glimmer-1.5-30b-superquant-16gb-v1.omni --port 8000
 ```
 
@@ -281,7 +280,7 @@ Keep the `models:` section from the example above, and start the container with 
 
 ## Troubleshooting
 
-- **`zstd is required to extract native .tar.zst bundles`:** Install `zstd` (`sudo apt install -y zstd`, `sudo dnf install -y zstd` or `sudo pacman -S zstd`) and run `install.sh --native --version v3.3.0` again. On Ubuntu, Mint and Debian you can use the `.deb` package instead.
+- **`zstd is required to extract native .tar.zst bundles`:** Install `zstd` (`sudo apt install -y zstd`, `sudo dnf install -y zstd` or `sudo pacman -S zstd`) and run `install.sh --native --version v3.4.0` again. On Ubuntu, Mint and Debian you can use the `.deb` package instead.
 - **CUDA driver version insufficient, or GPU not recognized:** Run `nvidia-smi` on the host. You need driver `570-open` or newer, and an RTX 40-series (`sm_89`), RTX 50-series or RTX PRO 6000 (`sm_120`) card.
 - **`docker: Error response from daemon: could not select device driver "" with capabilities: [[gpu]]`:** The NVIDIA Container Toolkit is not registered with Docker. Run `sudo nvidia-ctk runtime configure --runtime=docker && sudo systemctl restart docker` and repeat step 2.
 - **`permission denied` on the Docker daemon socket:** Run `sudo usermod -aG docker "$USER"`. Then log out and log in again, or reboot.

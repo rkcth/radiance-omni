@@ -161,7 +161,7 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `document-timeout` / `document-cache-mib` | `60` / `512` | Seconds to read one PDF; host RAM keeping read files for the next turn (`0` off) |
 | `lora` / `max-loras` / `max-lora-rank` | off | Runtime PEFT LoRA adapter slots ([`docs/LORA-ROTATED.md`](LORA-ROTATED.md)) |
 | `control-vector` | `disabled` (`on` for `.omni` files with an embedded default) | `disabled` loads no control vector. `off` and `on` load the one found for the model and set whether requests use it by default. This key does not take a file path ([`control-vectors/README.md`](../control-vectors/README.md)) |
-| `hats-profile` | none | The profile in the `.omni` file for requests that name none, such as `auto_uncensored`. Not in `v3.3.0` or `v3.4.0-preview.1` |
+| `hats-profile` | none | The profile in the `.omni` file for requests that name none, such as `auto_uncensored` (new in `v3.4.0`) |
 | `control-vector-slots` | `0` | Number of named control vectors that can be loaded at once (`0` to `64`). `.omni` files with several profiles set this themselves |
 | `control-vector-variant` | none | A second model name, `MODEL:NAME`, whose requests always run with the control vector on |
 | `weight-sidecar` | none | Sidecar `.rad` overriding selected weights (`rad-sidecar`) |

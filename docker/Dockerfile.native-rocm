@@ -59,7 +59,7 @@ ARG PATCHELF_VERSION
 ARG PATCHELF_SHA256
 ARG GPU_TARGETS="gfx1201;gfx12-generic;gfx11-generic;gfx1151"
 ARG JOBS=4
-ARG VERSION=3.3.0
+ARG VERSION=3.4.0
 
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \

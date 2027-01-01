@@ -48,9 +48,9 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-CLI_VERSION = "3.3.0"
-PINNED_ENGINE_SEMVER = "3.3.0"
-PINNED_ENGINE_TAG = "v3.3.0"
+CLI_VERSION = "3.4.0"
+PINNED_ENGINE_SEMVER = "3.4.0"
+PINNED_ENGINE_TAG = "v3.4.0"
 DEFAULT_ENGINE_VERSION = PINNED_ENGINE_SEMVER
 CONTAINER_ABI = 1
 DEFAULT_REPO = "rkcth/radiance-omni"
@@ -219,14 +219,14 @@ EMBEDDED_MANIFEST: Dict[str, Any] = {
     "schema_version": 1,
     "manifest_schema_version": 2,
     "updated_at": "2026-12-31",
-    "latest_engine_semver": "3.3.0",
-    "latest_engine_tag": "v3.3.0",
+    "latest_engine_semver": "3.4.0",
+    "latest_engine_tag": "v3.4.0",
     "container_abi": 1,
     "images": {
-        "amd": "ghcr.io/rkcth/radiance-omni:v3.3.0",
-        "nvidia": "ghcr.io/rkcth/radiance-omni:cuda-v3.3.0",
-        "nvidia_blackwell": "ghcr.io/rkcth/radiance-omni:blackwell-v3.3.0",
-        "cpu": "ghcr.io/rkcth/radiance-omni:v3.3.0"
+        "amd": "ghcr.io/rkcth/radiance-omni:v3.4.0",
+        "nvidia": "ghcr.io/rkcth/radiance-omni:cuda-v3.4.0",
+        "nvidia_blackwell": "ghcr.io/rkcth/radiance-omni:blackwell-v3.4.0",
+        "cpu": "ghcr.io/rkcth/radiance-omni:v3.4.0"
     },
     "profiles": {
         "balanced": {

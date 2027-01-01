@@ -16,7 +16,7 @@ on:
           - cuda12
           - rocm
       version:
-        description: 'Package version (default: git tag without leading v, or 3.3.0-dev)'
+        description: 'Package version (default: git tag without leading v, or 3.4.0-dev)'
         type: string
         default: ''
       cuda_architectures:
@@ -85,7 +85,7 @@ jobs:
           elif [[ -n "${INPUT_VERSION}" ]]; then
             VER="${INPUT_VERSION#v}"
           else
-            VER="3.3.0-dev"
+            VER="3.4.0-dev"
           fi
           if [[ ! "${VER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9]+)*$ ]]; then
             echo "Invalid package version: ${VER}" >&2
@@ -192,7 +192,7 @@ jobs:
           elif [[ -n "${INPUT_VERSION}" ]]; then
             VER="${INPUT_VERSION#v}"
           else
-            VER="3.3.0-dev"
+            VER="3.4.0-dev"
           fi
           if [[ ! "${VER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9]+)*$ ]]; then
             echo "Invalid package version: ${VER}" >&2
