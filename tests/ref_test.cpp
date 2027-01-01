@@ -2825,6 +2825,8 @@ TEST(op_vocabulary) {
 #ifdef RAD_OMNI_ONLY
         /* OMNI-ONLY Gemma-4 lossless <bos> sink + PRO-KV pre-RoPE K/V centering ops. */
         "attn_paged_prokv", "attn_paged_prokv_tree", "gemma4_prokv_update", "gemma4_prokv_qnr_store",
+        /* OMNI-ONLY Arm C one-shot post-prefill recurrent-state edit (LPTune). */
+        "recurrent_state_edit",
 #endif
         /* Hy4Flash ops. */
         "attn_kv_sink", "dfly_sel", "dsa_query_i8", "engram_gate", "engram_gate_ihc_attn", "engram_ids", "engram_ids_multi", "engram_norm", "gate_mul", "grid_embed_sf", "had_quant_act_fp8", "idx_pool_gated", "idx_pool_gated_fp8", "idx_pool_gated_i8", "idx_score", "ihc_post", "ihc_pre", "mla_attn_paged_sink", "mla_attn_sel_sink", "mla_expand_gate", "mla_expand_gate_had_quant_i8g", "mla_kv_split", "mla_project_kv", "rmsnorm_ihc_junction", "swiglu_clamped_had_quant_i8g",
@@ -2865,6 +2867,7 @@ TEST(op_vocabulary) {
     CHECK_EQ(kern("gemma4_prokv_qnr_store")->n_constraints, 1);
     CHECK(std::strcmp(kern("gemma4_prokv_qnr_store")->constraints[0].key, "block_size") == 0);
     CHECK_EQ(kern("gemma4_prokv_update")->n_constraints, 0);
+    CHECK_EQ(kern("recurrent_state_edit")->n_constraints, 0);
 #endif
     CHECK_EQ(kern("kv_store")->n_constraints, 1);
     CHECK_EQ(kern("gemm_nt")->n_constraints, 0);
@@ -14227,6 +14230,9 @@ std::vector<Geo> geometries() {
                                              .d("theta", 1e6).d("eps", 1e-6).i("v_from_k", 1)
                                              .i("n_sink", 1).i("prokv", 1)
                                              .s("dtype", "bf16").s("kv_dtype", "bf16")),
+        G("recurrent_state_edit", "n_layers", 2, a.i("n_layers", R).i("n_head", 2)
+                                                  .i("head_v", 4).i("head_k", 4)
+                                                  .d("scale", 0.5).d("eps", 1e-12)),
 #endif
         G("dfly2_init_block", "M", 2, a.i("M", R).i("block", 4).i("n", 8).s("dtype", "f32")),
         G("dfly2_intra_merge", "M", 4, a.i("M", R).i("block", 4).i("n_head", 4).i("n_head_kv", 2)
