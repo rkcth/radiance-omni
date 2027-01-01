@@ -201,8 +201,8 @@ int Engine::run_kld() {
                     ranks_[0]->program.encoder_name.c_str());
             return RAD_E_INVAL;
         }
-        if (!mm::decoder_available()) {
-            RAD_ERR("kld: this build has no media decoder (RAD_WITH_FFMPEG)");
+        if (!mm::image_decoder_available()) {
+            RAD_ERR("kld: this build has no image decoder (RAD_WITH_FFMPEG)");
             return RAD_E_UNSUPPORTED;
         }
         mm_tok = std::make_shared<Tokenizer>();

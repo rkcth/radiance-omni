@@ -7103,6 +7103,28 @@ TEST(v340_vision_hw_policy_and_zero_oom_desktop_autofit) {
         CHECK_EQ(c_mm_ov.mm_max_patches, 2048);
         CHECK_EQ(c_mm_ov.tower_placement, TablePlacement::Ram);
 
+        /* Explicit --mm-max-patches 2048 on <= 18 GiB VRAM auto-places tower in RAM even for
+         * non-tight static weights and on tighter 32 GB RAM hosts (1 GiB margin). */
+        auto ctx_small_tight_ram = ctx;
+        ctx_small_tight_ram.static_weight_bytes_per_card = (int64_t)(8.0 * kGiB);
+        ctx_small_tight_ram.host_mem_avail_bytes         = (int64_t)(8.0 * kGiB);
+        ctx_small_tight_ram.host_mem_usable_bytes        = (int64_t)(5.0 * kGiB);
+        Config c_mm_small;
+        REQUIRE_EQ(parse_cli({ "--mm-max-patches", "2048" }, &c_mm_small), RAD_OK);
+        omni::ResolvedDefaults rd_mm_small;
+        omni::resolve_auto_defaults(ctx_small_tight_ram, &c_mm_small, &rd_mm_small, empty_env);
+        CHECK_EQ(c_mm_small.mm_max_patches, 2048);
+        CHECK_EQ(c_mm_small.tower_placement, TablePlacement::Ram);
+
+        /* Explicit --mm-max-patches 2048 --vision-tower-placement vram still honors user VRAM! */
+        Config c_mm_vram;
+        REQUIRE_EQ(parse_cli({ "--mm-max-patches", "2048", "--vision-tower-placement", "vram" },
+                             &c_mm_vram), RAD_OK);
+        omni::ResolvedDefaults rd_mm_vram;
+        omni::resolve_auto_defaults(ctx, &c_mm_vram, &rd_mm_vram, empty_env);
+        CHECK_EQ(c_mm_vram.mm_max_patches, 2048);
+        CHECK_EQ(c_mm_vram.tower_placement, TablePlacement::Vram);
+
         Config c_tp_ov;
         REQUIRE_EQ(parse_cli({ "--vision-tower-placement", "ram" }, &c_tp_ov), RAD_OK);
         omni::ResolvedDefaults rd_tp_ov;

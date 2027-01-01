@@ -191,9 +191,11 @@ In Docker, pass `--security-opt seccomp=unconfined`, or `disk` falls back from `
 
 | Detected hardware | Default policy | Why |
 |---|---|---|
-| `<= 18 GiB` VRAM and `< 56 GiB` total RAM (e.g. 16 GB GPU + 32 GB RAM desktop) | Vision auto-disabled (`mm-max-patches=0`); implicit `vision-tower-placement=ram` suppressed | Prevents paging/OOM when pinning a multi-GB vision tower alongside model host allocations. Explicit `--mm-max-patches` or `--vision-tower-placement` always overrides |
+| `<= 18 GiB` VRAM and `< 56 GiB` total RAM (e.g. 16 GB GPU + 32 GB RAM desktop) | Vision auto-disabled (`mm-max-patches=0`); implicit `vision-tower-placement=ram` suppressed | Prevents paging/OOM when pinning a multi-GB vision tower alongside model host allocations. Opt in with one line (`mm-max-patches: 2048` in `radiance.yaml` or `--mm-max-patches 2048`) — on `<= 18 GiB` VRAM the engine automatically places the vision tower in `ram` unless you explicitly pass `--vision-tower-placement vram` |
 | `<= 18 GiB` VRAM and `>= 56 GiB` total RAM (e.g. 16 GB GPU + 64 GB+ RAM) | `vision-tower-placement=ram` (with `mm-max-patches=2048` when free VRAM `< 4.5 GiB`) | Keeps vision available in ample host RAM without starving 16 GB VRAM or KV cache |
 | `>= 22 GiB` VRAM (24 GB / 32 GB / multi-GPU) | `vision-tower-placement=vram` when free VRAM fits the tower, minimum KV cache (`max(32768, max_num_seqs * 8192)` tokens plus fixed/window KV), and `>= 1.5 GiB` safety margin; otherwise `ram` | Cuts image decode stalls 1.6× to 3.3× on 32 GB and `TP=2` without risking OOM |
+
+**Native Windows image decoding (WIC):** Windows builds compiled without FFmpeg (`-DRAD_WITH_FFMPEG=OFF`) decode still images (PNG, JPEG, WebP, BMP, GIF, TIFF, including EXIF orientation) natively via Windows Imaging Component (`windowscodecs.dll`) with zero external DLL dependencies. Video and audio inputs still require a build with FFmpeg (`-DRAD_WITH_FFMPEG=ON`).
 
 **`mm-max-patches`** values when vision is active:
 

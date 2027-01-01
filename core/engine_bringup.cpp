@@ -2823,7 +2823,7 @@ int Engine::declare() {
                 enc_meta && *enc_meta && std::strcmp(enc_meta, "audio") != 0;
             const bool media_enabled_vision =
                 (cfg_.mm_max_patches > 0 && !mm_was_omni_auto) ||
-                ((cfg_.mm_max_patches < 0 || mm_was_omni_auto) && mm::decoder_available() &&
+                ((cfg_.mm_max_patches < 0 || mm_was_omni_auto) && mm::image_decoder_available() &&
                  (enc_has_vision || (!file_ && ckpt_has_vis)));
             actx.vision_tower_present = media_enabled_vision ? 1 : 0;
             const bool media_enabled_audio =
@@ -3663,7 +3663,7 @@ int Engine::declare() {
      * when the tower's weights went in); a checkpoint served directly has one if it has a
      * vision_config. 16384 patches is a 2048 x 2048 image; the reference processor allows 16x that
      * area, which would need 16x the activation memory on every card. */
-    if (cfg_.mm_max_patches > 0 && !mm::decoder_available()) {
+    if (cfg_.mm_max_patches > 0 && !mm::image_decoder_available()) {
         const auto git = cfg_.given.find("--mm-max-patches");
         if (git != cfg_.given.end() && git->second.rfind("omni-auto", 0) == 0) {
             cfg_.mm_max_patches = -1;
@@ -3685,12 +3685,12 @@ int Engine::declare() {
         const bool tower = rad_meta_geti(&meta_, "vision_config.patch_size", 0) > 0 ||
                            rad_meta_geti(&meta_, "vision_config.image_size", 0) > 0;
         cfg_.mm_max_patches = (enc && *enc) || (!file_ && tower) ? 16384 : 0;
-        /* A build with no media decoder (RAD_WITH_FFMPEG) refuses every media part, so a tower it
+        /* A build with no image/media decoder refuses every media part, so a tower it
          * loaded could never run a pass: it would only hold card memory the routed experts are
          * short of. Qwen3.8-Flash-Next at tp 2 on two R9700: 857 MiB a rank, about 800 expert
          * units a rank that the routed GEMMs then read from the pinned pool over the link instead
          * of from the card. An explicit --mm-max-patches still loads the tower. */
-        const bool undecodable = cfg_.mm_max_patches > 0 && !mm::decoder_available();
+        const bool undecodable = cfg_.mm_max_patches > 0 && !mm::image_decoder_available();
         if (undecodable) {
             cfg_.mm_max_patches = 0;
             mm_auto_disabled_no_decoder_ = true;

@@ -1512,10 +1512,10 @@ void resolve_vision_tower_placement(const AutoPolicyContext& ctx,
             e.base_value        = std::to_string(kBaseMmMaxPatches);
             e.value             = "0";
             e.source            = DefaultSource::AutoHw;
-            e.opt_out_hint      = "--mm-max-patches 2048 --vision-tower-placement ram";
+            e.opt_out_hint      = "--mm-max-patches 2048";
             e.changed_from_base = true;
             e.reason            = policy_disable_16g_low_ram
-                ? "16 GB VRAM tier (<= 18 GiB) with < 56 GiB total system RAM: auto-disables vision tower (mm-max-patches=0) to prevent desktop OOM (pass --mm-max-patches 2048 to override)"
+                ? "16 GB VRAM tier (<= 18 GiB) with < 56 GiB total system RAM: auto-disables vision tower (mm-max-patches=0) to prevent desktop OOM (pass --mm-max-patches 2048 to opt in; auto-places tower in RAM)"
                 : "host RAM too tight for embeddings + vision tower and VRAM cannot hold tower + min KV: auto-disables vision tower (mm-max-patches=0) to prevent OOM";
             out->entries.push_back(std::move(e));
             emit_delta();
@@ -1535,17 +1535,23 @@ void resolve_vision_tower_placement(const AutoPolicyContext& ctx,
         (ctx.vision_tower_bytes_per_card > 0) && (cfg->mm_max_patches != 0);
     /* Hardware vision placement policy:
      *   - <= 18 GiB VRAM & >= 56 GiB total system RAM: place vision tower in RAM (when host can pin).
+     *   - <= 18 GiB VRAM & explicit user --mm-max-patches > 0 (e.g. 16 GB VRAM + 32 GB RAM opt-in):
+     *     always auto-place vision tower in RAM (when host RAM can pin it, using tight 1 GiB margin)
+     *     so explicit opt-in never OOMs a 16 GB card by defaulting to VRAM.
      *   - >= 22 GiB VRAM & < 56 GiB total system RAM (e.g. 24 GB GPU + 32 GB RAM): keep in VRAM
      *     unless VRAM cannot fit static + vision + min KV.
      *   - Legacy unprobed total_ram == 0 or >= 56 GiB RAM on 24/32 GB: preserve headroom-gated
      *     RAM offload when tight_static_headroom or kv_or_expert_pressure triggers. */
     const bool policy_16g_64g_ram =
         is_16g_tier && (total_ram >= kVisionRamPolicyMinTotalBytes);
+    const bool explicit_16g_optin = is_16g_tier && mm_user_pos;
     const bool desktop_24g_low_ram =
         is_24g_plus && (total_ram > 0) && (total_ram < kVisionRamPolicyMinTotalBytes);
+    const bool can_pin_for_policy =
+        host_can_pin || (explicit_16g_optin && host_can_pin_tight);
     const bool want_ram =
-        has_vision && host_can_pin &&
-        (policy_16g_64g_ram ||
+        has_vision && can_pin_for_policy &&
+        (policy_16g_64g_ram || explicit_16g_optin ||
          (desktop_24g_low_ram
               ? vram_cannot_hold_vision_min_kv
               : ((is_16g_tier && under_pressure) || tight_static_headroom || kv_or_expert_pressure)));
@@ -1601,11 +1607,13 @@ void resolve_vision_tower_placement(const AutoPolicyContext& ctx,
                            : "omni-auto (hw-live-headroom-vision)");
         e.value             = "ram";
         e.source            = DefaultSource::AutoHw;
-        e.reason            = is_16g_tier
-            ? "16 GB VRAM tier (<= 18 GiB/card): pins encoder tower in host RAM to preserve KV & expert VRAM headroom"
-            : (tight_static_headroom
-                   ? "tight live VRAM headroom (free - static < 4.5 GiB): pins encoder tower in host RAM to preserve KV & activation VRAM headroom"
-                   : "headroom-gated auto placement: pins encoder tower in host RAM to preserve safe KV floor (>= 1.5 GiB margin) and zero expert eviction");
+        e.reason            = explicit_16g_optin
+            ? "16 GB VRAM tier (<= 18 GiB/card) with explicit --mm-max-patches: auto-places encoder tower in host RAM to avoid 16 GB VRAM OOM"
+            : (is_16g_tier
+                   ? "16 GB VRAM tier (<= 18 GiB/card): pins encoder tower in host RAM to preserve KV & expert VRAM headroom"
+                   : (tight_static_headroom
+                          ? "tight live VRAM headroom (free - static < 4.5 GiB): pins encoder tower in host RAM to preserve KV & activation VRAM headroom"
+                          : "headroom-gated auto placement: pins encoder tower in host RAM to preserve safe KV floor (>= 1.5 GiB margin) and zero expert eviction"));
         e.changed_from_base = true;
     } else if (user_auto && !master_disabled && !mode_blocks) {
         /* Explicit --vision-tower-placement auto resolved cleanly to VRAM (ample headroom or

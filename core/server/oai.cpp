@@ -6,6 +6,7 @@
 #include "ttc.h"
 #include "json_partial.h"
 #include "rad_internal.h"
+#include "mm/media.h"
 #include "mm/processor.h"
 #include "sample/grammar.h"
 #include "sample/multilingual_guard.h"
@@ -2329,6 +2330,13 @@ static int read_media_part(const json& part, const std::string& type, const std:
         *kind = is_image ? MediaKind::Image : MediaKind::Video;
         const char* what = is_image ? "image" : "video";
         const bool allowed = is_image ? lim.allow_image : lim.allow_video;
+        if (is_video && allowed && d.mm && !d.mm->accepts(MediaKind::Video) &&
+            !mm::decoder_available()) {
+            *err = err_not_implemented(
+                "video decoding requires FFmpeg (RAD_WITH_FFMPEG=ON); this build has " +
+                mm::decoder_version());
+            return RAD_E_UNSUPPORTED;
+        }
         if (!allowed || !d.mm || !d.mm->accepts(*kind)) {
             *err = err_not_implemented(
                 std::string(what) + " input requires a vision encoder; this "
@@ -2339,6 +2347,13 @@ static int read_media_part(const json& part, const std::string& type, const std:
     }
     if (type == "input_audio" || type == "audio_url") {
         *kind = MediaKind::Audio;
+        if (lim.allow_audio && d.mm && !d.mm->accepts(MediaKind::Audio) &&
+            !mm::decoder_available()) {
+            *err = err_not_implemented(
+                "audio decoding requires FFmpeg (RAD_WITH_FFMPEG=ON); this build has " +
+                mm::decoder_version());
+            return RAD_E_UNSUPPORTED;
+        }
         if (!lim.allow_audio || !d.mm || !d.mm->accepts(MediaKind::Audio)) {
             *err = err_not_implemented(
                 "audio input requires an audio encoder; this model was loaded "
